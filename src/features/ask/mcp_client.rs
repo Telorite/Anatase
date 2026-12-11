@@ -194,6 +194,40 @@ impl McpClient {
         })
     }
 
+    /// Start Ask from the scoped read model, without media or subtitles.
+    async fn start_in_process(
+        config: &Config,
+        scope: crate::features::chat_read_api::types::ChatReadScope,
+        timeout_duration: Duration,
+    ) -> anyhow::Result<Self> {
+        let database_url = std::env::var(crate::mcp::bootstrap::DATABASE_URL_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("ASK_DATABASE_URL is not configured"))?;
+        let manifest_path = std::env::var(crate::mcp::bootstrap::MANIFEST_PATH_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("MCP_MANIFEST is not configured"))?;
+        let chat_tools = timeout(
+            timeout_duration,
+            crate::mcp::bootstrap::build_ask_chat_tools(
+                &database_url,
+                &manifest_path,
+                scope,
+                semantic_config(config),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            AskFailureTag::wrap(
+                AskFailureKind::Timeout,
+                anyhow::anyhow!("chat DB MCP initialization timed out"),
+            )
+        })??;
+        let advertised = crate::mcp::server::ChatMcpServer::advertised_tools();
+        Self::in_process(advertised, Arc::new(chat_tools), config)
+    }
+
     /// Build an in-process client from the advertised RMCP tool list of
     /// the canonical server and the shared canonical tools. Applies the
     /// exact catalog policy of the stdio path (youtube retain, local
@@ -314,6 +348,21 @@ impl McpClient {
             }
         }
     }
+}
+
+/// Semantic-search configuration for the in-process path, built from
+/// `Config` exactly as the stdio child received it via injected env.
+fn semantic_config(
+    config: &Config,
+) -> Option<crate::features::chat_read_api::types::SemanticSearchConfig> {
+    config.chat_retrieval_embeddings_enabled.then(|| {
+        crate::features::chat_read_api::types::SemanticSearchConfig {
+            embedding_url: config.chat_retrieval_embedding_url.clone(),
+            embedding_model: config.chat_retrieval_embedding_model.clone(),
+            timeout_sec: config.chat_retrieval_embedding_timeout_sec,
+            query_prefix: config.chat_retrieval_embedding_query_prefix.clone(),
+        }
+    })
 }
 
 fn configure_youtube_child(command: &mut Command, config: &Config) -> anyhow::Result<()> {
