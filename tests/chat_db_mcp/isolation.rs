@@ -547,6 +547,48 @@ async fn independent_community_databases_generate_manifests_and_start_isolated_m
         raw_client_a.close().await?;
         raw_client_b.close().await?;
 
+        // Exercise the new Ask path with the same temporary manifest and
+        // actual read-only role, without changing production grants or env.
+        let mut read_url = reqwest::Url::parse(&database_a)?;
+        read_url
+            .query_pairs_mut()
+            .append_pair("options[role]", "nedobot_mcp_ro");
+        let read_pool =
+            tg_ai_bot_teloxide::mcp::bootstrap::build_readonly_pool(read_url.as_str()).await?;
+        let (role, read_only, base_table_read): (String, bool, bool) = sqlx::query_as(
+            "select current_user::text, current_setting('default_transaction_read_only') = 'on',
+                    has_table_privilege('public.telegram_messages', 'SELECT')",
+        )
+        .fetch_one(&read_pool)
+        .await?;
+        ensure!(role == "nedobot_mcp_ro" && read_only && !base_table_read);
+        read_pool.close().await;
+
+        let mut in_process_config = config_for_instance(&profile_a, read_url.as_str(), &manifest_a)?;
+        in_process_config.ask_db_mcp_command = None;
+        in_process_config.youtube_subtitles_enabled = false;
+        let in_process = McpClient::start_for_scope(&in_process_config, -900_000_101).await?;
+        ensure!(!in_process.has_tool("db.select"));
+        ensure!(!in_process.has_tool("chat.get_media"));
+        ensure!(!in_process.has_tool("youtube.get_subtitles"));
+        let local = call_object(
+            &in_process,
+            "chat.search_messages",
+            json!({"query": marker_a, "match_mode": "literal", "limit": 5}),
+        )
+        .await?;
+        ensure!(local["total_count"].as_i64() == Some(1));
+        ensure!(local["messages"][0]["text"] == marker_a);
+        let foreign = call_object(
+            &in_process,
+            "chat.search_messages",
+            json!({"query": marker_b, "match_mode": "literal", "limit": 5}),
+        )
+        .await?;
+        ensure!(foreign["total_count"].as_i64() == Some(0));
+        ensure!(!foreign.to_string().contains(marker_b.as_str()));
+        in_process.shutdown().await;
+
         for database in [&database_a, &database_b] {
             let pool = PgPoolOptions::new()
                 .max_connections(1)
