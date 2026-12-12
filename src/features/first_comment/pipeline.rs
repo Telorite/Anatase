@@ -20,7 +20,6 @@ use crate::features::first_comment::repo::{
     mark_operator_retry_post_comment_terminal_failed, mark_post_comment_delivery_unknown,
     mark_post_comment_pre_send_failed, mark_post_comment_send_rejected,
 };
-use crate::features::ingest::ingest_message;
 use crate::features::jobs::claim::CasResult;
 use crate::features::memory::service::load_relevant_memory_notes;
 use crate::features::search::repo::{
@@ -531,9 +530,13 @@ async fn deliver_prepared_post_comment(
         effect => return handle_post_comment_delivery_effect(state, job, effect).await,
     };
 
-    if let Err(err) = ingest_message(&state.pool, &sent, &state.config).await {
-        tracing::warn!(%err, message_id = sent.id.0, "failed to save bot comment message");
-    }
+    crate::telegram::archive::confirmed(
+        state,
+        &sent,
+        job.discussion_chat_id,
+        crate::telegram::service_messages::MessageAudience::Public,
+    )
+    .await;
 
     finalize_completed_post_comment_job(bot, state, job, completed, sent.id.0).await
 }

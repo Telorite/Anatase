@@ -1,7 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use sqlx::PgPool;
 use teloxide::prelude::*;
 use teloxide::utils::time::TimeContext;
 use tracing::Instrument;
@@ -9,35 +8,39 @@ use tracing::Instrument;
 use crate::config::Config;
 use crate::features::stats::render_html;
 use crate::features::stats::render_rich;
-use crate::features::stats::service::{self, STATS_TOP_LIMIT};
+use crate::features::stats::service;
 use crate::features::stats::strings::StatsStrings;
 use crate::features::stats::types::{StatsPeriod, StatsRender};
 use crate::telegram::render::{send_html, send_rich_html};
 use crate::telegram::service_messages::{self, MessageAudience};
 
 static NEXT_USER_STATS_TRACE_ID: AtomicU64 = AtomicU64::new(1);
-const TOP_WORD_LIMIT: i64 = 20;
 
 /// Transport wiring for stats commands. Data is assembled in `service`; output is
 /// formatted in the selected renderer. Neither renderer has database access.
 #[allow(clippy::too_many_arguments)]
-pub async fn send_chat_stats(
+pub(crate) async fn send_chat_stats(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     chat_id: ChatId,
-    pool: &PgPool,
-    stats_scope_chat_id: i64,
+    engine: &crate::engine::Invocation<'_>,
     render_time: &TimeContext,
     period: StatsPeriod,
     render: StatsRender,
     strings: &StatsStrings,
     audience: Option<MessageAudience>,
-) -> ResponseResult<()> {
+) -> ResponseResult<Option<Message>> {
     let Some(audience) = audience else {
-        return Ok(());
+        return Ok(None);
     };
-    let mut data = service::chat_stats_report_data(pool, stats_scope_chat_id, period)
-        .await
-        .map_err(stats_error("failed to build chat stats"))?;
+    let (stats_scope_chat_id, mut data) = match anatase_commands::statistics(engine, period).await {
+        Ok(data) => data,
+        Err(anatase_engine_api::Failure::Denied) => return Ok(None),
+        Err(anatase_engine_api::Failure::Unavailable) => {
+            return Err(teloxide::RequestError::Io(
+                std::io::Error::other("stats failed").into(),
+            ));
+        }
+    };
     data.member_count = chat_member_count(bot, stats_scope_chat_id).await;
     let report = match render {
         StatsRender::Html => render_html::chat_stats(&data, render_time, strings),
@@ -45,122 +48,58 @@ pub async fn send_chat_stats(
             render_rich::chat_stats(&data, stats_scope_chat_id, render_time, strings)
         }
     };
-    send_stats_report(bot, chat_id, report, render, audience).await?;
-    Ok(())
+    send_stats_report(bot, chat_id, report, render, audience)
+        .await
+        .map(Some)
 }
 
-pub async fn send_top_messages(
+pub(crate) async fn send_ranking(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     chat_id: ChatId,
-    pool: &PgPool,
-    stats_scope_chat_id: i64,
+    state: &crate::state::AppState,
+    engine: &crate::engine::Invocation<'_>,
+    query: anatase_engine_api::Ranking<'_>,
     render: StatsRender,
-    strings: &StatsStrings,
     audience: Option<MessageAudience>,
 ) -> ResponseResult<()> {
+    use crate::engine::{RankingReport::*, RankingService};
     let Some(audience) = audience else {
         return Ok(());
     };
-    service::refresh_top_message_users(bot, pool, stats_scope_chat_id).await;
-    let data = service::top_messages_report_data(pool, stats_scope_chat_id, STATS_TOP_LIMIT)
-        .await
-        .map_err(stats_error("failed to build top messages report"))?;
-    let report = match render {
-        StatsRender::Html => render_html::top_messages(&data, strings),
-        StatsRender::Rich => render_rich::top_messages(&data, strings),
+    let api = RankingService(engine, bot);
+    let data = match anatase_commands::ranking(&api, query).await {
+        Ok(data) => data,
+        Err(anatase_engine_api::Failure::Denied) => return Ok(()),
+        Err(anatase_engine_api::Failure::Unavailable) => {
+            return Err(teloxide::RequestError::Io(
+                std::io::Error::other("ranking unavailable").into(),
+            ));
+        }
     };
-    send_stats_report(bot, chat_id, report, render, audience).await?;
-    Ok(())
-}
-
-pub async fn send_bottom_messages(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    chat_id: ChatId,
-    pool: &PgPool,
-    stats_scope_chat_id: i64,
-    render: StatsRender,
-    strings: &StatsStrings,
-    audience: Option<MessageAudience>,
-) -> ResponseResult<()> {
-    let Some(audience) = audience else {
-        return Ok(());
-    };
-    service::refresh_top_message_users(bot, pool, stats_scope_chat_id).await;
-    let data = service::bottom_messages_report_data(pool, stats_scope_chat_id, STATS_TOP_LIMIT)
-        .await
-        .map_err(stats_error("failed to build bottom messages report"))?;
-    let report = match render {
-        StatsRender::Html => render_html::bottom_messages(&data, strings),
-        StatsRender::Rich => render_rich::bottom_messages(&data, strings),
-    };
-    send_stats_report(bot, chat_id, report, render, audience).await?;
-    Ok(())
-}
-
-pub async fn send_top_reacted(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    chat_id: ChatId,
-    pool: &PgPool,
-    stats_scope_chat_id: i64,
-    render: StatsRender,
-    strings: &StatsStrings,
-    audience: Option<MessageAudience>,
-) -> ResponseResult<()> {
-    let Some(audience) = audience else {
-        return Ok(());
-    };
-    service::refresh_top_reacted_users(bot, pool, stats_scope_chat_id).await;
-    let data = service::top_reacted_report_data(pool, stats_scope_chat_id, STATS_TOP_LIMIT)
-        .await
-        .map_err(stats_error("failed to build top reacted report"))?;
-    let reports = match render {
-        StatsRender::Html => render_html::top_reacted_pages(&data, stats_scope_chat_id, strings),
-        StatsRender::Rich => vec![render_rich::top_reacted(
-            &data,
-            stats_scope_chat_id,
-            strings,
-        )],
+    let strings = &StatsStrings::for_locale(&state.config.stats_locale);
+    let reports = match (data, render) {
+        (Top(d), StatsRender::Html) => vec![render_html::top_messages(&d, strings)],
+        (Top(d), StatsRender::Rich) => vec![render_rich::top_messages(&d, strings)],
+        (Bottom(d), StatsRender::Html) => vec![render_html::bottom_messages(&d, strings)],
+        (Bottom(d), StatsRender::Rich) => vec![render_rich::bottom_messages(&d, strings)],
+        (Word(d), StatsRender::Html) => vec![render_html::top_word(&d, strings)],
+        (Word(d), StatsRender::Rich) => vec![render_rich::top_word(&d, strings)],
+        (Reactions(id, d), StatsRender::Html) => render_html::top_reacted_pages(&d, id, strings),
+        (Reactions(id, d), StatsRender::Rich) => vec![render_rich::top_reacted(&d, id, strings)],
     };
     for report in reports {
-        send_stats_report(bot, chat_id, report, render, audience).await?;
+        let sent = send_stats_report(bot, chat_id, report, render, audience).await?;
+        crate::telegram::archive::confirmed(state, &sent, chat_id.0, audience).await;
     }
     Ok(())
 }
 
-// This matches the neighboring stats transport functions; `word` is its
-// report-specific input, so a shared request struct would add no domain value.
 #[allow(clippy::too_many_arguments)]
-pub async fn send_top_word(
+pub(crate) async fn send_user_stats(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     chat_id: ChatId,
-    pool: &PgPool,
-    stats_scope_chat_id: i64,
-    word: &str,
-    render: StatsRender,
-    strings: &StatsStrings,
-    audience: Option<MessageAudience>,
-) -> ResponseResult<()> {
-    let Some(audience) = audience else {
-        return Ok(());
-    };
-    let data = service::top_word_report_data(pool, stats_scope_chat_id, word, TOP_WORD_LIMIT)
-        .await
-        .map_err(stats_error("failed to build top word report"))?;
-    let report = match render {
-        StatsRender::Html => render_html::top_word(&data, strings),
-        StatsRender::Rich => render_rich::top_word(&data, strings),
-    };
-    send_stats_report(bot, chat_id, report, render, audience).await?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn send_user_stats(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    chat_id: ChatId,
-    pool: &PgPool,
+    engine: &crate::engine::Invocation<'_>,
     config: &Config,
-    stats_scope_chat_id: i64,
     target: Option<&str>,
     reply_user_id: Option<i64>,
     render: StatsRender,
@@ -176,43 +115,22 @@ pub async fn send_user_stats(
     let span = tracing::info_span!("userstatus", trace_id, render = render_name, target_kind);
     let mut timer = UserStatsCommandTimer::new(trace_id);
     let result = async {
-        let profile_refresh_started = Instant::now();
-        let refresh_user_id = numeric_target_user_id(target).or(reply_user_id);
-        if let Some(user_id) = refresh_user_id {
-            service::refresh_user_profile(bot, pool, stats_scope_chat_id, user_id, trace_id).await;
-        }
-        log_user_stats_stage(
-            trace_id,
-            "profile_refresh",
-            profile_refresh_started,
-            if refresh_user_id.is_some() {
-                "best_effort"
-            } else {
-                "skipped"
-            },
-        );
-
-        let report_data_started = Instant::now();
-        let report_data_result = service::user_stats_report_data(
-            pool,
-            stats_scope_chat_id,
-            target,
+        let api = crate::engine::UserStatsService {
+            engine,
+            bot,
             reply_user_id,
             trace_id,
-        )
-        .await;
-        log_user_stats_stage(
-            trace_id,
-            "report_data",
-            report_data_started,
-            if report_data_result.is_ok() {
-                "ok"
-            } else {
-                "error"
-            },
-        );
-        let mut data = report_data_result.map_err(stats_error("failed to build user stats"))?;
-
+        };
+        let (stats_scope_chat_id, mut data) =
+            match anatase_commands::user_statistics(&api, target).await {
+                Ok(report) => report,
+                Err(anatase_engine_api::Failure::Denied) => return Ok(()),
+                Err(anatase_engine_api::Failure::Unavailable) => {
+                    return Err(teloxide::RequestError::Io(
+                        std::io::Error::other("user stats failed").into(),
+                    ));
+                }
+            };
         let avatar_started = Instant::now();
         let avatar_skipped = render != StatsRender::Rich || data.is_none();
         if let (StatsRender::Rich, Some(data)) = (render, data.as_mut()) {
@@ -280,21 +198,7 @@ fn user_stats_target_kind(target: Option<&str>, reply_user_id: Option<i64>) -> &
     }
 }
 
-fn log_user_stats_stage(
-    trace_id: u64,
-    stage: &'static str,
-    started: Instant,
-    outcome: &'static str,
-) {
-    tracing::info!(
-        target: "nedobot::stats::perf",
-        trace_id,
-        stage,
-        elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
-        outcome,
-        "userstatus timing"
-    );
-}
+use crate::engine::log_user_stats_stage;
 
 struct UserStatsCommandTimer {
     trace_id: u64,
@@ -345,13 +249,6 @@ async fn send_stats_report(
         (audience, StatsRender::Rich) => {
             service_messages::send_rich_html(bot, chat_id, report, audience).await
         }
-    }
-}
-
-fn stats_error(message: &'static str) -> impl FnOnce(anyhow::Error) -> teloxide::RequestError {
-    move |err| {
-        tracing::error!(%err, "{message}");
-        teloxide::RequestError::Io(std::io::Error::other("stats failed").into())
     }
 }
 

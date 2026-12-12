@@ -11,4 +11,4 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [dev-dependencies]
 proptest = "1"
-teloxide-url = { git = "https://github.com/Mar2ianen/teloxide-antispam", rev = "ebbbe5d" }
+teloxide-url = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "3f58318c87884e31e98feb1d02a39e65768587cb" }

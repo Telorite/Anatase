@@ -1,3 +1,4 @@
+use anatase_engine_api::Cohorts;
 use std::future::Future;
 use std::time::Instant;
 
@@ -10,9 +11,9 @@ use crate::features::stats::repo;
 use crate::features::stats::stop_words::USER_TOP_WORD_STOP_WORDS;
 use crate::features::stats::types::{
     AttractionMetrics, BotCommentStats, ChatStatsReportData, DailyActive, DailyActivitySummary,
-    MessageMediaPreview, PeriodTopUser, RetentionSummary, TopMessageUser, TopMessagesReportData,
-    TopReactedMessage, TopReactedReportData, TopWordReportData, TopWordUser, UserActivity,
-    UserActivityExtras, UserPresentation, UserStatsReportData, display_name,
+    MessageMediaPreview, PeriodTopUser, TopMessageUser, TopMessagesReportData, TopReactedMessage,
+    TopReactedReportData, TopWordReportData, TopWordUser, UserActivity, UserActivityExtras,
+    UserPresentation, UserStatsReportData, display_name,
 };
 use crate::features::user_profiles::avatar::cache_profile_avatar;
 use crate::features::user_profiles::service::refresh_profile;
@@ -26,26 +27,35 @@ pub async fn chat_stats_report_data(
     pool: &PgPool,
     chat_id: i64,
     period: crate::features::stats::types::StatsPeriod,
+    comments: bool,
 ) -> anyhow::Result<ChatStatsReportData> {
     let window = repo::report_window(pool, period).await?;
-    let summary = repo::chat_stats_summary(pool, chat_id, window).await?;
-    let attraction = repo::chat_attraction_metrics(pool, chat_id, window).await?;
+    let summary = repo::scoped_summary(pool, chat_id, window, comments).await?;
+    let attraction = if comments {
+        Some(repo::chat_attraction_metrics(pool, chat_id, window).await?)
+    } else {
+        None
+    };
     let top_users = repo::period_top_users(pool, chat_id, window, PERIOD_TOP_USERS_LIMIT)
         .await?
         .into_iter()
         .map(period_top_user)
         .collect();
-    let bot_comments = repo::bot_comments_for_period(pool, chat_id, window, BOT_COMMENTS_LIMIT)
-        .await?
-        .into_iter()
-        .map(|row| BotCommentStats {
-            source_message_id: row.source_message_id,
-            response: row.response,
-            messages_30m: row.messages_30m,
-            direct_replies: row.direct_replies,
-            reactions: row.reactions,
-        })
-        .collect();
+    let bot_comments = if comments {
+        repo::bot_comments_for_period(pool, chat_id, window, BOT_COMMENTS_LIMIT)
+            .await?
+            .into_iter()
+            .map(|row| BotCommentStats {
+                source_message_id: row.source_message_id,
+                response: row.response,
+                messages_30m: row.messages_30m,
+                direct_replies: row.direct_replies,
+                reactions: row.reactions,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut reaction_sentiment = teloxide_statistics::sentiment::SentimentCounts::default();
     {
         use teloxide_statistics::sentiment::ReactionSentiment;
@@ -69,46 +79,25 @@ pub async fn chat_stats_report_data(
     Ok(ChatStatsReportData {
         period,
         summary,
-        attraction: AttractionMetrics {
+        attraction: attraction.map(|attraction| AttractionMetrics {
             messages_5m: attraction.messages_5m,
             messages_30m: attraction.messages_30m,
             messages_24h: attraction.messages_24h,
             users_30m: attraction.users_30m,
-        },
+        }),
         top_users,
         bot_comments,
         reaction_sentiment,
         daily_activity_summary: DailyActivitySummary::from_days(&daily_active),
         daily_active,
-        retention: retention_summary(
-            &repo::cohort_activity(pool, chat_id, window.start_at - chrono::Duration::days(60))
+        retention: super::returns::summary(
+            &repo::PgCohorts(pool, chat_id)
+                .human_days(window.start_at - chrono::Duration::days(60), window.end_at)
                 .await?,
             window.chat_day_index,
         ),
         member_count: None,
     })
-}
-
-fn retention_summary(activity: &[(i64, i64)], today: i64) -> RetentionSummary {
-    // Both values use the report's 05:00 Moscow day boundary.
-    let table = teloxide_statistics::engagement::retention_table(activity, 30);
-    let rate = |offset: i64| {
-        let mut weighted = 0.0;
-        let mut cohorts = 0u64;
-        for (cohort, row) in &table {
-            if cohort + offset > today || row[0] == 0 {
-                continue;
-            }
-            weighted += row[offset as usize] as f64 / row[0] as f64;
-            cohorts += 1;
-        }
-        (cohorts > 0).then_some(weighted / cohorts as f64)
-    };
-    RetentionSummary {
-        d1: rate(1),
-        d7: rate(7),
-        d30: rate(30),
-    }
 }
 
 pub async fn top_messages_report_data(
@@ -383,7 +372,7 @@ pub async fn user_stats_report_data(
         profile_photo_file_unique_id: profile
             .as_ref()
             .and_then(|value| value.profile_photo_file_unique_id.clone()),
-        observed_at: member.as_ref().and_then(|value| value.observed_at.clone()),
+        observed_at: member.as_ref().and_then(|value| value.observed_at),
         moderation,
         written_tag: member.as_ref().and_then(|value| value.written_tag.clone()),
         user,

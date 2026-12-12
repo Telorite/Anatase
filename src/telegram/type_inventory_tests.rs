@@ -90,6 +90,7 @@ exhaustive_inventory!(message_kind_name, message_kind_disposition, MESSAGE_KIND_
     MessageKind::SuggestedPostDeclined(_) => "SuggestedPostDeclined" => "private_raw_only",
     MessageKind::SuggestedPostPaid(_) => "SuggestedPostPaid" => "private_raw_only",
     MessageKind::SuggestedPostRefunded(_) => "SuggestedPostRefunded" => "private_raw_only",
+    MessageKind::GiftUpgradeSent(_) => "GiftUpgradeSent" => "private_raw_only",
     MessageKind::GiftInfo(_) => "GiftInfo" => "private_raw_only",
     MessageKind::UniqueGiftInfo(_) => "UniqueGiftInfo" => "private_raw_only",
     MessageKind::ChatOwnerLeft(_) => "ChatOwnerLeft" => "private_raw_only",
@@ -161,20 +162,21 @@ exhaustive_inventory!(update_kind_name, update_kind_disposition, UPDATE_KIND_NAM
     UpdateKind::StoppedMessageGeneration(_) => "StoppedMessageGeneration" => "no_general_public_ingest",
     UpdateKind::WidgetQuery(_) => "WidgetQuery" => "no_general_public_ingest",
     UpdateKind::SharedWidgetQuery(_) => "SharedWidgetQuery" => "no_general_public_ingest",
+    UpdateKind::Malformed(_) => "Malformed" => "no_general_public_ingest",
     UpdateKind::Error(_) => "Error" => "no_general_public_ingest"
 });
 
 #[test]
 fn pinned_telegram_schema_inventory_is_exhaustive_and_used() {
-    assert_eq!(MESSAGE_KIND_NAMES.len(), 61);
+    assert_eq!(MESSAGE_KIND_NAMES.len(), 62);
     assert_eq!(MEDIA_KIND_NAMES.len(), 21);
-    assert_eq!(UPDATE_KIND_NAMES.len(), 30);
+    assert_eq!(UPDATE_KIND_NAMES.len(), 31);
     assert_eq!(
         MESSAGE_KIND_NAMES
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        61
+        62
     );
     assert_eq!(
         MEDIA_KIND_NAMES
@@ -188,12 +190,12 @@ fn pinned_telegram_schema_inventory_is_exhaustive_and_used() {
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
             .len(),
-        30
+        31
     );
     for (names, dispositions, expected) in [
-        (MESSAGE_KIND_NAMES, MESSAGE_KIND_DISPOSITIONS, 61),
+        (MESSAGE_KIND_NAMES, MESSAGE_KIND_DISPOSITIONS, 62),
         (MEDIA_KIND_NAMES, MEDIA_KIND_DISPOSITIONS, 21),
-        (UPDATE_KIND_NAMES, UPDATE_KIND_DISPOSITIONS, 30),
+        (UPDATE_KIND_NAMES, UPDATE_KIND_DISPOSITIONS, 31),
     ] {
         let documented = dispositions
             .iter()
@@ -229,7 +231,7 @@ fn pinned_telegram_schema_inventory_is_exhaustive_and_used() {
             "service event {name} must stay excluded from structured public output"
         );
     }
-    assert_eq!(service_event_count, 58);
+    assert_eq!(service_event_count, 59);
 
     let expected_inventory = MESSAGE_KIND_DISPOSITIONS
         .iter()
@@ -264,7 +266,7 @@ fn pinned_telegram_schema_inventory_is_exhaustive_and_used() {
             (family, variant, disposition)
         })
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(documented_inventory.len(), 136);
+    assert_eq!(documented_inventory.len(), 138);
     assert_eq!(documented_inventory, expected_inventory);
 
     let message: Message = serde_json::from_value(serde_json::json!({
@@ -402,14 +404,14 @@ pub(crate) fn pinned_update_fixtures() -> Vec<(&'static str, serde_json::Value)>
         (
             "Poll",
             json!({"poll": {
-                "id": "p", "question": "Q?", "options": [{"text": "A", "voter_count": 0}],
+                "id": "p", "question": "Q?", "options": [{"text": "A", "persistent_id": "a", "voter_count": 0}],
                 "is_closed": false, "total_voter_count": 0, "is_anonymous": true,
                 "type": "regular", "allows_multiple_answers": false
             }}),
         ),
         (
             "PollAnswer",
-            json!({"poll_answer": {"poll_id": "p", "user": user, "option_ids": []}}),
+            json!({"poll_answer": {"poll_id": "p", "user": user, "option_ids": [], "option_persistent_ids": []}}),
         ),
         ("MyChatMember", json!({"my_chat_member": member_change})),
         ("ChatMember", json!({"chat_member": member_change})),
@@ -458,12 +460,38 @@ pub(crate) fn pinned_update_fixtures() -> Vec<(&'static str, serde_json::Value)>
 #[test]
 fn every_pinned_update_kind_has_a_canonical_wire_fixture() {
     let fixtures = pinned_update_fixtures();
-    assert_eq!(fixtures.len(), UPDATE_KIND_NAMES.len());
+    // Malformed is a quarantine state, never a serializable wire variant.
+    use teloxide::types::{QuarantinedUpdate, StoredUpdate, Update};
+    let raw = serde_json::value::RawValue::from_string(r#"{"update_id":42,"message":null}"#.into())
+        .unwrap();
+    let quarantine = QuarantinedUpdate::new(raw).unwrap();
+    let update = Update {
+        id: quarantine.id(),
+        kind: UpdateKind::Malformed(quarantine),
+    };
+    assert_eq!(
+        update_kind_disposition(&update.kind),
+        "no_general_public_ingest"
+    );
+    assert!(serde_json::to_value(&update.kind).is_err());
+    let stored = StoredUpdate::try_from_update(update.clone()).unwrap();
+    let value = serde_json::to_value(stored).unwrap();
+    assert_eq!(
+        serde_json::from_value::<StoredUpdate>(value)
+            .unwrap()
+            .into_update(),
+        update
+    );
+    assert_eq!(fixtures.len() + 1, UPDATE_KIND_NAMES.len());
     let fixture_names = fixtures
         .iter()
         .map(|(name, _)| *name)
         .collect::<std::collections::BTreeSet<_>>();
-    let inventory_names = UPDATE_KIND_NAMES.iter().copied().collect();
+    let inventory_names = UPDATE_KIND_NAMES
+        .iter()
+        .copied()
+        .filter(|name| *name != "Malformed")
+        .collect();
     assert_eq!(
         fixture_names, inventory_names,
         "fixture set must match inventory"
@@ -504,7 +532,7 @@ fn every_pinned_media_kind_has_a_canonical_wire_fixture() {
         "width": 1, "height": 1, "duration": 1
     });
     let poll = json!({
-        "id": "poll", "question": "Q?", "options": [{"text": "A", "voter_count": 0}],
+        "id": "poll", "question": "Q?", "options": [{"text": "A", "persistent_id": "a", "voter_count": 0}],
         "is_closed": false, "total_voter_count": 0, "is_anonymous": true,
         "type": "regular", "allows_multiple_answers": false
     });

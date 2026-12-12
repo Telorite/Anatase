@@ -645,10 +645,9 @@ mod tests {
 
     #[cfg(feature = "emoji-legacy-differential")]
     #[test]
-    fn unicode_segmentation_17_differential_is_an_explicit_unicode_18_change() {
+    fn unicode_segmentation_matches_unicode_18_corpus() {
         let mut cases = 0usize;
-        let mut legacy_mismatches = 0usize;
-        let mut legacy_difference_examples = Vec::new();
+        assert_eq!(unicode_segmentation::UNICODE_VERSION, (18, 0, 0));
         for line in include_str!("../../test-data/unicode/18.0.0/GraphemeBreakTest.txt").lines() {
             let body = line.split('#').next().unwrap_or_default().trim();
             if body.is_empty() {
@@ -671,19 +670,13 @@ mod tests {
                 .map(|(start, _)| start)
                 .chain([text.len()])
                 .collect();
-            if legacy != expected {
-                legacy_mismatches += 1;
-                legacy_difference_examples.push(body.to_owned());
-            }
+            assert_eq!(
+                legacy, expected,
+                "unicode-segmentation boundary mismatch for {body}"
+            );
             cases += 1;
         }
-        eprintln!(
-            "unicode-segmentation 1.13.3 differs from Unicode 18 in {legacy_mismatches}/{cases} cases: {legacy_difference_examples:?}"
-        );
-        assert_eq!(
-            legacy_mismatches, 10,
-            "review the pinned unicode-segmentation differential before changing its version"
-        );
+        assert_eq!(cases, 853, "complete Unicode 18 corpus");
     }
 
     #[test]

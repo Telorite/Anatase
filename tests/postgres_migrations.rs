@@ -7929,12 +7929,37 @@ async fn assert_rich_backfill_and_exact_word_counts(pool: &PgPool) {
         .bind(CHAT).bind(FOREIGN).execute(pool).await.unwrap();
 }
 
+#[path = "../testing/cohort_fixture.rs"]
+mod cohort_fixture;
+
 async fn assert_retention_keeps_true_first_seen(pool: &PgPool) {
+    use cohort_fixture::*;
+    const FIXTURE_CHAT: i64 = -1001932061940;
+    for (i, &(author, at)) in EVENTS.iter().enumerate() {
+        query("insert into telegram_messages (chat_id,message_id,user_id,text,created_at) values ($1,$2,$3,'example',$4)")
+            .bind(FIXTURE_CHAT).bind(i as i32+1).bind(author).bind(chrono::DateTime::from_timestamp(at,0).unwrap()).execute(pool).await.unwrap();
+    }
+    let mut days = stats_repo::cohort_activity(
+        pool,
+        FIXTURE_CHAT,
+        chrono::DateTime::from_timestamp(START, 0).unwrap(),
+        chrono::DateTime::from_timestamp(CUTOFF, 0).unwrap(),
+    )
+    .await
+    .unwrap();
+    days.sort_unstable();
+    assert_eq!(days, EXPECTED);
+    query("delete from telegram_messages where chat_id=$1 and user_id between 889401 and 889405")
+        .bind(FIXTURE_CHAT)
+        .execute(pool)
+        .await
+        .unwrap();
+
     const CHAT: i64 = -1001932061163;
     let since = Utc::now() - Duration::days(60);
     query("insert into telegram_messages (chat_id,message_id,user_id,text,created_at) values ($1,880011,880010,'old',$2),($1,880012,880010,'recent',$3),($1,880013,880011,'new',$3)")
         .bind(CHAT).bind(since-Duration::days(100)).bind(since+Duration::days(1)).execute(pool).await.unwrap();
-    let activity = stats_repo::cohort_activity(pool, CHAT, since)
+    let activity = stats_repo::cohort_activity(pool, CHAT, since, Utc::now())
         .await
         .unwrap();
     assert!(!activity.iter().any(|(user, _)| *user == 880010));
@@ -8749,12 +8774,12 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
     let data = ChatStatsReportData {
         period: StatsPeriod::Day,
         summary: summary.clone(),
-        attraction: AttractionMetrics {
+        attraction: Some(AttractionMetrics {
             messages_5m: attraction.messages_5m,
             messages_30m: attraction.messages_30m,
             messages_24h: attraction.messages_24h,
             users_30m: attraction.users_30m,
-        },
+        }),
         top_users: Vec::new(),
         bot_comments: Vec::new(),
         reaction_sentiment: teloxide_statistics::sentiment::SentimentCounts {
@@ -8782,6 +8807,16 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
     assert!(html.contains(strings.sentiment_mood));
     assert!(rich.contains(strings.sentiment_mood));
     assert!(html.contains("позитив"));
+    assert!(html.contains(strings.attraction) && rich.contains(strings.details_attraction));
+    let mut disabled = data;
+    disabled.attraction = None;
+    let html = render_html::chat_stats(&disabled, &time, &strings);
+    let rich = render_rich::chat_stats(&disabled, CHAT_ID, &time, &strings);
+    for report in [html, rich] {
+        assert!(!report.contains(strings.attraction));
+        assert!(!report.contains(strings.details_bot_comments));
+        assert!(!report.contains(strings.bot_comment_reactions));
+    }
 }
 
 async fn assert_stats_rank_ties_follow_the_reference_order(pool: &PgPool) {

@@ -60,6 +60,63 @@ impl<'a> Section<'a> {
     }
 }
 
+pub(super) fn returns(
+    data: &super::types::RetentionSummary,
+    strings: &super::strings::StatsStrings,
+) -> String {
+    let part = |sample: Option<super::types::Returns>| match sample {
+        Some(s) => format!(
+            "{:.0}% ({}/{})",
+            100.0 * s.returned as f64 / s.eligible as f64,
+            s.returned,
+            s.eligible
+        ),
+        None => strings.not_available.to_owned(),
+    };
+    format!(
+        "D+1 {}, D+7 {}, D+30 {}",
+        part(data.d1),
+        part(data.d7),
+        part(data.d30)
+    )
+}
+
+/// Client-local Telegram instant with UTC fallback. Never invent an observation.
+pub(super) fn observed_at(
+    value: Option<chrono::DateTime<chrono::Utc>>,
+    strings: &super::strings::StatsStrings,
+) -> String {
+    use teloxide::utils::time::{DateTimeFormat, DateTimeToken, TimeContext};
+    let Some(value) = value else {
+        return teloxide::utils::html::escape(strings.no_timestamp);
+    };
+    let utc = TimeContext::from_name("UTC").expect("UTC is always available");
+    DateTimeToken::instant_in_unix(&utc, value.timestamp(), DateTimeFormat::DateTime)
+        .map(|instant| instant.to_html())
+        .unwrap_or_else(|_| value.to_rfc3339())
+}
+
+pub(super) fn append_comment_summary(
+    section: &mut Section<'_>,
+    data: &super::types::ChatStatsReportData,
+    strings: &super::strings::StatsStrings,
+    format: impl Fn(i64) -> String,
+) {
+    if data.attraction.is_some() {
+        let summary = &data.summary;
+        for (label, count) in [
+            (strings.bot_comments, summary.bot_comments),
+            (strings.bot_replies, summary.replies_to_bot),
+            (strings.bot_comment_reactions, summary.bot_comment_reactions),
+        ] {
+            section.rows.push(Kv {
+                label,
+                value: format(count),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -262,14 +262,15 @@ mod tests {
                         None
                     };
                     // Command has no PartialEq/Debug: compare variant
-                    // identity via discriminant AND the String payload of
+                    // identity via discriminant AND the typed payload of
                     // the payload-carrying variants in this matrix
                     // (Ping/StatsDay), so truncating the text before
                     // Command::parse cannot survive silently.
-                    fn payload(command: &super::super::commands::Command) -> Option<&str> {
+                    fn payload(command: &super::super::commands::Command) -> Option<String> {
                         use super::super::commands::Command;
                         match command {
-                            Command::Ping(args) | Command::StatsDay(args) => Some(args),
+                            Command::Ping(args) => Some(args.clone()),
+                            Command::StatsDay(args) => Some(format!("{args:?}")),
                             _ => None,
                         }
                     }

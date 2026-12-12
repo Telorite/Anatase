@@ -322,7 +322,7 @@ pub async fn search_messages(
     let page = api
         .search_messages(&search_request(input)?)
         .await
-        .map_err(|_| internal_error("chat search failed"))?;
+        .map_err(|error| search_failure(error, "chat search failed"))?;
     serde_json::to_value(page).map_err(|_| internal_error("cannot encode chat result"))
 }
 
@@ -431,7 +431,7 @@ pub async fn search_messages_batch(
                 include_forwards: plan.include_forwards,
             })
             .await
-            .map_err(|_| internal_error("chat batch search failed"))?;
+            .map_err(|error| search_failure(error, "chat batch search failed"))?;
         results.push(BatchSearchResult {
             query,
             total_count: messages.total_count,
@@ -1023,4 +1023,38 @@ mod tests {
             assert_eq!(search_limit(Some(input)), expected);
         }
     }
+}
+
+fn search_failure(error: anyhow::Error, message: &'static str) -> super::ToolError {
+    let class = search_failure_class(&error);
+    tracing::warn!(class, "public chat search failed");
+    internal_error(message)
+}
+
+fn search_failure_class(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(db)) => match db.code().as_deref() {
+            Some("42501") => "permission_denied",
+            Some("42P01" | "42703" | "42883") => "schema",
+            Some("57014") => "cancelled",
+            _ => "database",
+        },
+        Some(sqlx::Error::PoolTimedOut) => "pool_timeout",
+        Some(sqlx::Error::PoolClosed | sqlx::Error::Io(_)) => "unavailable",
+        Some(sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)) => "decode",
+        Some(_) => "storage",
+        None => "search",
+    }
+}
+
+#[test]
+fn search_diagnostics_exclude_private_error_context() {
+    let error = anyhow::Error::new(sqlx::Error::PoolTimedOut).context("private query and token");
+    assert_eq!(search_failure_class(&error), "pool_timeout");
+    assert_eq!(
+        search_failure_class(&anyhow::anyhow!("private query")),
+        "search"
+    );
+    let public = search_failure(error, "chat search failed");
+    assert!(!format!("{public:?}").contains("private"));
 }

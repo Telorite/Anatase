@@ -213,8 +213,6 @@ pub async fn run() -> anyhow::Result<()> {
         telegram::preflight::PrivacyPolicy::from_env()?,
     )
     .await?;
-    #[cfg(not(feature = "ask"))]
-    let _ = me;
     #[cfg(feature = "ask")]
     let bot_identity = if config.community.ask.gateway.mention_enabled
         || config.community.ask.gateway.reply_to_bot_enabled
@@ -288,7 +286,15 @@ pub async fn run() -> anyhow::Result<()> {
         None
     };
 
-    let state = AppState::new(pool, config).with_health(health);
+    let mut state = AppState::new(pool, config).with_health(health);
+    state.command_usernames = me
+        .username_opt()
+        .into_iter()
+        .chain(me.active_usernames.iter().flatten().map(String::as_str))
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    state.archive_bot_id = i64::try_from(me.id.0).ok();
     let (state, profile_refresh_queue) = register_workers(
         &mut workers,
         &bot,

@@ -36,6 +36,13 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
 
+      - name: Verify command isolation and API misuse examples
+        timeout-minutes: 3
+        run: |
+          python3 scripts/check_engine.py
+          python3 scripts/check_presentation.py
+          cargo test --locked -p anatase-commands --all-features
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

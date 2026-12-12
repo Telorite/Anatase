@@ -1,9 +1,6 @@
 use teloxide::prelude::*;
 
-use crate::features::stats::report::{
-    send_bottom_messages, send_chat_stats, send_top_messages, send_top_reacted, send_top_word,
-    send_user_stats,
-};
+use crate::features::stats::report::{send_chat_stats, send_ranking, send_user_stats};
 use crate::features::stats::strings::StatsStrings;
 use crate::features::stats::types::{StatsPeriod, StatsRender};
 use crate::state::AppState;
@@ -17,158 +14,91 @@ pub(super) async fn dispatch(
     state: &AppState,
     command: Command,
 ) -> ResponseResult<()> {
-    let raw_args = match &command {
-        Command::Status(args)
-        | Command::TopWord(args)
-        | Command::UserStats(args)
-        | Command::UserStatus(args)
-        | Command::Me(args) => super::super::raw_message_args(msg).unwrap_or(args),
-        Command::StatsDay(args)
-        | Command::StatsWeek(args)
-        | Command::StatsMonth(args)
-        | Command::TopMsg(args)
-        | Command::TopReact(args)
-        | Command::BottomMsg(args) => args,
+    let ephemeral = match &command {
+        Command::UserStats(a) | Command::UserStatus(a) | Command::Me(a) => a.ephemeral,
+        Command::Status(a) => a.output.ephemeral,
+        Command::TopWord(a) => a.output.ephemeral,
+        Command::StatsDay(a)
+        | Command::StatsWeek(a)
+        | Command::StatsMonth(a)
+        | Command::TopMsg(a)
+        | Command::TopReact(a)
+        | Command::BottomMsg(a) => a.ephemeral,
         _ => unreachable!("only stats commands are routed here"),
-    }
-    .to_owned();
-    let raw_args = raw_args.as_str();
-    let context = CommandContext::new(bot, msg, state, raw_args);
-    let pool = &context.state.pool;
+    };
+    let context = CommandContext::new(bot, msg, state, ephemeral);
+    let engine = crate::engine::Invocation::bind(state, msg);
+
     let strings = StatsStrings::for_locale(&context.state.config.stats_locale);
 
-    match command {
-        Command::StatsDay(args) => {
-            send_chat_stats(
-                context.bot,
-                context.scope.output_chat,
-                pool,
-                context.scope.stats_chat_id,
-                &context.state.render_time,
-                StatsPeriod::Day,
-                super::super::render_from_message_or_args(context.message, &args),
-                &strings,
-                context.audience.0,
-            )
-            .await?;
-        }
-        Command::StatsWeek(args) => {
-            send_chat_stats(
-                context.bot,
-                context.scope.output_chat,
-                pool,
-                context.scope.stats_chat_id,
-                &context.state.render_time,
-                StatsPeriod::Week,
-                super::super::render_from_message_or_args(context.message, &args),
-                &strings,
-                context.audience.0,
-            )
-            .await?;
-        }
-        Command::StatsMonth(args) => {
-            send_chat_stats(
-                context.bot,
-                context.scope.output_chat,
-                pool,
-                context.scope.stats_chat_id,
-                &context.state.render_time,
-                StatsPeriod::Month,
-                super::super::render_from_message_or_args(context.message, &args),
-                &strings,
-                context.audience.0,
-            )
-            .await?;
-        }
-        Command::Status(args) => {
-            let period =
-                super::super::status_period_from_args(raw_args).unwrap_or(StatsPeriod::Day);
-            send_chat_stats(
-                context.bot,
-                context.scope.output_chat,
-                pool,
-                context.scope.stats_chat_id,
+    let report = match &command {
+        Command::StatsDay(args) => Some((StatsPeriod::Day, args.render)),
+        Command::StatsWeek(args) => Some((StatsPeriod::Week, args.render)),
+        Command::StatsMonth(args) => Some((StatsPeriod::Month, args.render)),
+        Command::Status(args) => Some((args.period, args.output.render)),
+        _ => None,
+    };
+    if let Some((period, render)) = report {
+        if let Some(audience) = context.audience.0
+            && let Some(sent) = send_chat_stats(
+                bot,
+                msg.chat.id,
+                &engine,
                 &state.render_time,
                 period,
-                super::super::render_from_message_or_args(context.message, &args),
+                render,
                 &strings,
-                context.audience.0,
+                Some(audience),
             )
-            .await?;
+            .await?
+        {
+            crate::telegram::archive::confirmed(state, &sent, msg.chat.id.0, audience).await;
         }
-        Command::TopMsg(args) => {
-            send_top_messages(
-                context.bot,
-                context.scope.output_chat,
-                pool,
-                context.scope.stats_chat_id,
-                super::super::render_from_message_or_args(msg, &args),
-                &strings,
-                context.audience.0,
-            )
-            .await?;
-        }
-        Command::TopWord(_args) => {
-            let Some(parsed) = super::super::parse_top_word_args(raw_args) else {
-                super::super::send_command_reply_html_for_args(
-                    context.bot,
-                    context.message,
-                    context.state,
-                    raw_args,
-                    "Использование: /topword <слово> [-r|-p] [-e]. Ищет отдельные вхождения без учета регистра.",
-                )
-                .await?;
+        return Ok(());
+    }
+
+    use anatase_engine_api::Ranking;
+    let ranking = match &command {
+        Command::TopMsg(args) => Some((Ranking::TopMessages, args.render)),
+        Command::BottomMsg(args) => Some((Ranking::BottomMessages, args.render)),
+        Command::TopReact(args) => Some((Ranking::Reactions, args.render)),
+        Command::TopWord(args) => {
+            let Some(word) = args.word.as_deref() else {
+                if let Some(audience) = context.audience.0 {
+                    crate::telegram::service_messages::send_html_reply(bot,msg.chat.id,msg.id,
+                    "Использование: /topword <слово> [-r|-p] [-e]. Ищет отдельные вхождения без учета регистра.",audience).await?;
+                }
                 return Ok(());
             };
-            send_top_word(
-                context.bot,
-                context.scope.output_chat,
-                pool,
-                context.scope.stats_chat_id,
-                &parsed.word,
-                parsed.render,
-                &strings,
-                context.audience.0,
-            )
-            .await?;
+            Some((Ranking::Word(word), args.output.render))
         }
-        Command::TopReact(args) => {
-            send_top_reacted(
-                context.bot,
-                context.scope.output_chat,
-                pool,
-                context.scope.stats_chat_id,
-                super::super::render_from_message_or_args(context.message, &args),
-                &strings,
-                context.audience.0,
-            )
-            .await?;
-        }
-        Command::BottomMsg(args) => {
-            send_bottom_messages(
-                context.bot,
-                context.scope.output_chat,
-                pool,
-                context.scope.stats_chat_id,
-                super::super::render_from_message_or_args(context.message, &args),
-                &strings,
-                context.audience.0,
-            )
-            .await?;
-        }
+        _ => None,
+    };
+    if let Some((query, render)) = ranking {
+        return send_ranking(
+            bot,
+            msg.chat.id,
+            state,
+            &engine,
+            query,
+            render,
+            context.audience.0,
+        )
+        .await;
+    }
+    match command {
         Command::UserStats(_target) | Command::UserStatus(_target) => {
             let (target, fallback_user_id, render) = resolve_user_stats_target(
-                raw_args,
+                _target,
                 context.actor.reply_user_id,
                 context.actor.sender_user_id,
                 false,
             );
             send_user_stats(
                 context.bot,
-                context.scope.output_chat,
-                pool,
+                msg.chat.id,
+                &engine,
                 &context.state.config,
-                context.scope.stats_chat_id,
                 target.as_deref(),
                 fallback_user_id,
                 render,
@@ -179,17 +109,16 @@ pub(super) async fn dispatch(
         }
         Command::Me(_target) => {
             let (target, fallback_user_id, render) = resolve_user_stats_target(
-                raw_args,
+                _target,
                 context.actor.reply_user_id,
                 context.actor.sender_user_id,
                 true,
             );
             send_user_stats(
                 context.bot,
-                context.scope.output_chat,
-                pool,
+                msg.chat.id,
+                &engine,
                 &context.state.config,
-                context.scope.stats_chat_id,
                 target.as_deref(),
                 fallback_user_id,
                 render,
@@ -207,12 +136,11 @@ pub(super) async fn dispatch(
 /// family. `force_self` (`/me`) ignores the reply author: without an explicit
 /// target the command always describes its sender.
 fn resolve_user_stats_target(
-    raw_args: &str,
+    args: crate::telegram::commands::UserStatsArgs,
     reply_user_id: Option<i64>,
     sender_user_id: Option<i64>,
     force_self: bool,
 ) -> (Option<String>, Option<i64>, StatsRender) {
-    let args = super::super::parse_user_stats_args(raw_args);
     let fallback_user_id = if force_self {
         sender_user_id
     } else {
@@ -228,7 +156,8 @@ mod tests {
 
     #[test]
     fn me_without_target_ignores_reply_author() {
-        let (target, fallback, render) = resolve_user_stats_target("", Some(111), Some(222), true);
+        let (target, fallback, render) =
+            resolve_user_stats_target("".parse().unwrap(), Some(111), Some(222), true);
         assert_eq!(target, None);
         assert_eq!(fallback, Some(222));
         assert_eq!(render, StatsRender::Rich);
@@ -236,7 +165,8 @@ mod tests {
 
     #[test]
     fn userstats_without_target_uses_reply_author() {
-        let (target, fallback, _) = resolve_user_stats_target("", Some(111), Some(222), false);
+        let (target, fallback, _) =
+            resolve_user_stats_target("".parse().unwrap(), Some(111), Some(222), false);
         assert_eq!(target, None);
         assert_eq!(fallback, Some(111));
     }
@@ -244,7 +174,7 @@ mod tests {
     #[test]
     fn me_with_explicit_target_keeps_target_and_flags() {
         let (target, fallback, render) =
-            resolve_user_stats_target("333 -p", Some(111), Some(222), true);
+            resolve_user_stats_target("333 -p".parse().unwrap(), Some(111), Some(222), true);
         assert_eq!(target.as_deref(), Some("333"));
         assert_eq!(fallback, Some(222));
         assert_eq!(render, StatsRender::Html);
@@ -252,7 +182,8 @@ mod tests {
 
     #[test]
     fn me_with_only_flags_uses_sender() {
-        let (target, fallback, render) = resolve_user_stats_target("-p -e", None, Some(222), true);
+        let (target, fallback, render) =
+            resolve_user_stats_target("-p -e".parse().unwrap(), None, Some(222), true);
         assert_eq!(target, None);
         assert_eq!(fallback, Some(222));
         assert_eq!(render, StatsRender::Html);

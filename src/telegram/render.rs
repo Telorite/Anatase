@@ -139,7 +139,6 @@ pub(crate) fn disabled_link_preview() -> LinkPreviewOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jiff::Timestamp;
     use teloxide::utils::time::{DateTimeFormat, DateTimeToken, TimeContext};
 
     #[test]
@@ -181,7 +180,7 @@ mod tests {
     #[test]
     fn generated_time_entities_pass_production_rich_validation() {
         let context = TimeContext::from_name("Europe/Moscow").unwrap();
-        let instant = "2026-08-03T11:00:00Z".parse::<Timestamp>().unwrap();
+        let instant = "2026-08-03T11:00:00Z".parse().unwrap();
         let examples = [
             DateTimeToken::instant_in(&context, instant, DateTimeFormat::Time).to_markdown(),
             DateTimeToken::instant_in(&context, instant, DateTimeFormat::Date).to_markdown(),

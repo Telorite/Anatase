@@ -658,7 +658,7 @@ mod tests {
             } else if case == "body at the configured byte cap" {
                 assert_eq!(
                     response.status(),
-                    reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    reqwest::StatusCode::BAD_REQUEST,
                     "an exact-cap body must reach RMCP JSON parsing instead of size rejection"
                 );
             }

@@ -956,17 +956,18 @@ async fn apply_batch_warnings(
         actor_id,
         ..
     } = context;
-    let warning_results = manual_moderation::add_warnings_batch(
-        pool,
+    let request = teloxide_moderation::WarnPreparation {
         batch_id,
-        chat_id.0,
-        &targets
-            .iter()
-            .map(|target| target.user_id)
-            .collect::<Vec<_>>(),
-        actor_id,
+        chat_id: chat_id.0,
+        target_user_ids: targets.iter().map(|target| target.user_id).collect(),
+        actor_user_id: actor_id,
         ttl,
-        reason,
+        reason: reason.map(str::to_owned),
+    };
+    let warning_results = teloxide_moderation::execute_warn_batch(
+        &manual_moderation::PgWarnings(pool),
+        &request,
+        &request.target_user_ids,
     )
     .await?;
     let mut outcomes = Vec::new();

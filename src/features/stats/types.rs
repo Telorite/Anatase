@@ -14,12 +14,7 @@ pub struct UserActivity {
     pub reactions_received: i64,
 }
 
-#[derive(Clone, Copy)]
-pub enum StatsPeriod {
-    Day,
-    Week,
-    Month,
-}
+pub use anatase_engine_api::StatsPeriod;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatsRender {
@@ -82,7 +77,8 @@ pub struct ChatStatsSummary {
 pub struct ChatStatsReportData {
     pub period: StatsPeriod,
     pub summary: ChatStatsSummary,
-    pub attraction: AttractionMetrics,
+    /// None disables all first-comment sections, including summary counters.
+    pub attraction: Option<AttractionMetrics>,
     pub top_users: Vec<PeriodTopUser>,
     pub bot_comments: Vec<BotCommentStats>,
     pub reaction_sentiment: teloxide_statistics::sentiment::SentimentCounts,
@@ -122,13 +118,18 @@ impl DailyActivitySummary {
     }
 }
 
-/// Cohort return rates: share of each first-day cohort active again after
-/// the offset, averaged over complete cohorts. `None` without cohorts.
+/// Unique human authors in fully observed cohorts. None means no denominator.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Returns {
+    pub returned: usize,
+    pub eligible: usize,
+}
+
 #[derive(Clone, Default)]
 pub struct RetentionSummary {
-    pub d1: Option<f64>,
-    pub d7: Option<f64>,
-    pub d30: Option<f64>,
+    pub d1: Option<Returns>,
+    pub d7: Option<Returns>,
+    pub d30: Option<Returns>,
 }
 
 #[derive(Clone)]
@@ -223,7 +224,7 @@ pub struct UserStatsReportData {
     pub avatar_url: Option<String>,
     pub(crate) profile_photo_file_id: Option<String>,
     pub(crate) profile_photo_file_unique_id: Option<String>,
-    pub observed_at: Option<String>,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub moderation: UserModerationSummary,
     pub written_tag: Option<String>,
     pub first_seen_at: String,

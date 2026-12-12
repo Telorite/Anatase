@@ -23,6 +23,8 @@ pub struct AppState {
     pub drafter_limiter: InProcessRateLimiter,
     pub ask_delivery_metrics: Arc<AskDeliveryMetrics>,
     pub telegram_bot_identity: Option<TelegramBotIdentity>,
+    pub(crate) command_usernames: Arc<[String]>,
+    pub(crate) archive_bot_id: Option<i64>,
     #[cfg(feature = "moderation")]
     pub url_feed_snapshot: Arc<RwLock<Option<Arc<crate::features::url_feeds::FeedSnapshot>>>>,
     #[cfg(feature = "spam-sync")]
@@ -45,6 +47,8 @@ impl AppState {
             drafter_limiter: InProcessRateLimiter::default(),
             ask_delivery_metrics: Arc::new(AskDeliveryMetrics::default()),
             telegram_bot_identity: None,
+            command_usernames: Arc::default(),
+            archive_bot_id: None,
             #[cfg(feature = "moderation")]
             url_feed_snapshot: Arc::new(RwLock::new(None)),
             #[cfg(feature = "spam-sync")]

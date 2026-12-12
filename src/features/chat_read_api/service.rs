@@ -11,7 +11,9 @@ use crate::features::memory::embedding::{
     CHAT_EMBEDDING_DIMENSIONS, embed_chat_query_at, pgvector_literal_for_dimensions,
 };
 
-const MAX_QUERY_CHARS: usize = 240;
+#[cfg(test)]
+use anatase_engine_api::MAX_QUERY_CHARS;
+use anatase_engine_api::first_chars;
 pub(crate) const MAX_RESULT_LIMIT: i64 = 50;
 pub(crate) const MAX_SEARCH_OFFSET: i64 = 10_000;
 const MAX_CONTEXT_MESSAGES: i64 = 5;
@@ -1432,23 +1434,8 @@ fn author_url(username: Option<&str>) -> Option<String> {
 }
 
 fn normalized_query(query: &str) -> anyhow::Result<String> {
-    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
-    if query.is_empty() {
-        anyhow::bail!("message search query must not be empty");
-    }
-    Ok(first_chars(&query, MAX_QUERY_CHARS))
-}
-
-fn first_chars(text: &str, limit: usize) -> String {
-    let mut chars = text.chars();
-    let truncated: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        let visible_limit = limit.saturating_sub(1);
-        let visible: String = truncated.chars().take(visible_limit).collect();
-        format!("{visible}…")
-    } else {
-        truncated
-    }
+    anatase_engine_api::normalized_query(query)
+        .ok_or_else(|| anyhow::anyhow!("message search query must not be empty"))
 }
 
 #[cfg(test)]

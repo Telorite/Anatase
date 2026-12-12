@@ -1,7 +1,6 @@
-use chrono::{DateTime, Utc};
-use jiff::Timestamp;
 use sqlx::PgPool;
 use std::collections::HashSet;
+use std::time::SystemTime;
 use teloxide::types::CustomEmojiId;
 use teloxide::utils::{
     rich_text::{
@@ -88,7 +87,7 @@ impl<'a> AskService<'a> {
                 ),
             ) {
                 Ok(markdown) => {
-                    let captured_now = Timestamp::now();
+                    let captured_now = SystemTime::now();
                     let bindings = match self.rich_text_bindings(
                         &answer.observed_message_ids,
                         &answer.observed_source_urls,
@@ -136,7 +135,9 @@ impl<'a> AskService<'a> {
                     match self.llm_formatter.render_with_context_at(
                         &markdown,
                         &context,
-                        captured_now,
+                        captured_now
+                            .try_into()
+                            .expect("system time within Telegram timestamp range"),
                     ) {
                         Ok(rendered) => {
                             if !rendered.diagnostics.is_empty() {
@@ -326,11 +327,11 @@ impl<'a> AskService<'a> {
 
     fn render_audit(
         &self,
-        captured_now: Timestamp,
+        captured_now: SystemTime,
         rendered_markdown: Option<&str>,
     ) -> RenderAudit {
         RenderAudit {
-            captured_now: timestamp_to_chrono(captured_now),
+            captured_now: Some(captured_now.into()),
             dialect: Some(LLM_DIALECT_VERSION.to_owned()),
             timezone: Some(self.config.render_timezone.clone()),
             renderer_revision: Some(RICH_TEXT_RENDERER_VERSION.to_owned()),
@@ -475,10 +476,6 @@ impl<'a> AskService<'a> {
         )?;
         Ok(())
     }
-}
-
-fn timestamp_to_chrono(timestamp: Timestamp) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(timestamp.as_second(), timestamp.subsec_nanosecond() as u32)
 }
 
 fn add_allowed_url(allowed: &mut HashSet<String>, value: &str) {

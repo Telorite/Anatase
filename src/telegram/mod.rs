@@ -1,3 +1,4 @@
+pub(crate) mod archive;
 #[cfg(feature = "ask")]
 pub mod ask_drafter;
 #[cfg(feature = "moderation")]

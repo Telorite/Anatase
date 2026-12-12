@@ -81,22 +81,6 @@ fn daily_active_value(
     value
 }
 
-fn retention_value(
-    retention: &crate::features::stats::types::RetentionSummary,
-    strings: &StatsStrings,
-) -> String {
-    let part = |value: Option<f64>| match value {
-        Some(rate) => format!("<b>{:.0}%</b>", rate * 100.0),
-        None => strings.not_available.to_string(),
-    };
-    format!(
-        "D+1 {}, D+7 {}, D+30 {}",
-        part(retention.d1),
-        part(retention.d7),
-        part(retention.d30)
-    )
-}
-
 fn engagement_value(
     active_users: i64,
     member_count: Option<i64>,
@@ -120,7 +104,6 @@ pub fn chat_stats(
     strings: &StatsStrings,
 ) -> String {
     let summary = &data.summary;
-    let attraction = &data.attraction;
     let period_start = DateTimeToken::instant_in_unix(
         time,
         summary.start_at.timestamp(),
@@ -135,7 +118,7 @@ pub fn chat_stats(
         strings.period_since,
         period_start,
     );
-    let summary_section = Section {
+    let mut summary_section = Section {
         title: None,
         rows: vec![
             Kv {
@@ -159,16 +142,7 @@ pub fn chat_stats(
             },
             Kv {
                 label: strings.channel_posts,
-                value: format!(
-                    "{}, {}: {}",
-                    bold_num(summary.channel_posts),
-                    strings.bot_comments,
-                    bold_num(summary.bot_comments),
-                ),
-            },
-            Kv {
-                label: strings.bot_replies,
-                value: bold_num(summary.replies_to_bot),
+                value: bold_num(summary.channel_posts),
             },
             Kv {
                 label: strings.reaction_additions,
@@ -178,10 +152,6 @@ pub fn chat_stats(
                     strings.messages_with_reaction_count_update,
                     bold_num(summary.messages_with_reaction_count_update),
                 ),
-            },
-            Kv {
-                label: strings.bot_comment_reactions,
-                value: bold_num(summary.bot_comment_reactions),
             },
             Kv {
                 label: strings.joins,
@@ -210,7 +180,7 @@ pub fn chat_stats(
             },
             Kv {
                 label: strings.returns,
-                value: retention_value(&data.retention, strings),
+                value: super::document::returns(&data.retention, strings),
             },
             Kv {
                 label: strings.engagement,
@@ -218,19 +188,22 @@ pub fn chat_stats(
             },
         ],
     };
+    super::document::append_comment_summary(&mut summary_section, data, strings, bold_num);
     report.push_str(&format!("\n\n{}", summary_section.emit_html()));
-    report.push_str(&format!(
-        "\n\n{}: {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>",
-        strings.attraction,
-        strings.window_5m,
-        escape_html(&attraction.messages_5m),
-        strings.window_30m,
-        escape_html(&attraction.messages_30m),
-        strings.window_24h,
-        escape_html(&attraction.messages_24h),
-        strings.people_30m,
-        escape_html(&attraction.users_30m),
-    ));
+    if let Some(attraction) = &data.attraction {
+        report.push_str(&format!(
+            "\n\n{}: {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>",
+            strings.attraction,
+            strings.window_5m,
+            escape_html(&attraction.messages_5m),
+            strings.window_30m,
+            escape_html(&attraction.messages_30m),
+            strings.window_24h,
+            escape_html(&attraction.messages_24h),
+            strings.people_30m,
+            escape_html(&attraction.users_30m),
+        ));
+    }
     if !data.top_users.is_empty() {
         report.push_str(&format!("\n\n<b>{}</b>\n", strings.top_users));
         report.push_str(
@@ -255,7 +228,7 @@ pub fn chat_stats(
                 .join("\n"),
         );
     }
-    if !data.bot_comments.is_empty() {
+    if data.attraction.is_some() && !data.bot_comments.is_empty() {
         report.push_str(&format!("\n\n<b>{}</b>\n", strings.bot_comments_title));
         report.push_str(
             &data
@@ -466,10 +439,7 @@ pub fn user_stats(
         rows: vec![
             Kv {
                 label: strings.status_updated,
-                value: format!(
-                    "<code>{}</code>",
-                    escape_html(data.observed_at.as_deref().unwrap_or(strings.no_timestamp))
-                ),
+                value: super::document::observed_at(data.observed_at, strings),
             },
             Kv {
                 label: strings.moderation_row,

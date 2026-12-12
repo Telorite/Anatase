@@ -109,11 +109,7 @@ mod tests {
         let time_bindings = TimeBindings::default();
         let context = RichTextRenderContext::for_llm(&time, &time_bindings, &bindings);
         let rendered = LlmMarkdownFormatter::new()
-            .render_with_context_at(
-                &markdown,
-                &context,
-                "2026-10-08T00:00:00Z".parse::<jiff::Timestamp>().unwrap(),
-            )
+            .render_with_context_at(&markdown, &context, "2026-10-08T00:00:00Z".parse().unwrap())
             .unwrap();
 
         assert!(

@@ -45,6 +45,7 @@ MessageKind,SuggestedPostApprovalFailed,private_raw_only,Intentionally excluded 
 MessageKind,SuggestedPostDeclined,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
 MessageKind,SuggestedPostPaid,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
 MessageKind,SuggestedPostRefunded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,GiftUpgradeSent,private_raw_only,Internal service event excluded from public history.
 MessageKind,GiftInfo,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
 MessageKind,UniqueGiftInfo,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
 MessageKind,ChatOwnerLeft,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
@@ -110,6 +111,7 @@ UpdateKind,RemovedChatBoost,no_general_public_ingest,No general public message a
 UpdateKind,StoppedMessageGeneration,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
 UpdateKind,WidgetQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
 UpdateKind,SharedWidgetQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,Malformed,no_general_public_ingest,Quarantine only via StoredUpdate.
 UpdateKind,Error,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
 RichBlockKind,paragraph,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.
 RichBlockKind,heading,safe_paged_block_projection,Typed public projection uses allowlisted fields and redacts sensitive payloads as applicable.

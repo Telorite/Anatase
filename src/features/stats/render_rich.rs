@@ -45,7 +45,7 @@ pub fn chat_stats(
     )
     .expect("Postgres timestamptz must fit into a Telegram timestamp")
     .to_html();
-    let summary_section = Section {
+    let mut summary_section = Section {
         title: None,
         rows: vec![
             crate::features::stats::document::Kv {
@@ -77,14 +77,6 @@ pub fn chat_stats(
                 value: bold_num(summary.channel_posts),
             },
             crate::features::stats::document::Kv {
-                label: strings.bot_comments,
-                value: bold_num(summary.bot_comments),
-            },
-            crate::features::stats::document::Kv {
-                label: strings.bot_replies,
-                value: bold_num(summary.replies_to_bot),
-            },
-            crate::features::stats::document::Kv {
                 label: strings.sentiment_mood,
                 value: rich_sentiment_value(&data.reaction_sentiment, strings),
             },
@@ -95,10 +87,6 @@ pub fn chat_stats(
             crate::features::stats::document::Kv {
                 label: strings.messages_with_reaction_count_update,
                 value: bold_num(summary.messages_with_reaction_count_update),
-            },
-            crate::features::stats::document::Kv {
-                label: strings.bot_comment_reactions,
-                value: bold_num(summary.bot_comment_reactions),
             },
             crate::features::stats::document::Kv {
                 label: strings.joins_leaves,
@@ -140,18 +128,7 @@ pub fn chat_stats(
             },
             crate::features::stats::document::Kv {
                 label: strings.returns,
-                value: {
-                    let part = |value: Option<f64>| match value {
-                        Some(rate) => format!("{:.0}%", rate * 100.0),
-                        None => strings.not_available.to_string(),
-                    };
-                    format!(
-                        "D+1 {}, D+7 {}, D+30 {}",
-                        part(data.retention.d1),
-                        part(data.retention.d7),
-                        part(data.retention.d30)
-                    )
-                },
+                value: super::document::returns(&data.retention, strings),
             },
             crate::features::stats::document::Kv {
                 label: strings.engagement,
@@ -170,6 +147,7 @@ pub fn chat_stats(
             },
         ],
     };
+    super::document::append_comment_summary(&mut summary_section, data, strings, bold_num);
     let summary_table = table_no_header(
         &summary_section
             .emit_rich_rows()
@@ -177,42 +155,41 @@ pub fn chat_stats(
             .map(|row| vec![row[0].clone(), row[1].clone()])
             .collect::<Vec<_>>(),
     );
-    let attraction = table(
-        &[strings.window_col, strings.average_col],
-        &[
-            vec![
-                strings.minutes_5.into(),
-                format!(
-                    "<strong>{}</strong> {}",
-                    escape_html(&data.attraction.messages_5m),
-                    strings.messages_unit
-                ),
+    let attraction = data.attraction.as_ref().map(|a| {
+        table(
+            &[strings.window_col, strings.average_col],
+            &[
+                vec![
+                    strings.minutes_5.into(),
+                    format!(
+                        "<strong>{}</strong> {}",
+                        escape_html(&a.messages_5m),
+                        strings.messages_unit
+                    ),
+                ],
+                vec![
+                    strings.minutes_30.into(),
+                    format!(
+                        "<strong>{}</strong> {}",
+                        escape_html(&a.messages_30m),
+                        strings.messages_unit
+                    ),
+                ],
+                vec![
+                    strings.hours_24.into(),
+                    format!(
+                        "<strong>{}</strong> {}",
+                        escape_html(&a.messages_24h),
+                        strings.messages_unit
+                    ),
+                ],
+                vec![
+                    strings.people_30m.into(),
+                    format!("<strong>{}</strong>", escape_html(&a.users_30m)),
+                ],
             ],
-            vec![
-                strings.minutes_30.into(),
-                format!(
-                    "<strong>{}</strong> {}",
-                    escape_html(&data.attraction.messages_30m),
-                    strings.messages_unit
-                ),
-            ],
-            vec![
-                strings.hours_24.into(),
-                format!(
-                    "<strong>{}</strong> {}",
-                    escape_html(&data.attraction.messages_24h),
-                    strings.messages_unit
-                ),
-            ],
-            vec![
-                strings.people_30m.into(),
-                format!(
-                    "<strong>{}</strong>",
-                    escape_html(&data.attraction.users_30m)
-                ),
-            ],
-        ],
-    );
+        )
+    });
     let no_data = format!("<p>{}</p>", strings.no_data);
     let top_users = if data.top_users.is_empty() {
         no_data.clone()
@@ -273,20 +250,31 @@ pub fn chat_stats(
                 .collect::<Vec<_>>(),
         )
     };
-    format!(
-        "<h1>{} {}</h1><details open><summary>{}</summary>{}</details><details open><summary>{}</summary>{}</details><details open><summary>{}</summary>{}</details><details><summary>{}</summary>{}</details><hr/><footer>{}</footer>",
+    let mut out = format!(
+        "<h1>{} {}</h1><details open><summary>{}</summary>{}</details>",
         strings.report_title,
         escape_html(strings.period_title(data.period)),
         strings.details_summary,
-        summary_table,
-        strings.details_attraction,
-        attraction,
-        strings.details_top_users,
-        top_users,
-        strings.details_bot_comments,
-        comments,
-        strings.footer_tables,
-    )
+        summary_table
+    );
+    if let Some(table) = &attraction {
+        out.push_str(&format!(
+            "<details open><summary>{}</summary>{table}</details>",
+            strings.details_attraction
+        ));
+    }
+    out.push_str(&format!(
+        "<details open><summary>{}</summary>{top_users}</details>",
+        strings.details_top_users
+    ));
+    if attraction.is_some() {
+        out.push_str(&format!(
+            "<details><summary>{}</summary>{comments}</details>",
+            strings.details_bot_comments
+        ));
+    }
+    out.push_str(&format!("<hr/><footer>{}</footer>", strings.footer_tables));
+    out
 }
 
 pub fn top_messages(data: &TopMessagesReportData, strings: &StatsStrings) -> String {
@@ -475,7 +463,7 @@ pub fn user_stats(
     ]);
     profile_rows.push(vec![
         strings.status_updated.into(),
-        escape_html(data.observed_at.as_deref().unwrap_or(strings.no_timestamp)),
+        super::document::observed_at(data.observed_at, strings),
     ]);
     if let Some(tag) = data
         .written_tag
@@ -776,7 +764,7 @@ mod tests {
 
         assert!(report.contains("Артём"));
         assert!(!report.contains("<img"));
-        data.observed_at = Some("2026-11-24 12:34".into());
+        data.observed_at = chrono::DateTime::from_timestamp(1795523640, 0);
         data.written_tag = Some("<tag&>".into());
         data.bio = Some("<bio&>".into());
         data.top_words = vec![("<word&>".into(), 17)];
@@ -785,6 +773,7 @@ mod tests {
         let html =
             crate::features::stats::render_html::user_stats(Some(&data), None, -1001, &strings);
         for expected in [
+            r#"<tg-time unix="1795523640" format=""#,
             "2026-11-24 12:34",
             "&lt;tag&amp;&gt;",
             "&lt;bio&amp;&gt;",

@@ -92,12 +92,6 @@ async fn dispatch_utility(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct ChatScope {
-    output_chat: ChatId,
-    stats_chat_id: i64,
-}
-
 /// Statistics read scope: the invoking chat in groups, or the primary
 /// discussion chat in private chats (which have no managed chat scope).
 /// The reply itself always goes to `output_chat`.
@@ -120,9 +114,7 @@ struct Audience(Option<MessageAudience>);
 
 struct CommandContext<'a> {
     bot: &'a teloxide::adaptors::DefaultParseMode<Bot>,
-    message: &'a Message,
     state: &'a AppState,
-    scope: ChatScope,
     actor: Actor,
     audience: Audience,
 }
@@ -132,25 +124,18 @@ impl<'a> CommandContext<'a> {
         bot: &'a teloxide::adaptors::DefaultParseMode<Bot>,
         message: &'a Message,
         state: &'a AppState,
-        args: &str,
+        ephemeral: bool,
     ) -> Self {
         Self {
             bot,
-            message,
             state,
-            scope: ChatScope {
-                output_chat: message.chat.id,
-                stats_chat_id: stats_scope_chat_id(
-                    state.config.discussion_chat_id,
-                    message.chat.id.0,
-                    message.chat.is_private(),
-                ),
-            },
             actor: Actor {
                 reply_user_id: super::reply_user_id(message),
                 sender_user_id: super::sender_user_id(message),
             },
-            audience: Audience(super::command_audience_for_args(message, state, args)),
+            audience: Audience(super::command_audience_with_ephemeral_override(
+                message, state, ephemeral,
+            )),
         }
     }
 }

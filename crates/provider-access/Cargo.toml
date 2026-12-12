@@ -17,10 +17,10 @@ async-trait = "0.1"
 async-stream = "0.3"
 base64 = "0.23"
 futures-util = "0.3"
-genai = { version = "=0.7.3", default-features = false, features = ["rustls-tls"], optional = true }
+genai = { version = "=0.7.7", default-features = false, features = ["rustls-tls"], optional = true }
 fs2 = "0.4"
-jiff = "0.2"
-jsonwebtoken = { version = "11.1", features = ["rust_crypto"] }
+jiff = "1.1"
+jsonwebtoken = { version = "12", features = ["rust_crypto"] }
 reqwest = { version = "0.13", features = ["form", "json", "query", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

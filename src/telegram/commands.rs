@@ -1,3 +1,4 @@
+use crate::features::stats::types::{StatsPeriod, StatsRender};
 use teloxide::utils::command::BotCommands;
 
 #[cfg(test)]
@@ -20,7 +21,7 @@ mod top_word_tests {
     fn topword_command_parses_the_word_and_render_flag() {
         assert!(matches!(
             Command::parse("/topword амудятел -p", "nedobot"),
-            Ok(Command::TopWord(args)) if args == "амудятел -p"
+            Ok(Command::TopWord(args)) if args.word.as_deref()==Some("амудятел") && args.output.render==crate::features::stats::types::StatsRender::Html
         ));
     }
 
@@ -167,51 +168,51 @@ pub enum Command {
     )]
     ChannelOps(String),
     #[command(description = "статистика за текущий день с 05:00 МСК; [-r|-p] [-e]")]
-    StatsDay(String),
+    StatsDay(Output),
     #[command(description = "статистика за текущую неделю с понедельника 05:00 МСК; [-r|-p] [-e]")]
-    StatsWeek(String),
+    StatsWeek(Output),
     #[command(description = "статистика за текущий месяц с 1 числа 05:00 МСК; [-r|-p] [-e]")]
-    StatsMonth(String),
+    StatsMonth(Output),
     #[command(
         rename = "status",
         description = "статистика: /status day|week|month [-r|-p] [-e]"
     )]
-    Status(String),
+    Status(PeriodArgs),
     #[command(
         rename = "topmsg",
         description = "топ 20 пользователей по сообщениям; [-r|-p] [-e]"
     )]
-    TopMsg(String),
+    TopMsg(Output),
     #[command(
         rename = "topword",
         description = "топ 20 пользователей по употреблению слова; /topword <слово> [-r|-p] [-e]"
     )]
-    TopWord(String),
+    TopWord(WordArgs),
     #[command(
         rename = "topreact",
         description = "топ 20 сообщений по реакциям со ссылками; [-r|-p] [-e]"
     )]
-    TopReact(String),
+    TopReact(Output),
     #[command(
         rename = "bottommsg",
         description = "20 самых молчаливых пользователей; [-r|-p] [-e]"
     )]
-    BottomMsg(String),
+    BottomMsg(Output),
     #[command(
         rename = "userstats",
         description = "статистика пользователя: /userstats <id|username> [-r|-p] [-e], или reply на сообщение"
     )]
-    UserStats(String),
+    UserStats(UserStatsArgs),
     #[command(
         rename = "userstatus",
         description = "alias /userstats: /userstatus <id|username> [-r|-p] [-e], или reply"
     )]
-    UserStatus(String),
+    UserStatus(UserStatsArgs),
     #[command(
         rename = "me",
         description = "своя статистика: /me [-r|-p] [-e]; явная цель /me <id|username> — как /userstats"
     )]
-    Me(String),
+    Me(UserStatsArgs),
 }
 
 #[cfg(all(test, feature = "moderation"))]
@@ -357,5 +358,152 @@ mod command_inventory_tests {
     #[test]
     fn format_test_command_is_not_registered_without_auto_comment_feature() {
         assert!(Command::parse("/format_test synthetic", "nedobot").is_err());
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserStatsArgs {
+    pub target: Option<String>,
+    pub render: StatsRender,
+    pub ephemeral: bool,
+}
+
+pub(crate) fn parse_user_stats_args(args: &str) -> UserStatsArgs {
+    let target = strip_output_flags(args);
+    UserStatsArgs {
+        target: (!target.is_empty()).then_some(target),
+        render: render_from_args(args),
+        ephemeral: args.split_whitespace().any(is_ephemeral_flag),
+    }
+}
+
+pub(crate) fn render_from_args(args: &str) -> StatsRender {
+    if args.split_whitespace().any(is_plain_render_flag) {
+        StatsRender::Html
+    } else {
+        StatsRender::Rich
+    }
+}
+
+pub(crate) struct TopWordArgs {
+    pub word: String,
+    pub render: StatsRender,
+}
+
+pub(crate) fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
+    let word = strip_output_flags(args);
+    let mut parts = word.split_whitespace();
+    let word = parts.next()?;
+    if parts.next().is_some()
+        || word.chars().count() > 64
+        || !word.chars().all(char::is_alphanumeric)
+    {
+        return None;
+    }
+
+    Some(TopWordArgs {
+        word: word.to_string(),
+        render: render_from_args(args),
+    })
+}
+
+fn is_rich_render_flag(part: &str) -> bool {
+    matches!(part, "-r" | "--rich")
+}
+
+fn is_plain_render_flag(part: &str) -> bool {
+    matches!(part, "-p" | "--plain" | "--poor")
+}
+
+fn is_ephemeral_flag(part: &str) -> bool {
+    part == "-e"
+}
+
+fn strip_output_flags(args: &str) -> String {
+    args.split_whitespace()
+        .filter(|part| {
+            !is_rich_render_flag(part) && !is_plain_render_flag(part) && !is_ephemeral_flag(part)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn status_period_from_args(args: &str) -> Option<StatsPeriod> {
+    strip_output_flags(args)
+        .split_whitespace()
+        .next()
+        .and_then(|period| match period.to_lowercase().as_str() {
+            "day" | "daily" | "день" | "дня" => Some(StatsPeriod::Day),
+            "week" | "weekly" | "неделя" | "неделю" => Some(StatsPeriod::Week),
+            "month" | "monthly" | "месяц" => Some(StatsPeriod::Month),
+            _ => None,
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub render: StatsRender,
+    pub ephemeral: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeriodArgs {
+    pub period: StatsPeriod,
+    pub output: Output,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordArgs {
+    pub word: Option<String>,
+    pub output: Output,
+}
+
+impl std::str::FromStr for Output {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(Self {
+            render: render_from_args(raw),
+            ephemeral: raw.split_whitespace().any(is_ephemeral_flag),
+        })
+    }
+}
+impl std::str::FromStr for PeriodArgs {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(Self {
+            period: status_period_from_args(raw).unwrap_or(StatsPeriod::Day),
+            output: raw.parse()?,
+        })
+    }
+}
+impl std::str::FromStr for WordArgs {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let mut output: Output = raw.parse()?;
+        let word = parse_top_word_args(raw).map(|p| {
+            output.render = p.render;
+            p.word
+        });
+        Ok(Self { word, output })
+    }
+}
+impl std::str::FromStr for UserStatsArgs {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(parse_user_stats_args(raw))
+    }
+}
+
+#[test]
+fn addressed_alias_and_flags_keep_the_same_target() {
+    for name in ["userstats", "userstatus", "me"] {
+        let input = format!("/{name}@NedoBot -r -e @name --plain");
+        let (Command::UserStats(a) | Command::UserStatus(a) | Command::Me(a)) =
+            Command::parse(&input, "nedobot").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(a.target.as_deref(), Some("@name"));
+        assert!(a.ephemeral);
+        assert_eq!(a.render, StatsRender::Html);
+        assert!(Command::parse(&input, "someone_else").is_err());
     }
 }

@@ -1,3 +1,4 @@
+pub(crate) use repo::PgWarnings;
 mod repo;
 pub mod types;
 
