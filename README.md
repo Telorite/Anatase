@@ -1,8 +1,8 @@
 # Anatase
 
-**Память, поиск и инструменты модерации для Telegram-сообществ.** Anatase вырос из НедоБота для НедоNews: начинал с первого комментария под постом, а теперь помогает найти старый разговор, собрать статистику чата и разобраться с репортами.
+**Память, поиск и инструменты модерации для Telegram-сообществ.** Помогает найти старый разговор, собрать статистику чата и разобраться с репортами.
 
-[CI](https://github.com/Telorite/Anatase/actions/workflows/ci.yml) · [Что нового](docs/BOT_CHANGELOG.md) · [Разработка](docs/DEVELOPMENT.md) · [Эксплуатация](docs/DEPLOYMENT.md)
+[Telorite](https://github.com/Telorite) · [CI](https://github.com/Telorite/Anatase/actions/workflows/ci.yml) · [Что нового](docs/BOT_CHANGELOG.md) · [Разработка](docs/DEVELOPMENT.md) · [Эксплуатация](docs/DEPLOYMENT.md)
 
 ## Что умеет
 
@@ -24,7 +24,7 @@ Anatase написан на Rust и использует Teloxide. Истори�
 
 Встроенный `/ask` работает через ограниченные инструменты приложения, а не через произвольный SQL или shell. Модель не управляет Telegram-доставкой напрямую: приложение проверяет и форматирует ответ, а при неизвестном результате первой отправки не шлёт второй ответ.
 
-## Начать разработку
+## Быстрый старт
 
 Нужны Rust stable и Podman. Контейнер ниже слушает только `127.0.0.1:5433`; это отдельная локальная база, не production.
 
@@ -42,4 +42,6 @@ cargo test --locked --workspace --all-targets
 - [Продакшен-выкладка и откат](docs/DEPLOYMENT.md)
 - [Стиль карточек и ответов](docs/CARD_STYLE.md)
 
-**Лицензия:** [MIT](LICENSE).
+## Лицензия
+
+[MIT](LICENSE).
