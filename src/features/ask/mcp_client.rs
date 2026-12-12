@@ -109,11 +109,17 @@ impl McpClient {
 
     async fn start_for_scope_inner(config: &Config, scope_chat_id: i64) -> anyhow::Result<Self> {
         let scope = config.mcp_read_scope_for_chat(scope_chat_id)?;
+        let timeout_duration = Duration::from_secs(config.ask_db_mcp_timeout_sec);
+        if config
+            .ask_mcp_uses_in_process()
+            .map_err(anyhow::Error::msg)?
+        {
+            return Self::start_in_process(config, scope, timeout_duration).await;
+        }
         let command = config
             .ask_db_mcp_command
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("ASK_DB_MCP_COMMAND is not configured"))?;
-        let timeout_duration = Duration::from_secs(config.ask_db_mcp_timeout_sec);
         let mut command = Command::new(command);
         command
             .args(&config.ask_db_mcp_args)
@@ -192,6 +198,40 @@ impl McpClient {
                     .saturating_add(5),
             ),
         })
+    }
+
+    /// Start Ask from the scoped read model, without media or subtitles.
+    async fn start_in_process(
+        config: &Config,
+        scope: crate::features::chat_read_api::types::ChatReadScope,
+        timeout_duration: Duration,
+    ) -> anyhow::Result<Self> {
+        let database_url = std::env::var(crate::mcp::bootstrap::DATABASE_URL_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("ASK_DATABASE_URL is not configured"))?;
+        let manifest_path = std::env::var(crate::mcp::bootstrap::MANIFEST_PATH_ENV)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("MCP_MANIFEST is not configured"))?;
+        let chat_tools = timeout(
+            timeout_duration,
+            crate::mcp::bootstrap::build_ask_chat_tools(
+                &database_url,
+                &manifest_path,
+                scope,
+                semantic_config(config),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            AskFailureTag::wrap(
+                AskFailureKind::Timeout,
+                anyhow::anyhow!("chat DB MCP initialization timed out"),
+            )
+        })??;
+        let advertised = crate::mcp::server::ChatMcpServer::advertised_tools();
+        Self::in_process(advertised, Arc::new(chat_tools), config)
     }
 
     /// Build an in-process client from the advertised RMCP tool list of
@@ -314,6 +354,21 @@ impl McpClient {
             }
         }
     }
+}
+
+/// Semantic-search configuration for the in-process path, built from
+/// `Config` exactly as the stdio child received it via injected env.
+fn semantic_config(
+    config: &Config,
+) -> Option<crate::features::chat_read_api::types::SemanticSearchConfig> {
+    config.chat_retrieval_embeddings_enabled.then(|| {
+        crate::features::chat_read_api::types::SemanticSearchConfig {
+            embedding_url: config.chat_retrieval_embedding_url.clone(),
+            embedding_model: config.chat_retrieval_embedding_model.clone(),
+            timeout_sec: config.chat_retrieval_embedding_timeout_sec,
+            query_prefix: config.chat_retrieval_embedding_query_prefix.clone(),
+        }
+    })
 }
 
 fn configure_youtube_child(command: &mut Command, config: &Config) -> anyhow::Result<()> {
@@ -675,6 +730,30 @@ mod tests {
         )
         .unwrap();
         std::sync::Arc::new(crate::mcp::tools::ChatTools::new(std::sync::Arc::new(api)))
+    }
+
+    #[tokio::test]
+    async fn ask_start_rejects_secondary_scope_and_in_process_youtube() {
+        let mut config = crate::config::test_config();
+        config.ask_db_mcp_command = None;
+        config.youtube_subtitles_enabled = true;
+
+        let secondary_id = config.discussion_chat_id - 1;
+        let error = McpClient::start_for_scope(&config, secondary_id)
+            .await
+            .err()
+            .expect("secondary chat must not start a client");
+        assert!(error.to_string().contains("primary chat only"));
+
+        let error = McpClient::start_for_scope(&config, config.discussion_chat_id)
+            .await
+            .err()
+            .expect("YouTube must not start in-process");
+        assert!(
+            error
+                .to_string()
+                .contains("YouTube subtitles require ASK_DB_MCP_COMMAND")
+        );
     }
 
     #[tokio::test]

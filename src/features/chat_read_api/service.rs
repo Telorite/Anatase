@@ -294,64 +294,12 @@ pub async fn search_messages_with_semantic(
             .execute(&mut *transaction)
             .await?;
     }
-    let rows = sqlx::query_as::<_, SearchPageRow>(
-        r#"
-        with semantic_candidates as materialized (
-            select
-                e.chat_id,
-                e.message_id,
-                greatest(
-                    1.0 - (e.embedding <=> $26::vector),
-                    0.0
-                )::real as semantic_relevance
-            from telegram_message_embeddings_gemma2 e
-            join mcp_public.telegram_messages m
-              on m.chat_id = e.chat_id
-             and m.message_id = e.message_id
-            where e.chat_id = $1
-              and e.status = 'ready'
-              and e.embedding_model = $27
-              and $26 is not null
-              and m.text is not null
-              and m.deleted_by_bot_at is null
-              and m.spam_marked_at is null
-              and (
-                  m.user_id is not null
-                  or m.sender_chat_id is not null
-                  or ($21::boolean and (
-                      coalesce(m.is_forwarded, false)
-                      or coalesce(m.is_automatic_forward, false)
-                  ))
-              )
-              and ($21::boolean or not (
-                  coalesce(m.is_forwarded, false)
-                  or coalesce(m.is_automatic_forward, false)
-              ))
-              and ($5::bigint is null or m.user_id = $5)
-              and ($6::timestamptz is null or m.created_at >= $6)
-              and ($7::timestamptz is null or m.created_at <= $7)
-              and ($8::integer is null or m.reply_to_message_id = $8)
-              and ($9::boolean is null or m.has_links = $9)
-              and (
-                  $10::boolean is null
-                  or (m.has_photo or m.has_video or m.has_document or m.has_audio
-                      or m.has_voice or m.has_sticker or m.has_animation
-                      or m.has_video_note or m.has_live_photo) = $10
-              )
-              and ($11::boolean is null or m.has_photo = $11)
-              and ($12::boolean is null or m.has_video = $12)
-              and ($13::boolean is null or m.has_document = $13)
-              and ($14::boolean is null or m.has_audio = $14)
-              and ($15::boolean is null or m.has_voice = $15)
-              and ($16::boolean is null or m.has_sticker = $16)
-              and ($17::boolean is null or m.has_animation = $17)
-              and ($30::boolean is null or m.has_video_note = $30)
-              and ($31::boolean is null or m.has_live_photo = $31)
-              and ($23::boolean is null or m.is_automatic_forward = $23)
-              and ($24::boolean is null or (m.reply_to_message_id is not null) = $24)
-              and ($25::boolean is null or m.is_forwarded = $25)
-            order by e.embedding <=> $26::vector
-            limit $28
+    macro_rules! search_page_sql {
+        ($semantic_candidates:literal) => {
+            concat!(
+                "\n        with semantic_candidates as materialized (",
+                $semantic_candidates,
+                r#"
         ),
         candidate_ids as materialized (
             select
@@ -532,45 +480,120 @@ pub async fn search_messages_with_semantic(
             ) selected
         ) page on true
         order by page.page_position
-        "#,
-    )
-    .bind(chat_id)
-    .bind(&ts_query)
-    .bind(&query)
-    .bind(&whole_word_pattern)
-    .bind(request.user_id)
-    .bind(request.date_from)
-    .bind(request.date_to)
-    .bind(request.reply_to_message_id)
-    .bind(request.has_links)
-    .bind(request.has_media)
-    .bind(request.has_photo)
-    .bind(request.has_video)
-    .bind(request.has_document)
-    .bind(request.has_audio)
-    .bind(request.has_voice)
-    .bind(request.has_sticker)
-    .bind(request.has_animation)
-    .bind(request.sort.as_str())
-    .bind(request.limit.clamp(1, MAX_RESULT_LIMIT))
-    .bind(request.match_mode.as_str())
-    .bind(request.include_forwards)
-    .bind(request.offset.clamp(0, MAX_SEARCH_OFFSET))
-    .bind(request.is_automatic_forward)
-    .bind(request.has_reply)
-    .bind(request.is_forwarded)
-    .bind(query_embedding)
-    .bind(
-        semantic_config
-            .map(|config| config.embedding_model.as_str())
-            .unwrap_or_default(),
-    )
-    .bind(MAX_SEMANTIC_CANDIDATES)
-    .bind(MIN_SEMANTIC_RELEVANCE)
-    .bind(request.has_video_note)
-    .bind(request.has_live_photo)
-    .fetch_all(&mut *transaction)
-    .await?;
+        "#
+            )
+        };
+    }
+
+    // PostgreSQL checks privileges for every referenced relation even if
+    // a parameter would make the semantic CTE empty. Use a typed empty
+    // relation when no embedding is available, not the private table.
+    // The casts retain the fixed parameter types in both SQL statements.
+    let sql = if query_embedding.is_some() {
+        search_page_sql!(
+            r#"
+            select
+                e.chat_id,
+                e.message_id,
+                greatest(
+                    1.0 - (e.embedding <=> $26::vector),
+                    0.0
+                )::real as semantic_relevance
+            from telegram_message_embeddings_gemma2 e
+            join mcp_public.telegram_messages m
+              on m.chat_id = e.chat_id
+             and m.message_id = e.message_id
+            where e.chat_id = $1
+              and e.status = 'ready'
+              and e.embedding_model = $27
+              and $26 is not null
+              and m.text is not null
+              and m.deleted_by_bot_at is null
+              and m.spam_marked_at is null
+              and (
+                  m.user_id is not null
+                  or m.sender_chat_id is not null
+                  or ($21::boolean and (
+                      coalesce(m.is_forwarded, false)
+                      or coalesce(m.is_automatic_forward, false)
+                  ))
+              )
+              and ($21::boolean or not (
+                  coalesce(m.is_forwarded, false)
+                  or coalesce(m.is_automatic_forward, false)
+              ))
+              and ($5::bigint is null or m.user_id = $5)
+              and ($6::timestamptz is null or m.created_at >= $6)
+              and ($7::timestamptz is null or m.created_at <= $7)
+              and ($8::integer is null or m.reply_to_message_id = $8)
+              and ($9::boolean is null or m.has_links = $9)
+              and (
+                  $10::boolean is null
+                  or (m.has_photo or m.has_video or m.has_document or m.has_audio
+                      or m.has_voice or m.has_sticker or m.has_animation
+                      or m.has_video_note or m.has_live_photo) = $10
+              )
+              and ($11::boolean is null or m.has_photo = $11)
+              and ($12::boolean is null or m.has_video = $12)
+              and ($13::boolean is null or m.has_document = $13)
+              and ($14::boolean is null or m.has_audio = $14)
+              and ($15::boolean is null or m.has_voice = $15)
+              and ($16::boolean is null or m.has_sticker = $16)
+              and ($17::boolean is null or m.has_animation = $17)
+              and ($30::boolean is null or m.has_video_note = $30)
+              and ($31::boolean is null or m.has_live_photo = $31)
+              and ($23::boolean is null or m.is_automatic_forward = $23)
+              and ($24::boolean is null or (m.reply_to_message_id is not null) = $24)
+              and ($25::boolean is null or m.is_forwarded = $25)
+            order by e.embedding <=> $26::vector
+            limit $28"#
+        )
+    } else {
+        search_page_sql!(
+            r#"
+            select null::bigint as chat_id, null::integer as message_id,
+                   null::real as semantic_relevance
+            where false and $26::vector is null and $27::text is null and $28::bigint is null"#
+        )
+    };
+    let rows = sqlx::query_as::<_, SearchPageRow>(sql)
+        .bind(chat_id)
+        .bind(&ts_query)
+        .bind(&query)
+        .bind(&whole_word_pattern)
+        .bind(request.user_id)
+        .bind(request.date_from)
+        .bind(request.date_to)
+        .bind(request.reply_to_message_id)
+        .bind(request.has_links)
+        .bind(request.has_media)
+        .bind(request.has_photo)
+        .bind(request.has_video)
+        .bind(request.has_document)
+        .bind(request.has_audio)
+        .bind(request.has_voice)
+        .bind(request.has_sticker)
+        .bind(request.has_animation)
+        .bind(request.sort.as_str())
+        .bind(request.limit.clamp(1, MAX_RESULT_LIMIT))
+        .bind(request.match_mode.as_str())
+        .bind(request.include_forwards)
+        .bind(request.offset.clamp(0, MAX_SEARCH_OFFSET))
+        .bind(request.is_automatic_forward)
+        .bind(request.has_reply)
+        .bind(request.is_forwarded)
+        .bind(query_embedding)
+        .bind(
+            semantic_config
+                .map(|config| config.embedding_model.as_str())
+                .unwrap_or_default(),
+        )
+        .bind(MAX_SEMANTIC_CANDIDATES)
+        .bind(MIN_SEMANTIC_RELEVANCE)
+        .bind(request.has_video_note)
+        .bind(request.has_live_photo)
+        .fetch_all(&mut *transaction)
+        .await?;
     transaction.commit().await?;
 
     let (total_count, messages) = map_search_page_rows(chat_id, rows);

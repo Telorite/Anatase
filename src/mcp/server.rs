@@ -38,6 +38,12 @@ impl ChatMcpServer {
         }
     }
 
+    /// Catalog of tool definitions; constructing a transport is not required.
+    #[cfg(feature = "ask")]
+    pub(crate) fn advertised_tools() -> Vec<rmcp::model::Tool> {
+        Self::tool_router().list_all()
+    }
+
     pub fn with_youtube_subtitles(self, config: Option<YoutubeSubtitlesConfig>) -> Self {
         Self {
             tools: self.tools.with_youtube_subtitles(config),

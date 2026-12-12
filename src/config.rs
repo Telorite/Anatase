@@ -194,6 +194,19 @@ impl Config {
         )
     }
 
+    /// A configured stdio command always wins. Keep YouTube on stdio so
+    /// its subprocess does not inherit the bot's unrestricted environment.
+    #[cfg(feature = "ask")]
+    pub(crate) fn ask_mcp_uses_in_process(&self) -> Result<bool, &'static str> {
+        if self.ask_db_mcp_command.is_some() {
+            Ok(false)
+        } else if self.youtube_subtitles_enabled {
+            Err("YouTube subtitles require ASK_DB_MCP_COMMAND")
+        } else {
+            Ok(true)
+        }
+    }
+
     #[cfg(feature = "ask")]
     pub fn ask_agent_route(&self) -> &str {
         self.agent_profile
@@ -911,8 +924,20 @@ impl Config {
             if self.ask_max_concurrency == 0 {
                 errors.push("ASK_MAX_CONCURRENCY must be greater than 0".to_string());
             }
-            if self.ask_db_mcp_command.is_none() {
-                errors.push("ASK_ENABLED=true requires ASK_DB_MCP_COMMAND".to_string());
+            match self.ask_mcp_uses_in_process() {
+                Err(error) => errors.push(error.to_owned()),
+                Ok(true) => {
+                    let env_ready = ["ASK_DATABASE_URL", "MCP_MANIFEST"].iter().all(|name| {
+                        std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
+                    });
+                    if !env_ready {
+                        errors.push(
+                            "ASK_ENABLED=true requires ASK_DB_MCP_COMMAND or in-process ASK_DATABASE_URL+MCP_MANIFEST"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Ok(false) => {}
             }
             if self.ask_db_mcp_timeout_sec == 0 {
                 errors.push("ASK_DB_MCP_TIMEOUT_SEC must be greater than 0".to_string());
@@ -2823,7 +2848,10 @@ models = ["primary", "fallback"]
 
     #[test]
     #[cfg(feature = "ask")]
-    fn enabled_ask_requires_owner_model_and_mcp_command() {
+    fn enabled_ask_requires_owner_model_and_mcp_transport() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _ask_db_url = EnvVarGuard::unset("ASK_DATABASE_URL");
+        let _manifest = EnvVarGuard::unset("MCP_MANIFEST");
         let mut config = config();
         config.ask_enabled = true;
         config.ask_db_mcp_command = None;
@@ -2832,7 +2860,26 @@ models = ["primary", "fallback"]
 
         assert!(err.contains("ASK_ENABLED=true requires OWNER_TELEGRAM_ID"));
         assert!(err.contains("LLM_PROFILES_PATH must configure authoritative LLM routes"));
-        assert!(err.contains("ASK_ENABLED=true requires ASK_DB_MCP_COMMAND"));
+        assert!(err.contains("ASK_ENABLED=true requires ASK_DB_MCP_COMMAND or in-process"));
+    }
+
+    #[test]
+    #[cfg(feature = "ask")]
+    fn ask_mcp_route_keeps_stdio_authoritative_and_requires_it_for_youtube() {
+        let mut config = config();
+        config.ask_db_mcp_command = Some("ask-mcp".to_owned());
+        for subtitles_enabled in [false, true] {
+            config.youtube_subtitles_enabled = subtitles_enabled;
+            assert_eq!(config.ask_mcp_uses_in_process(), Ok(false));
+        }
+
+        config.ask_db_mcp_command = None;
+        assert_eq!(
+            config.ask_mcp_uses_in_process(),
+            Err("YouTube subtitles require ASK_DB_MCP_COMMAND")
+        );
+        config.youtube_subtitles_enabled = false;
+        assert_eq!(config.ask_mcp_uses_in_process(), Ok(true));
     }
 
     #[test]

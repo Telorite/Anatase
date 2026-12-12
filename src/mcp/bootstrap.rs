@@ -179,6 +179,22 @@ pub async fn build_readonly_pool(database_url: &str) -> anyhow::Result<PgPool> {
         .context("MCP database connection failed")
 }
 
+/// Builds the in-process Ask tools over the same read-only, scoped data
+/// model as the MCP server. Do not configure transports or subprocesses here.
+#[cfg(feature = "ask")]
+pub(crate) async fn build_ask_chat_tools(
+    database_url: &str,
+    manifest_path: &str,
+    scope: ChatReadScope,
+    semantic_search: Option<SemanticSearchConfig>,
+) -> anyhow::Result<crate::mcp::tools::ChatTools> {
+    let catalog = PublicCatalog::load(manifest_path, &scope)?;
+    let pool = build_readonly_pool(database_url).await?;
+    let api = ChatReadApi::new_with_semantic_search(pool, scope, catalog, semantic_search)?;
+    api.validate().await?;
+    Ok(crate::mcp::tools::ChatTools::new(Arc::new(api)))
+}
+
 /// Loads and validates the reviewed catalog before exposing any MCP tool.
 pub async fn build_chat_mcp_server(config: RmcpStdioConfig) -> anyhow::Result<ChatMcpServer> {
     let catalog = PublicCatalog::load(&config.manifest_path, &config.scope)?;
