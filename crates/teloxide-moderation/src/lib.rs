@@ -439,6 +439,29 @@ pub trait TelegramEffectPort: Send + Sync {
     async fn clear_restriction(&self, _target_user_id: i64, _action: &str) -> EffectOutcome {
         EffectOutcome::Rejected
     }
+
+    /// Undo a restriction: either clear it (no previous sanction) or
+    /// restore the previous sanction after removing the current one.
+    /// Default: unsupported.
+    async fn restore_restriction(
+        &self,
+        _target_user_id: i64,
+        _current_action: &str,
+        _previous: Option<&PreviousAction>,
+    ) -> EffectOutcome {
+        EffectOutcome::Rejected
+    }
+
+    /// Re-apply a previously revoked sanction (undo of a revoke).
+    /// Default: unsupported.
+    async fn reapply_restriction(
+        &self,
+        _target_user_id: i64,
+        _action: &str,
+        _expires_at: Option<DateTime<Utc>>,
+    ) -> EffectOutcome {
+        EffectOutcome::Rejected
+    }
 }
 
 /// One batch revoke intent: claim all targets first (one store
@@ -482,6 +505,89 @@ pub trait RevokeStore: Send + Sync {
         unknown: bool,
         reason: Option<&str>,
     ) -> Result<(), Error>;
+}
+
+/// Pure undo-claim decision inputs, loaded by the host store inside
+/// its transaction. `expired` is computed by the caller against its
+/// clock; everything else is a snapshot read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoClaimSnapshot {
+    pub expired: bool,
+    pub already_undone: bool,
+    pub status: Option<ActionStatus>,
+    pub action_kind: Option<SanctionKind>,
+    pub was_revoked_by_target_batch: bool,
+    pub existing_operation_present: bool,
+    pub existing_operation_kind: Option<OperationKind>,
+    pub existing_operation_status: Option<OperationStatus>,
+    pub inflight: bool,
+    pub active_restriction_exists: bool,
+    pub is_latest_active: bool,
+}
+
+/// Outcome of deciding one undo claim. The host store applies the
+/// corresponding mutation (expiry mark, warn status flip, operation
+/// insert) — this enum only decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoDecision {
+    Expired,
+    Conflict,
+    WarningRestored,
+    WarningRevoked,
+    RestrictionClaimed,
+    RestrictionReapplyClaimed,
+}
+
+/// Deterministic undo-claim transition table, mirroring the host
+/// store's historical branch order exactly:
+///
+/// expired → already-undone → status gate → warn restore/revoke →
+/// existing-operation reuse → inflight → revoked-restriction
+/// restore gate → latest-active gate → claim.
+pub fn decide_undo_claim(snapshot: &UndoClaimSnapshot) -> UndoDecision {
+    if snapshot.expired {
+        return UndoDecision::Expired;
+    }
+    if snapshot.already_undone {
+        return UndoDecision::Conflict;
+    }
+    let is_applied = snapshot.status == Some(ActionStatus::Applied);
+    let is_revoked = snapshot.status == Some(ActionStatus::Revoked);
+    if !is_applied && !(is_revoked && snapshot.was_revoked_by_target_batch) {
+        return UndoDecision::Conflict;
+    }
+    let is_warn = snapshot.action_kind == Some(SanctionKind::Warn);
+    if is_revoked && is_warn {
+        return UndoDecision::WarningRestored;
+    }
+    if is_warn {
+        return UndoDecision::WarningRevoked;
+    }
+    if snapshot.existing_operation_present {
+        return if snapshot.existing_operation_status == Some(OperationStatus::Pending) {
+            if snapshot.existing_operation_kind == Some(OperationKind::Restore) {
+                UndoDecision::RestrictionReapplyClaimed
+            } else {
+                UndoDecision::RestrictionClaimed
+            }
+        } else {
+            UndoDecision::Conflict
+        };
+    }
+    if snapshot.inflight {
+        return UndoDecision::Conflict;
+    }
+    if is_revoked {
+        return if snapshot.active_restriction_exists {
+            UndoDecision::Conflict
+        } else {
+            UndoDecision::RestrictionReapplyClaimed
+        };
+    }
+    if !snapshot.is_latest_active {
+        return UndoDecision::Conflict;
+    }
+    UndoDecision::RestrictionClaimed
 }
 
 /// One batch warn intent. Escalation policy (threshold) stays with
@@ -555,6 +661,146 @@ where
             should_escalate: warning.should_escalate,
         })
         .collect())
+}
+
+/// The superseded sanction an undo restores, if any (only the fields
+/// the restore effect needs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousAction {
+    pub action: String,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// One claimed undo ready to execute (claim decision already made by
+/// the host store via `decide_undo_claim`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedUndo {
+    pub action_id: i64,
+    pub user_id: i64,
+    pub action: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub reapply: bool,
+}
+
+/// Durable undo store port: previous-action lookup, start, finish.
+#[async_trait]
+pub trait UndoStore: Send + Sync {
+    async fn previous_action(&self, action_id: i64) -> Result<Option<PreviousAction>, Error>;
+
+    async fn start_undo(&self, undo_batch_id: i64, action_id: i64) -> Result<bool, Error>;
+
+    async fn finish_undo(
+        &self,
+        undo_batch_id: i64,
+        action_id: i64,
+        actor_user_id: i64,
+        succeeded: bool,
+        unknown: bool,
+        reapply: bool,
+    ) -> Result<(), Error>;
+}
+
+/// Per-action result of executing claimed undos. Rendering texts from
+/// these variants is the transport adapter's job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoExecutionOutcome {
+    AlreadyRunning {
+        user_id: i64,
+    },
+    Restored {
+        user_id: i64,
+        previous_action: Option<String>,
+    },
+    Reapplied {
+        user_id: i64,
+        action: String,
+    },
+    Rejected {
+        user_id: i64,
+        reapply: bool,
+    },
+    Unknown {
+        user_id: i64,
+        reapply: bool,
+    },
+}
+
+/// Execute claimed undos sequentially: previous lookup (restore
+/// path only) → start → effect → finish. Finish errors propagate,
+/// matching the historical bot behaviour of aborting the batch.
+pub async fn execute_undo_claimed<S, T>(
+    store: &S,
+    telegram: &T,
+    undo_batch_id: i64,
+    actor_user_id: i64,
+    claimed: &[ClaimedUndo],
+) -> Result<Vec<UndoExecutionOutcome>, Error>
+where
+    S: UndoStore,
+    T: TelegramEffectPort,
+{
+    let mut outcomes = Vec::with_capacity(claimed.len());
+    for claim in claimed {
+        let previous = if claim.reapply {
+            None
+        } else {
+            store.previous_action(claim.action_id).await?
+        };
+        if !store.start_undo(undo_batch_id, claim.action_id).await? {
+            outcomes.push(UndoExecutionOutcome::AlreadyRunning {
+                user_id: claim.user_id,
+            });
+            continue;
+        }
+        let outcome = if claim.reapply {
+            telegram
+                .reapply_restriction(claim.user_id, &claim.action, claim.expires_at)
+                .await
+        } else {
+            telegram
+                .restore_restriction(claim.user_id, &claim.action, previous.as_ref())
+                .await
+        };
+        let (succeeded, unknown) = match outcome {
+            EffectOutcome::Applied => (true, false),
+            EffectOutcome::Rejected => (false, false),
+            EffectOutcome::Unknown => (false, true),
+        };
+        store
+            .finish_undo(
+                undo_batch_id,
+                claim.action_id,
+                actor_user_id,
+                succeeded,
+                unknown,
+                claim.reapply,
+            )
+            .await?;
+        outcomes.push(match outcome {
+            EffectOutcome::Applied => {
+                if claim.reapply {
+                    UndoExecutionOutcome::Reapplied {
+                        user_id: claim.user_id,
+                        action: claim.action.clone(),
+                    }
+                } else {
+                    UndoExecutionOutcome::Restored {
+                        user_id: claim.user_id,
+                        previous_action: previous.map(|prev| prev.action),
+                    }
+                }
+            }
+            EffectOutcome::Rejected => UndoExecutionOutcome::Rejected {
+                user_id: claim.user_id,
+                reapply: claim.reapply,
+            },
+            EffectOutcome::Unknown => UndoExecutionOutcome::Unknown {
+                user_id: claim.user_id,
+                reapply: claim.reapply,
+            },
+        });
+    }
+    Ok(outcomes)
 }
 
 /// Per-target result of a revoke batch.
@@ -1503,6 +1749,339 @@ mod tests {
         assert!(matches!(
             execute_warn_batch(&store, &preparation, &[42]).await,
             Err(Error::InvalidInput(_))
+        ));
+    }
+    fn undo_snapshot() -> UndoClaimSnapshot {
+        UndoClaimSnapshot {
+            expired: false,
+            already_undone: false,
+            status: Some(ActionStatus::Applied),
+            action_kind: Some(SanctionKind::Mute),
+            was_revoked_by_target_batch: false,
+            existing_operation_present: false,
+            existing_operation_kind: None,
+            existing_operation_status: None,
+            inflight: false,
+            active_restriction_exists: false,
+            is_latest_active: true,
+        }
+    }
+
+    #[test]
+    fn undo_decision_table_matches_legacy_branch_order() {
+        // Happy path: applied mute, latest active -> claim.
+        assert_eq!(
+            decide_undo_claim(&undo_snapshot()),
+            UndoDecision::RestrictionClaimed
+        );
+
+        // Expiry wins over everything.
+        let mut s = undo_snapshot();
+        s.expired = true;
+        s.already_undone = true;
+        assert_eq!(decide_undo_claim(&s), UndoDecision::Expired);
+
+        // Already undone by this actor -> conflict.
+        let mut s = undo_snapshot();
+        s.already_undone = true;
+        assert_eq!(decide_undo_claim(&s), UndoDecision::Conflict);
+
+        // Status gate: failed/unknown/pending/missing -> conflict.
+        for status in [
+            Some(ActionStatus::Failed),
+            Some(ActionStatus::Unknown),
+            Some(ActionStatus::Pending),
+            Some(ActionStatus::Processing),
+            None,
+        ] {
+            let mut s = undo_snapshot();
+            s.status = status;
+            assert_eq!(decide_undo_claim(&s), UndoDecision::Conflict, "{status:?}");
+        }
+
+        // Revoked restriction not revoked by the target batch -> conflict.
+        let mut s = undo_snapshot();
+        s.status = Some(ActionStatus::Revoked);
+        assert_eq!(decide_undo_claim(&s), UndoDecision::Conflict);
+
+        // Warn branches.
+        let mut s = undo_snapshot();
+        s.action_kind = Some(SanctionKind::Warn);
+        assert_eq!(decide_undo_claim(&s), UndoDecision::WarningRevoked);
+        s.status = Some(ActionStatus::Revoked);
+        s.was_revoked_by_target_batch = true;
+        assert_eq!(decide_undo_claim(&s), UndoDecision::WarningRestored);
+
+        // Existing operation reuse precedes inflight.
+        let mut s = undo_snapshot();
+        s.existing_operation_present = true;
+        s.existing_operation_status = Some(OperationStatus::Pending);
+        s.existing_operation_kind = Some(OperationKind::Undo);
+        s.inflight = true;
+        assert_eq!(decide_undo_claim(&s), UndoDecision::RestrictionClaimed);
+        s.existing_operation_kind = Some(OperationKind::Restore);
+        assert_eq!(
+            decide_undo_claim(&s),
+            UndoDecision::RestrictionReapplyClaimed
+        );
+        s.existing_operation_status = Some(OperationStatus::Processing);
+        assert_eq!(decide_undo_claim(&s), UndoDecision::Conflict);
+
+        // Inflight blocks fresh claims.
+        let mut s = undo_snapshot();
+        s.inflight = true;
+        assert_eq!(decide_undo_claim(&s), UndoDecision::Conflict);
+
+        // Revoked restriction: active restriction blocks restore.
+        let mut s = undo_snapshot();
+        s.status = Some(ActionStatus::Revoked);
+        s.was_revoked_by_target_batch = true;
+        s.active_restriction_exists = true;
+        assert_eq!(decide_undo_claim(&s), UndoDecision::Conflict);
+        s.active_restriction_exists = false;
+        assert_eq!(
+            decide_undo_claim(&s),
+            UndoDecision::RestrictionReapplyClaimed
+        );
+
+        // Applied but superseded by a newer active restriction.
+        let mut s = undo_snapshot();
+        s.is_latest_active = false;
+        assert_eq!(decide_undo_claim(&s), UndoDecision::Conflict);
+    }
+    struct FakeUndoStore {
+        previous: Option<PreviousAction>,
+        start_result: bool,
+        fail_on_finish: bool,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl UndoStore for FakeUndoStore {
+        async fn previous_action(&self, action_id: i64) -> Result<Option<PreviousAction>, Error> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("previous:{action_id}"));
+            Ok(self.previous.clone())
+        }
+
+        async fn start_undo(&self, undo_batch_id: i64, action_id: i64) -> Result<bool, Error> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("start:{undo_batch_id}:{action_id}"));
+            Ok(self.start_result)
+        }
+
+        async fn finish_undo(
+            &self,
+            undo_batch_id: i64,
+            action_id: i64,
+            actor_user_id: i64,
+            succeeded: bool,
+            unknown: bool,
+            reapply: bool,
+        ) -> Result<(), Error> {
+            self.calls.lock().unwrap().push(format!(
+                "finish:{undo_batch_id}:{action_id}:{actor_user_id}:{succeeded}:{unknown}:{reapply}"
+            ));
+            if self.fail_on_finish {
+                return Err(Error::Store("store unavailable".to_string()));
+            }
+            Ok(())
+        }
+    }
+
+    struct FakeUndoTelegram {
+        restore_outcome: EffectOutcome,
+        reapply_outcome: EffectOutcome,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl TelegramEffectPort for FakeUndoTelegram {
+        async fn apply_mute(
+            &self,
+            _target_user_id: i64,
+            _expires_at: Option<DateTime<Utc>>,
+        ) -> EffectOutcome {
+            EffectOutcome::Rejected
+        }
+
+        async fn apply_ban(
+            &self,
+            _target_user_id: i64,
+            _expires_at: Option<DateTime<Utc>>,
+        ) -> EffectOutcome {
+            EffectOutcome::Rejected
+        }
+
+        async fn restore_restriction(
+            &self,
+            target_user_id: i64,
+            current_action: &str,
+            previous: Option<&PreviousAction>,
+        ) -> EffectOutcome {
+            self.calls.lock().unwrap().push(format!(
+                "restore:{target_user_id}:{current_action}:{}",
+                previous.map_or("-".to_string(), |prev| prev.action.clone())
+            ));
+            self.restore_outcome
+        }
+
+        async fn reapply_restriction(
+            &self,
+            target_user_id: i64,
+            action: &str,
+            expires_at: Option<DateTime<Utc>>,
+        ) -> EffectOutcome {
+            self.calls.lock().unwrap().push(format!(
+                "reapply:{target_user_id}:{action}:{}",
+                expires_at.is_some()
+            ));
+            self.reapply_outcome
+        }
+    }
+
+    fn claimed_undo(reapply: bool) -> ClaimedUndo {
+        ClaimedUndo {
+            action_id: 11,
+            user_id: 42,
+            action: "mute".to_string(),
+            expires_at: None,
+            reapply,
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_restore_fetches_previous_starts_effects_and_finishes() {
+        let store_calls = Arc::new(Mutex::new(Vec::new()));
+        let telegram_calls = Arc::new(Mutex::new(Vec::new()));
+        let store = FakeUndoStore {
+            previous: Some(PreviousAction {
+                action: "ban".to_string(),
+                expires_at: None,
+            }),
+            start_result: true,
+            fail_on_finish: false,
+            calls: store_calls.clone(),
+        };
+        let telegram = FakeUndoTelegram {
+            restore_outcome: EffectOutcome::Applied,
+            reapply_outcome: EffectOutcome::Applied,
+            calls: telegram_calls.clone(),
+        };
+        let outcomes = execute_undo_claimed(&store, &telegram, 5, 9, &[claimed_undo(false)])
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            vec![UndoExecutionOutcome::Restored {
+                user_id: 42,
+                previous_action: Some("ban".to_string()),
+            }]
+        );
+        assert_eq!(
+            *store_calls.lock().unwrap(),
+            [
+                "previous:11",
+                "start:5:11",
+                "finish:5:11:9:true:false:false"
+            ]
+        );
+        assert_eq!(*telegram_calls.lock().unwrap(), ["restore:42:mute:ban"]);
+    }
+
+    #[tokio::test]
+    async fn undo_reapply_skips_previous_lookup() {
+        let store_calls = Arc::new(Mutex::new(Vec::new()));
+        let store = FakeUndoStore {
+            previous: Some(PreviousAction {
+                action: "ban".to_string(),
+                expires_at: None,
+            }),
+            start_result: true,
+            fail_on_finish: false,
+            calls: store_calls.clone(),
+        };
+        let telegram = FakeUndoTelegram {
+            restore_outcome: EffectOutcome::Unknown,
+            reapply_outcome: EffectOutcome::Applied,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let outcomes = execute_undo_claimed(&store, &telegram, 5, 9, &[claimed_undo(true)])
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            vec![UndoExecutionOutcome::Reapplied {
+                user_id: 42,
+                action: "mute".to_string(),
+            }]
+        );
+        assert_eq!(
+            *store_calls.lock().unwrap(),
+            ["start:5:11", "finish:5:11:9:true:false:true"]
+        );
+    }
+
+    #[tokio::test]
+    async fn undo_start_race_and_finish_flags() {
+        let telegram = FakeUndoTelegram {
+            restore_outcome: EffectOutcome::Unknown,
+            reapply_outcome: EffectOutcome::Rejected,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let store = FakeUndoStore {
+            previous: None,
+            start_result: false,
+            fail_on_finish: false,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let outcomes = execute_undo_claimed(&store, &telegram, 5, 9, &[claimed_undo(false)])
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            vec![UndoExecutionOutcome::AlreadyRunning { user_id: 42 }]
+        );
+
+        let store_calls = Arc::new(Mutex::new(Vec::new()));
+        let store = FakeUndoStore {
+            previous: None,
+            start_result: true,
+            fail_on_finish: false,
+            calls: store_calls.clone(),
+        };
+        let outcomes = execute_undo_claimed(&store, &telegram, 5, 9, &[claimed_undo(false)])
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            vec![UndoExecutionOutcome::Unknown {
+                user_id: 42,
+                reapply: false,
+            }]
+        );
+        assert_eq!(
+            *store_calls.lock().unwrap(),
+            [
+                "previous:11",
+                "start:5:11",
+                "finish:5:11:9:false:true:false"
+            ]
+        );
+
+        let store = FakeUndoStore {
+            previous: None,
+            start_result: true,
+            fail_on_finish: true,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        assert!(matches!(
+            execute_undo_claimed(&store, &telegram, 5, 9, &[claimed_undo(false)]).await,
+            Err(Error::Store(_))
         ));
     }
 }
