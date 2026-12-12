@@ -555,18 +555,20 @@ async fn independent_community_databases_generate_manifests_and_start_isolated_m
             .append_pair("options[role]", "nedobot_mcp_ro");
         let read_pool =
             tg_ai_bot_teloxide::mcp::bootstrap::build_readonly_pool(read_url.as_str()).await?;
-        let (role, read_only, base_table_read): (String, bool, bool) = sqlx::query_as(
+        let (role, read_only, base_table_read, embedding_read): (String, bool, bool, bool) = sqlx::query_as(
             "select current_user::text, current_setting('default_transaction_read_only') = 'on',
-                    has_table_privilege('public.telegram_messages', 'SELECT')",
+                    has_table_privilege('public.telegram_messages', 'SELECT'),
+                    has_table_privilege('public.telegram_message_embeddings_gemma2', 'SELECT')",
         )
         .fetch_one(&read_pool)
         .await?;
-        ensure!(role == "nedobot_mcp_ro" && read_only && !base_table_read);
+        ensure!(role == "nedobot_mcp_ro" && read_only && !base_table_read && !embedding_read);
         read_pool.close().await;
 
         let mut in_process_config = config_for_instance(&profile_a, read_url.as_str(), &manifest_a)?;
         in_process_config.ask_db_mcp_command = None;
         in_process_config.youtube_subtitles_enabled = false;
+        in_process_config.chat_retrieval_embeddings_enabled = false;
         let in_process = McpClient::start_for_scope(&in_process_config, -900_000_101).await?;
         ensure!(!in_process.has_tool("db.select"));
         ensure!(!in_process.has_tool("chat.get_media"));
@@ -579,6 +581,15 @@ async fn independent_community_databases_generate_manifests_and_start_isolated_m
         .await?;
         ensure!(local["total_count"].as_i64() == Some(1));
         ensure!(local["messages"][0]["text"] == marker_a);
+        // The tool omits match_mode by default and should still use the
+        // existing lexical hybrid ranking without an embedding provider.
+        let hybrid = call_object(
+            &in_process,
+            "chat.search_messages",
+            json!({"query": marker_a, "limit": 5}),
+        )
+        .await?;
+        ensure!(hybrid["messages"][0]["text"] == marker_a);
         let foreign = call_object(
             &in_process,
             "chat.search_messages",
