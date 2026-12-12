@@ -109,11 +109,17 @@ impl McpClient {
 
     async fn start_for_scope_inner(config: &Config, scope_chat_id: i64) -> anyhow::Result<Self> {
         let scope = config.mcp_read_scope_for_chat(scope_chat_id)?;
+        let timeout_duration = Duration::from_secs(config.ask_db_mcp_timeout_sec);
+        if config
+            .ask_mcp_uses_in_process()
+            .map_err(anyhow::Error::msg)?
+        {
+            return Self::start_in_process(config, scope, timeout_duration).await;
+        }
         let command = config
             .ask_db_mcp_command
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("ASK_DB_MCP_COMMAND is not configured"))?;
-        let timeout_duration = Duration::from_secs(config.ask_db_mcp_timeout_sec);
         let mut command = Command::new(command);
         command
             .args(&config.ask_db_mcp_args)
@@ -724,6 +730,30 @@ mod tests {
         )
         .unwrap();
         std::sync::Arc::new(crate::mcp::tools::ChatTools::new(std::sync::Arc::new(api)))
+    }
+
+    #[tokio::test]
+    async fn ask_start_rejects_secondary_scope_and_in_process_youtube() {
+        let mut config = crate::config::test_config();
+        config.ask_db_mcp_command = None;
+        config.youtube_subtitles_enabled = true;
+
+        let secondary_id = config.discussion_chat_id - 1;
+        let error = McpClient::start_for_scope(&config, secondary_id)
+            .await
+            .err()
+            .expect("secondary chat must not start a client");
+        assert!(error.to_string().contains("primary chat only"));
+
+        let error = McpClient::start_for_scope(&config, config.discussion_chat_id)
+            .await
+            .err()
+            .expect("YouTube must not start in-process");
+        assert!(
+            error
+                .to_string()
+                .contains("YouTube subtitles require ASK_DB_MCP_COMMAND")
+        );
     }
 
     #[tokio::test]
