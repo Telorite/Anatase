@@ -295,9 +295,28 @@ pub async fn handle_edited_message(msg: Message, state: AppState) -> ResponseRes
     if !managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ingest) {
         return Ok(());
     }
-    match save_edited_telegram_message(&state.pool, &msg, &state.config).await {
-        Ok(result) if !result.applied => return Ok(()),
-        Ok(_) => {
+    // Revision saves are fenced/idempotent, so a transient DB failure is
+    // safely retried here instead of silently losing the edit.
+    let mut attempt = 0u32;
+    let saved = loop {
+        match save_edited_telegram_message(&state.pool, &msg, &state.config).await {
+            Ok(result) => break result,
+            Err(err) => {
+                attempt += 1;
+                crate::engine::diagnose("ingest_edited_message", &err);
+                if attempt >= 3 {
+                    tracing::error!(%err, chat_id = msg.chat.id.0, "failed to save edited message after retries");
+                    return Err(teloxide::RequestError::Io(
+                        std::io::Error::other("edited message ingest unavailable").into(),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1))).await;
+            }
+        }
+    };
+    match saved {
+        result if !result.applied => return Ok(()),
+        _ => {
             #[cfg(feature = "flood")]
             if state.config.flood_shadow_enabled
                 && let Err(error) = crate::features::flood_shadow::observe_chat(
@@ -335,7 +354,6 @@ pub async fn handle_edited_message(msg: Message, state: AppState) -> ResponseRes
                 }
             }
         }
-        Err(err) => tracing::error!(%err, "failed to save edited message"),
     }
 
     Ok(())
