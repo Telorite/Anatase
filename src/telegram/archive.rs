@@ -45,6 +45,9 @@ struct Pending {
     sent: Box<Message>,
     reply: Option<Reply>,
     saved: bool,
+    // Health-lane records report through HealthArchive only; counting them
+    // in OutgoingArchive would mask unsaved scope-lane writes.
+    report_outgoing: bool,
 }
 impl Pending {
     fn capture(
@@ -58,6 +61,7 @@ impl Pending {
                 sent: Box::new(sent.clone()),
                 reply: REPLY.try_with(Clone::clone).ok(),
                 saved: false,
+                report_outgoing: true,
             })
         } else {
             if public_candidate(sent, audience) {
@@ -74,7 +78,7 @@ impl Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if !self.saved {
+        if !self.saved && self.report_outgoing {
             health::worker_polled(
                 WorkerId::OutgoingArchive.as_str(),
                 WorkerOutcome::Failed,
@@ -164,11 +168,13 @@ async fn store_pending(pool: &PgPool, config: &Config, mut pending: Pending) -> 
         match persist(pool, config, &pending).await {
             Ok(()) => {
                 pending.saved = true;
-                health::worker_polled(
-                    WorkerId::OutgoingArchive.as_str(),
-                    WorkerOutcome::Processed,
-                    Duration::ZERO,
-                );
+                if pending.report_outgoing {
+                    health::worker_polled(
+                        WorkerId::OutgoingArchive.as_str(),
+                        WorkerOutcome::Processed,
+                        Duration::ZERO,
+                    );
+                }
                 return true;
             }
             Err(error) => {
@@ -241,9 +247,10 @@ impl HealthArchive {
         Self(tx)
     }
 
-    fn enqueue(&self, pending: Pending) {
+    fn enqueue(&self, mut pending: Pending) {
         let chat_id = pending.sent.chat.id.0;
         let message_id = pending.sent.id.0;
+        pending.report_outgoing = false;
         if let Err(error) = self.0.try_send(pending) {
             health::worker_polled(
                 WorkerId::HealthArchive.as_str(),

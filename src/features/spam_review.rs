@@ -746,7 +746,8 @@ pub(crate) async fn decided_card(
         .map(|chat| chat.config.id);
     Ok(sqlx::query_scalar(
         "select exists(select from spam_review_requests
-        where id=$1 and notification_message_id=$2 and coalesce($3,chat_id)=$4
+        where id=$1 and notification_message_id=$2 and chat_id=$4
+          and ($3::bigint is null or $3=$4)
           and status in ('confirmed_spam','confirmed_not_spam'))",
     )
     .bind(request)

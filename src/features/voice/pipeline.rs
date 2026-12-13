@@ -181,13 +181,10 @@ async fn process_claimed_voice_job(
 ) -> anyhow::Result<()> {
     if let Err(skip) = validate_media(&media, &state.config) {
         let progress_message_id = ensure_progress_message(bot, &state.pool, &job).await?;
-        let transition =
-            mark_voice_job_failed(&state.pool, &job, "validation_failed", &skip.user_message())
-                .await?;
-        if transition == VoiceTransition::LeaseLost {
-            tracing::warn!(job_id = job.id, "voice validation result lost its lease");
-            return Ok(());
-        }
+        // Send first, fence, then mark terminal: an unarchived edit must
+        // not leave a terminal job hiding the archive gap. On fence
+        // failure the job stays claimed and is retried after lease expiry
+        // (the progress edit is idempotent).
         edit_transcription_message(
             bot,
             ChatId(media.chat_id),
@@ -195,6 +192,28 @@ async fn process_claimed_voice_job(
             &skip.user_message(),
         )
         .await?;
+        if !crate::telegram::archive::committed().await {
+            tracing::error!(
+                job_id = job.id,
+                "voice validation edit confirmed without archive commit; leaving for lease reclaim"
+            );
+            return Ok(());
+        }
+        let Ok(transition) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            mark_voice_job_failed(&state.pool, &job, "validation_failed", &skip.user_message()),
+        )
+        .await
+        else {
+            tracing::error!(
+                job_id = job.id,
+                "could not record voice validation failure within budget; leaving for lease reclaim"
+            );
+            return Ok(());
+        };
+        if transition? == VoiceTransition::LeaseLost {
+            tracing::warn!(job_id = job.id, "voice validation result lost its lease");
+        }
         return Ok(());
     }
 
@@ -202,6 +221,16 @@ async fn process_claimed_voice_job(
     if let Err(failure) = process_voice_job(bot, state, &job, &media, progress_message_id).await {
         if matches!(failure, VoiceProcessingFailure::LeaseLost) {
             tracing::warn!(job_id = job.id, "voice transcription lease was lost");
+            return Ok(());
+        }
+        if matches!(failure, VoiceProcessingFailure::Storage) {
+            // Infrastructure failure while recording progress: do not
+            // burn retry budget or mislabel the stage. The claimed job
+            // is reclaimed after lease expiry and reprocessed.
+            tracing::warn!(
+                job_id = job.id,
+                "voice job storage failure; leaving claimed for lease reclaim"
+            );
             return Ok(());
         }
         if matches!(failure, VoiceProcessingFailure::DeliveryUnknown) {
@@ -265,6 +294,12 @@ async fn process_claimed_voice_job(
         if let Some(message) = failure.user_message() {
             edit_transcription_message(bot, ChatId(media.chat_id), progress_message_id, message)
                 .await?;
+            if !crate::telegram::archive::committed().await {
+                tracing::error!(
+                    job_id = job.id,
+                    "voice failure edit confirmed without archive commit"
+                );
+            }
         }
     }
     Ok(())
@@ -299,6 +334,10 @@ enum VoiceProcessingFailure {
     DeliveryRejected,
     DeliveryUnknown,
     LeaseLost,
+    // A DB error while recording progress/result is neither a stage
+    // failure nor a delivery outcome: leave the job claimed for lease
+    // reclaim instead of burning retry budget under a wrong error_kind.
+    Storage,
 }
 
 impl VoiceProcessingFailure {
@@ -310,6 +349,7 @@ impl VoiceProcessingFailure {
             Self::DeliveryRejected => "delivery_rejected",
             Self::DeliveryUnknown => "delivery_unknown",
             Self::LeaseLost => "lease_lost",
+            Self::Storage => "storage_failed",
         }
     }
 
@@ -321,7 +361,7 @@ impl VoiceProcessingFailure {
             ),
             Self::Cleanup => Some("Не смог подготовить расшифровку. Попробуйте позже."),
             Self::DeliveryRejected | Self::DeliveryUnknown => None,
-            Self::LeaseLost => None,
+            Self::LeaseLost | Self::Storage => None,
         }
     }
 }
@@ -371,14 +411,20 @@ async fn process_voice_job(
 ) -> Result<(), VoiceProcessingFailure> {
     mark_voice_job_phase(&state.pool, job, VoiceJobPhase::Downloading)
         .await
-        .map_err(|_| VoiceProcessingFailure::Download)?
+        .map_err(|_| VoiceProcessingFailure::Storage)?
         .then_some(())
         .ok_or(VoiceProcessingFailure::LeaseLost)?;
     let (transcript, alternatives) = {
         let max_download_bytes = u64::from(state.config.voice.max_file_mb) * 1024 * 1024;
-        let downloaded = download_media_file(bot, media, max_download_bytes)
-            .await
-            .map_err(|_| VoiceProcessingFailure::Download)?;
+        // A stalled CDN trickle must not hold the single voice worker
+        // forever; the job then retries through the normal failure path.
+        let downloaded = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            download_media_file(bot, media, max_download_bytes),
+        )
+        .await
+        .map_err(|_| VoiceProcessingFailure::Download)?
+        .map_err(|_| VoiceProcessingFailure::Download)?;
         tracing::info!(
             job_id = job.id,
             size = downloaded.size,
@@ -388,7 +434,7 @@ async fn process_voice_job(
 
         mark_voice_job_phase(&state.pool, job, VoiceJobPhase::Transcribing)
             .await
-            .map_err(|_| VoiceProcessingFailure::Asr)?
+            .map_err(|_| VoiceProcessingFailure::Storage)?
             .then_some(())
             .ok_or(VoiceProcessingFailure::LeaseLost)?;
         transcribe_audio_with_shadow(
@@ -402,15 +448,12 @@ async fn process_voice_job(
     };
     save_asr_result(&state.pool, job, &transcript, &alternatives)
         .await
-        .map_err(|_| VoiceProcessingFailure::Asr)?
+        .map_err(|_| VoiceProcessingFailure::Storage)?
         .then_some(())
         .ok_or(VoiceProcessingFailure::LeaseLost)?;
     if !transcript_has_speech(&transcript) {
-        mark_voice_job_skipped(&state.pool, job, NO_SPEECH_MESSAGE)
-            .await
-            .map_err(|_| VoiceProcessingFailure::Cleanup)?
-            .then_some(())
-            .ok_or(VoiceProcessingFailure::LeaseLost)?;
+        // Same fence discipline as the main delivery path: edit first,
+        // verify the archive commit, only then go terminal.
         edit_transcription_message(
             bot,
             ChatId(media.chat_id),
@@ -419,12 +462,21 @@ async fn process_voice_job(
         )
         .await
         .map_err(|_| VoiceProcessingFailure::Cleanup)?;
+        if !crate::telegram::archive::committed().await {
+            tracing::error!("voice no-speech edit confirmed without archive commit");
+            return Err(VoiceProcessingFailure::DeliveryUnknown);
+        }
+        mark_voice_job_skipped(&state.pool, job, NO_SPEECH_MESSAGE)
+            .await
+            .map_err(|_| VoiceProcessingFailure::Storage)?
+            .then_some(())
+            .ok_or(VoiceProcessingFailure::LeaseLost)?;
         return Ok(());
     }
 
     mark_voice_job_phase(&state.pool, job, VoiceJobPhase::Cleaning)
         .await
-        .map_err(|_| VoiceProcessingFailure::Cleanup)?
+        .map_err(|_| VoiceProcessingFailure::Storage)?
         .then_some(())
         .ok_or(VoiceProcessingFailure::LeaseLost)?;
     let cleanup = cleanup_transcript(&state.config, &transcript, &alternatives)
@@ -433,7 +485,7 @@ async fn process_voice_job(
     let rendered = render_transcript(&cleanup.transcript, &state.config);
     mark_voice_job_phase(&state.pool, job, VoiceJobPhase::Delivering)
         .await
-        .map_err(|_| VoiceProcessingFailure::DeliveryUnknown)?
+        .map_err(|_| VoiceProcessingFailure::Storage)?
         .then_some(())
         .ok_or(VoiceProcessingFailure::LeaseLost)?;
     let sent = send_rendered_transcript(

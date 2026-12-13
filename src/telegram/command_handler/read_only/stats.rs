@@ -75,6 +75,7 @@ pub(super) async fn dispatch(
                 &strings,
                 audience,
                 users.trace_id,
+                &state.render_time,
             )
             .await
         }

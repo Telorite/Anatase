@@ -147,3 +147,26 @@ The archive queue is process-local. A crash before commit or a database outage
 lasting beyond the retries can lose events. Telegram offsets and SQL commits
 are independent. Inbox entries expire for replay after 24 hours. Historical
 spam cards already exposed by a preview deployment need separate review.
+
+## Fourth review against 75979344
+
+| Finding | Fix |
+|---|---|
+| First-comment `delivery_unknown` recording unbounded on DB stall | Both delivery-unknown paths share the two-second budget; expiry falls back to the sending lease sweep. |
+| Transient poll replay error rolled back the parent message | Transient storage failures (connection, deadlock, serialization, timeout, pool) now defer the remaining inbox to the maintainer instead of aborting the parent transaction; deterministic payload errors still quarantine per event. |
+| Edits without `edit_date` were dropped entirely | Accepted via the non-revision path again (the upsert still refuses stale overwrites); the missing timestamp is logged. Edit-before-original backfills the single missing history transition once; duplicate transitions are deduplicated under the row lock. |
+| Voice retry budget burned by claims, DB errors mislabeled as stage failures | Separate `failure_count` (migration `20261213170000`) drives the retry ordinal; phase/result DB errors map to a storage outcome that leaves the job claimed for reclaim. Media and post-image downloads are time-bounded. |
+| Ask heartbeat cancelled generation on one transient renew error; memory purge on the read path | Renew retries across ticks (lease outlives several failures); `load_recent` no longer purges (the hourly worker owns cleanup, selection already filters expiry). |
+| Senderless messages leaked through context/thread/media; deleted/spam replies leaked through interactions | Same public-sender predicate as search/recent in message context, reply thread, interactions' replied join and both media paths; context window binds use bigint (no i32 edge overflow). Reply threads report `truncated`. |
+| Ingest error swallowed after the first failure | Ingest retries three times with backoff, then returns an error instead of silently consuming the update. |
+| Health lane polluted the outgoing-archive counter; PollInbox never reported health | Health records report only through HealthArchive; the poll maintainer reports its outcome/duration per pass. |
+| Spam-review tombstone unreachable after delete-ok/tombstone-fail | A retry treats Telegram's `message to delete not found` as deleted and still writes the tombstone; a failed callback acknowledgement no longer reclassifies a completed decision. |
+| Expired-operation recovery failure blocked all new moderation batches | Recovery is best-effort per batch (logged), while the prepare-time processing guard still protects the stuck target itself. |
+| Expected-bot-id mismatch had no diagnostics; migrator lock wait was silent | Both IDs are logged on mismatch (never the token); the migrator logs while waiting for a concurrent migrator. |
+| Duplicated fork logic | Returns now delegate to `teloxide_statistics::engagement::cumulative_returns` from the pinned fork; undo execution runs through the fork's `execute_undo_claimed` with `PgUndoStore`/`UndoTelegram` adapters. Observed-at rendering uses the configured render timezone instead of a hardcoded Moscow context. |
+
+Remaining limitations: enrichments still load poll/Rich projections in
+separate queries, so a concurrent edit between them can mix revisions in
+one response. Direct startup of the preview binary on the split schema
+still requires the scripted transfer above, and that script needs
+`pg_dump`/`psql` of a major version not newer than the server.

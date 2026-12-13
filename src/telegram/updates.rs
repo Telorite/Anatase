@@ -165,15 +165,32 @@ async fn handle_message_scoped(
     let mut message_ingested = false;
     if !msg.chat.is_private() {
         maybe_delete_join_leave_message(&bot, &msg, &state.config).await;
-        match ingest_update_message(&state.pool, &msg, &state.config, Some(update_id)).await {
-            Ok(IngressOutcome::Persisted(_)) => message_ingested = true,
-            // Ask activation is independently gated by ask_enabled and
-            // chats.<key>.ask, so ingest=false must not suppress an explicit
-            // mention or direct reply trigger.
-            Ok(IngressOutcome::Ignored { .. }) => {}
-            Err(err) => {
-                tracing::error!(%err, chat_id = msg.chat.id.0, "failed to ingest message");
-                return Ok(());
+        // Transient DB failures retry before giving up: swallowing the
+        // first error here silently drops the update for every downstream
+        // pipeline (ask/voice/stats) because the handler returns Ok.
+        let mut attempt = 0u32;
+        loop {
+            match ingest_update_message(&state.pool, &msg, &state.config, Some(update_id)).await {
+                Ok(IngressOutcome::Persisted(_)) => {
+                    message_ingested = true;
+                    break;
+                }
+                // Ask activation is independently gated by ask_enabled and
+                // chats.<key>.ask, so ingest=false must not suppress an explicit
+                // mention or direct reply trigger.
+                Ok(IngressOutcome::Ignored { .. }) => break,
+                Err(err) => {
+                    attempt += 1;
+                    crate::engine::diagnose("ingest_message", &err);
+                    if attempt >= 3 {
+                        tracing::error!(%err, chat_id = msg.chat.id.0, "failed to ingest message after retries");
+                        return Err(teloxide::RequestError::Io(
+                            std::io::Error::other("message ingest unavailable").into(),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1)))
+                        .await;
+                }
             }
         }
         if message_ingested {

@@ -47,6 +47,52 @@ pub(super) async fn lock_parent(c: &mut PgConnection, msg: &Message) -> Result<(
     Ok(())
 }
 
+// Transient storage failures (connection loss, deadlock, serialization,
+// lock/statement timeouts, pool exhaustion) must not quarantine the event
+// nor roll back the parent message: replay defers to maintain(). Serde
+// mismatches and data/integrity SQLSTATEs (22/23) are deterministic for a
+// stored payload and quarantine the single event instead.
+fn is_transient_replay_error(err: &anyhow::Error) -> bool {
+    let Some(sql) = err.downcast_ref::<sqlx::Error>() else {
+        return false;
+    };
+    match sql.as_database_error().and_then(|e| e.code()) {
+        Some(code) => {
+            code.starts_with("08")
+                || code.starts_with("40")
+                || code.starts_with("53")
+                || code.starts_with("57")
+        }
+        None => matches!(
+            sql,
+            sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed
+        ),
+    }
+}
+
+#[cfg(test)]
+mod replay_classification_tests {
+    use super::is_transient_replay_error;
+
+    #[test]
+    fn pool_and_io_failures_are_transient_but_payload_errors_are_not() {
+        assert!(is_transient_replay_error(&anyhow::Error::new(
+            sqlx::Error::PoolTimedOut
+        )));
+        assert!(is_transient_replay_error(&anyhow::Error::new(
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            ))
+        )));
+        // Serde/deserialize failures arrive as plain anyhow errors: the
+        // stored payload is deterministically unusable and quarantines.
+        assert!(!is_transient_replay_error(&anyhow::anyhow!(
+            "poll event did not match authorized parent"
+        )));
+    }
+}
+
 async fn replay(c: &mut PgConnection, msg: &Message, poll: &Poll) -> Result<()> {
     let chat = msg.chat.id.0;
     let mid = msg.id.0;
@@ -71,14 +117,13 @@ async fn replay(c: &mut PgConnection, msg: &Message, poll: &Poll) -> Result<()> 
                 Err(err) => {
                     item.rollback().await?;
                     crate::engine::diagnose("poll_replay", &err);
-                    // Transient DB failures must retry with the parent.
-                    if let Some(sql) = err.downcast_ref::<sqlx::Error>()
-                        && !sql
-                            .as_database_error()
-                            .and_then(|e| e.code())
-                            .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
-                    {
-                        return Err(err);
+                    // Transient storage failures defer the rest of the
+                    // replay to maintain() instead of rolling back the
+                    // parent message that triggered it. The current and
+                    // later rows stay in the inbox (not deleted below).
+                    if is_transient_replay_error(&err) {
+                        tracing::warn!(seq, "poll replay deferred for retry by maintainer");
+                        return Ok(());
                     }
                     sqlx::query("update telegram_poll_inbox set rejected_at=now() where target=$1 and seq=$2")
                         .bind(&target).bind(seq).execute(&mut *c).await?;
@@ -169,10 +214,10 @@ pub async fn maintain(pool: &PgPool, config: &crate::config::Config) -> Result<(
           select m.chat_id,m.message_id,m.raw_json#>>'{poll,id}' from keys k join telegram_messages m
           on m.chat_id=case when k.target like 'option:%' then split_part(k.target,':',2)::bigint end
           and m.message_id=case when k.target like 'option:%' then split_part(k.target,':',3)::integer end
-          where k.target like 'option:%' and m.raw_json ? 'poll')
+          where k.target like 'option:%' and k.target ~ '^option:-?[0-9]+:-?[0-9]+$' and m.raw_json ? 'poll')
         select c.* from candidates c join telegram_messages m using(chat_id,message_id)
         where c.chat_id=any($1) and c.pid is not null and not m.is_forwarded
-        and m.deleted_by_bot_at is null and m.spam_marked_at is null limit 32")
+        and m.deleted_by_bot_at is null and m.spam_marked_at is null order by c.chat_id,c.message_id limit 32")
         .bind(chats).fetch_all(pool).await?;
     for (chat, mid, pid) in parents {
         let mut tx = pool.begin().await?;
@@ -203,15 +248,22 @@ pub fn spawn(
 ) {
     use crate::features::jobs::worker::WorkerId;
     workers.spawn(WorkerId::PollInbox, move |mut shutdown| async move {
+        use crate::features::health::{WorkerOutcome, worker_polled};
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = interval.tick() => {
-                    if let Err(err) = maintain(&pool, &config).await {
-                        crate::engine::diagnose("poll_inbox", &err);
-                    }
+                    let started = std::time::Instant::now();
+                    let outcome = match maintain(&pool, &config).await {
+                        Ok(()) => WorkerOutcome::Processed,
+                        Err(err) => {
+                            crate::engine::diagnose("poll_inbox", &err);
+                            WorkerOutcome::Failed
+                        }
+                    };
+                    worker_polled(WorkerId::PollInbox.as_str(), outcome, started.elapsed());
                 }
             }
         }

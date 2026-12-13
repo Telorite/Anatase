@@ -1223,7 +1223,6 @@ async fn undo_latest_batch(
     } else {
         None
     };
-    let mut outcomes = Vec::new();
     let mut checked_targets = HashSet::new();
     for action in &actions {
         if !checked_targets.insert(action.target_user_id) {
@@ -1271,7 +1270,14 @@ async fn undo_latest_batch(
             }
         }
     }
-    for action in actions {
+    // Claims are decided for every action first (warning outcomes are
+    // final at claim time); restriction executions then run through the
+    // fork's executor, which owns previous -> start -> effect -> finish
+    // sequencing. Texts render afterwards in the original action order.
+    let mut texts: Vec<Option<String>> = vec![None; actions.len()];
+    let mut claimed_restrictions: Vec<teloxide_moderation::ClaimedUndo> = Vec::new();
+    let mut claimed_indexes: Vec<usize> = Vec::new();
+    for (index, action) in actions.iter().enumerate() {
         match manual_moderation::claim_undo_action(
             pool,
             undo_batch_id,
@@ -1281,68 +1287,100 @@ async fn undo_latest_batch(
         )
         .await?
         {
-            UndoClaim::WarningRevoked => outcomes.push(format!("{} — warn #{} отменён", action.target_user_id, action.id)),
-            UndoClaim::WarningRestored => outcomes.push(format!("{} — warn #{} восстановлен", action.target_user_id, action.id)),
-            UndoClaim::Conflict => outcomes.push(format!("{} — пропуск: после команды появилось более новое действие или исход не подтверждён", action.target_user_id)),
-            UndoClaim::Expired => outcomes.push(format!("{} — пропуск: мера уже истекла", action.target_user_id)),
+            UndoClaim::WarningRevoked => {
+                texts[index] = Some(format!(
+                    "{} — warn #{} отменён",
+                    action.target_user_id, action.id
+                ))
+            }
+            UndoClaim::WarningRestored => {
+                texts[index] = Some(format!(
+                    "{} — warn #{} восстановлен",
+                    action.target_user_id, action.id
+                ))
+            }
+            UndoClaim::Conflict => {
+                texts[index] = Some(format!(
+                    "{} — пропуск: после команды появилось более новое действие или исход не подтверждён",
+                    action.target_user_id
+                ))
+            }
+            UndoClaim::Expired => {
+                texts[index] = Some(format!(
+                    "{} — пропуск: мера уже истекла",
+                    action.target_user_id
+                ))
+            }
             claim @ (UndoClaim::RestrictionClaimed | UndoClaim::RestrictionReapplyClaimed) => {
-                let reapply = claim == UndoClaim::RestrictionReapplyClaimed;
-                let previous = if reapply {
-                    None
-                } else {
-                    manual_moderation::undo_previous_action(pool, action.id).await?
-                };
-                if !manual_moderation::start_undo_operation(pool, undo_batch_id, action.id).await? {
-                    outcomes.push(format!(
-                        "{} — отмена уже запущена другим обработчиком",
-                        action.target_user_id
-                    ));
-                    continue;
-                }
-                let result = if reapply {
-                    reapply_action(bot, chat_id, &action)
-                        .await
-                        .map_err(|error| telegram_outcome_unknown(&error))
-                } else {
-                    restore_action(
-                        bot,
-                        chat_id,
-                        &action,
-                        previous.as_ref(),
-                        default_permissions.clone(),
-                    )
-                    .await
-                };
-                let success = result.is_ok();
-                let unknown = result.as_ref().is_err_and(|unknown| *unknown);
-                manual_moderation::finish_undo(
-                    pool,
-                    undo_batch_id,
-                    action.id,
-                    actor_id,
-                    success,
-                    unknown,
-                    reapply,
-                )
-                .await?;
-                outcomes.push(format!(
-                    "{} — {}",
-                    action.target_user_id,
-                    if success {
-                        if reapply {
-                            if action.action == "ban" { "бан восстановлен" } else { "мут восстановлен" }
-                        } else {
-                            previous.as_ref().map_or("ограничение снято", |old| if old.action == "ban" { "предыдущий бан восстановлен" } else { "предыдущий mute восстановлен" })
-                        }
-                    } else if unknown {
-                        "результат Telegram неизвестен"
-                    } else {
-                        if reapply { "Telegram отклонил восстановление" } else { "Telegram отклонил отмену" }
-                    }
-                ));
+                claimed_restrictions.push(teloxide_moderation::ClaimedUndo {
+                    action_id: action.id,
+                    user_id: action.target_user_id,
+                    action: action.action.clone(),
+                    expires_at: action.expires_at,
+                    reapply: claim == UndoClaim::RestrictionReapplyClaimed,
+                });
+                claimed_indexes.push(index);
             }
         }
     }
+    if !claimed_restrictions.is_empty() {
+        let store = manual_moderation::PgUndoStore(pool);
+        let telegram = UndoTelegram {
+            bot,
+            chat_id,
+            default_permissions: default_permissions.clone(),
+        };
+        let execution = teloxide_moderation::execute_undo_claimed(
+            &store,
+            &telegram,
+            undo_batch_id,
+            actor_id,
+            &claimed_restrictions,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+        for (outcome, index) in execution.into_iter().zip(claimed_indexes) {
+            use teloxide_moderation::UndoExecutionOutcome;
+            texts[index] = Some(match outcome {
+                UndoExecutionOutcome::AlreadyRunning { user_id } => {
+                    format!("{user_id} — отмена уже запущена другим обработчиком")
+                }
+                UndoExecutionOutcome::Restored {
+                    user_id,
+                    previous_action,
+                } => format!(
+                    "{user_id} — {}",
+                    previous_action
+                        .as_deref()
+                        .map_or("ограничение снято", |old| if old == "ban" {
+                            "предыдущий бан восстановлен"
+                        } else {
+                            "предыдущий mute восстановлен"
+                        })
+                ),
+                UndoExecutionOutcome::Reapplied { user_id, action } => format!(
+                    "{user_id} — {}",
+                    if action == "ban" {
+                        "бан восстановлен"
+                    } else {
+                        "мут восстановлен"
+                    }
+                ),
+                UndoExecutionOutcome::Rejected { user_id, reapply } => format!(
+                    "{user_id} — {}",
+                    if reapply {
+                        "Telegram отклонил восстановление"
+                    } else {
+                        "Telegram отклонил отмену"
+                    }
+                ),
+                UndoExecutionOutcome::Unknown { user_id, .. } => {
+                    format!("{user_id} — результат Telegram неизвестен")
+                }
+            });
+        }
+    }
+    let outcomes: Vec<String> = texts.into_iter().flatten().collect();
     Ok(if outcomes.is_empty() {
         "В отменяемой команде не осталось активных действий.".to_string()
     } else {
@@ -1418,6 +1456,115 @@ async fn reapply_action(
         apply_ban(bot, chat_id, action.target_user_id, action.expires_at).await
     } else {
         apply_mute(bot, chat_id, action.target_user_id, action.expires_at).await
+    }
+}
+
+/// Telegram effect port for the fork's undo executor. The existing
+/// restore/reapply helpers read only target, action and expiry from
+/// their records, so the port materializes minimal records from the
+/// fork's port arguments instead of duplicating the effect logic.
+struct UndoTelegram<'a> {
+    bot: &'a teloxide::adaptors::DefaultParseMode<Bot>,
+    chat_id: ChatId,
+    default_permissions: Option<ChatPermissions>,
+}
+
+fn undo_record(
+    chat_id: i64,
+    target_user_id: i64,
+    action: &str,
+    expires_at: Option<chrono::DateTime<Utc>>,
+) -> ActionRecord {
+    ActionRecord {
+        id: 0,
+        batch_id: 0,
+        chat_id,
+        target_user_id,
+        actor_user_id: 0,
+        action: action.to_owned(),
+        reason: None,
+        status: String::new(),
+        created_at: Utc::now(),
+        expires_at,
+        supersedes_action_id: None,
+        automatic: false,
+    }
+}
+
+#[async_trait::async_trait]
+impl teloxide_moderation::TelegramEffectPort for UndoTelegram<'_> {
+    async fn apply_mute(
+        &self,
+        target_user_id: i64,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> teloxide_moderation::EffectOutcome {
+        match apply_mute(self.bot, self.chat_id, target_user_id, expires_at).await {
+            Ok(()) => teloxide_moderation::EffectOutcome::Applied,
+            Err(error) if telegram_outcome_unknown(&error) => {
+                teloxide_moderation::EffectOutcome::Unknown
+            }
+            Err(_) => teloxide_moderation::EffectOutcome::Rejected,
+        }
+    }
+
+    async fn apply_ban(
+        &self,
+        target_user_id: i64,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> teloxide_moderation::EffectOutcome {
+        match apply_ban(self.bot, self.chat_id, target_user_id, expires_at).await {
+            Ok(()) => teloxide_moderation::EffectOutcome::Applied,
+            Err(error) if telegram_outcome_unknown(&error) => {
+                teloxide_moderation::EffectOutcome::Unknown
+            }
+            Err(_) => teloxide_moderation::EffectOutcome::Rejected,
+        }
+    }
+
+    async fn restore_restriction(
+        &self,
+        target_user_id: i64,
+        current_action: &str,
+        previous: Option<&teloxide_moderation::PreviousAction>,
+    ) -> teloxide_moderation::EffectOutcome {
+        let current = undo_record(self.chat_id.0, target_user_id, current_action, None);
+        let previous = previous.map(|previous| {
+            undo_record(
+                self.chat_id.0,
+                target_user_id,
+                &previous.action,
+                previous.expires_at,
+            )
+        });
+        match restore_action(
+            self.bot,
+            self.chat_id,
+            &current,
+            previous.as_ref(),
+            self.default_permissions.clone(),
+        )
+        .await
+        {
+            Ok(()) => teloxide_moderation::EffectOutcome::Applied,
+            Err(true) => teloxide_moderation::EffectOutcome::Unknown,
+            Err(false) => teloxide_moderation::EffectOutcome::Rejected,
+        }
+    }
+
+    async fn reapply_restriction(
+        &self,
+        target_user_id: i64,
+        action: &str,
+        expires_at: Option<chrono::DateTime<Utc>>,
+    ) -> teloxide_moderation::EffectOutcome {
+        let record = undo_record(self.chat_id.0, target_user_id, action, expires_at);
+        match reapply_action(self.bot, self.chat_id, &record).await {
+            Ok(()) => teloxide_moderation::EffectOutcome::Applied,
+            Err(error) if telegram_outcome_unknown(&error) => {
+                teloxide_moderation::EffectOutcome::Unknown
+            }
+            Err(_) => teloxide_moderation::EffectOutcome::Rejected,
+        }
     }
 }
 

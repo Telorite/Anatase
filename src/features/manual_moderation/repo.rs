@@ -359,7 +359,19 @@ async fn create_batch_inner(
          where chat_id=$1 and status='processing' and lease_expires_at<=now() order by batch_id limit 32")
         .bind(chat_id).fetch_all(pool).await?;
     for expired_batch in expired {
-        recover_expired_batch_actions(pool, expired_batch).await?;
+        // Recovery is best-effort here: a deterministically failing
+        // recovery must not block every new command in the chat forever.
+        // The still-processing operation keeps the prepare-time guard for
+        // its own target; other targets proceed and recovery retries on
+        // the next batch creation.
+        if let Err(error) = recover_expired_batch_actions(pool, expired_batch).await {
+            crate::engine::diagnose("moderation_recovery", &error);
+            tracing::warn!(
+                batch_id = expired_batch,
+                chat_id,
+                "expired moderation recovery failed; continuing with new batch"
+            );
+        }
     }
     let mut tx = pool.begin().await?;
     super::sender_chat::lock_command(&mut tx, chat_id, source_message_id).await?;
@@ -808,6 +820,58 @@ impl teloxide_moderation::WarnStore for PgWarnings<'_> {
             request.actor_user_id,
             request.ttl,
             request.reason.as_deref(),
+        )
+        .await
+        .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
+    }
+}
+
+pub(crate) struct PgUndoStore<'a>(pub &'a PgPool);
+
+#[async_trait::async_trait]
+impl teloxide_moderation::UndoStore for PgUndoStore<'_> {
+    async fn previous_action(
+        &self,
+        action_id: i64,
+    ) -> Result<Option<teloxide_moderation::PreviousAction>, teloxide_moderation::Error> {
+        undo_previous_action(self.0, action_id)
+            .await
+            .map(|previous| {
+                previous.map(|action| teloxide_moderation::PreviousAction {
+                    action: action.action,
+                    expires_at: action.expires_at,
+                })
+            })
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
+    }
+
+    async fn start_undo(
+        &self,
+        undo_batch_id: i64,
+        action_id: i64,
+    ) -> Result<bool, teloxide_moderation::Error> {
+        start_undo_operation(self.0, undo_batch_id, action_id)
+            .await
+            .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))
+    }
+
+    async fn finish_undo(
+        &self,
+        undo_batch_id: i64,
+        action_id: i64,
+        actor_user_id: i64,
+        succeeded: bool,
+        unknown: bool,
+        reapply: bool,
+    ) -> Result<(), teloxide_moderation::Error> {
+        finish_undo(
+            self.0,
+            undo_batch_id,
+            action_id,
+            actor_user_id,
+            succeeded,
+            unknown,
+            reapply,
         )
         .await
         .map_err(|error| teloxide_moderation::Error::Store(error.to_string()))

@@ -456,6 +456,13 @@ async fn save_message(
     .fetch_optional(&mut *tx)
     .await?;
     let Some((inserted,)) = updated else {
+        // Edit-before-original: the stored row is a later revision and this
+        // original was rejected as stale. When no history was ever recorded
+        // (the edit arrived first), backfill the single missing transition
+        // once so the edit audit is not lost silently.
+        if !outgoing && msg.edit_date().is_none() {
+            backfill_first_edit_history(&mut tx, msg.chat.id.0, msg.id.0, &projection).await?;
+        }
         tx.commit().await?;
         return Ok(MessagePersistenceOutcome {
             message,
@@ -527,6 +534,62 @@ async fn save_message(
     })
 }
 
+// Backfill the original->edited transition when the edited revision was
+// stored first and the original is now rejected as stale. No-op when any
+// history already exists (normal stale redelivery) or the stored row is
+// not actually an edited revision distinct from the incoming original.
+async fn backfill_first_edit_history(
+    tx: &mut Transaction<'_, Postgres>,
+    chat_id: i64,
+    message_id: i32,
+    projection: &TelegramMessageProjection,
+) -> anyhow::Result<()> {
+    let stored = sqlx::query_as::<_, (Option<String>, serde_json::Value, Option<chrono::DateTime<chrono::Utc>>)>(
+        "select text, raw_json, edited_at from telegram_messages where chat_id=$1 and message_id=$2 for update",
+    )
+    .bind(chat_id)
+    .bind(message_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((stored_text, stored_raw, Some(edited_at))) = stored else {
+        return Ok(());
+    };
+    if stored_raw == projection.raw_json {
+        return Ok(());
+    }
+    let has_history: bool = sqlx::query_scalar(
+        "select exists(select 1 from telegram_message_edits where chat_id=$1 and message_id=$2)",
+    )
+    .bind(chat_id)
+    .bind(message_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if has_history {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"insert into telegram_message_edits
+            (chat_id, message_id, user_id, old_text, new_text, old_raw_json, new_raw_json, edited_at)
+            values ($1,$2,$3,$4,$5,$6,$7,$8)"#,
+    )
+    .bind(chat_id)
+    .bind(message_id)
+    .bind(projection.user_id)
+    .bind(projection.text.as_deref())
+    .bind(stored_text.as_deref())
+    .bind(&projection.raw_json)
+    .bind(&stored_raw)
+    .bind(edited_at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("update telegram_messages set edit_count = edit_count + 1 where chat_id = $1 and message_id = $2")
+        .bind(chat_id)
+        .bind(message_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 // Confirmed writes and incoming edits commit the current row and its derived state together.
 // Replays of the same or an older Telegram revision do not repeat any effect.
 async fn store_revision_effects(
@@ -556,17 +619,29 @@ async fn store_revision_effects(
         clear_qr = old_qr_id != new_qr_id;
         super::url_evidence::supersede_qr_scan_jobs_on(&mut **tx, msg, qr_enabled).await?;
         if let Some(old) = old {
-            sqlx::query(
-                r#"insert into telegram_message_edits
-                    (chat_id, message_id, user_id, old_text, new_text, old_raw_json, new_raw_json, edited_at)
-                    values ($1,$2,$3,$4,$5,$6,$7,$8)"#,
+            // The row lock serializes revisions, so check-then-insert is
+            // atomic here: an ambiguous-commit replay of the same confirm
+            // (equal timestamp, distinct serialization) must not duplicate
+            // the history row or edit_count.
+            let already_recorded: bool = sqlx::query_scalar(
+                "select exists(select 1 from telegram_message_edits where chat_id=$1 and message_id=$2 and edited_at=$3 and old_raw_json=$4 and new_raw_json=$5)",
             )
-            .bind(chat_id).bind(message_id).bind(projection.user_id.or(old.user_id))
-            .bind(old.text.as_deref()).bind(projection.text.as_deref())
-            .bind(&old.raw_json).bind(&projection.raw_json).bind(edited_at)
-            .execute(&mut **tx).await?;
-            sqlx::query("update telegram_messages set edit_count = edit_count + 1 where chat_id = $1 and message_id = $2")
-                .bind(chat_id).bind(message_id).execute(&mut **tx).await?;
+            .bind(chat_id).bind(message_id).bind(edited_at)
+            .bind(&old.raw_json).bind(&projection.raw_json)
+            .fetch_one(&mut **tx).await?;
+            if !already_recorded {
+                sqlx::query(
+                    r#"insert into telegram_message_edits
+                        (chat_id, message_id, user_id, old_text, new_text, old_raw_json, new_raw_json, edited_at)
+                        values ($1,$2,$3,$4,$5,$6,$7,$8)"#,
+                )
+                .bind(chat_id).bind(message_id).bind(projection.user_id.or(old.user_id))
+                .bind(old.text.as_deref()).bind(projection.text.as_deref())
+                .bind(&old.raw_json).bind(&projection.raw_json).bind(edited_at)
+                .execute(&mut **tx).await?;
+                sqlx::query("update telegram_messages set edit_count = edit_count + 1 where chat_id = $1 and message_id = $2")
+                    .bind(chat_id).bind(message_id).execute(&mut **tx).await?;
+            }
             // New bot embeddings are excluded, but a legacy/imported vector
             // could still match the MCP query. Fence any such vector with the
             // edit, including an old worker's in-flight result.
@@ -595,10 +670,17 @@ pub async fn save_edited_telegram_message(
     msg: &Message,
     config: &Config,
 ) -> anyhow::Result<MessagePersistenceOutcome> {
-    anyhow::ensure!(
-        msg.edit_date().is_some(),
-        "edited message lacks revision time"
-    );
+    // Bot API declares edit_date optional. Without it the message takes
+    // the non-revision save path (where the upsert still refuses to
+    // overwrite a stored later revision); losing the edit entirely would
+    // be worse than losing the revision ordering metadata.
+    if msg.edit_date().is_none() {
+        tracing::warn!(
+            chat_id = msg.chat.id.0,
+            message_id = msg.id.0,
+            "edited message without edit_date saved via non-revision path"
+        );
+    }
     let saved = save_telegram_message(pool, msg, config).await?;
     if saved.applied {
         enqueue_message_embedding_if_enabled(

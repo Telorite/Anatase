@@ -70,7 +70,17 @@ impl AppState {
         let id = i64::try_from(raw)?;
         if let Some(expected) = std::env::var_os("ANATASE_EXPECTED_BOT_ID") {
             let parsed = expected.to_str().and_then(|v| v.parse::<i64>().ok());
-            anyhow::ensure!(parsed == Some(id), "unexpected operator bot identity");
+            if parsed != Some(id) {
+                // Bot IDs are not secrets; log both sides so an operator
+                // can tell a typo'd pin from a wrong-token deploy. The
+                // token itself is never logged.
+                tracing::error!(
+                    expected = %expected.to_string_lossy(),
+                    actual = id,
+                    "unexpected bot identity vs ANATASE_EXPECTED_BOT_ID"
+                );
+                anyhow::bail!("unexpected operator bot identity");
+            }
         }
         Ok(id)
     }

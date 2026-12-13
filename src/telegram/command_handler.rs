@@ -630,13 +630,17 @@ async fn handle_ask_command(
     let heartbeat_message_id = msg.id.0;
     let heartbeat = tokio::spawn(async move {
         let mut lease_lost_tx = Some(lease_lost_tx);
+        // One transient renew failure must not cancel a healthy
+        // generation: the lease outlives several 60s ticks, so only
+        // sustained failure (or an explicit not-renewed) loses it.
+        let mut consecutive_errors: u32 = 0;
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
                     match crate::features::ask::gateway::renew_update(
                         &heartbeat_pool, &heartbeat_instance, heartbeat_chat_id, heartbeat_message_id, claim_token,
                     ).await {
-                        Ok(true) => {}
+                        Ok(true) => consecutive_errors = 0,
                         Ok(false) => {
                             if let Some(sender) = lease_lost_tx.take() {
                                 let _ = sender.send(());
@@ -644,11 +648,15 @@ async fn handle_ask_command(
                             break;
                         }
                         Err(error) => {
-                            tracing::error!(%error, "failed to renew ask update idempotency lease");
-                            if let Some(sender) = lease_lost_tx.take() {
-                                let _ = sender.send(());
+                            consecutive_errors += 1;
+                            if consecutive_errors >= 5 {
+                                tracing::error!(%error, consecutive_errors, "ask update idempotency lease renewals keep failing; cancelling generation");
+                                if let Some(sender) = lease_lost_tx.take() {
+                                    let _ = sender.send(());
+                                }
+                                break;
                             }
-                            break;
+                            tracing::warn!(%error, consecutive_errors, "transient ask lease renew failure; retrying next tick");
                         }
                     }
                 }

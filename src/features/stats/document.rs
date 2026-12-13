@@ -85,15 +85,13 @@ pub(super) fn returns(
 pub(super) fn observed_at(
     value: Option<chrono::DateTime<chrono::Utc>>,
     strings: &super::strings::StatsStrings,
+    zone: &teloxide::utils::time::TimeContext,
 ) -> String {
-    use teloxide::utils::time::{DateTimeFormat, DateTimeToken, TimeContext};
+    use teloxide::utils::time::{DateTimeFormat, DateTimeToken};
     let Some(value) = value else {
         return teloxide::utils::html::escape(strings.no_timestamp);
     };
-    let Ok(zone) = TimeContext::from_name("Europe/Moscow") else {
-        return value.to_rfc3339();
-    };
-    DateTimeToken::instant_in_unix(&zone, value.timestamp(), DateTimeFormat::DateTime)
+    DateTimeToken::instant_in_unix(zone, value.timestamp(), DateTimeFormat::DateTime)
         .map(|instant| instant.to_html())
         .unwrap_or_else(|_| value.to_rfc3339())
 }
@@ -126,8 +124,9 @@ pub(super) fn linked_message(
     id: &str,
     days: Option<i64>,
     strings: &super::strings::StatsStrings,
+    zone: &teloxide::utils::time::TimeContext,
 ) -> String {
-    let mut label = observed_at(at, strings);
+    let mut label = observed_at(at, strings, zone);
     if let Some(days) = days {
         label.push_str(&format!(" ({days} {})", strings.days_ago));
     }
@@ -143,6 +142,7 @@ pub(super) fn linked_message(
 pub(super) fn moderation_summary(
     summary: &crate::features::stats::types::UserModerationSummary,
     strings: &super::strings::StatsStrings,
+    zone: &teloxide::utils::time::TimeContext,
 ) -> String {
     let restriction = if summary.unknown_restriction {
         strings.unknown_measure.to_string()
@@ -156,7 +156,7 @@ pub(super) fn moderation_summary(
             Some(expires_at) => format!(
                 "{label} {} {}",
                 strings.until_utc,
-                observed_at(Some(expires_at), strings)
+                observed_at(Some(expires_at), strings, zone)
             ),
             None => format!("{label} {}", strings.forever),
         }

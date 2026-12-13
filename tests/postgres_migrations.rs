@@ -1777,6 +1777,21 @@ async fn assert_voice_transcription_job_lifecycle(pool: &PgPool) {
         .await
         .expect("terminal retry fixture must update attempts");
     terminal_job.attempts = 6;
+    // Claim attempts alone must not exhaust the budget: six claims with
+    // zero recorded failures still get the first retry (failure_count is
+    // the retry ordinal, attempts stays the CAS token).
+    assert_eq!(
+        mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "crash-only claims")
+            .await
+            .expect("crash-only claims must not exhaust retries"),
+        VoiceTransition::RetryScheduled
+    );
+    query("update voice_transcription_jobs set failure_count = 5 where id = $1")
+        .bind(terminal_id)
+        .execute(pool)
+        .await
+        .expect("terminal retry fixture must update failure_count");
+    terminal_job.failure_count = 5;
     mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "retry budget exhausted")
         .await
         .expect("exhausted voice retry budget must be finalized");

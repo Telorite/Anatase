@@ -243,15 +243,27 @@ async fn process_post_comment_job(
     let config = &state.config;
     let render_config =
         config.first_comment_render_config(job.discussion_chat_id, job.source_channel_id);
-    let image_base64 = download_photo_base64(bot, job.image_file_id.as_deref(), config)
-        .await
-        .map_err(|err| {
+    let image_base64 = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        download_photo_base64(bot, job.image_file_id.as_deref(), config),
+    )
+    .await
+    {
+        Err(_) => {
+            return Err(CommentFailure::new(
+                CommentErrorKind::ImageUnavailable,
+                "image_download_timeout",
+                "image download timed out".to_string(),
+            ));
+        }
+        Ok(result) => result.map_err(|err| {
             CommentFailure::new(
                 CommentErrorKind::ImageUnavailable,
                 "image_download",
                 format!("{err:#}"),
             )
-        })?;
+        })?,
+    };
     let chat_member_count = get_chat_member_count(bot, job.discussion_chat_id).await;
     let memory_notes = load_relevant_memory_notes(
         pool,
@@ -592,7 +604,18 @@ async fn handle_post_comment_delivery_effect(
             }
         }
         SendFailure::DeliveryUnknown => {
-            let result = mark_post_comment_delivery_unknown(&state.pool, job).await?;
+            let Ok(Ok(result)) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                mark_post_comment_delivery_unknown(&state.pool, job),
+            )
+            .await
+            else {
+                tracing::error!(
+                    job_id = job.id,
+                    "could not mark uncertain delivery, leaving sending lease for reconciliation"
+                );
+                return Ok(JobOutcome::LeaseLost);
+            };
             if result == CasResult::Applied {
                 tracing::warn!(job_id = job.id, "post comment delivery outcome is unknown");
                 Ok(JobOutcome::Completed)

@@ -77,6 +77,7 @@ pub(crate) async fn send_user_stats(
     strings: &StatsStrings,
     audience: MessageAudience,
     trace_id: u64,
+    render_time: &TimeContext,
 ) -> ResponseResult<()> {
     let render_name = stats_render_name(render);
     let target_kind = user_stats_target_kind(target, reply_user_id);
@@ -101,12 +102,20 @@ pub(crate) async fn send_user_stats(
 
         let render_started = Instant::now();
         let report = match render {
-            StatsRender::Html => {
-                render_html::user_stats(data.as_ref(), target, stats_scope_chat_id, strings)
-            }
-            StatsRender::Rich => {
-                render_rich::user_stats(data.as_ref(), target, stats_scope_chat_id, strings)
-            }
+            StatsRender::Html => render_html::user_stats(
+                data.as_ref(),
+                target,
+                stats_scope_chat_id,
+                render_time,
+                strings,
+            ),
+            StatsRender::Rich => render_rich::user_stats(
+                data.as_ref(),
+                target,
+                stats_scope_chat_id,
+                render_time,
+                strings,
+            ),
         };
         log_user_stats_stage(trace_id, "render", render_started, "ok");
 

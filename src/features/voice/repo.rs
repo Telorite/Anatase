@@ -98,6 +98,7 @@ pub struct VoiceJob {
     pub file_size: Option<i64>,
     pub mime_type: Option<String>,
     pub attempts: i32,
+    pub failure_count: i32,
     pub progress_message_id: Option<i32>,
     pub status: VoiceJobStatus,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -146,6 +147,7 @@ type VoiceJobRow = (
     Option<i32>,
     String,
     chrono::DateTime<chrono::Utc>,
+    i32,
 );
 
 fn row_to_job(row: VoiceJobRow) -> anyhow::Result<VoiceJob> {
@@ -164,6 +166,7 @@ fn row_to_job(row: VoiceJobRow) -> anyhow::Result<VoiceJob> {
         progress_message_id,
         status,
         created_at,
+        failure_count,
     ) = row;
     Ok(VoiceJob {
         id,
@@ -177,14 +180,15 @@ fn row_to_job(row: VoiceJobRow) -> anyhow::Result<VoiceJob> {
         file_size,
         mime_type,
         attempts,
+        failure_count,
         progress_message_id,
         status: VoiceJobStatus::try_from(status.as_str())?,
         created_at,
     })
 }
 
-const JOB_COLUMNS: &str = "id, chat_id, message_id, user_id, file_id, file_unique_id, media_kind, duration_sec, file_size, mime_type, attempts, progress_message_id, status, created_at";
-const JOB_COLUMNS_QUALIFIED: &str = "job.id, job.chat_id, job.message_id, job.user_id, job.file_id, job.file_unique_id, job.media_kind, job.duration_sec, job.file_size, job.mime_type, job.attempts, job.progress_message_id, job.status, job.created_at";
+const JOB_COLUMNS: &str = "id, chat_id, message_id, user_id, file_id, file_unique_id, media_kind, duration_sec, file_size, mime_type, attempts, progress_message_id, status, created_at, failure_count";
+const JOB_COLUMNS_QUALIFIED: &str = "job.id, job.chat_id, job.message_id, job.user_id, job.file_id, job.file_unique_id, job.media_kind, job.duration_sec, job.file_size, job.mime_type, job.attempts, job.progress_message_id, job.status, job.created_at, job.failure_count";
 
 pub async fn enqueue_voice_job(pool: &PgPool, media: &VoiceMedia) -> anyhow::Result<Option<i64>> {
     let row = sqlx::query_as::<_, (i64,)>(
@@ -357,6 +361,7 @@ pub async fn mark_voice_job_failed(
         r#"
         update voice_transcription_jobs
         set status = 'failed', error_kind = $2, error = $3,
+            failure_count = failure_count + 1,
             processing_started_at = null, lease_expires_at = null, updated_at = now()
         where id = $1 and attempts = $4
           and status not in ('sent', 'delivery_unknown')
@@ -381,12 +386,17 @@ pub async fn mark_voice_job_retry_or_failed(
     error_kind: &str,
     error: &str,
 ) -> anyhow::Result<VoiceTransition> {
-    let next_delay = VOICE_TRANSCRIPTION_RETRY.delay_seconds(job.attempts, None);
+    // Retry ordinal counts consecutive recorded failures, independent of
+    // the monotonic claim sequence: crashes/reclaims that never recorded
+    // a failure must not burn the retry budget.
+    let next_delay =
+        VOICE_TRANSCRIPTION_RETRY.delay_seconds(job.failure_count.saturating_add(1), None);
     if let Some(delay) = next_delay {
         let result = sqlx::query(
             r#"
             update voice_transcription_jobs
             set status = 'retry_wait', error_kind = $2, error = $3,
+                failure_count = failure_count + 1,
                 next_attempt_at = now() + ($4 * interval '1 second'),
                 processing_started_at = null, lease_expires_at = null, updated_at = now()
             where id = $1 and attempts = $5

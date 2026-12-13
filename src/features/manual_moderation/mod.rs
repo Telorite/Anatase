@@ -1,4 +1,4 @@
-pub(crate) use repo::PgWarnings;
+pub(crate) use repo::{PgUndoStore, PgWarnings};
 mod repo;
 pub mod types;
 

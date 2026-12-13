@@ -655,13 +655,14 @@ pub async fn reply_thread(
     api: &ChatReadApi,
     input: MessageIdInput,
 ) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
-    let messages = api
+    let (messages, truncated) = api
         .reply_thread(input.message_id)
         .await
         .map_err(|_| internal_error("reply thread lookup failed"))?;
     Ok(serde_json::json!({
         "root_message_id": input.message_id,
         "thread": messages,
+        "truncated": truncated,
     }))
 }
 

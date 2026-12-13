@@ -426,6 +426,7 @@ pub fn user_stats(
     data: Option<&UserStatsReportData>,
     requested_target: Option<&str>,
     discussion_chat_id: i64,
+    time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let Some(data) = data else {
@@ -450,7 +451,7 @@ pub fn user_stats(
     if let Some(m) = &data.moderation {
         profile_rows.push(vec![
             strings.moderation_row.into(),
-            moderation_summary(m, strings),
+            moderation_summary(m, strings, time),
         ]);
     }
     profile_rows.push(vec![
@@ -462,7 +463,7 @@ pub fn user_stats(
     ]);
     profile_rows.push(vec![
         strings.status_updated.into(),
-        super::document::observed_at(data.observed_at, strings),
+        super::document::observed_at(data.observed_at, strings, time),
     ]);
     if let Some(tag) = data
         .written_tag
@@ -550,6 +551,7 @@ pub fn user_stats(
                     &data.first_message_id,
                     data.first_seen_days_ago,
                     strings,
+                    time,
                 )
             ],
             vec![
@@ -560,6 +562,7 @@ pub fn user_stats(
                     &data.last_message_id,
                     data.last_seen_days_ago,
                     strings,
+                    time,
                 )
             ],
             vec![strings.frequent_words.into(), top_words],
@@ -710,7 +713,14 @@ mod tests {
             top_words: Vec::new(),
         };
 
-        let report = user_stats(Some(&data), None, -1001932061163, &StatsStrings::russian());
+        let zone = teloxide::utils::time::TimeContext::from_name("Europe/Moscow").unwrap();
+        let report = user_stats(
+            Some(&data),
+            None,
+            -1001932061163,
+            &zone,
+            &StatsStrings::russian(),
+        );
 
         assert!(report.contains("Артём"));
         assert!(!report.contains("<img"));
@@ -724,9 +734,15 @@ mod tests {
         data.bio = Some("<bio&>".into());
         data.top_words = vec![("<word&>".into(), 17)];
         let strings = StatsStrings::russian();
-        let rich = user_stats(Some(&data), None, -1001, &strings);
-        let html =
-            crate::features::stats::render_html::user_stats(Some(&data), None, -1001, &strings);
+        let zone = teloxide::utils::time::TimeContext::from_name("Europe/Moscow").unwrap();
+        let rich = user_stats(Some(&data), None, -1001, &zone, &strings);
+        let html = crate::features::stats::render_html::user_stats(
+            Some(&data),
+            None,
+            -1001,
+            &zone,
+            &strings,
+        );
         for expected in [
             r#"<tg-time unix="1795523640" format=""#,
             "2026-11-24 15:34",
@@ -753,11 +769,12 @@ mod tests {
             ),
         ] {
             data.membership_context = context;
-            let rich = user_stats(Some(&data), None, -1001, &StatsStrings::russian());
+            let rich = user_stats(Some(&data), None, -1001, &zone, &StatsStrings::russian());
             let html = crate::features::stats::render_html::user_stats(
                 Some(&data),
                 None,
                 -1001,
+                &zone,
                 &StatsStrings::russian(),
             );
             assert!(rich.contains(expected) && html.contains(expected));

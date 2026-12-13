@@ -1,37 +1,32 @@
 //! A fact is a distinct human author/day in one authorized chat. The query
 //! checks D0 against all retained history before restricting cohort admission.
+//!
+//! The cumulative-return math itself lives in the pinned teloxide fork
+//! (`teloxide_statistics::engagement::cumulative_returns`, written for
+//! #195 semantics); this module only adapts its result to the report
+//! model. Mapping: the fork's cutoff is the last *completed* reporting
+//! day (`today - 1`), and the 60-day admission bound is passed as
+//! `min_first_day` (the SQL query enforces the same bound, so the two
+//! agree by construction).
 use super::types::{RetentionSummary, Returns};
-use std::collections::{BTreeSet, HashMap};
 
 pub(super) fn summary(activity: &[(i64, i64)], today: i64) -> RetentionSummary {
-    let mut authors = HashMap::<_, BTreeSet<_>>::new();
-    for &(user, day) in activity {
-        if day < today {
-            authors.entry(user).or_default().insert(day);
-        }
-    }
-    let count = |horizon| {
-        let mut result = Returns::default();
-        for days in authors.values() {
-            let mut days = days.iter().copied();
-            let Some(first) = days.next() else { continue };
-            let Some(last) = first.checked_add(horizon) else {
-                continue;
-            };
-            if last >= today {
-                continue;
-            }
-            result.eligible += 1;
-            if days.next().is_some_and(|return_day| return_day <= last) {
-                result.returned += 1;
-            }
-        }
-        (result.eligible > 0).then_some(result)
+    let rows = teloxide_statistics::engagement::cumulative_returns(
+        activity,
+        today.saturating_sub(1),
+        today.saturating_sub(60),
+        &[1, 7, 30],
+    );
+    let convert = |row: &teloxide_statistics::engagement::CumulativeReturn| {
+        (row.eligible > 0).then_some(Returns {
+            returned: usize::try_from(row.returned).unwrap_or(usize::MAX),
+            eligible: usize::try_from(row.eligible).unwrap_or(usize::MAX),
+        })
     };
     RetentionSummary {
-        d1: count(1),
-        d7: count(7),
-        d30: count(30),
+        d1: convert(&rows[0]),
+        d7: convert(&rows[1]),
+        d30: convert(&rows[2]),
     }
 }
 

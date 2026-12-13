@@ -197,7 +197,24 @@ async fn handle_spam_review_callback(
                         false
                     });
                 if result.is_some() || retry {
-                    bot.delete_message(message.chat.id, message.id).await?;
+                    // A previous attempt may have deleted the card but
+                    // failed to persist the tombstone; on retry Telegram
+                    // reports it already gone. Treat that as deleted so
+                    // the tombstone can still be written. Any other
+                    // deletion failure keeps the current error path.
+                    match bot.delete_message(message.chat.id, message.id).await {
+                        Ok(_) => {}
+                        Err(teloxide::RequestError::Api(
+                            teloxide::ApiError::MessageToDeleteNotFound,
+                        )) => {
+                            tracing::debug!(
+                                chat_id = message.chat.id.0,
+                                message_id = message.id.0,
+                                "review card already deleted by a previous attempt"
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    }
                     if let Err(error) = crate::db::telegram::mark_message_deleted_by_bot(
                         &state.pool,
                         message.chat.id.0,
@@ -211,7 +228,12 @@ async fn handle_spam_review_callback(
                     }
                 }
             }
-            answer?;
+            // The callback was already answered before deletion; a failed
+            // answer acknowledgement must not reclassify a completed
+            // decision + tombstone as a handler failure.
+            if let Err(error) = answer {
+                crate::engine::diagnose("spam_review_answer", &anyhow::anyhow!("{error}"));
+            }
         }
         Err(err) => {
             tracing::error!(%err, request_id, "failed to apply spam review callback");

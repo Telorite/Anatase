@@ -30,11 +30,19 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     // index builder needs to drain. Poll outside a transaction instead.
     let mut conn = pool.acquire().await?;
     conn.close_on_drop();
+    let mut waited_ms: u64 = 0;
     while !sqlx::query_scalar::<_, bool>("select pg_try_advisory_lock(87211,42)")
         .fetch_one(&mut *conn)
         .await?
     {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        waited_ms += 100;
+        if waited_ms == 5_000 {
+            tracing::warn!("waiting for another migrator to finish");
+        }
+    }
+    if waited_ms >= 5_000 {
+        tracing::info!(waited_ms, "migration lock acquired after waiting");
     }
     let migration_table_exists: bool =
         sqlx::query_scalar("select to_regclass('public._sqlx_migrations') is not null")

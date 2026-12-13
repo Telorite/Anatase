@@ -180,11 +180,11 @@ impl ChatReadApi {
             .remove(&message_id))
     }
 
-    pub async fn reply_thread(&self, message_id: i32) -> anyhow::Result<Vec<ChatMessage>> {
-        let mut messages =
+    pub async fn reply_thread(&self, message_id: i32) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
+        let (mut messages, truncated) =
             service::reply_thread(&self.pool, self.scope.discussion_chat_id, message_id).await?;
         self.enrich_messages(&mut messages).await?;
-        Ok(messages)
+        Ok((messages, truncated))
     }
 
     pub async fn user_interactions(

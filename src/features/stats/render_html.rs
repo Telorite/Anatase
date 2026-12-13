@@ -431,6 +431,7 @@ pub fn user_stats(
     data: Option<&UserStatsReportData>,
     requested_target: Option<&str>,
     discussion_chat_id: i64,
+    time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let Some(data) = data else {
@@ -447,7 +448,7 @@ pub fn user_stats(
         rows: vec![
             Kv {
                 label: strings.status_updated,
-                value: super::document::observed_at(data.observed_at, strings),
+                value: super::document::observed_at(data.observed_at, strings, time),
             },
             Kv {
                 label: strings.membership_row,
@@ -464,6 +465,7 @@ pub fn user_stats(
                     &data.first_message_id,
                     data.first_seen_days_ago,
                     strings,
+                    time,
                 ),
             },
             Kv {
@@ -474,6 +476,7 @@ pub fn user_stats(
                     &data.last_message_id,
                     data.last_seen_days_ago,
                     strings,
+                    time,
                 ),
             },
         ],
@@ -481,7 +484,7 @@ pub fn user_stats(
     if let Some(m) = &data.moderation {
         head.rows.push(Kv {
             label: strings.moderation_row,
-            value: moderation_summary(m, strings),
+            value: moderation_summary(m, strings, time),
         });
     }
     if let Some(tag) = data

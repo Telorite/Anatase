@@ -52,11 +52,10 @@ pub async fn expand_shadow_contexts(
         .fetch_one(pool)
         .await?;
         let (kind, messages) = if belongs_to_thread {
-            (
-                "reply_thread",
+            let (messages, _truncated) =
                 crate::features::chat_search::reply_thread(pool, chat_id, candidate.message_id)
-                    .await?,
-            )
+                    .await?;
+            ("reply_thread", messages)
         } else {
             (
                 "neighbor_context",
