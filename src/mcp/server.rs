@@ -586,7 +586,7 @@ mod tests {
 
         let scenario = tokio::time::timeout(Duration::from_secs(300), async {
             sqlx::query(
-                "insert into telegram_messages (chat_id, message_id, has_photo, raw_json) values ($1, $2, true, jsonb_build_object('photo', jsonb_build_array(jsonb_build_object('file_id', $3, 'file_size', 5))))",
+                "insert into telegram_messages (chat_id, message_id, user_id, has_photo, raw_json) values ($1, $2, 424242, true, jsonb_build_object('photo', jsonb_build_array(jsonb_build_object('file_id', $3, 'file_size', 5))))",
             )
             .bind(public_chat)
             .bind(visible_id)
