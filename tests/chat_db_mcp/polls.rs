@@ -242,6 +242,31 @@ async fn disposable_poll_events_before_parent_survive_restart_and_replay() -> Re
         "poll_option_added":{"poll_message":{"date":0,"message_id":parent,"chat":meta},
         "option_persistent_id":"second","option_text":"Second"}}),
     )?;
+    // A forwarded copy does not own early updates for the original.
+    let forwarded = unique_public_fixture_message_id();
+    let mut copy = serde_json::to_value(&message)?;
+    copy["message_id"] = json!(forwarded);
+    copy["forward_origin"] =
+        json!({"type":"hidden_user","date":1699999999,"sender_user_name":"test"});
+    ingest_message(&pool, &serde_json::from_value(copy)?, &cfg).await?;
+    ensure!(
+        sqlx::query_scalar::<_, bool>(
+            "select is_forwarded from telegram_messages where chat_id=$1 and message_id=$2"
+        )
+        .bind(chat)
+        .bind(forwarded)
+        .fetch_one(&pool)
+        .await?
+    );
+    let key = format!("poll:{id}");
+    sqlx::query(
+        "insert into telegram_poll_inbox(target,seq,bot_id,event,expires_at) values
+        ($1,95,$2,'{}',now()-interval '1 second'),($1,96,$2,'{}',now()+interval '1 hour')",
+    )
+    .bind(&key)
+    .bind(bot)
+    .execute(&pool)
+    .await?;
     for u in [&close, &answer, &close] {
         ensure!(apply_update(&pool, u, bot, |c| c == chat).await? == 0);
     }
@@ -272,6 +297,41 @@ async fn disposable_poll_events_before_parent_survive_restart_and_replay() -> Re
             .fetch_one(&pool)
             .await?;
     ensure!(text.contains("Second"));
+    let quarantine: Vec<(i64, bool)> = sqlx::query_as(
+        "select seq,rejected_at is not null from telegram_poll_inbox where target=$1",
+    )
+    .bind(&key)
+    .fetch_all(&pool)
+    .await?;
+    ensure!(quarantine == vec![(96, true)]);
+    sqlx::query(
+        "update telegram_poll_inbox set expires_at=now()-interval '1 second' where target=$1",
+    )
+    .bind(&key)
+    .execute(&pool)
+    .await?;
+    // Simulate a rolling deployment. An older writer inserted the original
+    // without draining the inbox. Newer snapshot wins on a maintenance tick.
+    sqlx::query("insert into telegram_poll_inbox(target,seq,bot_id,event) values($1,101,$2,$3)")
+        .bind(&key)
+        .bind(bot)
+        .bind(json!({"update_id":101,"poll":serde_json::to_value(&close)?["poll"]}))
+        .execute(&pool)
+        .await?;
+    tg_ai_bot_teloxide::db::polls::maintain(&pool, &cfg).await?;
+    let rolled: i64 = sqlx::query_scalar(
+        "select poll_update_id from telegram_messages where chat_id=$1 and message_id=$2",
+    )
+    .bind(chat)
+    .bind(own)
+    .fetch_one(&pool)
+    .await?;
+    ensure!(rolled == 101);
+    sqlx::query("delete from telegram_messages where chat_id=$1 and message_id=$2")
+        .bind(chat)
+        .bind(forwarded)
+        .execute(&pool)
+        .await?;
     let pending: i64 =
         sqlx::query_scalar("select count(*) from telegram_poll_inbox where target=any($1)")
             .bind(vec![
@@ -342,5 +402,80 @@ async fn verify_optional_poll_grant(
             .iter()
             .any(|m| m.message_id == id && m.poll.is_some())
     );
+    sqlx::query("revoke select on mcp_private.telegram_rich_messages from nedobot_mcp_ro")
+        .execute(pool)
+        .await?;
+    let degraded = api.message_context(id, 0, 0).await;
+    sqlx::query("grant select on mcp_private.telegram_rich_messages to nedobot_mcp_ro")
+        .execute(pool)
+        .await?;
+    ensure!(
+        degraded?
+            .iter()
+            .any(|m| m.message_id == id && m.poll.is_some() && m.rich_message.is_none())
+    );
+    Ok(())
+}
+
+#[ignore = "requires an isolated disposable migrated PostgreSQL database"]
+#[tokio::test]
+async fn disposable_poll_index_recovers_after_interrupted_concurrent_build() -> Result<()> {
+    let _guard = MCP_TEST_ENV_LOCK.lock().await;
+    let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    use tg_ai_bot_teloxide::db::migrate;
+    let state = "select indisvalid from pg_index where indexrelid=to_regclass('public.telegram_poll_identity')";
+    sqlx::query("drop index public.telegram_poll_identity")
+        .execute(&pool)
+        .await?;
+    ensure!(
+        sqlx::query_scalar::<_, bool>(state)
+            .fetch_optional(&pool)
+            .await?
+            .is_none()
+    );
+    migrate(&pool).await?;
+    ensure!(
+        sqlx::query_scalar::<_, bool>(state)
+            .fetch_one(&pool)
+            .await?
+    );
+    sqlx::query("drop index public.telegram_poll_identity")
+        .execute(&pool)
+        .await?;
+    let mut writer = pool.begin().await?;
+    sqlx::query("lock table telegram_messages in row exclusive mode")
+        .execute(&mut *writer)
+        .await?;
+    let mut builder = pool.acquire().await?;
+    builder.close_on_drop();
+    sqlx::query("set statement_timeout='800ms'")
+        .execute(&mut *builder)
+        .await?;
+    let failure = sqlx::query(include_str!(
+        "../../migrations/polls/20261213151100_identity.sql"
+    ))
+    .execute(&mut *builder)
+    .await
+    .unwrap_err();
+    writer.rollback().await?;
+    ensure!(
+        failure
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref()
+            == Some("57014")
+    );
+    ensure!(
+        !sqlx::query_scalar::<_, bool>(state)
+            .fetch_one(&pool)
+            .await?
+    );
+    tokio::try_join!(migrate(&pool), migrate(&pool))?;
+    ensure!(
+        sqlx::query_scalar::<_, bool>(state)
+            .fetch_one(&pool)
+            .await?
+    );
+    migrate(&pool).await?;
     Ok(())
 }

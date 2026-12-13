@@ -2,7 +2,7 @@
 //! lock them in deterministic order. Voter state never enters the public DTO.
 use anyhow::Result;
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use teloxide::types::{
     MaybeAnonymousUser, Message, MessageKind, Poll, PollAnswer, Update, UpdateKind,
 };
@@ -34,12 +34,6 @@ async fn stage(
     .bind(event)
     .execute(&mut *c)
     .await?;
-    let expired=sqlx::query("delete from telegram_poll_inbox where ctid in (
-        select ctid from telegram_poll_inbox where expires_at<=now() order by expires_at limit 128 for update skip locked)")
-        .execute(c).await?.rows_affected();
-    if expired > 0 {
-        tracing::warn!(expired, "unmatched poll updates expired");
-    }
     Ok(())
 }
 
@@ -60,19 +54,64 @@ async fn replay(c: &mut PgConnection, msg: &Message, poll: &Poll) -> Result<()> 
         format!("poll:{}", poll.id.0),
         format!("option:{chat}:{mid}"),
     ];
-    let rows = sqlx::query_as::<_, (i64, Option<i64>, Value)>(
-        "with pending as (
-        delete from telegram_poll_inbox where target=any($1) returning seq,bot_id,event,expires_at)
-        select seq,bot_id,event from pending where expires_at>now() order by seq",
+    let rows = sqlx::query_as::<_, (String, i64, Option<i64>, Value, bool)>(
+        "select target,seq,bot_id,event,expires_at<=now() from telegram_poll_inbox
+         where target=any($1) and rejected_at is null order by seq,target limit 256 for update",
     )
     .bind(&keys[..])
     .fetch_all(&mut *c)
     .await?;
-    for (seq, bot, event) in rows {
-        if let Some(bot) = bot {
-            match serde_json::from_value::<Update>(event)?.kind {
+    for (target, seq, bot, event, expired) in rows {
+        if expired {
+            tracing::warn!(seq, "expired poll event skipped on replay");
+        } else {
+            let mut item = c.begin().await?;
+            match replay_one(&mut item, msg, poll, seq, bot, event).await {
+                Ok(()) => item.commit().await?,
+                Err(err) => {
+                    item.rollback().await?;
+                    crate::engine::diagnose("poll_replay", &err);
+                    // Transient DB failures must retry with the parent.
+                    if let Some(sql) = err.downcast_ref::<sqlx::Error>()
+                        && !sql
+                            .as_database_error()
+                            .and_then(|e| e.code())
+                            .is_some_and(|code| code.starts_with("22") || code.starts_with("23"))
+                    {
+                        return Err(err);
+                    }
+                    sqlx::query("update telegram_poll_inbox set rejected_at=now() where target=$1 and seq=$2")
+                        .bind(&target).bind(seq).execute(&mut *c).await?;
+                    tracing::warn!(seq, "quarantined unusable poll event");
+                    continue;
+                }
+            }
+        }
+        sqlx::query("delete from telegram_poll_inbox where target=$1 and seq=$2")
+            .bind(target)
+            .bind(seq)
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn replay_one(
+    c: &mut PgConnection,
+    msg: &Message,
+    poll: &Poll,
+    seq: i64,
+    bot: Option<i64>,
+    event: Value,
+) -> Result<()> {
+    let (chat, mid) = (msg.chat.id.0, msg.id.0);
+    if let Some(bot) = bot {
+        let update = serde_json::from_value::<Update>(event)?;
+        anyhow::ensure!(i64::from(update.id.0) == seq, "poll sequence mismatch");
+        match update.kind {
                 UpdateKind::Poll(p) if p.id == poll.id => {
-                    apply_snapshot(c, chat, mid, seq, &p).await?
+                    if sqlx::query_scalar::<_,bool>("select poll_update_id is null or poll_update_id<$3 from telegram_messages where chat_id=$1 and message_id=$2")
+                    .bind(chat).bind(mid).bind(seq).fetch_one(&mut *c).await? {apply_snapshot(c,chat,mid,seq,&p).await?}
                 }
                 UpdateKind::PollAnswer(a)
                     if a.poll_id == poll.id
@@ -84,14 +123,99 @@ async fn replay(c: &mut PgConnection, msg: &Message, poll: &Poll) -> Result<()> 
                 {
                     apply_answer(c, chat, mid, seq, &a).await?;
                 }
-                _ => tracing::warn!("poll event did not match authorized parent"),
+                _ => anyhow::bail!("poll event did not match authorized parent"),
             }
-        } else {
-            let service = crate::telegram::entities::deserialize_stored_message(event)?;
-            apply_option(c, &service, Some(seq)).await?;
-        }
+    } else {
+        let service = crate::telegram::entities::deserialize_stored_message(event)?;
+        let parent = match &service.kind {
+            MessageKind::PollOptionAdded(m) => m.poll_option_added.poll_message.as_ref(),
+            MessageKind::PollOptionDeleted(m) => m.poll_option_deleted.poll_message.as_ref(),
+            _ => None,
+        };
+        anyhow::ensure!(
+            service.chat.id == msg.chat.id
+                && parent.is_some_and(|p| p.id() == msg.id && p.chat().id == msg.chat.id),
+            "wrong option target"
+        );
+        apply_option(c, &service, Some(seq)).await?;
     }
     Ok(())
+}
+
+// Older writers can commit a parent without draining its inbox.
+pub async fn maintain(pool: &PgPool, config: &crate::config::Config) -> Result<()> {
+    let expired=sqlx::query("delete from telegram_poll_inbox where ctid in (
+        select ctid from telegram_poll_inbox where expires_at<=now() order by expires_at limit 128 for update skip locked)")
+        .execute(pool).await?.rows_affected();
+    if expired > 0 {
+        tracing::warn!(expired, "unmatched poll updates expired");
+    }
+
+    let chats = config
+        .managed_chat_ids()
+        .filter(|id| config.chat_allows(*id, |c| c.ingest))
+        .collect::<Vec<_>>();
+    if chats.is_empty() || !sqlx::query_scalar::<_,bool>(
+        "select exists(select from telegram_poll_inbox where rejected_at is null and expires_at>now())"
+    ).fetch_one(pool).await? {
+        return Ok(());
+    }
+    let parents=sqlx::query_as::<_,(i64,i32,String)>(
+        "with keys as materialized (select distinct target from telegram_poll_inbox where rejected_at is null and expires_at>now()),
+        candidates as (
+          select m.chat_id,m.message_id,m.raw_json#>>'{poll,id}' as pid from keys k join telegram_messages m
+          on m.raw_json#>>'{poll,id}'=substr(k.target,6) where k.target like 'poll:%' and m.raw_json ? 'poll'
+          union
+          select m.chat_id,m.message_id,m.raw_json#>>'{poll,id}' from keys k join telegram_messages m
+          on m.chat_id=case when k.target like 'option:%' then split_part(k.target,':',2)::bigint end
+          and m.message_id=case when k.target like 'option:%' then split_part(k.target,':',3)::integer end
+          where k.target like 'option:%' and m.raw_json ? 'poll')
+        select c.* from candidates c join telegram_messages m using(chat_id,message_id)
+        where c.chat_id=any($1) and c.pid is not null and not m.is_forwarded
+        and m.deleted_by_bot_at is null and m.spam_marked_at is null limit 32")
+        .bind(chats).fetch_all(pool).await?;
+    for (chat, mid, pid) in parents {
+        let mut tx = pool.begin().await?;
+        lock(&mut tx, &format!("poll:{pid}")).await?;
+        lock(&mut tx, &format!("option:{chat}:{mid}")).await?;
+        let raw=sqlx::query_scalar::<_,Value>("select raw_json from telegram_messages where chat_id=$1 and message_id=$2
+            and raw_json#>>'{poll,id}'=$3 and not is_forwarded and deleted_by_bot_at is null and spam_marked_at is null for update")
+            .bind(chat).bind(mid).bind(pid).fetch_optional(&mut *tx).await?;
+        if let Some(raw) = raw
+            && let Ok(msg) = crate::telegram::entities::deserialize_stored_message(raw)
+            && msg.chat.id.0 == chat
+            && msg.id.0 == mid
+            && !msg.chat.is_private()
+            && msg.forward_origin().is_none()
+            && let Some(poll) = msg.poll()
+        {
+            replay(&mut tx, &msg, poll).await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+pub fn spawn(
+    workers: &mut crate::features::jobs::worker::WorkerSupervisor,
+    pool: PgPool,
+    config: std::sync::Arc<crate::config::Config>,
+) {
+    use crate::features::jobs::worker::WorkerId;
+    workers.spawn(WorkerId::PollInbox, move |mut shutdown| async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = interval.tick() => {
+                    if let Err(err) = maintain(&pool, &config).await {
+                        crate::engine::diagnose("poll_inbox", &err);
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub(crate) async fn on_message(
@@ -236,7 +360,7 @@ pub async fn apply_update(
         order by chat_id,message_id for update")
         .bind(&id.0).bind(matches!(update.kind,UpdateKind::PollAnswer(_))).bind(bot).fetch_all(&mut *tx).await?;
     if targets.is_empty() && !sqlx::query_scalar::<_,bool>(
-        "select exists(select from telegram_messages where raw_json ? 'poll' and raw_json #>> '{poll,id}'=$1)"
+        "select exists(select from telegram_messages where raw_json ? 'poll' and raw_json #>> '{poll,id}'=$1 and not is_forwarded and spam_marked_at is null and deleted_by_bot_at is null)"
     ).bind(&id.0).fetch_one(&mut *tx).await?{
         stage(&mut tx,&key,seq,Some(bot),serde_json::to_value(update)?).await?;
         tx.commit().await?;

@@ -230,6 +230,7 @@ pub async fn run() -> anyhow::Result<()> {
     } else {
         None
     };
+    let verified_id = AppState::verified_bot_id(me.id.0)?;
     let pool = build_pool().await?;
     migrate(&pool).await?;
     let health = Arc::new(features::health::HealthRegistry::new());
@@ -289,7 +290,8 @@ pub async fn run() -> anyhow::Result<()> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect();
-    state.archive_bot_id = i64::try_from(me.id.0).ok();
+    state.archive_bot_id = Some(verified_id);
+    crate::db::polls::spawn(&mut workers, state.pool.clone(), state.config.clone());
     let (mut state, profile_refresh_queue) = register_workers(
         &mut workers,
         &bot,

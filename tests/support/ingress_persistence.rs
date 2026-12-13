@@ -134,6 +134,30 @@ pub async fn assert_message_persistence_effects(pool: &PgPool) {
         }
     );
 
+    let mut stale = serde_json::to_value(&edited).unwrap();
+    stale["edit_date"] = serde_json::json!(1_700_000_050);
+    stale["text"] = serde_json::json!("old content");
+    let stale = serde_json::from_value(stale).unwrap();
+    let (a, b) = tokio::join!(
+        save_edited_telegram_message(pool, &stale, &config),
+        save_edited_telegram_message(pool, &edited, &config)
+    );
+    assert!(!a.unwrap().applied && !b.unwrap().applied);
+    assert!(
+        !save_telegram_message(pool, &original, &config)
+            .await
+            .unwrap()
+            .applied
+    );
+    let history: i64 = query_scalar(
+        "select count(*) from telegram_message_edits where chat_id=$1 and message_id=$2",
+    )
+    .bind(chat_id)
+    .bind(MESSAGE_ID)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(history, 1);
     let evidence_after_edit: i64 = query_scalar(
         "select count(*) from telegram_message_url_evidence where chat_id = $1 and message_id = $2",
     )

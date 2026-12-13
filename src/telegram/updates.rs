@@ -279,6 +279,7 @@ pub async fn handle_edited_message(msg: Message, state: AppState) -> ResponseRes
         return Ok(());
     }
     match save_edited_telegram_message(&state.pool, &msg, &state.config).await {
+        Ok(result) if !result.applied => return Ok(()),
         Ok(_) => {
             #[cfg(feature = "flood")]
             if state.config.flood_shadow_enabled

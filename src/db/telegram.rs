@@ -11,7 +11,7 @@ use teloxide::{
 use crate::config::Config;
 use crate::features::chat_retrieval::enqueue_message_embedding_if_enabled;
 use crate::telegram::entities::{
-    MessageRevision, TelegramMessageProjection, TelegramMessageRef, message_has_links, message_text,
+    MessageRevision, TelegramMessageProjection, TelegramMessageRef, message_has_links,
 };
 use crate::text::normalize_cyrillic_homoglyphs;
 
@@ -46,6 +46,7 @@ pub struct MessagePersistenceOutcome {
     pub message: TelegramMessageRef,
     pub revision: MessageRevision,
     pub inserted: bool,
+    pub applied: bool,
 }
 
 #[allow(dead_code)]
@@ -354,21 +355,24 @@ async fn save_message(
     }
     let mut tx = pool.begin().await?;
     super::polls::lock_parent(&mut tx, msg).await?;
-    let poll_edit = msg.poll().is_some() && msg.edit_date().is_some();
-    let old_outgoing = if outgoing || poll_edit {
+    let editing = msg.edit_date().is_some();
+    let previous = if outgoing || editing {
         // A row lock alone cannot serialize two first observations of a
         // missing row. Scope the transaction lock to the Telegram message.
         sqlx::query("select pg_advisory_xact_lock(hashtextextended(format('anatase:confirmed:%s:%s', $1::bigint, $2::integer), 0))")
             .bind(msg.chat.id.0).bind(msg.id.0).execute(&mut *tx).await?;
         if msg.edit_date().is_some() {
-            load_message_snapshot_on(&mut *tx, msg.chat.id.0, msg.id.0, true).await?
+            load_message_snapshot_on(&mut *tx, msg.chat.id.0, msg.id.0).await?
         } else {
             None
         }
     } else {
         None
     };
-    if poll_edit && let Some(old) = old_outgoing.as_ref() {
+    if editing
+        && msg.poll().is_some()
+        && let Some(old) = previous.as_ref()
+    {
         // A message edit can carry a stale copy of a closed poll. Keep the
         // standalone Poll snapshot, and merge service options into search text.
         let (snapshot,options):(Option<i64>,Option<serde_json::Value>)=sqlx::query_as(
@@ -412,7 +416,9 @@ async fn save_message(
             is_forwarded = excluded.is_forwarded,
             edited_at = coalesce(excluded.edited_at, telegram_messages.edited_at),
             updated_at = now()
-        where ((telegram_messages.raw_json ? 'poll') is not true or
+        where ($22::timestamptz is not null or telegram_messages.edited_at is null
+               or excluded.edited_at > telegram_messages.edited_at)
+          and ((telegram_messages.raw_json ? 'poll') is not true or
              (excluded.edited_at is not null
               and telegram_messages.raw_json#>>'{poll,id}'=excluded.raw_json#>>'{poll,id}'
               and (telegram_messages.edited_at is null or excluded.edited_at>telegram_messages.edited_at)
@@ -446,7 +452,7 @@ async fn save_message(
     .bind(projection.has_links)
     .bind(projection.is_forwarded)
     .bind(outgoing.then_some(msg.date))
-    .bind(if outgoing || poll_edit {msg.edit_date().copied()} else {None})
+    .bind(msg.edit_date().copied())
     .fetch_optional(&mut *tx)
     .await?;
     let Some((inserted,)) = updated else {
@@ -455,6 +461,7 @@ async fn save_message(
             message,
             revision,
             inserted: false,
+            applied: false,
         });
     };
     if config.chat_allows(msg.chat.id.0, |c| c.ingest) {
@@ -477,13 +484,14 @@ async fn save_message(
         )
         .await?;
     }
-    if outgoing || poll_edit {
-        store_confirmed_effects(&mut tx, msg, config, &projection, old_outgoing.as_ref()).await?;
+    if outgoing || editing {
+        store_revision_effects(&mut tx, msg, config, &projection, previous.as_ref()).await?;
         tx.commit().await?;
         return Ok(MessagePersistenceOutcome {
             message,
             revision,
             inserted,
+            applied: true,
         });
     }
     tx.commit().await?;
@@ -515,12 +523,13 @@ async fn save_message(
         message,
         revision,
         inserted,
+        applied: true,
     })
 }
 
-// New confirmed writes commit the current row and its derived state together.
+// Confirmed writes and incoming edits commit the current row and its derived state together.
 // Replays of the same or an older Telegram revision do not repeat any effect.
-async fn store_confirmed_effects(
+async fn store_revision_effects(
     tx: &mut Transaction<'_, Postgres>,
     msg: &Message,
     config: &Config,
@@ -576,8 +585,7 @@ async fn store_confirmed_effects(
     if qr_enabled {
         super::url_evidence::enqueue_qr_scan_job_on(&mut **tx, msg).await?;
     }
-    // Public outgoing confirmations are from this bot. Existing retrieval
-    // policy excludes bot embeddings on enqueue, claim and search.
+
     super::membership::observe_service_message_on(tx, msg).await?;
     Ok(())
 }
@@ -587,8 +595,12 @@ pub async fn save_edited_telegram_message(
     msg: &Message,
     config: &Config,
 ) -> anyhow::Result<MessagePersistenceOutcome> {
-    if msg.poll().is_some() && msg.edit_date().is_some() {
-        let saved = save_telegram_message(pool, msg, config).await?;
+    anyhow::ensure!(
+        msg.edit_date().is_some(),
+        "edited message lacks revision time"
+    );
+    let saved = save_telegram_message(pool, msg, config).await?;
+    if saved.applied {
         enqueue_message_embedding_if_enabled(
             pool,
             config.chat_retrieval_embeddings_enabled,
@@ -596,122 +608,16 @@ pub async fn save_edited_telegram_message(
             msg.id.0,
         )
         .await?;
-        return Ok(saved);
     }
-    let old = load_message_snapshot(pool, msg.chat.id.0, msg.id.0).await?;
-    let new_text = message_text(msg);
-    let new_raw_json = crate::telegram::entities::serialize_stored_message(msg)?;
-    let changed = old.as_ref().is_none_or(|old| {
-        old.text.as_deref() != new_text.as_deref() || old.raw_json != new_raw_json
-    });
-
-    let persistence = save_telegram_message(pool, msg, config).await?;
-    super::url_evidence::supersede_qr_scan_jobs(
-        pool,
-        msg,
-        config.community.moderation.qr_evidence_enabled
-            && config
-                .chat_by_id(msg.chat.id.0)
-                .is_some_and(|chat| chat.config.moderation),
-    )
-    .await?;
-
-    if !changed {
-        return Ok(persistence);
-    }
-
-    if let Some(old) = old.as_ref()
-        && let Ok(old_message) =
-            crate::telegram::entities::deserialize_stored_message(old.raw_json.clone())
-    {
-        let old_had_references =
-            !teloxide_url::adapter::extract_from_message(&old_message).is_empty();
-        let new_has_references = !teloxide_url::adapter::extract_from_message(msg).is_empty();
-        let old_qr_id = super::url_evidence::qr_media_candidate(&old_message)
-            .map(|candidate| candidate.file_unique_id);
-        let new_qr_id =
-            super::url_evidence::qr_media_candidate(msg).map(|candidate| candidate.file_unique_id);
-        let qr_media_changed =
-            old_qr_id != new_qr_id && (old_qr_id.is_some() || new_qr_id.is_some());
-        if (old_had_references && !new_has_references) || qr_media_changed {
-            let qr_targets = qr_media_changed.then_some(&[][..]);
-            super::url_evidence::replace_message_url_evidence_with_qr(pool, msg, qr_targets)
-                .await?;
-        }
-    }
-
-    let edited_at = msg.edit_date().cloned().unwrap_or_else(Utc::now);
-    sqlx::query(
-        r#"
-        insert into telegram_message_edits
-            (
-                chat_id, message_id, user_id, old_text, new_text,
-                old_raw_json, new_raw_json, edited_at
-            )
-        values ($1, $2, $3, $4, $5, $6, $7, $8)
-        "#,
-    )
-    .bind(msg.chat.id.0)
-    .bind(msg.id.0)
-    .bind(
-        msg.from
-            .as_ref()
-            .map(|user| user.id.0 as i64)
-            .or_else(|| old.as_ref().and_then(|old| old.user_id)),
-    )
-    .bind(old.as_ref().and_then(|old| old.text.as_deref()))
-    .bind(new_text.as_deref())
-    .bind(old.as_ref().map(|old| &old.raw_json))
-    .bind(new_raw_json)
-    .bind(edited_at)
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        r#"
-        update telegram_messages
-        set edited_at = $3,
-            edit_count = edit_count + 1,
-            updated_at = now()
-        where chat_id = $1 and message_id = $2
-        "#,
-    )
-    .bind(msg.chat.id.0)
-    .bind(msg.id.0)
-    .bind(edited_at)
-    .execute(pool)
-    .await?;
-
-    enqueue_message_embedding_if_enabled(
-        pool,
-        config.chat_retrieval_embeddings_enabled,
-        msg.chat.id.0,
-        msg.id.0,
-    )
-    .await?;
-
-    Ok(persistence)
-}
-
-async fn load_message_snapshot(
-    pool: &PgPool,
-    chat_id: i64,
-    message_id: i32,
-) -> anyhow::Result<Option<StoredMessageSnapshot>> {
-    load_message_snapshot_on(pool, chat_id, message_id, false).await
+    Ok(saved)
 }
 
 async fn load_message_snapshot_on<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     chat_id: i64,
     message_id: i32,
-    lock: bool,
 ) -> anyhow::Result<Option<StoredMessageSnapshot>> {
-    let sql = if lock {
-        "select user_id, text, raw_json from telegram_messages where chat_id = $1 and message_id = $2 for update"
-    } else {
-        "select user_id, text, raw_json from telegram_messages where chat_id = $1 and message_id = $2"
-    };
+    let sql = "select user_id, text, raw_json from telegram_messages where chat_id = $1 and message_id = $2 for update";
     let row = sqlx::query_as::<_, (Option<i64>, Option<String>, serde_json::Value)>(sql)
         .bind(chat_id)
         .bind(message_id)

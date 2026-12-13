@@ -26,15 +26,25 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     // Includes the durable profile refresh intent migration.
     const KNOWN_UNRESOLVED_PRODUCTION_MIGRATIONS: &[i64] = &[20260927120000];
 
+    // A blocking advisory lock can retain a snapshot that the concurrent
+    // index builder needs to drain. Poll outside a transaction instead.
+    let mut conn = pool.acquire().await?;
+    conn.close_on_drop();
+    while !sqlx::query_scalar::<_, bool>("select pg_try_advisory_lock(87211,42)")
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     let migration_table_exists: bool =
         sqlx::query_scalar("select to_regclass('public._sqlx_migrations') is not null")
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
     let applied_versions = if migration_table_exists {
         sqlx::query_scalar::<_, i64>(
             "select version from public._sqlx_migrations where success order by version",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?
     } else {
         Vec::new()
@@ -76,15 +86,48 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
         );
     }
     migrator.set_ignore_missing(!missing_versions.is_empty());
-    migrator.run(pool).await?;
+    migrator.run(&mut *conn).await?;
     // Separate ledger keeps the previous release's strict migration guard
     // intact. The schema step commits before the concurrent index build.
     let mut polls = sqlx::migrate!("./migrations/polls");
     polls.dangerous_set_table_name("_anatase_poll_migrations");
-    polls.run(pool).await?;
-    anyhow::ensure!(sqlx::query_scalar::<_,bool>(
-        "select indisvalid from pg_index where indexrelid='public.telegram_poll_identity'::regclass"
-    ).fetch_one(pool).await?,"invalid poll index after interrupted concurrent build");
+    polls.run(&mut *conn).await?;
+    ensure_poll_index(&mut conn).await
+}
+
+// IF NOT EXISTS may have skipped the invalid shell of an interrupted
+// concurrent build. Serialize repairs and never pool the session lock.
+async fn ensure_poll_index(conn: &mut sqlx::PgConnection) -> anyhow::Result<()> {
+    let status = "select indisvalid from pg_index
+        where indexrelid=to_regclass('public.telegram_poll_identity')
+          and indrelid='public.telegram_messages'::regclass";
+    match sqlx::query_scalar::<_, bool>(status)
+        .fetch_optional(&mut *conn)
+        .await?
+    {
+        Some(true) => return Ok(()),
+        Some(false) => {
+            tracing::warn!("rebuilding interrupted poll identity index");
+            sqlx::query("reindex index concurrently public.telegram_poll_identity")
+                .execute(&mut *conn)
+                .await?;
+        }
+        None => {
+            tracing::warn!("recreating missing poll identity index");
+            sqlx::query(include_str!(
+                "../../migrations/polls/20261213151100_identity.sql"
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    anyhow::ensure!(
+        sqlx::query_scalar::<_, bool>(status)
+            .fetch_optional(&mut *conn)
+            .await?
+            == Some(true),
+        "poll identity index unavailable after recovery"
+    );
     Ok(())
 }
 pub mod rich_backfill;

@@ -215,7 +215,11 @@ impl ChatReadApi {
                 0,
                 crate::telegram::rich_content::PUBLIC_RICH_PAGE_MAX_BLOCKS,
             )
-            .await?;
+            .await
+            .unwrap_or_else(|err| {
+                crate::engine::diagnose("mcp_optional_rich", &err);
+                BTreeMap::new()
+            });
         for interaction in &mut interactions {
             interaction.message.poll = polls.get(&interaction.message.message_id).cloned();
             interaction.message.rich_message =
@@ -240,7 +244,11 @@ impl ChatReadApi {
                 0,
                 crate::telegram::rich_content::PUBLIC_RICH_PAGE_MAX_BLOCKS,
             )
-            .await?;
+            .await
+            .unwrap_or_else(|err| {
+                crate::engine::diagnose("mcp_optional_rich", &err);
+                BTreeMap::new()
+            });
         for message in messages {
             message.poll = polls.get(&message.message_id).cloned();
             message.rich_message = projections.get(&message.message_id).cloned();

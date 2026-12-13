@@ -62,13 +62,17 @@ impl AppState {
     pub async fn bind_archive_identity(mut self, bot: &teloxide::Bot) -> anyhow::Result<Self> {
         use teloxide::prelude::Requester;
         let me = tokio::time::timeout(std::time::Duration::from_secs(8), bot.get_me()).await??;
-        let id = i64::try_from(me.id.0)?;
+        self.archive_bot_id = Some(Self::verified_bot_id(me.id.0)?);
+        Ok(self)
+    }
+
+    pub fn verified_bot_id(raw: u64) -> anyhow::Result<i64> {
+        let id = i64::try_from(raw)?;
         if let Some(expected) = std::env::var_os("ANATASE_EXPECTED_BOT_ID") {
             let parsed = expected.to_str().and_then(|v| v.parse::<i64>().ok());
             anyhow::ensure!(parsed == Some(id), "unexpected operator bot identity");
         }
-        self.archive_bot_id = Some(id);
-        Ok(self)
+        Ok(id)
     }
 
     pub fn with_health(mut self, health: Arc<HealthRegistry>) -> Self {
