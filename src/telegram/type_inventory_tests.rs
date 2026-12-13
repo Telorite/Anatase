@@ -96,8 +96,8 @@ exhaustive_inventory!(message_kind_name, message_kind_disposition, MESSAGE_KIND_
     MessageKind::ChatOwnerLeft(_) => "ChatOwnerLeft" => "private_raw_only",
     MessageKind::ChatOwnerChanged(_) => "ChatOwnerChanged" => "private_raw_only",
     MessageKind::ManagedBotCreated(_) => "ManagedBotCreated" => "private_raw_only",
-    MessageKind::PollOptionAdded(_) => "PollOptionAdded" => "private_raw_only",
-    MessageKind::PollOptionDeleted(_) => "PollOptionDeleted" => "private_raw_only",
+    MessageKind::PollOptionAdded(_) => "PollOptionAdded" => "poll_option_delta",
+    MessageKind::PollOptionDeleted(_) => "PollOptionDeleted" => "poll_option_delta",
     MessageKind::VideoChatScheduled(_) => "VideoChatScheduled" => "private_raw_only",
     MessageKind::VideoChatStarted(_) => "VideoChatStarted" => "private_raw_only",
     MessageKind::VideoChatEnded(_) => "VideoChatEnded" => "private_raw_only",
@@ -152,8 +152,8 @@ exhaustive_inventory!(update_kind_name, update_kind_disposition, UPDATE_KIND_NAM
     UpdateKind::ShippingQuery(_) => "ShippingQuery" => "no_general_public_ingest",
     UpdateKind::PreCheckoutQuery(_) => "PreCheckoutQuery" => "no_general_public_ingest",
     UpdateKind::PurchasedPaidMedia(_) => "PurchasedPaidMedia" => "no_general_public_ingest",
-    UpdateKind::Poll(_) => "Poll" => "no_general_public_ingest",
-    UpdateKind::PollAnswer(_) => "PollAnswer" => "no_general_public_ingest",
+    UpdateKind::Poll(_) => "Poll" => "routed_poll",
+    UpdateKind::PollAnswer(_) => "PollAnswer" => "routed_poll",
     UpdateKind::MyChatMember(_) => "MyChatMember" => "routed_membership",
     UpdateKind::ChatMember(_) => "ChatMember" => "routed_membership",
     UpdateKind::ChatJoinRequest(_) => "ChatJoinRequest" => "no_general_public_ingest",
@@ -227,8 +227,12 @@ fn pinned_telegram_schema_inventory_is_exhaustive_and_used() {
     for (name, disposition) in service_events {
         service_event_count += 1;
         assert_eq!(
-            *disposition, "private_raw_only",
-            "service event {name} must stay excluded from structured public output"
+            *disposition,
+            match *name {
+                "PollOptionAdded" | "PollOptionDeleted" => "poll_option_delta",
+                _ => "private_raw_only",
+            },
+            "only option events can change the parent poll projection"
         );
     }
     assert_eq!(service_event_count, 59);

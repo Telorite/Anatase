@@ -6834,6 +6834,24 @@ async fn assert_mcp_readonly_role_permissions(
             .await
             .expect("read-only MCP role must resolve media through the private view");
 
+    query_scalar::<_, i64>("select count(*) from mcp_private.telegram_poll_status")
+        .fetch_one(&mut *connection)
+        .await
+        .expect("read-only role must see scoped poll freshness");
+    for table in [
+        "public.telegram_poll_answers",
+        "public.telegram_poll_option_events",
+    ] {
+        let granted: bool = query_scalar("select has_table_privilege(current_user,$1,'select')")
+            .bind(table)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert!(
+            !granted,
+            "raw vote and option identities must remain private"
+        );
+    }
     let base_table_read = query_scalar::<_, i64>("select count(*) from public.telegram_messages")
         .fetch_one(&mut *connection)
         .await;

@@ -462,6 +462,7 @@ mod tests {
                 forwarded_from: None,
                 text: "Исходный вопрос".to_string(),
                 rich_message: None,
+                poll: None,
                 media: crate::features::chat_read_api::types::ChatMediaFlags::default(),
                 transcription: Some("тестовая расшифровка".to_string()),
                 reply_to_message_id: None,

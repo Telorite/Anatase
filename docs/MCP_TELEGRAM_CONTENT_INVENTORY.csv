@@ -51,8 +51,8 @@ MessageKind,UniqueGiftInfo,private_raw_only,Intentionally excluded from typed pu
 MessageKind,ChatOwnerLeft,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
 MessageKind,ChatOwnerChanged,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
 MessageKind,ManagedBotCreated,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
-MessageKind,PollOptionAdded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
-MessageKind,PollOptionDeleted,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
+MessageKind,PollOptionAdded,poll_option_delta,Scoped poll state with private voter and option identifiers.
+MessageKind,PollOptionDeleted,poll_option_delta,Scoped poll state with private voter and option identifiers.
 MessageKind,VideoChatScheduled,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
 MessageKind,VideoChatStarted,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
 MessageKind,VideoChatEnded,private_raw_only,Intentionally excluded from typed public output; raw payload is internal and may be filtered from search.
@@ -101,8 +101,8 @@ UpdateKind,CallbackQuery,conditional_feature_route,Handled only when moderation 
 UpdateKind,ShippingQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
 UpdateKind,PreCheckoutQuery,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
 UpdateKind,PurchasedPaidMedia,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
-UpdateKind,Poll,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
-UpdateKind,PollAnswer,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.
+UpdateKind,Poll,routed_poll,Scoped poll state with private voter and option identifiers.
+UpdateKind,PollAnswer,routed_poll,Scoped poll state with private voter and option identifiers.
 UpdateKind,MyChatMember,routed_membership,Routed to membership handlers; only implemented event projection is public.
 UpdateKind,ChatMember,routed_membership,Routed to membership handlers; only implemented event projection is public.
 UpdateKind,ChatJoinRequest,no_general_public_ingest,No general public message archive route; excluded from reviewed public MCP surface.

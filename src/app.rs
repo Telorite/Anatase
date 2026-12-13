@@ -310,6 +310,8 @@ pub async fn run() -> anyhow::Result<()> {
     let handler = telegram::router::build(telegram::router::Routes {
         command: dptree::filter_map(telegram::router::parse_bot_command).endpoint(handle_command),
         message: dptree::endpoint(telegram::updates::handle_message),
+        poll: Update::filter_poll().endpoint(telegram::updates::handle_poll_update),
+        poll_answer: Update::filter_poll_answer().endpoint(telegram::updates::handle_poll_update),
         reaction: Update::filter_message_reaction_updated()
             .endpoint(telegram::updates::handle_message_reaction),
         reaction_count: Update::filter_message_reaction_count_updated()

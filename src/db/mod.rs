@@ -2,6 +2,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::collections::HashSet;
 
 pub mod membership;
+pub mod polls;
 pub mod telegram;
 pub mod url_evidence;
 pub mod username_aliases;

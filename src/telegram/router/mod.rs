@@ -47,6 +47,8 @@ pub fn parse_bot_command(
 pub struct Routes {
     pub command: Handler,
     pub message: Handler,
+    pub poll: Handler,
+    pub poll_answer: Handler,
     pub reaction: Handler,
     pub reaction_count: Handler,
     pub edited_message: Handler,
@@ -61,6 +63,7 @@ pub struct Routes {
 /// before edits, optional callbacks after message updates, then chat members.
 pub fn build(routes: Routes) -> Handler {
     let handler = commands::command_first(routes.command, routes.message);
+    let handler = handler.branch(routes.poll).branch(routes.poll_answer);
     let handler = reactions::append(handler, routes.reaction, routes.reaction_count);
     let handler = messages::append_edited(handler, routes.edited_message);
     #[cfg(feature = "moderation")]
@@ -151,6 +154,16 @@ mod tests {
         build(Routes {
             command: dptree::filter_map(parse_bot_command).endpoint(command),
             message: dptree::endpoint(message),
+            poll: Update::filter_poll().endpoint(|_: Update, calls: RouteCalls| async move {
+                record(&calls, "Poll");
+                Ok(())
+            }),
+            poll_answer: Update::filter_poll_answer().endpoint(
+                |_: Update, calls: RouteCalls| async move {
+                    record(&calls, "PollAnswer");
+                    Ok(())
+                },
+            ),
             reaction: Update::filter_message_reaction_updated().endpoint(reaction),
             reaction_count: Update::filter_message_reaction_count_updated()
                 .endpoint(reaction_count),
@@ -496,6 +509,10 @@ mod tests {
             let outcome = dispatch(telegram_update, &calls).await;
             let invoked = calls.0.lock().unwrap().clone();
             match (disposition, expected_name) {
+                ("routed_poll", "Poll" | "PollAnswer") => {
+                    assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
+                    assert_eq!(invoked, [expected_name]);
+                }
                 ("routed_ingest", "Message") => {
                     assert!(matches!(outcome, ControlFlow::Break(Ok(()))));
                     assert_eq!(invoked, ["message"]);

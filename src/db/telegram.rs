@@ -284,7 +284,16 @@ pub async fn save_telegram_message(
     msg: &Message,
     config: &Config,
 ) -> anyhow::Result<MessagePersistenceOutcome> {
-    save_message(pool, msg, config, false, None).await
+    save_update_message(pool, msg, config, None).await
+}
+
+pub(crate) async fn save_update_message(
+    pool: &PgPool,
+    msg: &Message,
+    config: &Config,
+    update: Option<i64>,
+) -> anyhow::Result<MessagePersistenceOutcome> {
+    save_message(pool, msg, config, false, None, update).await
 }
 
 pub(crate) async fn save_confirmed(
@@ -297,7 +306,7 @@ pub(crate) async fn save_confirmed(
         msg.from.as_ref().is_some_and(|user| user.is_bot),
         "outgoing confirmation does not have a bot sender"
     );
-    save_message(pool, msg, config, true, reply).await
+    save_message(pool, msg, config, true, reply, None).await
 }
 
 async fn save_message(
@@ -306,6 +315,7 @@ async fn save_message(
     config: &Config,
     outgoing: bool,
     reply: Option<(&Message, Option<&str>)>,
+    update: Option<i64>,
 ) -> anyhow::Result<MessagePersistenceOutcome> {
     let mut projection = TelegramMessageProjection::from_message(msg)?;
     if let Some((command, text)) = reply {
@@ -370,11 +380,13 @@ async fn save_message(
             is_forwarded = excluded.is_forwarded,
             edited_at = coalesce(excluded.edited_at, telegram_messages.edited_at),
             updated_at = now()
-        where $22::timestamptz is null or (
+        where ((telegram_messages.raw_json ? 'poll') is not true or
+             (excluded.edited_at is not null and telegram_messages.poll_update_id is null
+              and telegram_messages.poll_options is null)) and ($22::timestamptz is null or (
             telegram_messages.user_id = excluded.user_id and
             (telegram_messages.edited_at is null or excluded.edited_at >= telegram_messages.edited_at)
             and telegram_messages.raw_json is distinct from excluded.raw_json
-        )
+        ))
         returning (xmax = 0) as inserted
         "#,
     )
@@ -411,6 +423,7 @@ async fn save_message(
             inserted: false,
         });
     };
+    super::polls::on_message(&mut tx, msg, outgoing, update).await?;
     if inserted {
         upsert_chat_user_activity(&mut tx, msg, projection.source_channel_id).await?;
     }

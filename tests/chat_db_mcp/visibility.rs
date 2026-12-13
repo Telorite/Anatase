@@ -1247,7 +1247,7 @@ async fn disposable_service_event_variants_remain_typed_and_private() -> Result<
                 let variant = columns.next()?;
                 let disposition = columns.next()?;
                 (family == "MessageKind"
-                    && disposition == "private_raw_only"
+                    && matches!(disposition, "private_raw_only" | "poll_option_delta")
                     && variant != "Unknown")
                     .then_some(variant)
             })

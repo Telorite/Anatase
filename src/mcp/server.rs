@@ -273,7 +273,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.get_message",
-        description = "Возвращает сообщение по его ID. Для RichMessage добавляет безопасную typed-проекцию дерева блоков; передавайте rich_message_offset и rich_message_limit для постраничного чтения (по умолчанию первые 20 блоков)."
+        description = "Возвращает сообщение по его ID. Для опросов message.poll содержит снимок, время и ограничения видимости. Текущие счётчики открытого опроса неизвестны. Для RichMessage добавляет безопасную typed-проекцию дерева блоков; передавайте rich_message_offset и rich_message_limit для постраничного чтения (по умолчанию первые 20 блоков)."
     )]
     async fn get_message(
         &self,

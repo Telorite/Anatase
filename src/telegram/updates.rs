@@ -9,7 +9,9 @@ use crate::{
         save_message_reaction_count,
     },
     features::{
-        ingest::{IngressOutcome, ingest_message, is_managed_chat, managed_chat_allows},
+        ingest::{
+            IngressOutcome, is_managed_chat, managed_chat_allows, service::ingest_update_message,
+        },
         member_greetings::handle_chat_member_update,
         service_message_cleanup::maybe_delete_join_leave_message,
         user_profiles::enrichment::{ProfileRefreshEnqueueResult, ProfileRefreshQueue},
@@ -85,7 +87,24 @@ async fn handle_chat_member_scoped(
     Ok(())
 }
 
+pub async fn handle_poll_update(update: Update, state: AppState) -> ResponseResult<()> {
+    let Some(bot) = state.archive_bot_id else {
+        return Ok(());
+    };
+    match crate::db::polls::apply_update(&state.pool, &update, bot, |chat| {
+        managed_chat_allows(&state.config, chat, |c| c.ingest)
+    })
+    .await
+    {
+        Ok(0) => tracing::debug!(update_id = update.id.0, "duplicate or unmatched poll event"),
+        Ok(_) => tracing::debug!(update_id = update.id.0, "poll event persisted"),
+        Err(err) => tracing::error!(update_id=update.id.0,%err,"failed to persist poll event"),
+    }
+    Ok(())
+}
+
 pub async fn handle_message(
+    update: Update,
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     msg: Message,
     state: AppState,
@@ -95,6 +114,7 @@ pub async fn handle_message(
     crate::telegram::archive::scope(
         &state.clone(),
         handle_message_scoped(
+            i64::from(update.id.0),
             bot,
             msg,
             state,
@@ -107,6 +127,7 @@ pub async fn handle_message(
 }
 
 async fn handle_message_scoped(
+    update_id: i64,
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     msg: Message,
     state: AppState,
@@ -128,7 +149,7 @@ async fn handle_message_scoped(
     let mut message_ingested = false;
     if !msg.chat.is_private() {
         maybe_delete_join_leave_message(&bot, &msg, &state.config).await;
-        match ingest_message(&state.pool, &msg, &state.config).await {
+        match ingest_update_message(&state.pool, &msg, &state.config, Some(update_id)).await {
             Ok(IngressOutcome::Persisted(_)) => message_ingested = true,
             // Ask activation is independently gated by ask_enabled and
             // chats.<key>.ask, so ingest=false must not suppress an explicit

@@ -1152,6 +1152,7 @@ pub async fn user_interactions(
                 forwarded_from: row.forwarded_from,
                 text: first_chars(&row.text, MAX_MESSAGE_PREVIEW_CHARS),
                 rich_message: None,
+                poll: None,
                 media: media_flags([
                     Some(row.has_photo),
                     Some(row.has_video),
@@ -1192,6 +1193,7 @@ pub async fn user_interactions(
                         MAX_MESSAGE_PREVIEW_CHARS,
                     ),
                     rich_message: None,
+                    poll: None,
                     media: media_flags([
                         row.replied_to_has_photo,
                         row.replied_to_has_video,
@@ -1328,6 +1330,7 @@ fn map_search_page_rows(chat_id: i64, rows: Vec<SearchPageRow>) -> (i64, Vec<Cha
                     MAX_MESSAGE_PREVIEW_CHARS,
                 ),
                 rich_message: None,
+                poll: None,
                 media: media_flags([
                     row.has_photo,
                     row.has_video,
@@ -1368,6 +1371,7 @@ fn map_rows(chat_id: i64, rows: Vec<MessageRow>) -> Vec<ChatMessage> {
                 forwarded_from: row.forwarded_from,
                 text: first_chars(&row.text, MAX_MESSAGE_PREVIEW_CHARS),
                 rich_message: None,
+                poll: None,
                 media: media_flags([
                     Some(row.has_photo),
                     Some(row.has_video),

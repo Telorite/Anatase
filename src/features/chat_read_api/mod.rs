@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 
 pub mod catalog;
 pub mod policy;
+mod polls;
 pub mod query;
 pub mod semantic;
 pub mod service;
@@ -207,6 +208,7 @@ impl ChatReadApi {
                 ids.push(replied_to.message_id);
             }
         }
+        let polls = polls::projections(&self.pool, self.scope.discussion_chat_id, &ids).await?;
         let projections = self
             .rich_message_projections(
                 &ids,
@@ -215,9 +217,11 @@ impl ChatReadApi {
             )
             .await?;
         for interaction in &mut interactions {
+            interaction.message.poll = polls.get(&interaction.message.message_id).cloned();
             interaction.message.rich_message =
                 projections.get(&interaction.message.message_id).cloned();
             if let Some(replied_to) = &mut interaction.replied_to {
+                replied_to.poll = polls.get(&replied_to.message_id).cloned();
                 replied_to.rich_message = projections.get(&replied_to.message_id).cloned();
             }
         }
@@ -229,6 +233,7 @@ impl ChatReadApi {
             .iter()
             .map(|message| message.message_id)
             .collect::<Vec<_>>();
+        let polls = polls::projections(&self.pool, self.scope.discussion_chat_id, &ids).await?;
         let projections = self
             .rich_message_projections(
                 &ids,
@@ -237,6 +242,7 @@ impl ChatReadApi {
             )
             .await?;
         for message in messages {
+            message.poll = polls.get(&message.message_id).cloned();
             message.rich_message = projections.get(&message.message_id).cloned();
         }
         Ok(())
