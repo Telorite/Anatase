@@ -161,7 +161,7 @@ async fn active_generation_is_stable_during_other_imports() -> Result<()> {
             b.import(&snap, 1)
         );
         write?;
-        assert_eq!(read?, [5, 1]);
+        assert_eq!(read?, [5, 2, 1]);
     }
     Ok(())
 }
@@ -217,7 +217,7 @@ async fn fork_storage_and_fts_archive_share_one_turso_runtime() -> Result<()> {
         archive
             .search("Москва", Mode::FullText, 0, cutoff, 5)
             .await?,
-        [5, 1]
+        [5, 2, 1]
     );
     Ok(())
 }
@@ -287,6 +287,31 @@ async fn recreated_source_resumes_and_detects_embedding_corruption() -> Result<(
             3
         )
         .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn russian_forms_after_reopen_are_fts_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ru.db");
+    let file = path.to_str().unwrap();
+    let end = T + 90000;
+    {
+        let a = Archive::open(file, scope(1)).await?;
+        assert!(a.import(&Snapshot::new(scope(1), end, rows())?, 16).await?);
+    }
+    let a = Archive::open(file, scope(1)).await?;
+    assert_eq!(a.search("встречи", Mode::FullText, 0, end, 10).await?, [2]);
+    assert!(
+        a.search("встречи", Mode::Literal, 0, end, 10)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        a.search("проводы", Mode::FullText, 0, end, 10)
+            .await?
+            .is_empty()
     );
     Ok(())
 }

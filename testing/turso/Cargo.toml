@@ -11,8 +11,29 @@ anatase-engine-api = { path = "../../crates/engine-api" }
 anyhow = "1"
 tempfile = "3"
 sha2 = "0.11"
-turso = { git = "https://github.com/Mar2ianen/turso", rev = "0a340583eabbfeaea1f64c63290f85ec62b64173", default-features = false, features = ["fts"] }
+turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "3392ce3ec2a3de9acd971cae07fad0b4515ccf80", default-features = false, features = ["fts","simd"] }
 
 [dev-dependencies]
 teloxide-storage = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "1054a4e4c74c047747db59808b2adb42ef5eb8bc", default-features = false, features = ["turso-storage"] }
 tokio = { version = "1", features = ["macros","rt-multi-thread"] }
+
+[features]
+lab = ["dep:turso_core", "dep:bytemuck"]
+
+[dependencies.bytemuck]
+version = "1"
+optional = true
+
+[dependencies.turso_core]
+git = "https://github.com/Mar2ianen/turso"
+rev = "3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
+optional = true
+default-features = false
+features = ["simd", "bench"]
+
+[patch."https://github.com/Mar2ianen/turso"]
+turso = { path = "storage-pin" }
+
+[[example]]
+name = "vectors"
+required-features = ["lab"]

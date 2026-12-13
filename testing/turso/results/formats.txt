@@ -1,0 +1,9 @@
+v1 interrupted after commit
+v2 resume storage+fts ok
+v2 read storage+fts ok
+v1 read storage+fts ok
+v2 create storage+fts ok
+rejection Some(unsupported FTS tokenizer 'ru_stem'. Supported tokenizers: default, en_stem, raw, simple, whitespace, ngram)
+v1 rejected future schema
+v2 read storage+fts ok
+v1 read storage+fts ok

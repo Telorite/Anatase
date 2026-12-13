@@ -31,6 +31,20 @@ fn vector_bytes(v: &[f32]) -> Result<Vec<u8>> {
     Ok(v.iter().flat_map(|x| x.to_le_bytes()).collect())
 }
 
+pub const SCHEMA: &str = "create table snapshots(instance text not null, chat integer not null, digest blob not null, cutoff integer not null, progress integer not null, total integer not null, primary key(instance,chat));
+            create table facts(instance text not null,chat integer not null,message integer not null,at integer not null,human integer,body text,folded text,embedding blob,primary key(instance,chat,message));
+            create index facts_time on facts(instance,chat,at);";
+pub const FTS: &str =
+    "create index facts_fts on facts using fts(folded) with (tokenizer = 'ru_stem')";
+pub const SCHEMA_VERSION: i64 = 2;
+pub const VERSION_SQL: &str = "pragma user_version=2";
+
+#[derive(Default)]
+pub struct Timings {
+    pub reconcile: std::time::Duration,
+    pub commit: std::time::Duration,
+}
+
 pub struct Archive {
     db: Database,
     scope: Scope,
@@ -40,6 +54,30 @@ pub enum Mode<'a> {
     FullText,
     Vector(&'a [f32]),
     Hybrid(Option<&'a [f32]>),
+}
+
+pub const HUMAN_DAYS_SQL: &str = "select human,at from facts where instance=?1 and chat=?2 and at<?3 and human is not null order by human,at";
+
+pub fn search_sql(mode: Mode<'_>) -> Result<(String, Option<Vec<u8>>)> {
+    let (predicate, order, vector) = match mode {
+        Mode::Literal | Mode::Hybrid(None) => ("instr(folded,?5)>0", "at desc", None),
+        Mode::FullText => ("fts_match(folded,?5)", "at desc", None),
+        Mode::Vector(v) => (
+            "body is not null and embedding is not null and ?5 is not null",
+            "vector_distance_cos(embedding,?7)",
+            Some(vector_bytes(v)?),
+        ),
+        Mode::Hybrid(Some(v)) => (
+            "instr(folded,?5)>0 or (body is not null and embedding is not null)",
+            "case when instr(folded,?5)>0 then 0 else 1 end,case when embedding is null then 3.0 else vector_distance_cos(embedding,?7) end",
+            Some(vector_bytes(v)?),
+        ),
+    };
+    let sql = format!(
+        "select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and ({predicate}) order by {order},message desc limit ?6"
+    );
+
+    Ok((sql, vector))
 }
 
 impl Archive {
@@ -66,13 +104,14 @@ impl Archive {
                 .await?
                 .get(0)?;
             ensure!(count == 0, "refusing unversioned schema");
-            tx.execute_batch("create table snapshots(instance text not null, chat integer not null, digest blob not null, cutoff integer not null, progress integer not null, total integer not null, primary key(instance,chat));
-            create table facts(instance text not null,chat integer not null,message integer not null,at integer not null,human integer,body text,folded text,embedding blob,primary key(instance,chat,message));
-            create index facts_time on facts(instance,chat,at);
-            create index facts_fts on facts using fts(folded);
-            pragma user_version=1;").await?;
+            tx.execute_batch(SCHEMA).await?;
+            tx.execute_batch(FTS).await?;
+            tx.execute_batch(VERSION_SQL).await?;
         } else {
-            ensure!(version == 1, "unsupported schema")
+            ensure!(
+                (1..=SCHEMA_VERSION).contains(&version),
+                "unsupported schema"
+            )
         }
         tx.commit().await?;
         Ok(Self { db, scope })
@@ -81,6 +120,16 @@ impl Archive {
     /// The checkpoint and records are committed together. A lost commit
     /// acknowledgement can be recovered by reapplying the same snapshot.
     pub async fn import(&self, s: &Snapshot, batch: usize) -> Result<bool> {
+        self.import_measured(s, batch, &mut Timings::default())
+            .await
+    }
+
+    pub async fn import_measured(
+        &self,
+        s: &Snapshot,
+        batch: usize,
+        timings: &mut Timings,
+    ) -> Result<bool> {
         ensure!(
             self.scope == s.scope && (1..=4096).contains(&batch),
             "invalid scope or batch"
@@ -140,6 +189,7 @@ impl Archive {
             .await?;
         ensure!(changed == 1, "checkpoint changed");
         if end == s.total {
+            let start = std::time::Instant::now();
             let mut rows=tx.query("select message,at,human,body,folded,embedding from facts where instance=?1 and chat=?2 order by message",params![instance,chat]).await?;
             for expected in s.rows(0, s.total)? {
                 let expected = expected?;
@@ -157,8 +207,11 @@ impl Archive {
                 );
             }
             ensure!(rows.next().await?.is_none(), "unexpected record");
+            timings.reconcile += start.elapsed();
         }
+        let start = std::time::Instant::now();
         tx.commit().await?;
+        timings.commit += start.elapsed();
         Ok(end == s.total)
     }
 
@@ -194,23 +247,7 @@ impl Archive {
             .to_lowercase();
         ensure!(!q.is_empty() && q.len() <= 4096, "invalid query");
         let conn = self.reader(cutoff).await?;
-        let (predicate, order, vector) = match mode {
-            Mode::Literal | Mode::Hybrid(None) => ("instr(folded,?5)>0", "at desc", None),
-            Mode::FullText => ("fts_match(folded,?5)", "at desc", None),
-            Mode::Vector(v) => (
-                "body is not null and embedding is not null and ?5 is not null",
-                "vector_distance_cos(embedding,?7)",
-                Some(vector_bytes(v)?),
-            ),
-            Mode::Hybrid(Some(v)) => (
-                "instr(folded,?5)>0 or (body is not null and embedding is not null)",
-                "case when instr(folded,?5)>0 then 0 else 1 end,case when embedding is null then 3.0 else vector_distance_cos(embedding,?7) end",
-                Some(vector_bytes(v)?),
-            ),
-        };
-        let sql = format!(
-            "select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and ({predicate}) order by {order},message desc limit ?6"
-        );
+        let (sql, vector) = search_sql(mode)?;
         let mut stmt = conn.prepare(sql.as_str()).await?;
         let mut rows = if let Some(v) = vector {
             stmt.query(params![
@@ -246,7 +283,12 @@ impl Cohorts<i64> for Archive {
     type Error = anyhow::Error;
     async fn human_days(&self, since: i64, cutoff: i64) -> Result<Vec<(i64, i64)>> {
         let conn = self.reader(cutoff).await?;
-        let mut rows=conn.query("select human,at from facts where instance=?1 and chat=?2 and at<?3 and human is not null order by human,at",params![self.scope.instance.as_str(),self.scope.chat,cutoff]).await?;
+        let mut rows = conn
+            .query(
+                HUMAN_DAYS_SQL,
+                params![self.scope.instance.as_str(), self.scope.chat, cutoff],
+            )
+            .await?;
         let mut out = vec![];
         let mut last = None;
         let mut eligible = false;

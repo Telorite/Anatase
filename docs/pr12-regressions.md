@@ -45,7 +45,9 @@ Run python3 scripts/bench_undo.py with TEST_DATABASE_URL set to a fresh migrated
 
 There is one fewer command per case. The first-undo p95 increased in this sample. No timing improvement is established. Other branches have functional coverage only.
 
-## Turso scale
+## Turso scale (historical inline baseline)
+
+See [integration measurements](../testing/turso/results/README.md) for the paired runs. The following numbers use the previous pin 0a340583.
 
 [Reproduction](../testing/turso/README.md) uses the pinned native fork, release mode, sorted synthetic Russian text, 2,260,000 rows, batch 4096 and one reader. Spooling took 0.364 s with peak RSS 23,316 KiB at that point. Total import including spool and reconciliation took 8922.094 s (253.3 rows/s). Peak process RSS reached 361,252 KiB, up from 77,712 KiB at 524,288 rows and 86,536 KiB at 1,048,576 rows. The archive directory occupied 476,993,512 bytes excluding temporary runs. A bounded source does not imply constant total engine RSS.
 

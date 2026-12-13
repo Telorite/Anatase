@@ -78,11 +78,13 @@ version = "0.1.0"
 dependencies = [
  "anatase-engine-api",
  "anyhow",
+ "bytemuck",
  "sha2",
  "teloxide-storage",
  "tempfile",
  "tokio",
- "turso",
+ "turso 0.9.0-pre.8",
+ "turso_core",
 ]
 
 [[package]]
@@ -339,6 +341,12 @@ name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
@@ -838,6 +846,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "genawaiter"
+version = "0.99.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c86bd0361bcbde39b13475e6e36cb24c329964aa2611be285289d1e4b751c1a0"
+dependencies = [
+ "genawaiter-macro",
+]
+
+[[package]]
+name = "genawaiter-macro"
+version = "0.99.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b32dfe1fdfc0bbde1f22a5da25355514b5e450c33a6af6770884c8750aedfbc"
+
+[[package]]
 name = "generator"
 version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -959,6 +982,16 @@ name = "htmlescape"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9025058dae765dee5070ec375f591e2ba14638c63feff74f13805a72e523163"
+
+[[package]]
+name = "http"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
+dependencies = [
+ "bytes",
+ "itoa",
+]
 
 [[package]]
 name = "hybrid-array"
@@ -1661,6 +1694,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
+dependencies = [
+ "bytes",
+ "prost-derive",
+]
+
+[[package]]
+name = "prost-derive"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
+dependencies = [
+ "anyhow",
+ "itertools 0.14.0",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2054,6 +2110,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "simsimd"
+version = "6.5.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4fb3bc3cdce07a7d7d4caa4c54f8aa967f6be41690482b54b24100a2253fa70"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2330,7 +2395,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "turso",
+ "turso 0.9.0-pre.8.anatase",
 ]
 
 [[package]]
@@ -2513,19 +2578,27 @@ dependencies = [
 [[package]]
 name = "turso"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
  "turso_core",
  "turso_sdk_kit",
+ "turso_sync_sdk_kit",
+]
+
+[[package]]
+name = "turso"
+version = "0.9.0-pre.8.anatase"
+dependencies = [
+ "turso 0.9.0-pre.8",
 ]
 
 [[package]]
 name = "turso_ast"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "bitflags",
  "miette",
@@ -2538,7 +2611,7 @@ dependencies = [
 [[package]]
 name = "turso_core"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "aegis",
  "aes",
@@ -2591,6 +2664,7 @@ dependencies = [
  "serde_json",
  "shuttle",
  "simdutf8",
+ "simsimd",
  "smallvec",
  "strum",
  "strum_macros",
@@ -2612,7 +2686,7 @@ dependencies = [
 [[package]]
 name = "turso_ext"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -2622,7 +2696,7 @@ dependencies = [
 [[package]]
 name = "turso_macros"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2632,7 +2706,7 @@ dependencies = [
 [[package]]
 name = "turso_parser"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "memchr",
  "turso_ast",
@@ -2642,7 +2716,7 @@ dependencies = [
 [[package]]
 name = "turso_sdk_kit"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -2660,7 +2734,7 @@ dependencies = [
 [[package]]
 name = "turso_sdk_kit_macros"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2670,10 +2744,53 @@ dependencies = [
 [[package]]
 name = "turso_sqlite"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=0a340583eabbfeaea1f64c63290f85ec62b64173#0a340583eabbfeaea1f64c63290f85ec62b64173"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
 dependencies = [
  "turso_core",
  "turso_parser",
+]
+
+[[package]]
+name = "turso_sync_engine"
+version = "0.9.0-pre.8"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
+dependencies = [
+ "aristo",
+ "base64",
+ "bytes",
+ "crc32c",
+ "genawaiter",
+ "getrandom 0.4.4",
+ "http",
+ "libc",
+ "prost",
+ "roaring",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "turso_core",
+ "turso_parser",
+ "turso_sqlite",
+ "uuid",
+]
+
+[[package]]
+name = "turso_sync_sdk_kit"
+version = "0.9.0-pre.8"
+source = "git+https://github.com/Mar2ianen/turso?rev=3392ce3ec2a3de9acd971cae07fad0b4515ccf80#3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
+dependencies = [
+ "bindgen",
+ "env_logger",
+ "genawaiter",
+ "parking_lot",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "turso_core",
+ "turso_sdk_kit",
+ "turso_sdk_kit_macros",
+ "turso_sync_engine",
 ]
 
 [[package]]
