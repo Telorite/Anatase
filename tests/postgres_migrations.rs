@@ -10789,3 +10789,122 @@ async fn disabled_report_features_do_not_read_their_tables() -> anyhow::Result<(
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "run on disposable migrated PostgreSQL"]
+async fn reply_thread_reports_truncation_beyond_the_depth_cap() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let chat_id: i64 = query_scalar(
+        "select discussion_chat_id from mcp_private.instance_scope where scope_key = true",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let base: i32 = 880_000_100;
+    let cleanup = |ids: Vec<i32>| {
+        let pool = pool.clone();
+        async move {
+            query("delete from telegram_messages where chat_id = $1 and message_id = any($2)")
+                .bind(chat_id)
+                .bind(&ids)
+                .execute(&pool)
+                .await
+        }
+    };
+    cleanup((base..base + 5).collect()).await?;
+    // Linear chain of five: the descendants cap (depth < 3) cuts the fifth.
+    for offset in 0..5_i32 {
+        query(
+            "insert into telegram_messages (chat_id, message_id, user_id, text, reply_to_message_id, created_at) \
+             values ($1, $2, 880000001, $3, $4, now() + ($5 * interval '1 second'))",
+        )
+        .bind(chat_id)
+        .bind(base + offset)
+        .bind(format!("thread-probe-{offset}"))
+        .bind(if offset == 0 {
+            None
+        } else {
+            Some(base + offset - 1)
+        })
+        .bind(offset)
+        .execute(&pool)
+        .await?;
+    }
+    let (messages, truncated) =
+        tg_ai_bot_teloxide::features::chat_search::reply_thread(&pool, chat_id, base).await?;
+    assert!(truncated, "depth-capped descendant must report truncation");
+    assert_eq!(messages.len(), 4, "root plus depths 1..3");
+
+    // A complete sub-chain must not report truncation.
+    let (messages, truncated) =
+        tg_ai_bot_teloxide::features::chat_search::reply_thread(&pool, chat_id, base + 2).await?;
+    assert!(!truncated, "complete sub-chain must not report truncation");
+    assert_eq!(messages.len(), 5, "ancestors plus descendants within caps");
+
+    cleanup((base..base + 5).collect()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run on disposable migrated PostgreSQL"]
+async fn poll_maintainer_tolerates_out_of_range_option_targets() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let chat_id: i64 = -100_777_001;
+    let mut config = tg_ai_bot_teloxide::config::Config::from_env().expect("test config must load");
+    let chat = config
+        .community
+        .chats
+        .get_mut("main")
+        .expect("default fixture chat must exist");
+    chat.id = chat_id;
+    chat.ingest = true;
+    config.chat_registry = tg_ai_bot_teloxide::community::ChatRegistry::new(&config.community)?;
+
+    let corrupt_targets = [
+        format!("option:{chat_id}:2147483648"),
+        "option:-100777001999999999999:5".to_string(),
+    ];
+    query("delete from telegram_poll_inbox where target = any($1)")
+        .bind(&corrupt_targets)
+        .execute(&pool)
+        .await?;
+    query("delete from telegram_messages where chat_id = $1 and message_id = 880000200")
+        .bind(chat_id)
+        .execute(&pool)
+        .await?;
+    query(
+        "insert into telegram_messages (chat_id, message_id, user_id, text, raw_json) values ($1, 880000200, 880000001, 'maintainer probe', \
+         '{\"poll\":{\"id\":\"maintainer-probe\",\"question\":\"Q?\",\"options\":[],\"total_voter_count\":0,\"is_closed\":false,\"is_anonymous\":false,\"type\":\"regular\"}}'::jsonb)",
+    )
+    .bind(chat_id)
+    .execute(&pool)
+    .await?;
+    for target in &corrupt_targets {
+        query(
+            "insert into telegram_poll_inbox (target, seq, bot_id, event) values ($1, 1, null, '{}'::jsonb)",
+        )
+        .bind(target)
+        .execute(&pool)
+        .await?;
+    }
+
+    tg_ai_bot_teloxide::db::polls::maintain(&pool, &config)
+        .await
+        .expect("maintainer must tolerate out-of-range corrupt targets");
+
+    let remaining: i64 =
+        query_scalar("select count(*) from telegram_poll_inbox where target = any($1)")
+            .bind(&corrupt_targets)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(remaining, 2, "corrupt rows stay for expiry, unconsumed");
+
+    query("delete from telegram_poll_inbox where target = any($1)")
+        .bind(&corrupt_targets)
+        .execute(&pool)
+        .await?;
+    query("delete from telegram_messages where chat_id = $1 and message_id = 880000200")
+        .bind(chat_id)
+        .execute(&pool)
+        .await?;
+    Ok(())
+}

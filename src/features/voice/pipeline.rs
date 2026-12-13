@@ -278,28 +278,44 @@ async fn process_claimed_voice_job(
             error_kind = failure.error_kind(),
             "voice transcription failed"
         );
-        let transition = mark_voice_job_retry_or_failed(
-            &state.pool,
-            &job,
-            failure.error_kind(),
-            failure
-                .user_message()
-                .unwrap_or("voice transcription failed"),
-        )
-        .await?;
-        if transition == VoiceTransition::LeaseLost {
-            tracing::warn!(job_id = job.id, "voice failure result lost its lease");
-            return Ok(());
-        }
+        // Edit -> archive fence -> transition, same discipline as the
+        // validation/no-speech paths: a terminal transition must never
+        // precede the confirmed edit it describes. On fence failure the
+        // job stays claimed and is retried after lease expiry (the edit
+        // is idempotent, retry budget is not burned).
         if let Some(message) = failure.user_message() {
             edit_transcription_message(bot, ChatId(media.chat_id), progress_message_id, message)
                 .await?;
             if !crate::telegram::archive::committed().await {
                 tracing::error!(
                     job_id = job.id,
-                    "voice failure edit confirmed without archive commit"
+                    "voice failure edit confirmed without archive commit; leaving claimed for lease reclaim"
                 );
+                return Ok(());
             }
+        }
+        let Ok(transition) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            mark_voice_job_retry_or_failed(
+                &state.pool,
+                &job,
+                failure.error_kind(),
+                failure
+                    .user_message()
+                    .unwrap_or("voice transcription failed"),
+            ),
+        )
+        .await
+        else {
+            tracing::error!(
+                job_id = job.id,
+                "could not record voice failure within budget; leaving claimed for lease reclaim"
+            );
+            return Ok(());
+        };
+        if transition? == VoiceTransition::LeaseLost {
+            tracing::warn!(job_id = job.id, "voice failure result lost its lease");
+            return Ok(());
         }
     }
     Ok(())

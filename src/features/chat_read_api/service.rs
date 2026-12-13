@@ -247,6 +247,12 @@ struct MessageRow {
     reply_to_message_id: Option<i32>,
     created_at: DateTime<Utc>,
     relevance: f32,
+    // Only populated by reply_thread's query (computed in the same
+    // statement as the rows); defaults keep every other query unchanged.
+    #[sqlx(default)]
+    thread_truncated: bool,
+    #[sqlx(default)]
+    thread_total: Option<i64>,
 }
 
 #[derive(FromRow)]
@@ -1098,7 +1104,23 @@ pub async fn reply_thread(
                thread.has_video_note,
                thread.has_live_photo,
                transcript.cleaned_text as transcription,
-               thread.reply_to_message_id, thread.created_at, 0::real as relevance
+               thread.reply_to_message_id, thread.created_at, 0::real as relevance,
+               exists(
+                   select 1 from mcp_public.telegram_messages outside
+                   where outside.chat_id = $1
+                     and outside.deleted_by_bot_at is null
+                     and outside.spam_marked_at is null
+                     and (outside.user_id is not null or outside.sender_chat_id is not null or coalesce(outside.is_automatic_forward, false))
+                     and (
+                         -- a visible child the depth/width caps excluded
+                         (outside.reply_to_message_id in (select message_id from thread)
+                          and outside.message_id not in (select message_id from thread))
+                         -- a visible ancestor the depth cap excluded
+                         or (outside.message_id in (select reply_to_message_id from thread where reply_to_message_id is not null)
+                          and outside.message_id not in (select message_id from thread))
+                     )
+               ) as thread_truncated,
+               count(*) over () as thread_total
         from thread
         left join mcp_public.telegram_user_profiles p on p.telegram_user_id = thread.user_id
         left join mcp_public.voice_transcription_jobs transcript
@@ -1108,42 +1130,15 @@ pub async fn reply_thread(
         order by thread.created_at asc, thread.message_id asc
         limit 20
     "#).bind(chat_id).bind(message_id).fetch_all(pool).await?;
-    // The CTE caps depth/children and the outer query caps rows; surface
-    // truncation instead of presenting a partial branch as complete.
-    let mut truncated = rows.len() >= 20;
-    if !truncated && !rows.is_empty() {
-        let ids: Vec<i32> = rows.iter().map(|row| row.message_id).collect();
-        truncated = sqlx::query_scalar::<_, bool>(
-            r#"
-            select exists(
-                select 1 from (
-                    select reply_to_message_id
-                    from mcp_public.telegram_messages
-                    where chat_id = $1 and reply_to_message_id = any($2)
-                      and deleted_by_bot_at is null and spam_marked_at is null
-                      and (user_id is not null or sender_chat_id is not null or coalesce(is_automatic_forward, false))
-                    group by reply_to_message_id
-                    having count(*) > 5
-                ) wide
-            ) or exists(
-                select 1 from mcp_public.telegram_messages m
-                where m.chat_id = $1 and m.message_id = any($2)
-                  and m.reply_to_message_id is not null
-                  and exists(
-                      select 1 from mcp_public.telegram_messages p
-                      where p.chat_id = $1 and p.message_id = m.reply_to_message_id
-                        and p.deleted_by_bot_at is null and p.spam_marked_at is null
-                        and (p.user_id is not null or p.sender_chat_id is not null or coalesce(p.is_automatic_forward, false))
-                  )
-                  and m.reply_to_message_id <> all($2)
-            )
-            "#,
-        )
-        .bind(chat_id)
-        .bind(&ids)
-        .fetch_one(pool)
-        .await?;
-    }
+    // Truncation is computed in the same statement (no second-query race):
+    // outside-thread relatives mean a cap cut the branch, and the window
+    // count (evaluated before LIMIT) catches the row cap itself.
+    let truncated = rows.first().is_some_and(|row| {
+        row.thread_truncated
+            || row
+                .thread_total
+                .is_some_and(|total| total > rows.len() as i64)
+    });
     Ok((map_rows(chat_id, rows), truncated))
 }
 
@@ -1711,6 +1706,8 @@ mod tests {
                 reply_to_message_id: None,
                 created_at,
                 relevance: 0.75,
+                thread_truncated: false,
+                thread_total: None,
             }],
         );
         assert_eq!(recent[0].user_id, Some(8));

@@ -47,26 +47,53 @@ pub(super) async fn lock_parent(c: &mut PgConnection, msg: &Message) -> Result<(
     Ok(())
 }
 
-// Transient storage failures (connection loss, deadlock, serialization,
-// lock/statement timeouts, pool exhaustion) must not quarantine the event
-// nor roll back the parent message: replay defers to maintain(). Serde
-// mismatches and data/integrity SQLSTATEs (22/23) are deterministic for a
-// stored payload and quarantine the single event instead.
-fn is_transient_replay_error(err: &anyhow::Error) -> bool {
+// Replay error taxonomy:
+// - Transient: retry later (connection loss, deadlock/serialization,
+//   resource exhaustion, lock/statement timeouts incl. 55P03, pool
+//   failures). The event stays in the inbox; replay defers the rest.
+// - InvalidPayload: deterministic for this stored payload (serde
+//   mismatches, data/integrity SQLSTATEs 22/23). Quarantine the event.
+// - InfrastructureUnknown: anything else from the database (schema
+//   mismatches, unexpected codes). Keep the event unquarantined and
+//   defer, exactly like Transient, but diagnose distinctly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayErrorClass {
+    Transient,
+    InvalidPayload,
+    InfrastructureUnknown,
+}
+
+fn classify_sqlstate(code: &str) -> ReplayErrorClass {
+    if code.starts_with("08")
+        || code.starts_with("40")
+        || code.starts_with("53")
+        || code.starts_with("57")
+        || code == "55P03"
+    {
+        ReplayErrorClass::Transient
+    } else if code.starts_with("22") || code.starts_with("23") {
+        ReplayErrorClass::InvalidPayload
+    } else {
+        ReplayErrorClass::InfrastructureUnknown
+    }
+}
+
+fn classify_replay_error(err: &anyhow::Error) -> ReplayErrorClass {
     let Some(sql) = err.downcast_ref::<sqlx::Error>() else {
-        return false;
+        return ReplayErrorClass::InvalidPayload;
     };
     match sql.as_database_error().and_then(|e| e.code()) {
-        Some(code) => {
-            code.starts_with("08")
-                || code.starts_with("40")
-                || code.starts_with("53")
-                || code.starts_with("57")
+        Some(code) => classify_sqlstate(&code),
+        None => {
+            if matches!(
+                sql,
+                sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed
+            ) {
+                ReplayErrorClass::Transient
+            } else {
+                ReplayErrorClass::InfrastructureUnknown
+            }
         }
-        None => matches!(
-            sql,
-            sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed
-        ),
     }
 }
 
@@ -92,13 +119,27 @@ async fn replay(c: &mut PgConnection, msg: &Message, poll: &Poll) -> Result<()> 
             match replay_one(&mut item, msg, poll, seq, bot, event).await {
                 Ok(()) => item.commit().await?,
                 Err(err) => {
-                    item.rollback().await?;
+                    // A failed rollback means the connection itself is
+                    // gone; the parent transaction cannot commit either
+                    // and the caller surfaces that honestly. Never let
+                    // the rollback error mask the original diagnosis.
+                    if let Err(rollback_err) = item.rollback().await {
+                        crate::engine::diagnose("poll_replay", &err);
+                        let rollback_anyhow = anyhow::Error::new(rollback_err);
+                        crate::engine::diagnose("poll_replay_rollback", &rollback_anyhow);
+                        tracing::warn!(
+                            seq,
+                            "poll replay savepoint rollback failed; deferring to maintainer"
+                        );
+                        return Ok(());
+                    }
                     crate::engine::diagnose("poll_replay", &err);
-                    // Transient storage failures defer the rest of the
-                    // replay to maintain() instead of rolling back the
-                    // parent message that triggered it. The current and
-                    // later rows stay in the inbox (not deleted below).
-                    if is_transient_replay_error(&err) {
+                    // Transient and infrastructure-unknown failures defer
+                    // the rest of the replay to maintain() instead of
+                    // rolling back the parent message that triggered it.
+                    // The current and later rows stay in the inbox (not
+                    // deleted below, not quarantined).
+                    if classify_replay_error(&err) != ReplayErrorClass::InvalidPayload {
                         tracing::warn!(seq, "poll replay deferred for retry by maintainer");
                         return Ok(());
                     }
@@ -183,15 +224,21 @@ pub async fn maintain(pool: &PgPool, config: &crate::config::Config) -> Result<(
         return Ok(());
     }
     let parents=sqlx::query_as::<_,(i64,i32,String)>(
-        "with keys as materialized (select distinct target from telegram_poll_inbox where rejected_at is null and expires_at>now()),
+        "with keys as materialized (select distinct target from telegram_poll_inbox where rejected_at is null and expires_at>now()
+          -- Range-guard option targets before any cast: the regex alone
+          -- admits values beyond bigint/integer range, and one corrupt
+          -- row must not abort the whole maintainer pass.
+          and (target not like 'option:%' or (target ~ '^option:-?[0-9]+:-?[0-9]+$'
+               and length(split_part(target,':',2)) <= 18
+               and length(split_part(target,':',3)) <= 10))),
         candidates as (
           select m.chat_id,m.message_id,m.raw_json#>>'{poll,id}' as pid from keys k join telegram_messages m
           on m.raw_json#>>'{poll,id}'=substr(k.target,6) where k.target like 'poll:%' and m.raw_json ? 'poll'
           union
           select m.chat_id,m.message_id,m.raw_json#>>'{poll,id}' from keys k join telegram_messages m
           on m.chat_id=case when k.target like 'option:%' then split_part(k.target,':',2)::bigint end
-          and m.message_id=case when k.target like 'option:%' then split_part(k.target,':',3)::integer end
-          where k.target like 'option:%' and k.target ~ '^option:-?[0-9]+:-?[0-9]+$' and m.raw_json ? 'poll')
+          and m.message_id::bigint=case when k.target like 'option:%' then split_part(k.target,':',3)::bigint end
+          where k.target like 'option:%' and m.raw_json ? 'poll')
         select c.* from candidates c join telegram_messages m using(chat_id,message_id)
         where c.chat_id=any($1) and c.pid is not null and not m.is_forwarded
         and m.deleted_by_bot_at is null and m.spam_marked_at is null order by c.chat_id,c.message_id limit 32")
@@ -486,23 +533,48 @@ async fn apply_answer(
 
 #[cfg(test)]
 mod replay_classification_tests {
-    use super::is_transient_replay_error;
+    use super::{ReplayErrorClass, classify_replay_error, classify_sqlstate};
 
     #[test]
     fn pool_and_io_failures_are_transient_but_payload_errors_are_not() {
-        assert!(is_transient_replay_error(&anyhow::Error::new(
-            sqlx::Error::PoolTimedOut
-        )));
-        assert!(is_transient_replay_error(&anyhow::Error::new(
-            sqlx::Error::Io(std::io::Error::new(
+        assert_eq!(
+            classify_replay_error(&anyhow::Error::new(sqlx::Error::PoolTimedOut)),
+            ReplayErrorClass::Transient
+        );
+        assert_eq!(
+            classify_replay_error(&anyhow::Error::new(sqlx::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::ConnectionReset,
                 "reset",
-            ))
-        )));
+            )))),
+            ReplayErrorClass::Transient
+        );
         // Serde/deserialize failures arrive as plain anyhow errors: the
         // stored payload is deterministically unusable and quarantines.
-        assert!(!is_transient_replay_error(&anyhow::anyhow!(
-            "poll event did not match authorized parent"
-        )));
+        assert_eq!(
+            classify_replay_error(&anyhow::anyhow!(
+                "poll event did not match authorized parent"
+            )),
+            ReplayErrorClass::InvalidPayload
+        );
+    }
+
+    #[test]
+    fn sqlstate_classes_cover_lock_timeout_and_unknown_infrastructure() {
+        // 55P03 lock_not_available (lock_timeout) must defer, not quarantine.
+        assert_eq!(classify_sqlstate("55P03"), ReplayErrorClass::Transient);
+        assert_eq!(classify_sqlstate("40001"), ReplayErrorClass::Transient);
+        assert_eq!(classify_sqlstate("40P01"), ReplayErrorClass::Transient);
+        assert_eq!(classify_sqlstate("57014"), ReplayErrorClass::Transient);
+        assert_eq!(classify_sqlstate("08006"), ReplayErrorClass::Transient);
+        assert_eq!(classify_sqlstate("22P02"), ReplayErrorClass::InvalidPayload);
+        assert_eq!(classify_sqlstate("23505"), ReplayErrorClass::InvalidPayload);
+        assert_eq!(
+            classify_sqlstate("42P01"),
+            ReplayErrorClass::InfrastructureUnknown
+        );
+        assert_eq!(
+            classify_sqlstate("58000"),
+            ReplayErrorClass::InfrastructureUnknown
+        );
     }
 }

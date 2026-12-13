@@ -18,7 +18,6 @@ use teloxide::prelude::*;
 enum SpamReviewDecision {
     Spam,
     NotSpam,
-    Unsupported,
 }
 
 #[cfg(feature = "moderation")]
@@ -27,7 +26,6 @@ impl SpamReviewDecision {
         match self {
             Self::Spam => "spam",
             Self::NotSpam => "normal",
-            Self::Unsupported => "",
         }
     }
 }
@@ -53,10 +51,13 @@ fn classify_callback(data: Option<&str>) -> CallbackKind {
         return CallbackKind::Report(report_id, action);
     }
     if let Some((request_id, decision)) = parse_callback(data) {
+        // Unknown decision tokens are unsupported callbacks, not spam
+        // review attempts: do not run the authorization/apply path with
+        // an empty decision that only yields a misleading answer.
         let decision = match decision {
             "spam" => SpamReviewDecision::Spam,
             "normal" => SpamReviewDecision::NotSpam,
-            _ => SpamReviewDecision::Unsupported,
+            _ => return CallbackKind::Unsupported,
         };
         return CallbackKind::SpamReview(request_id, decision);
     }

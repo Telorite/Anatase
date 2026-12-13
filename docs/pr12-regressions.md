@@ -173,3 +173,13 @@ separate queries, so a concurrent edit between them can mix revisions in
 one response. Direct startup of the preview binary on the split schema
 still requires the scripted transfer above, and that script needs
 `pg_dump`/`psql` of a major version not newer than the server.
+
+## Fifth review against 2cfe9d7
+
+| Finding | Fix |
+|---|---|
+| Voice failure edit ran after the terminal transition | Failure path now edits first, fenced by the archive commit, and only then records the retry/terminal transition (bounded). |
+| Poll replay quarantined lock timeouts (55P03 missing) and rollback errors masked the cause | Three-class taxonomy: Transient (incl. 55P03) and InfrastructureUnknown defer to the maintainer without quarantine; InvalidPayload (22/23, serde) quarantines one event. Savepoint rollback failure is diagnosed separately and also defers. |
+| Corrupt poll inbox target could abort the maintainer (`::integer` overflow) | Option targets are range-guarded by length in the keys CTE before any cast; message ids compare as bigint. Regression test inserts out-of-range targets and expects a clean pass. |
+| `thread.truncated` missed descendants beyond the depth cap | Truncation is computed in the same statement as the rows (outside-thread relatives plus a pre-LIMIT window count), covering depth, width, ancestor and row caps with no second-query race. Regression test covers the depth-cut chain and a complete sub-chain. |
+| Unknown spam-review decision tokens ran the authorization path with an empty decision | Unknown tokens classify as unsupported callbacks directly. |
