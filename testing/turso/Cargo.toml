@@ -11,7 +11,7 @@ anatase-engine-api = { path = "../../crates/engine-api" }
 anyhow = "1"
 tempfile = "3"
 sha2 = "0.11"
-turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "3392ce3ec2a3de9acd971cae07fad0b4515ccf80", default-features = false, features = ["fts","simd"] }
+turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false, features = ["fts","simd"] }
 
 [dev-dependencies]
 teloxide-storage = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "1054a4e4c74c047747db59808b2adb42ef5eb8bc", default-features = false, features = ["turso-storage"] }
@@ -26,7 +26,7 @@ optional = true
 
 [dependencies.turso_core]
 git = "https://github.com/Mar2ianen/turso"
-rev = "3392ce3ec2a3de9acd971cae07fad0b4515ccf80"
+rev = "8e0e39645899bf6ab90de758d280c651f2b07e80"
 optional = true
 default-features = false
 features = ["simd", "bench"]

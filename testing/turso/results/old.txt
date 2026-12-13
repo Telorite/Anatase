@@ -1,28 +1,28 @@
-rows=2260000 batch=4096 spool_s=0.501 VmHWM:	   20628 kB
-imported=131072 VmHWM:	   25672 kB
-imported=262144 VmHWM:	   25680 kB
-imported=393216 VmHWM:	   25680 kB
-imported=524288 VmHWM:	   25680 kB
-imported=655360 VmHWM:	   25684 kB
-imported=786432 VmHWM:	   25688 kB
-imported=917504 VmHWM:	   25688 kB
-imported=1048576 VmHWM:	   25688 kB
-imported=1179648 VmHWM:	   25692 kB
-imported=1310720 VmHWM:	   25692 kB
-imported=1441792 VmHWM:	   25692 kB
-imported=1572864 VmHWM:	   25696 kB
-imported=1703936 VmHWM:	   25696 kB
-imported=1835008 VmHWM:	   25696 kB
-imported=1966080 VmHWM:	   25696 kB
-imported=2097152 VmHWM:	   25696 kB
-imported=2228224 VmHWM:	   25696 kB
-load_s=15.141154 insert_s=12.721313 commit_s=0.444176 reconcile_s=1.975665 wal_sample_max_bytes=4935792 VmHWM:	   30868 kB
-load_checkpoint_s=0.000918 db_bytes=405291008 wal_bytes=0
-fts_build_s=7.899113 wal_bytes=204644552 VmHWM:	  313668 kB
-fts_checkpoint_s=0.009710 db_bytes=461938688 wal_bytes=0
-total_import_s=23.55209782 rows_per_s=95957.5 VmHWM:	  313668 kB
-literal first_us=533228
-literal warm_n=30 p50_us=535810 p95_us=582912 p99_us=583463 total_qps=1.8
-fts first_us=138330
-fts warm_n=30 p50_us=40830 p95_us=46236 p99_us=49559 total_qps=22.3
-VmHWM:	  313668 kB files_bytes=461938720
+rows=2260000 batch=4096 spool_s=0.676 VmHWM:	   18692 kB
+imported=131072 VmHWM:	   24592 kB
+imported=262144 VmHWM:	   24600 kB
+imported=393216 VmHWM:	   24600 kB
+imported=524288 VmHWM:	   24600 kB
+imported=655360 VmHWM:	   24604 kB
+imported=786432 VmHWM:	   24608 kB
+imported=917504 VmHWM:	   24612 kB
+imported=1048576 VmHWM:	   24612 kB
+imported=1179648 VmHWM:	   24612 kB
+imported=1310720 VmHWM:	   24612 kB
+imported=1441792 VmHWM:	   24612 kB
+imported=1572864 VmHWM:	   24616 kB
+imported=1703936 VmHWM:	   24616 kB
+imported=1835008 VmHWM:	   24616 kB
+imported=1966080 VmHWM:	   24616 kB
+imported=2097152 VmHWM:	   24616 kB
+imported=2228224 VmHWM:	   24616 kB
+load_s=17.857985 insert_s=14.886966 commit_s=0.511390 reconcile_s=2.459629 wal_sample_max_bytes=4935792 VmHWM:	   29788 kB
+load_checkpoint_s=0.001055 db_bytes=405291008 wal_bytes=0
+fts_build_s=8.994242 wal_bytes=204632192 VmHWM:	  314956 kB
+fts_checkpoint_s=0.009859 db_bytes=461926400 wal_bytes=0
+total_import_s=27.539595795 rows_per_s=82063.7 VmHWM:	  314956 kB
+literal first_us=558181
+literal warm_n=30 p50_us=546471 p95_us=621495 p99_us=649374 total_qps=1.8
+fts first_us=137019
+fts warm_n=30 p50_us=40304 p95_us=47496 p99_us=49474 total_qps=22.6
+VmHWM:	  314956 kB files_bytes=461926432

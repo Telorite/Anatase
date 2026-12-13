@@ -22,18 +22,18 @@ probe=distinct hash=false sql=select distinct human from facts where instance='b
 SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
 USE HASH TABLE FOR DISTINCT
 {"Column", "DeferredSeek", "Goto", "Halt", "HashClear", "HashDistinct", "IdxGT", "Init", "Integer", "Next", "OpenRead", "ResultRow", "SeekGE", "String8", "Transaction"}
-us=[401452, 402692, 414633, 415538, 421210] median_us=414633 VmHWM:	   28292 kB
+us=[422321, 443091, 467254, 467657, 486555] median_us=467254 VmHWM:	   28272 kB
 probe=wide hash=false sql=select distinct at+0 from facts where instance='bench' and chat=42
 SEARCH facts USING COVERING INDEX facts_time (instance=? AND chat=?)
 USE HASH TABLE FOR DISTINCT
 {"Add", "Column", "Goto", "Halt", "HashClear", "HashDistinct", "IdxGT", "Init", "Integer", "Next", "OpenRead", "ResultRow", "SeekGE", "String8", "Transaction"}
-us=[5812813, 6130421, 6276393, 6318677, 6402135] median_us=6276393 VmHWM:	  348728 kB
+us=[5983130, 6017743, 6254166, 6319572, 10720800] median_us=6254166 VmHWM:	  349004 kB
 probe=group hash=false sql=select human,count(*) as n from facts where instance='bench' and chat=42 group by human order by n desc,human
 SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
 USE SORTER FOR GROUP BY
 USE SORTER FOR ORDER BY
 {"AggFinal", "AggStep", "Column", "Compare", "Copy", "DeferredSeek", "Gosub", "Goto", "Halt", "IdxGT", "If", "IfPos", "Init", "Integer", "Jump", "MakeRecord", "Move", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "Return", "SeekGE", "Sequence", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "String8", "Transaction"}
-us=[741307, 744656, 765197, 771796, 774171] median_us=765197 VmHWM:	  148396 kB
+us=[737647, 783754, 785297, 799496, 807420] median_us=785297 VmHWM:	  147376 kB
 probe=days hash=false sql=select human,at from facts where instance=?1 and chat=?2 and at<?3 and human is not null order by human,at
 SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at<?)
 USE SORTER FOR ORDER BY
@@ -58,18 +58,18 @@ probe=distinct hash=false sql=select distinct human from facts where instance='b
 SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
 USE HASH TABLE FOR DISTINCT
 {"Column", "DeferredSeek", "Goto", "Halt", "HashClear", "HashDistinct", "IdxGT", "Init", "Integer", "Next", "OpenRead", "ResultRow", "SeekGE", "String8", "Transaction"}
-us=[399811, 400359, 401003, 410874, 416165] median_us=401003 VmHWM:	   28520 kB
+us=[396200, 399686, 401089, 406268, 407607] median_us=401089 VmHWM:	   27972 kB
 probe=wide hash=false sql=select distinct at+0 from facts where instance='bench' and chat=42
 SEARCH facts USING COVERING INDEX facts_time (instance=? AND chat=?)
 USE HASH TABLE FOR DISTINCT
 {"Add", "Column", "Goto", "Halt", "HashClear", "HashDistinct", "IdxGT", "Init", "Integer", "Next", "OpenRead", "ResultRow", "SeekGE", "String8", "Transaction"}
-us=[10127090, 10307074, 10435845, 10733352, 10766324] median_us=10435845 VmHWM:	  210504 kB
+us=[9660221, 9736907, 9832035, 9994831, 10955213] median_us=9832035 VmHWM:	  210792 kB
 probe=group hash=false sql=select human,count(*) as n from facts where instance='bench' and chat=42 group by human order by n desc,human
 SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
 USE SORTER FOR GROUP BY
 USE SORTER FOR ORDER BY
 {"AggFinal", "AggStep", "Column", "Compare", "Copy", "DeferredSeek", "Gosub", "Goto", "Halt", "IdxGT", "If", "IfPos", "Init", "Integer", "Jump", "MakeRecord", "Move", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "Return", "SeekGE", "Sequence", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "String8", "Transaction"}
-us=[739772, 764751, 768840, 780791, 808813] median_us=768840 VmHWM:	  147628 kB
+us=[694112, 705859, 716816, 720694, 724867] median_us=716816 VmHWM:	  149240 kB
 probe=control hash=true sql=select human,count(*) from facts where instance='bench' and chat=42 group by human
 SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
 USE SORTER FOR GROUP BY
@@ -78,4 +78,4 @@ probe=group hash=true sql=select human,count(*) as n from facts where instance='
 SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
 USE SORTER FOR ORDER BY
 {"Column", "Copy", "DeferredSeek", "Goto", "Halt", "HashAggInit", "HashAggNext", "HashAggStep", "HashClose", "IdxGT", "Init", "Integer", "MakeRecord", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "SeekGE", "Sequence", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "String8", "Transaction"}
-us=[488951, 491319, 500527, 508122, 512815] median_us=500527 VmHWM:	   28972 kB
+us=[457017, 462503, 463752, 470660, 471279] median_us=463752 VmHWM:	   28776 kB
