@@ -2013,6 +2013,7 @@ async fn assert_embedding_job_finalization_requires_current_claim(pool: &PgPool)
     const STALE_MESSAGE_ID: i32 = 9_300_001;
     const RETRY_MESSAGE_ID: i32 = 9_300_002;
     const FAILED_MESSAGE_ID: i32 = 9_300_003;
+    const LONG_RETRY_MESSAGE_ID: i32 = 9_300_004;
     const TEXT: &str = "embedding finalization CAS";
     const USER_ID: i64 = 9_300_000;
 
@@ -2021,7 +2022,12 @@ async fn assert_embedding_job_finalization_requires_current_claim(pool: &PgPool)
         .execute(pool)
         .await
         .expect("embedding source profile must be inserted");
-    for message_id in [STALE_MESSAGE_ID, RETRY_MESSAGE_ID, FAILED_MESSAGE_ID] {
+    for message_id in [
+        STALE_MESSAGE_ID,
+        RETRY_MESSAGE_ID,
+        FAILED_MESSAGE_ID,
+        LONG_RETRY_MESSAGE_ID,
+    ] {
         query("insert into telegram_messages (chat_id, message_id, user_id, text) values ($1, $2, $3, $4)")
             .bind(CHAT_ID)
             .bind(message_id)
@@ -2101,7 +2107,10 @@ async fn assert_embedding_job_finalization_requires_current_claim(pool: &PgPool)
     assert_eq!(ready_state, ("ready".to_string(), false, false));
 
     assert_embedding_failure_clears_claim(pool, CHAT_ID, RETRY_MESSAGE_ID, 1, "retry_wait").await;
-    assert_embedding_failure_clears_claim(pool, CHAT_ID, FAILED_MESSAGE_ID, 5, "failed").await;
+    // The long retry tail: five failures are no longer terminal.
+    assert_embedding_failure_clears_claim(pool, CHAT_ID, LONG_RETRY_MESSAGE_ID, 5, "retry_wait")
+        .await;
+    assert_embedding_failure_clears_claim(pool, CHAT_ID, FAILED_MESSAGE_ID, 9, "failed").await;
 }
 
 async fn assert_embedding_failure_clears_claim(
