@@ -133,18 +133,11 @@ pub fn chat_stats(
             },
             crate::features::stats::document::Kv {
                 label: strings.engagement,
-                value: match data.member_count.filter(|&total| total > 0) {
-                    Some(total) => {
-                        match teloxide_statistics::engagement::engagement_rate(
-                            summary.active_users.max(0) as u64,
-                            total as u64,
-                        ) {
-                            Some(rate) => format!("{:.1}%", rate * 100.0),
-                            None => strings.not_available.to_string(),
-                        }
-                    }
-                    None => strings.not_available.to_string(),
-                },
+                value: super::document::activity_counts(
+                    summary.active_users,
+                    data.member_count,
+                    strings,
+                ),
             },
         ],
     };
@@ -480,7 +473,7 @@ pub fn user_stats(
         profile_rows.push(vec![strings.tag_row.into(), escape_html(tag)]);
     }
     let top_words = if data.top_words.is_empty() {
-        strings.no_timestamp.into()
+        "0".to_owned()
     } else {
         data.top_words
             .iter()

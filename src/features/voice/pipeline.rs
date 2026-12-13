@@ -205,13 +205,23 @@ async fn process_claimed_voice_job(
             return Ok(());
         }
         if matches!(failure, VoiceProcessingFailure::DeliveryUnknown) {
-            match mark_voice_job_delivery_unknown(
-                &state.pool,
-                &job,
-                "Telegram delivery or DB finalization outcome is unknown",
+            let Ok(result) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                mark_voice_job_delivery_unknown(
+                    &state.pool,
+                    &job,
+                    "Telegram delivery or DB finalization outcome is unknown",
+                ),
             )
-            .await?
-            {
+            .await
+            else {
+                tracing::error!(
+                    job_id = job.id,
+                    "uncertain voice delivery left for lease recovery"
+                );
+                return Ok(());
+            };
+            match result? {
                 VoiceTransition::DeliveryUnknown => {
                     tracing::error!(
                         job_id = job.id,
@@ -436,6 +446,10 @@ async fn process_voice_job(
     )
     .await
     .map_err(VoiceProcessingFailure::from)?;
+    if !crate::telegram::archive::committed().await {
+        tracing::error!("voice delivery confirmed without archive commit");
+        return Err(VoiceProcessingFailure::DeliveryUnknown);
+    }
     match save_voice_result(
         &state.pool,
         job,

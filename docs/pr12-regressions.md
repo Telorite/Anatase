@@ -103,14 +103,47 @@ For the migration compatibility check build the migrate binary with
 directories. Run current, f8bf10f and current on one empty database, then
 120f3cc and current on another. Never remove SQLx history. The old guard
 still rejects databases which already ran the preview migration.
-After an interrupted concurrent build, inspect pg_index.indisvalid for
-telegram_poll_identity. If invalid, rebuild it with REINDEX INDEX CONCURRENTLY
-before retrying startup.
+The current migration runner checks the actual index on every start.
 
-ANATASE_EXPECTED_BOT_ID optionally pins the operator job identity independently
-of getMe. A full health lane counts a failure and logs the unsaved message.
+## Third review against f13b8975
+
+| Risk | Change and regression test |
+|---|---|
+| Invalid or missing identity index after a successful ledger entry | Concurrently reindex an invalid index or recreate a missing one. In disposable_poll_index_recovers_after_interrupted_concurrent_build a writer and a statement timeout interrupt the real build. Check the invalid state, then run two migrators concurrently and verify another restart. Blocking advisory waits can hold back concurrent index creation, so the second migrator polls outside a transaction. |
+| Malformed inbox data | Replay each event inside a savepoint. Keep bad rows private with rejected_at until expiry. Retry transient storage failures with the parent. Verify that a bad payload does not prevent a later valid answer or close. |
+| Forward before original and mixed versions | Forwarded, spam and deleted copies cannot consume an update. A supervised worker checks eligible parents each minute, drains missed events and removes up to 128 expired entries per pass. The test reconnects and simulates a writer that omitted replay. |
+| Optional MCP fields | Explicit grants cover the options and status views. Test revoking the status or Rich view separately. Message reads still work. Explicit Rich-only requests report their own failure. |
+| Incoming edits | Persist the revision, edit history and derived changes under one row lock. Replay concurrent stale and duplicate edits followed by the original. Check the final text, URL evidence and one history row. Missing edit time is rejected. Incoming edits with equal timestamps keep the first accepted version. |
+| Expired moderation operation | A new batch checks for expired operations in the same chat and invokes existing recovery in a separate transaction. The test checks the action, operation and single audit event. Actual Telegram outcome remains unknown until reconciled. |
+| Archive and jobs | Count unsaved confirmations in worker health. Check visibility through a new query after a successful commit fence. Voice waits for commit before success. Bound recording an uncertain delivery for comments and voice. |
+| Failed card deletion | A second authorized callback can delete the matching decided card. The fake Telegram endpoint rejects the first deletion. Check the unchanged decision and absence of a tombstone until the second attempt succeeds. |
+| Time and populations | Use the same 60 reporting days for cohort admission regardless of report period. Show period authors and current members as separate counts. Empty top words display zero. |
+| User-facing failures | A failed /forget mutation reports an unconfirmed outcome. ANATASE_EXPECTED_BOT_ID optionally pins both the main process and operator jobs. |
+
+### Rollback to the preview
+
+Direct startup of 120f3cc on the split schema would reapply its DDL.
+Use [prepare-preview-rollback.sh](../scripts/prepare-preview-rollback.sh)
+offline with PostgreSQL client tools on the same cluster. Build both migrate
+binaries separately. Set PGHOST, PGPORT, PGUSER and PGDATABASE for the source.
+Use the normal PostgreSQL authentication environment. Stop writers and keep
+both applications disconnected from the destination until verified.
+
+```sh
+PREVIEW_MIGRATE=/path/to/120f3cc/migrate CURRENT_MIGRATE=/path/to/current/migrate \
+  scripts/prepare-preview-rollback.sh unused_preview_database
+```
+
+The script creates an empty database, applies preview and current migrations
+in that order, copies application data including instance scope, and reruns the
+preview migrator. It leaves the source and both SQLx histories intact. It
+requires free space for another database and a role allowed to create it.
+Foreign keys and provisioning checks remain enforced. If restoration fails,
+do not cut over. Inspect the error and retry with a new destination. Verify
+scope, grants and data before any manual connection switch. The preview
+does not process the new inbox. This path was exercised on synthetic data.
+
 The archive queue is process-local. A crash before commit or a database outage
 lasting beyond the retries can lose events. Telegram offsets and SQL commits
-are independent. Inbox entries expire for replay after 24 hours. Physical
-cleanup runs in bounded batches on subsequent staging writes. Historical
+are independent. Inbox entries expire for replay after 24 hours. Historical
 spam cards already exposed by a preview deployment need separate review.

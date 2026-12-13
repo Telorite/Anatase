@@ -1206,6 +1206,30 @@ async fn undo_facts_distinguish_inflight_restore_and_expiration() -> anyhow::Res
     .await?;
     assert_eq!(facts.0, "expired");
     assert_eq!(facts.1, ["apply", "undo", "restore"]);
+    let abandoned = prepare_action(
+        &pool,
+        ActionPreparation {
+            batch_id: original.id,
+            chat_id: CHAT_ID,
+            target_user_id: user + 2,
+            actor_user_id: actor,
+            action: "mute",
+            reason: None,
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            automatic: false,
+        },
+    )
+    .await?
+    .unwrap();
+    sqlx::query("update manual_moderation_operations set lease_expires_at=now()-interval '1 second' where action_id=$1")
+        .bind(abandoned).execute(&pool).await?;
+    let fresh = batch("ban").await?;
+    let recovered:(String,String,i64)=sqlx::query_as("select a.status,o.status,
+         (select count(*) from manual_moderation_events where action_id=a.id and event='unknown')
+         from manual_moderation_actions a join manual_moderation_operations o on o.action_id=a.id where a.id=$1")
+        .bind(abandoned).fetch_one(&pool).await?;
+    assert_eq!(recovered, ("unknown".to_owned(), "unknown".to_owned(), 1));
+    cleanup(&pool, &[user + 2], &[fresh.id]).await;
     cleanup(
         &pool,
         &[user],

@@ -176,29 +176,42 @@ async fn handle_spam_review_callback(
     )
     .await
     {
-        Ok(Some(text)) => {
-            bot.answer_callback_query(query.id.clone())
-                .text(text)
-                .await?;
+        Ok(result) => {
+            let answer = bot
+                .answer_callback_query(query.id.clone())
+                .text(result.unwrap_or("Решение уже принято или кнопка устарела."))
+                .await;
             if let Some(message) = query.regular_message() {
-                bot.delete_message(message.chat.id, message.id).await?;
-                if let Err(error) = crate::db::telegram::mark_message_deleted_by_bot(
-                    &state.pool,
-                    message.chat.id.0,
-                    message.id.0,
-                    Some(reviewer_id),
-                    Some("spam_review"),
-                )
-                .await
-                {
-                    crate::engine::diagnose("review_tombstone", &error);
+                let retry = result.is_none()
+                    && matches!(decision, "spam" | "normal")
+                    && crate::features::spam_review::decided_card(
+                        &state.pool,
+                        &state.config,
+                        request_id,
+                        message.chat.id.0,
+                        message.id.0,
+                    )
+                    .await
+                    .unwrap_or_else(|err| {
+                        crate::engine::diagnose("spam_review_card", &err);
+                        false
+                    });
+                if result.is_some() || retry {
+                    bot.delete_message(message.chat.id, message.id).await?;
+                    if let Err(error) = crate::db::telegram::mark_message_deleted_by_bot(
+                        &state.pool,
+                        message.chat.id.0,
+                        message.id.0,
+                        Some(reviewer_id),
+                        Some("spam_review"),
+                    )
+                    .await
+                    {
+                        crate::engine::diagnose("review_tombstone", &error);
+                    }
                 }
             }
-        }
-        Ok(None) => {
-            bot.answer_callback_query(query.id.clone())
-                .text("Решение уже принято или кнопка устарела.")
-                .await?;
+            answer?;
         }
         Err(err) => {
             tracing::error!(%err, request_id, "failed to apply spam review callback");
@@ -483,5 +496,63 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(payload["callback_query_id"], "query-1");
         assert!(payload.get("text").is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn decided_card_retries_delete_and_tombstones_only_after_confirmation()
+    -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pool = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+        let mut cfg = crate::config::test_config();
+        cfg.owner_telegram_id = Some(42);
+        cfg.community.moderation.review_chat = None;
+        let state = crate::state::AppState::new(pool.clone(), cfg);
+        let id = 1700000891;
+        let rid:i64=sqlx::query_scalar("insert into spam_review_requests(chat_id,telegram_user_id,risk_score,status,notification_message_id)
+            values(-1002,1700000892,85,'confirmed_not_spam',$1) returning id")
+            .bind(id).fetch_one(&pool).await?;
+        sqlx::query("insert into telegram_messages(chat_id,message_id,raw_json,created_at) values(-1002,$1,'{}',now())")
+            .bind(id).execute(&pool).await?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let capture = calls.clone();
+        let server=Router::new().fallback(post(move |uri:axum::http::Uri|{
+            let count=capture.clone();
+            async move{
+                if uri.path().to_ascii_lowercase().ends_with("deletemessage") && count.fetch_add(1,Ordering::SeqCst)==0 {
+                    return axum::Json(serde_json::json!({"ok":false,"error_code":400,"description":"Bad Request: cannot delete"}))
+                }
+                axum::Json(serde_json::json!({"ok":true,"result":true}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bot = Bot::new("123456:TEST_TOKEN")
+            .set_api_url(format!("http://{}/", listener.local_addr()?).parse()?)
+            .parse_mode(ParseMode::Html);
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        for attempt in 0..2 {
+            let query = serde_json::from_value(serde_json::json!({
+                "id":format!("q-{attempt}"),"chat_instance":"test","from":{"id":42,"first_name":"test","is_bot":false},
+                "message":{"message_id":id,"chat":{"id":-1002,"type":"supergroup"},"date":1700000000,"text":"card"},
+                "data":format!("spam_review:{rid}:spam")
+            }))?;
+            let result =
+                super::handle_spam_review_callback(&bot, &query, &state, rid, "spam").await;
+            assert_eq!(result.is_ok(), attempt == 1);
+            let row:(bool,String)=sqlx::query_as("select deleted_by_bot_at is not null,(select status from spam_review_requests where id=$2)
+                from telegram_messages where chat_id=-1002 and message_id=$1").bind(id).bind(rid).fetch_one(&pool).await?;
+            assert_eq!(row, (attempt == 1, "confirmed_not_spam".into()));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+        sqlx::query("delete from spam_review_requests where id=$1")
+            .bind(rid)
+            .execute(&pool)
+            .await?;
+        sqlx::query("delete from telegram_messages where chat_id=-1002 and message_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        Ok(())
     }
 }

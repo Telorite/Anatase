@@ -90,9 +90,18 @@ pub async fn chat_stats_report_data(
         reaction_sentiment,
         daily_activity_summary: DailyActivitySummary::from_days(&daily_active),
         daily_active,
+        // A fixed 60-day admission window for all report periods. The
+        // editorial day starts at 05:00 Moscow (02:00 UTC).
         retention: super::returns::summary(
             &repo::PgCohorts(pool, chat_id)
-                .human_days(window.start_at - chrono::Duration::days(60), window.end_at)
+                .human_days(
+                    chrono::DateTime::from_timestamp(
+                        (window.chat_day_index - 60) * 86400 + 2 * 3600,
+                        0,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("invalid Moscow cohort boundary"))?,
+                    window.end_at,
+                )
                 .await?,
             window.chat_day_index,
         ),

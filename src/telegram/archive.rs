@@ -75,6 +75,11 @@ impl Pending {
 impl Drop for Pending {
     fn drop(&mut self) {
         if !self.saved {
+            health::worker_polled(
+                WorkerId::OutgoingArchive.as_str(),
+                WorkerOutcome::Failed,
+                Duration::ZERO,
+            );
             tracing::error!(
                 chat_id = self.sent.chat.id.0,
                 message_id = self.sent.id.0,
@@ -86,7 +91,7 @@ impl Drop for Pending {
 
 enum Write {
     Message(Pending),
-    #[cfg(any(feature = "auto-comment", feature = "ask", test))]
+    #[cfg(any(feature = "auto-comment", feature = "ask", feature = "voice", test))]
     Fence(tokio::sync::oneshot::Sender<bool>),
     Unverified,
 }
@@ -95,7 +100,7 @@ const WRITE_BUDGET: Duration = Duration::from_secs(2);
 
 // Only durable job transitions need a commit acknowledgement. Report pages
 // can continue sending while earlier writes complete.
-#[cfg(any(feature = "auto-comment", feature = "ask", test))]
+#[cfg(any(feature = "auto-comment", feature = "ask", feature = "voice", test))]
 pub(crate) async fn committed() -> bool {
     let Ok((_, writer)) = OUTBOX.try_with(Clone::clone) else {
         return false;
@@ -120,7 +125,7 @@ pub(crate) async fn scope<T>(state: &AppState, work: impl Future<Output = T> + S
         let mut ok = true;
         while let Some(write) = rx.recv().await {
             match write {
-                #[cfg(any(feature = "auto-comment", feature = "ask", test))]
+                #[cfg(any(feature = "auto-comment", feature = "ask", feature = "voice", test))]
                 Write::Fence(ack) => {
                     let _ = ack.send(ok);
                 }
@@ -159,6 +164,11 @@ async fn store_pending(pool: &PgPool, config: &Config, mut pending: Pending) -> 
         match persist(pool, config, &pending).await {
             Ok(()) => {
                 pending.saved = true;
+                health::worker_polled(
+                    WorkerId::OutgoingArchive.as_str(),
+                    WorkerOutcome::Processed,
+                    Duration::ZERO,
+                );
                 return true;
             }
             Err(error) => {
@@ -623,6 +633,10 @@ mod tests {
                 .await?;
                 // No connection is available until after all pages are confirmed.
                 drop(conn);
+                assert!(committed().await);
+                let visible:i64=sqlx::query_scalar("select count(*) from telegram_messages where chat_id=-1002 and message_id between $1 and $2")
+                    .bind(id).bind(id+1).fetch_one(&pool).await.unwrap();
+                assert_eq!(visible,2,"a successful fence must expose committed rows");
                 public(chat, async { Err("next page rejected") })
                     .await
                     .map(|_| ())

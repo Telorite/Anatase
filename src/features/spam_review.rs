@@ -730,6 +730,33 @@ async fn mark_review_delivery_failed(
     CasResult::from_rows_affected(rows.rows_affected())
 }
 
+pub(crate) async fn decided_card(
+    pool: &PgPool,
+    config: &crate::config::Config,
+    request: i64,
+    chat: i64,
+    message: i32,
+) -> anyhow::Result<bool> {
+    let review_chat = config
+        .community
+        .moderation
+        .review_chat
+        .as_deref()
+        .and_then(|key| config.chat_by_key(key))
+        .map(|chat| chat.config.id);
+    Ok(sqlx::query_scalar(
+        "select exists(select from spam_review_requests
+        where id=$1 and notification_message_id=$2 and coalesce($3,chat_id)=$4
+          and status in ('confirmed_spam','confirmed_not_spam'))",
+    )
+    .bind(request)
+    .bind(message)
+    .bind(review_chat)
+    .bind(chat)
+    .fetch_one(pool)
+    .await?)
+}
+
 pub async fn apply_callback(
     pool: &PgPool,
     request_id: i64,

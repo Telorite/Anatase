@@ -59,8 +59,12 @@ def audit(path, source):
         if name == "send_review_message" and "archive::" in body:
             raise ValueError("temporary review cards cannot enter public history")
         if name == "handle_spam_review_callback":
-            if ".delete_message(" not in body or "mark_message_deleted_by_bot(" not in body:
+            if not 0 <= body.find(".delete_message(message.chat.id, message.id).await?") < body.find("mark_message_deleted_by_bot("):
                 raise ValueError("review deletion has no tombstone")
+        if name in {"deliver_prepared_post_comment","process_voice_job"} and "if !crate::telegram::archive::committed().await" not in body:
+            raise ValueError("archive failure must guard job completion")
+        if name == "process_voice_job" and body.find("archive::committed(") >= body.find("save_voice_result("):
+            raise ValueError("voice completed before archive")
         if name == "deliver_prepared_post_comment":
             fence = body.find("archive::committed(")
             if not 0 <= fence < body.find("finalize_completed_post_comment_job("):
@@ -109,6 +113,9 @@ def main():
     for name in set(SITES) | set(SCOPES) | set(DELETES):
         assert (ROOT / name).is_file()
     for path, src in [
+        ("telegram/callbacks.rs", (ROOT / "telegram/callbacks.rs").read_text().replace("bot.delete_message(", "mark_message_deleted_by_bot();bot.delete_message(")),
+        ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("if !crate::telegram::archive::committed().await", "let _ = crate::telegram::archive::committed().await; if false")),
+        ("features/first_comment/pipeline.rs", (ROOT / "features/first_comment/pipeline.rs").read_text().replace("if !crate::telegram::archive::committed().await", "let _ = crate::telegram::archive::committed().await; if false")),
         ("telegram/callbacks.rs", (ROOT / "telegram/callbacks.rs").read_text().replace("mark_message_deleted_by_bot(", "lost(")),
         ("features/first_comment/pipeline.rs", (ROOT / "features/first_comment/pipeline.rs").read_text().replace("archive::committed(", "bypass(")),
         ("features/spam_review.rs", (ROOT / "features/spam_review.rs").read_text().replace("bot.edit_message_text(", "archive::public(chat, bot.edit_message_text(")),

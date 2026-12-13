@@ -1021,9 +1021,7 @@ async fn handle_forget_command(
     let response = match anatase_commands::forget(&engine).await {
         Err(Failure::Denied) => return Ok(()),
         Err(Failure::Unavailable) => {
-            return Err(teloxide::RequestError::Io(
-                std::io::Error::other("forget failed").into(),
-            ));
+            "Не удалось подтвердить удаление памяти. Повторите /forget позже."
         }
         Ok(response) => response,
     };

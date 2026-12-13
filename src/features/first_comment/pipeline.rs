@@ -541,7 +541,18 @@ async fn deliver_prepared_post_comment(
             message_id = sent.id.0,
             "confirmed comment needs archive reconciliation, suppressing redelivery"
         );
-        let applied = mark_post_comment_delivery_unknown(&state.pool, job).await?;
+        let Ok(Ok(applied)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            mark_post_comment_delivery_unknown(&state.pool, job),
+        )
+        .await
+        else {
+            tracing::error!(
+                job_id = job.id,
+                "could not mark uncertain delivery, leaving sending lease for reconciliation"
+            );
+            return Ok(JobOutcome::LeaseLost);
+        };
         return Ok(if applied == CasResult::Applied {
             JobOutcome::Completed
         } else {

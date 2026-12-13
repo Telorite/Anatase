@@ -81,7 +81,7 @@ pub struct ChatStatsReportData {
     pub daily_active: Vec<DailyActive>,
     pub daily_activity_summary: Option<DailyActivitySummary>,
     pub retention: RetentionSummary,
-    /// Live member count at report time for the engagement denominator.
+    /// Live member count shown separately from period authors.
     /// `None` when the Bot API lookup fails; renderers show a dash.
     pub member_count: Option<i64>,
 }

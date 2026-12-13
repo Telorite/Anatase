@@ -295,7 +295,7 @@ impl StatsStrings {
             avg_word: "сред",
             max_word: "макс",
             returns: "Возвраты",
-            engagement: "Активные за период / участников сейчас",
+            engagement: "Авторы за период · участников сейчас",
         }
     }
     /// Period name for report titles. Kept here (not on the enum) so a
@@ -455,7 +455,7 @@ impl StatsStrings {
             avg_word: "avg",
             max_word: "max",
             returns: "Returns",
-            engagement: "Active this period / members now",
+            engagement: "Authors this period · members now",
         }
     }
 }

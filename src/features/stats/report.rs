@@ -211,7 +211,7 @@ fn numeric_target_user_id(target: Option<&str>) -> Option<i64> {
     target?.parse().ok()
 }
 
-/// Best-effort live member count for the engagement denominator. Failures
+/// Best-effort member snapshot alongside period authors. Failures
 /// stay silent in the report (a dash) and loud in logs.
 async fn chat_member_count(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,

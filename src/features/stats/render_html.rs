@@ -82,23 +82,6 @@ fn daily_active_value(
     value
 }
 
-fn engagement_value(
-    active_users: i64,
-    member_count: Option<i64>,
-    strings: &StatsStrings,
-) -> String {
-    match member_count.filter(|&total| total > 0) {
-        Some(total) => match teloxide_statistics::engagement::engagement_rate(
-            active_users.max(0) as u64,
-            total as u64,
-        ) {
-            Some(rate) => format!("<b>{:.1}%</b>", rate * 100.0),
-            None => strings.not_available.to_string(),
-        },
-        None => strings.not_available.to_string(),
-    }
-}
-
 pub fn chat_stats(
     data: &ChatStatsReportData,
     time: &TimeContext,
@@ -185,7 +168,11 @@ pub fn chat_stats(
             },
             Kv {
                 label: strings.engagement,
-                value: engagement_value(summary.active_users, data.member_count, strings),
+                value: super::document::activity_counts(
+                    summary.active_users,
+                    data.member_count,
+                    strings,
+                ),
             },
         ],
     };
@@ -520,7 +507,7 @@ pub fn user_stats(
         });
     }
     let top_words = if data.top_words.is_empty() {
-        strings.no_timestamp.to_string()
+        "0".to_owned()
     } else {
         data.top_words
             .iter()

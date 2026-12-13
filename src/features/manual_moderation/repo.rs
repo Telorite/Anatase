@@ -352,6 +352,15 @@ async fn create_batch_inner(
     command: &str,
     request_json: &Value,
 ) -> anyhow::Result<BatchCreation> {
+    // Recover separately so the unknown outcome survives even if the
+    // new command must stop for manual reconciliation. Never resend here.
+    let expired=sqlx::query_scalar::<_,i64>(
+        "select distinct batch_id from manual_moderation_operations
+         where chat_id=$1 and status='processing' and lease_expires_at<=now() order by batch_id limit 32")
+        .bind(chat_id).fetch_all(pool).await?;
+    for expired_batch in expired {
+        recover_expired_batch_actions(pool, expired_batch).await?;
+    }
     let mut tx = pool.begin().await?;
     super::sender_chat::lock_command(&mut tx, chat_id, source_message_id).await?;
     let channel_command:bool=sqlx::query_scalar("select exists(select 1 from manual_sender_chat_operations where chat_id=$1 and command_message_id=$2)").bind(chat_id).bind(source_message_id).fetch_one(&mut *tx).await?;

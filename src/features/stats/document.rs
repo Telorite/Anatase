@@ -169,8 +169,26 @@ pub(super) fn moderation_summary(
     )
 }
 
+// Period authors can include former members. Display the two populations
+// separately, without implying a bounded engagement share.
+pub(super) fn activity_counts(
+    active: i64,
+    members: Option<i64>,
+    strings: &super::strings::StatsStrings,
+) -> String {
+    let members = members.map_or_else(|| strings.not_available.to_owned(), |v| v.to_string());
+    format!("{active} · {members}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn former_members_do_not_create_impossible_shares() {
+        let strings = crate::features::stats::strings::StatsStrings::russian();
+        assert_eq!(super::activity_counts(21, Some(10), &strings), "21 · 10");
+        assert_eq!(super::activity_counts(0, Some(0), &strings), "0 · 0");
+        assert_ne!(super::activity_counts(0, None, &strings), "0 · 0");
+    }
     use super::*;
 
     #[test]
