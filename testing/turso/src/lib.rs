@@ -2,8 +2,8 @@
 //! (file, instance, chat). Rollback selects the previous file, never mutates PG.
 use anatase_engine_api::Cohorts;
 use anyhow::{Context, Result, ensure};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+mod spool;
+pub use spool::Snapshot;
 use turso::{Builder, Database, params, transaction::TransactionBehavior};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,71 +23,12 @@ pub struct Scope {
     pub chat: i64,
 }
 
-pub struct Snapshot {
-    scope: Scope,
-    cutoff: i64,
-    rows: Vec<Fact>,
-    digest: Vec<u8>,
-}
-
-fn vector_literal(v: &[f32]) -> Result<String> {
+fn vector_bytes(v: &[f32]) -> Result<Vec<u8>> {
     ensure!(
         v.len() == 512 && v.iter().all(|n| n.is_finite()) && v.iter().any(|n| *n != 0.),
         "invalid embedding"
     );
-    Ok(format!("{v:?}"))
-}
-
-impl Snapshot {
-    pub fn new(scope: Scope, cutoff: i64, facts: impl IntoIterator<Item = Fact>) -> Result<Self> {
-        ensure!(
-            !scope.instance.is_empty() && scope.instance.len() <= 256,
-            "invalid instance"
-        );
-        let mut unique = BTreeMap::new();
-        for row in facts {
-            ensure!(
-                row.message > 0 && row.at < cutoff && row.at >= 0,
-                "invalid source bounds"
-            );
-            if let Some(v) = &row.vector {
-                vector_literal(v)?;
-            }
-            if let Some(old) = unique.get(&row.message) {
-                ensure!(old == &row, "conflicting source identity")
-            } else {
-                unique.insert(row.message, row);
-            }
-        }
-        let rows: Vec<_> = unique.into_values().collect();
-        let mut hash = Sha256::new();
-        hash.update(cutoff.to_le_bytes());
-        for row in &rows {
-            hash.update(row.message.to_le_bytes());
-            hash.update(row.at.to_le_bytes());
-            hash.update([
-                row.human.is_some() as u8,
-                row.text.is_some() as u8,
-                row.vector.is_some() as u8,
-            ]);
-            hash.update(row.human.unwrap_or_default().to_le_bytes());
-            if let Some(t) = &row.text {
-                hash.update((t.len() as u64).to_le_bytes());
-                hash.update(t.as_bytes());
-            }
-            if let Some(v) = &row.vector {
-                for n in v {
-                    hash.update(n.to_le_bytes());
-                }
-            }
-        }
-        Ok(Self {
-            scope,
-            cutoff,
-            rows,
-            digest: hash.finalize().to_vec(),
-        })
-    }
+    Ok(v.iter().flat_map(|x| x.to_le_bytes()).collect())
 }
 
 pub struct Archive {
@@ -156,26 +97,40 @@ impl Archive {
                 chat,
                 s.digest.as_slice(),
                 s.cutoff,
-                s.rows.len() as i64
+                s.total as i64
             ],
         )
         .await?;
         let row = tx
-            .prepare("select digest,progress,total from snapshots where instance=?1 and chat=?2")
+            .prepare(
+                "select digest,progress,total,cutoff from snapshots where instance=?1 and chat=?2",
+            )
             .await?
             .query_row(params![instance, chat])
             .await?;
         let start = usize::try_from(row.get::<i64>(1)?)?;
         ensure!(
             row.get::<Vec<u8>>(0)? == s.digest
-                && row.get::<i64>(2)? == s.rows.len() as i64
-                && start <= s.rows.len(),
+                && row.get::<i64>(2)? == s.total as i64
+                && row.get::<i64>(3)? == s.cutoff
+                && start <= s.total,
             "source changed"
         );
-        let end = (start + batch).min(s.rows.len());
-        for r in &s.rows[start..end] {
-            let vector = r.vector.as_deref().map(vector_literal).transpose()?;
-            tx.execute("insert into facts values(?1,?2,?3,?4,?5,?6,?7,case when ?8 is null then null else vector32(?8) end)",params![instance,chat,r.message,r.at,r.human,r.text.clone(),r.text.as_deref().map(str::to_lowercase),vector]).await?;
+        let end = (start + batch).min(s.total);
+        {
+            let mut insert = tx
+                .prepare("insert into facts values(?1,?2,?3,?4,?5,?6,?7,?8)")
+                .await?;
+            for r in s.rows(start, end)? {
+                let r = r?;
+                let vector = r.vector.as_deref().map(vector_bytes).transpose()?;
+                let folded = r.text.as_deref().map(str::to_lowercase);
+                insert
+                    .execute(params![
+                        instance, chat, r.message, r.at, r.human, r.text, folded, vector
+                    ])
+                    .await?;
+            }
         }
         let changed = tx
             .execute(
@@ -184,22 +139,27 @@ impl Archive {
             )
             .await?;
         ensure!(changed == 1, "checkpoint changed");
-        if end == s.rows.len() {
-            let mut rows=tx.query("select message,at,human,body from facts where instance=?1 and chat=?2 order by message",params![instance,chat]).await?;
-            for expected in &s.rows {
+        if end == s.total {
+            let mut rows=tx.query("select message,at,human,body,folded,embedding from facts where instance=?1 and chat=?2 order by message",params![instance,chat]).await?;
+            for expected in s.rows(0, s.total)? {
+                let expected = expected?;
                 let row = rows.next().await?.context("missing record")?;
                 ensure!(
                     row.get::<i64>(0)? == expected.message
                         && row.get::<i64>(1)? == expected.at
                         && row.get::<Option<i64>>(2)? == expected.human
-                        && row.get::<Option<String>>(3)? == expected.text,
+                        && row.get::<Option<String>>(3)? == expected.text
+                        && row.get::<Option<String>>(4)?
+                            == expected.text.as_deref().map(str::to_lowercase)
+                        && row.get::<Option<Vec<u8>>>(5)?
+                            == expected.vector.as_deref().map(vector_bytes).transpose()?,
                     "reconciliation failed"
                 );
             }
             ensure!(rows.next().await?.is_none(), "unexpected record");
         }
         tx.commit().await?;
-        Ok(end == s.rows.len())
+        Ok(end == s.total)
     }
 
     async fn reader(&self, cutoff: i64) -> Result<turso::Connection> {
@@ -239,13 +199,13 @@ impl Archive {
             Mode::FullText => ("fts_match(folded,?5)", "at desc", None),
             Mode::Vector(v) => (
                 "body is not null and embedding is not null and ?5 is not null",
-                "vector_distance_cos(embedding,vector32(?7))",
-                Some(vector_literal(v)?),
+                "vector_distance_cos(embedding,?7)",
+                Some(vector_bytes(v)?),
             ),
             Mode::Hybrid(Some(v)) => (
                 "instr(folded,?5)>0 or (body is not null and embedding is not null)",
-                "case when instr(folded,?5)>0 then 0 else 1 end,case when embedding is null then 3.0 else vector_distance_cos(embedding,vector32(?7)) end",
-                Some(vector_literal(v)?),
+                "case when instr(folded,?5)>0 then 0 else 1 end,case when embedding is null then 3.0 else vector_distance_cos(embedding,?7) end",
+                Some(vector_bytes(v)?),
             ),
         };
         let sql = format!(

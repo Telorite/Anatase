@@ -5,6 +5,19 @@ use std::time::Instant;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    let arg = |name, default: i64| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let rows = arg("ROWS", 4096);
+    let batch = usize::try_from(arg("BATCH", 512))?;
+    let reads = arg("READS", 200);
+    assert!(rows >= 670 && reads > 0);
+    let rss = || {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.starts_with("VmHWM"))
+            .unwrap_or("RSS unavailable")
+            .to_owned()
+    };
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("bench.db");
     let scope = Scope {
@@ -13,10 +26,11 @@ async fn main() -> Result<()> {
     };
     let archive = Archive::open(file.to_str().unwrap(), scope.clone()).await?;
     let end = 1_800_000_000;
+    let begin = Instant::now();
     let snapshot = Snapshot::new(
         scope,
         end,
-        (1..=4096).map(|i| Fact {
+        (1..=rows).map(|i| Fact {
             message: i,
             at: end - i,
             human: Some(i % 79),
@@ -24,11 +38,28 @@ async fn main() -> Result<()> {
             vector: None,
         }),
     )?;
-    while !archive.import(&snapshot, 512).await? {}
+    println!(
+        "rows={rows} batch={batch} spool_s={:.3} {}",
+        begin.elapsed().as_secs_f64(),
+        rss()
+    );
+    let mut count = 0;
+    while !archive.import(&snapshot, batch).await? {
+        count += batch;
+        if count % (batch * 32) == 0 {
+            println!("imported={count} {}", rss());
+        }
+    }
+    let secs = begin.elapsed().as_secs_f64();
+    println!(
+        "total_import_s={secs} rows_per_s={:.1} {}",
+        rows as f64 / secs,
+        rss()
+    );
     for kind in ["literal", "fts"] {
         let start = Instant::now();
         let mut us = vec![];
-        for i in 0..201 {
+        for i in 0..=reads {
             let query = format!("группа{}", 10 + (i * 37) % 57);
             let now = Instant::now();
             let ids = archive
@@ -59,15 +90,16 @@ async fn main() -> Result<()> {
         }
         us.sort_unstable();
         println!(
-            "{kind} warm_n=200 p50_us={} p95_us={} p99_us={} total_qps={:.1}",
-            us[99],
-            us[189],
-            us[197],
-            201. / start.elapsed().as_secs_f64()
+            "{kind} warm_n={reads} p50_us={} p95_us={} p99_us={} total_qps={:.1}",
+            us[(us.len() * 50).div_ceil(100) - 1],
+            us[(us.len() * 95).div_ceil(100) - 1],
+            us[(us.len() * 99).div_ceil(100) - 1],
+            (reads + 1) as f64 / start.elapsed().as_secs_f64()
         );
     }
     println!(
-        "files_bytes={}",
+        "{} files_bytes={}",
+        rss(),
         std::fs::read_dir(dir.path())?
             .map(|f| f.unwrap().metadata().unwrap().len())
             .sum::<u64>()

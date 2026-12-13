@@ -221,3 +221,72 @@ async fn fork_storage_and_fts_archive_share_one_turso_runtime() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn recreated_source_resumes_and_detects_embedding_corruption() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("resume.db");
+    let file = path.to_str().unwrap();
+    let cutoff = T + 90000;
+    let snapshot = || Snapshot::new(scope(1), cutoff, rows());
+    {
+        let a = Archive::open(file, scope(1)).await?;
+        assert!(!a.import(&snapshot()?, 2).await?);
+    }
+    let mutate = |sql: &'static str| async move {
+        let db = turso::Builder::new_local(file)
+            .experimental_index_method(true)
+            .build()
+            .await?;
+        db.connect()?.execute(sql, ()).await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    mutate("update facts set embedding=null where message=1").await?;
+    {
+        let a = Archive::open(file, scope(1)).await?;
+        let mut changed = rows();
+        changed[0].vector = None;
+        assert!(
+            a.import(&Snapshot::new(scope(1), cutoff, changed)?, 3)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("source changed")
+        );
+        assert!(
+            a.import(&snapshot()?, 3)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("reconciliation")
+        );
+        assert!(a.human_days(0, cutoff).await.is_err());
+    }
+    {
+        let db = turso::Builder::new_local(file)
+            .experimental_index_method(true)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        let v = vector(0);
+        let text = format!(
+            "[{}]",
+            v.iter().map(f32::to_string).collect::<Vec<_>>().join(",")
+        );
+        conn.execute(
+            "update facts set embedding=vector32(?1) where message=1",
+            turso::params![text],
+        )
+        .await?;
+    }
+    let a = Archive::open(file, scope(1)).await?;
+    // The textual vector32 oracle must reconcile byte-for-byte with direct BLOBs.
+    assert!(
+        a.import(
+            &Snapshot::new(scope(1), cutoff, rows().into_iter().rev())?,
+            3
+        )
+        .await?
+    );
+    Ok(())
+}
