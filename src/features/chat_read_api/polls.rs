@@ -4,11 +4,17 @@ use std::collections::BTreeMap;
 
 // Only reviewed views cross the read-role boundary. No poll identifiers,
 // actor records, explanation media, or quiz solutions in the wire DTO.
-pub(super) async fn projections(
-    pool: &PgPool,
-    chat: i64,
-    ids: &[i32],
-) -> anyhow::Result<BTreeMap<i32, ChatPoll>> {
+pub(super) async fn projections(pool: &PgPool, chat: i64, ids: &[i32]) -> BTreeMap<i32, ChatPoll> {
+    match load(pool, chat, ids).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            crate::engine::diagnose("mcp_poll_projection", &error);
+            BTreeMap::new()
+        }
+    }
+}
+
+async fn load(pool: &PgPool, chat: i64, ids: &[i32]) -> anyhow::Result<BTreeMap<i32, ChatPoll>> {
     if ids.is_empty() {
         return Ok(BTreeMap::new());
     }

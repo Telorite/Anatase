@@ -535,6 +535,19 @@ async fn deliver_prepared_post_comment(
         effect => return handle_post_comment_delivery_effect(state, job, effect).await,
     };
 
+    if !crate::telegram::archive::committed().await {
+        tracing::error!(
+            job_id = job.id,
+            message_id = sent.id.0,
+            "confirmed comment needs archive reconciliation, suppressing redelivery"
+        );
+        let applied = mark_post_comment_delivery_unknown(&state.pool, job).await?;
+        return Ok(if applied == CasResult::Applied {
+            JobOutcome::Completed
+        } else {
+            JobOutcome::LeaseLost
+        });
+    }
     finalize_completed_post_comment_job(bot, state, job, completed, sent.id.0).await
 }
 

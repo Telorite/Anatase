@@ -967,10 +967,14 @@ async fn run_ask_command(
             tracing::warn!(%err, error_kind = err.kind.as_str(), "ask assistant failed");
             let ask_run_id = err.ask_run_id;
             let failure_message = ask_failure_message(err.kind);
-            match crate::telegram::archive::public(
-                msg.chat.id,
-                drafter.finish(
-                    InputRichMessage::markdown(failure_message).skip_entity_detection(true),
+            match crate::telegram::archive::reply(
+                msg,
+                Some(failure_message),
+                crate::telegram::archive::public(
+                    msg.chat.id,
+                    drafter.finish(
+                        InputRichMessage::markdown(failure_message).skip_entity_detection(true),
+                    ),
                 ),
             )
             .await
@@ -1162,6 +1166,13 @@ async fn record_ask_delivery(
 ) {
     let Some(ask_run_id) = ask_run_id else {
         return;
+    };
+    let outcome = if outcome.ends_with("_delivered") && !crate::telegram::archive::committed().await
+    {
+        tracing::error!(ask_run_id, "delivered answer needs archive reconciliation");
+        "delivered_archive_failed"
+    } else {
+        outcome
     };
     if let Err(error) =
         repo::finish_delivery(&state.pool, ask_run_id, status, outcome, certainty).await

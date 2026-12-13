@@ -81,3 +81,36 @@ Use the repository CI workflow for the feature matrix and fuzz seeds. With a mig
     cargo test --locked -p anatase-commands --all-features
     sh scripts/test_feature_matrix.sh
     (cd testing/turso && cargo +stable test --release --locked --all-targets)
+
+## Second review against 120f3cc
+
+| Finding | Current behavior | Verification |
+|---|---|---|
+| 1. Stalled archive | The writer shares two seconds of DB time across all messages and retries in a scope. Each unsaved confirmation logs chat and message IDs. | A TCP listener stalls the PostgreSQL handshake across 40 confirmations. The commit fence fails within a single budget. |
+| 2. Completion race | First comment waits for storage acknowledgement before finalizing. Failure enters delivery_unknown. Ask records delivered_archive_failed. Neither outcome retries Telegram. | Delivery checker mutates the fence. Archive tests cover failed writes and ordered commits. |
+| 3. Spam review | Temporary cards bypass public history. After confirmed deletion the callback marks any existing row deleted. | Inventory checks send, edit and delete sites, audience propagation and the callback tombstone. |
+| 4. Returns | As requested in issue 4, count people returning at least once on days 1 through N. Only include cohorts with first day + N strictly before today. | For 2 of 2 and 10 of 100 the pooled result is 12/102. The former mean of exact-day rates would be 55% if all returns fell on day N. These series cannot be spliced. |
+| 5. Thread lookup | A failed lookup answers /forget with the safe no-change message. | A closed SQLx pool exercises the conversation handler. |
+| 6. Diagnostics | Each failure replaces the invocation cause. Log SQLSTATE and available table, column and constraint identifiers. Raw server details may contain user data and stay private. | Two different errors on one invocation and a safe public error. |
+| 7. Lock duration | Commit metadata separately with a two-second lock timeout. Build the identity index concurrently. Replay history afterwards, retaining previous text. | Disposable PostgreSQL, legacy closed key and repeated replay. The full scans still cost I/O. |
+| 8. Rollback | Fresh installs keep poll migrations in a separate ledger. Validate the original SQLx checksum on preview installs. | Exercise both paths below. |
+| 9. Early poll events | Serialize by poll identity or chat and parent ID. Stage unmatched events in a private inbox and consume in the parent transaction. Retry storage twice. | Deliver close, answer, duplicate and option before the parent. Reconnect and verify the snapshot, private answer and empty inbox. |
+| 10. Missing grant | Grant the view during late role bootstrap. If hydration fails, log it and return the underlying messages. | Read under nedobot_mcp_ro before, during and after a SELECT revocation on the disposable database. |
+
+Run the PostgreSQL job from .github/workflows/ci.yml on disposable databases.
+For the migration compatibility check build the migrate binary with
+`cargo build --locked --bin migrate` at each revision in separate target
+directories. Run current, f8bf10f and current on one empty database, then
+120f3cc and current on another. Never remove SQLx history. The old guard
+still rejects databases which already ran the preview migration.
+After an interrupted concurrent build, inspect pg_index.indisvalid for
+telegram_poll_identity. If invalid, rebuild it with REINDEX INDEX CONCURRENTLY
+before retrying startup.
+
+ANATASE_EXPECTED_BOT_ID optionally pins the operator job identity independently
+of getMe. A full health lane counts a failure and logs the unsaved message.
+The archive queue is process-local. A crash before commit or a database outage
+lasting beyond the retries can lose events. Telegram offsets and SQL commits
+are independent. Inbox entries expire for replay after 24 hours. Physical
+cleanup runs in bounded batches on subsequent staging writes. Historical
+spam cards already exposed by a preview deployment need separate review.

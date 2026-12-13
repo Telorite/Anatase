@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-#[cfg(feature = "auto-comment")]
+#[cfg(any(feature = "auto-comment", feature = "ask"))]
 use teloxide::types::FileId;
 #[cfg(any(feature = "ask", feature = "auto-comment"))]
 use teloxide::{net::Download, prelude::*};

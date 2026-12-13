@@ -41,6 +41,17 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     };
 
     let mut migrator = sqlx::migrate!("./migrations");
+    // Validate the immutable single-step migration only on databases that
+    // already ran the preview. Fresh installs use the independent poll ledger.
+    if applied_versions.contains(&20261213121500) {
+        let preview = sqlx::migrate!("./migrations/compat");
+        migrator.migrations = migrator
+            .iter()
+            .chain(preview.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+    }
     let resolved_versions = migrator
         .iter()
         .map(|migration| migration.version)
@@ -66,6 +77,14 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     }
     migrator.set_ignore_missing(!missing_versions.is_empty());
     migrator.run(pool).await?;
+    // Separate ledger keeps the previous release's strict migration guard
+    // intact. The schema step commits before the concurrent index build.
+    let mut polls = sqlx::migrate!("./migrations/polls");
+    polls.dangerous_set_table_name("_anatase_poll_migrations");
+    polls.run(pool).await?;
+    anyhow::ensure!(sqlx::query_scalar::<_,bool>(
+        "select indisvalid from pg_index where indexrelid='public.telegram_poll_identity'::regclass"
+    ).fetch_one(pool).await?,"invalid poll index after interrupted concurrent build");
     Ok(())
 }
 pub mod rich_backfill;

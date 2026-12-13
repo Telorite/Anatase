@@ -30,6 +30,14 @@ grant select (chat_id, message_id, embedding, embedding_model, status)
 -- manifest-backed mcp_public schema or any generic database tool.
 do $$
 begin
+    if to_regclass('mcp_private.telegram_poll_status') is not null then
+        execute 'grant usage on schema mcp_private to nedobot_mcp_ro';
+        execute 'grant select on mcp_private.telegram_poll_status to nedobot_mcp_ro';
+    end if;
+    if to_regclass('mcp_private.telegram_rich_messages') is not null then
+        execute 'grant usage on schema mcp_private to nedobot_mcp_ro';
+        execute 'grant select on mcp_private.telegram_rich_messages to nedobot_mcp_ro';
+    end if;
     if to_regclass('mcp_private.telegram_media') is not null then
         execute 'grant usage on schema mcp_private to nedobot_mcp_ro';
         execute 'grant select on mcp_private.telegram_media to nedobot_mcp_ro';

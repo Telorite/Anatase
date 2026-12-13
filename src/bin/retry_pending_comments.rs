@@ -24,7 +24,27 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(pool, config);
     let bot = Bot::from_env().parse_mode(ParseMode::Html);
 
-    let state = state.bind_archive_identity(bot.inner()).await?;
+    // A failed read-only preflight must not claim any jobs or expose a URL.
+    let mut retries = 2;
+    let state = loop {
+        match state.clone().bind_archive_identity(bot.inner()).await {
+            Ok(bound) => break bound,
+            Err(error)
+                if retries > 0
+                    && (error.is::<tokio::time::error::Elapsed>()
+                        || matches!(
+                            error.downcast_ref::<teloxide::RequestError>(),
+                            Some(teloxide::RequestError::Network(_))
+                        )) =>
+            {
+                retries -= 1;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(_) => {
+                anyhow::bail!("comment retry identity preflight failed before claiming any jobs")
+            }
+        }
+    };
     let mut processed = 0;
     while processed < args.limit && process_next_post_comment_job(&bot, &state).await? {
         processed += 1;

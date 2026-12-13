@@ -132,13 +132,26 @@ impl<'a> AskService<'a> {
                     let context =
                         RichTextRenderContext::for_llm(self.render_time, &time_bindings, &bindings)
                             .with_policies(policies);
-                    match self.llm_formatter.render_with_context_at(
-                        &markdown,
-                        &context,
-                        captured_now
-                            .try_into()
-                            .expect("system time within Telegram timestamp range"),
-                    ) {
+                    let Ok(instant) = captured_now.try_into() else {
+                        let kind = AskFailureKind::InvalidOutput;
+                        self.finish_run(
+                            ask_run_id,
+                            AskRunStatus::Failed,
+                            Some(&markdown),
+                            RenderAudit::default(),
+                            Some(kind),
+                        )
+                        .await;
+                        return Err(AskServiceError::new(
+                            kind,
+                            anyhow::anyhow!("system clock outside Telegram range"),
+                            ask_run_id,
+                        ));
+                    };
+                    match self
+                        .llm_formatter
+                        .render_with_context_at(&markdown, &context, instant)
+                    {
                         Ok(rendered) => {
                             if !rendered.diagnostics.is_empty() {
                                 tracing::debug!(

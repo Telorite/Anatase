@@ -81,7 +81,7 @@ pub(super) fn returns(
     )
 }
 
-/// Client-local Telegram instant with UTC fallback. Never invent an observation.
+/// Client-local Telegram instant with Moscow reporting-time fallback. Never invent an observation.
 pub(super) fn observed_at(
     value: Option<chrono::DateTime<chrono::Utc>>,
     strings: &super::strings::StatsStrings,
@@ -90,8 +90,10 @@ pub(super) fn observed_at(
     let Some(value) = value else {
         return teloxide::utils::html::escape(strings.no_timestamp);
     };
-    let utc = TimeContext::from_name("UTC").expect("UTC is always available");
-    DateTimeToken::instant_in_unix(&utc, value.timestamp(), DateTimeFormat::DateTime)
+    let Ok(zone) = TimeContext::from_name("Europe/Moscow") else {
+        return value.to_rfc3339();
+    };
+    DateTimeToken::instant_in_unix(&zone, value.timestamp(), DateTimeFormat::DateTime)
         .map(|instant| instant.to_html())
         .unwrap_or_else(|_| value.to_rfc3339())
 }

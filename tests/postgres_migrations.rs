@@ -6840,6 +6840,7 @@ async fn assert_mcp_readonly_role_permissions(
         .expect("read-only role must see scoped poll freshness");
     for table in [
         "public.telegram_poll_answers",
+        "public.telegram_poll_inbox",
         "public.telegram_poll_option_events",
     ] {
         let granted: bool = query_scalar("select has_table_privilege(current_user,$1,'select')")

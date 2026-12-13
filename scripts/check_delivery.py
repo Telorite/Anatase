@@ -21,10 +21,17 @@ SITES = {
     "telegram/command_handler.rs": {"run_ask_command": (2, "public"), "send_ask_fallback": (1, "public")},
     "telegram/callbacks.rs": {"handle_report_callback": (2, "public")},
     "telegram/ping.rs": {"handle": (2, "health")},
-    "features/spam_review.rs": {"send_review_message": (4, "public")},
+    "features/spam_review.rs": {"send_review_message": (4, "temporary review")},
     "features/voice/pipeline.rs": {"edit_transcription_message": (1, "public")},
     "features/risk_captcha.rs": {"deliver_challenge": (1, "ephemeral")},
     "features/reports/mod.rs": {"send_report_notification": (3, "admin DM")},
+}
+DELETES = {
+    "telegram/callbacks.rs": {"handle_spam_review_callback": 1},
+    "telegram/manual_moderation.rs": {"delete_configured_messages": 2},
+    "features/service_message_cleanup.rs": {"maybe_delete_join_leave_message": 1},
+    "features/risk_captcha.rs": {"delete_audited_messages": 1, "remove_captcha_card": 1, "finish_captcha_card": 1},
+    "features/auto_moderation.rs": {"delete_first_message_for_user": 1, "ban_spammer": 1},
 }
 SCOPES = {
     "telegram/command_handler.rs": ["handle_command"],
@@ -42,12 +49,34 @@ def audit(path, source):
     src = re.split(r"#\[cfg\(test\)\]\s*mod tests\s*\{", source)[0]
     starts = list(FN.finditer(src))
     calls = Counter()
+    deletions = Counter()
     expected = SITES.get(path, {})
     for i, match in enumerate(starts):
         name = match[1]
         body = src[match.start():starts[i+1].start() if i+1 < len(starts) else len(src)]
         if name in SCOPES.get(path, []) and "archive::scope(" not in body:
             raise ValueError(f"{path}::{name} lost its archive scope")
+        if name == "send_review_message" and "archive::" in body:
+            raise ValueError("temporary review cards cannot enter public history")
+        if name == "handle_spam_review_callback":
+            if ".delete_message(" not in body or "mark_message_deleted_by_bot(" not in body:
+                raise ValueError("review deletion has no tombstone")
+        if name == "deliver_prepared_post_comment":
+            fence = body.find("archive::committed(")
+            if not 0 <= fence < body.find("finalize_completed_post_comment_job("):
+                raise ValueError("comment completion precedes archive commit")
+        if count := len(re.findall(r"(?:\.|::)\s*delete_messages?\s*\(", body)):
+            deletions[name] += count
+        if path == "telegram/ping.rs" and name == "handle":
+            if body.count("archive::public_health(") != 2 or not re.search(
+                r"archive::public_health\(\s*state,\s*msg.chat.id,\s*drafter.finish\(", body
+            ):
+                raise ValueError("ping must archive its final edit and usage reply")
+        if path == "telegram/service_messages.rs":
+            if len(re.findall(r"archive::deliver\(", body)) != len(re.findall(
+                r"archive::deliver\(\s*[\w.]+,\s*audience,", body
+            )):
+                raise ValueError("service transport must preserve its audience")
         n = len(RAW.findall(body))
         if not n:
             continue
@@ -55,6 +84,7 @@ def audit(path, source):
         policy = expected.get(name, (0, "unknown"))[1]
         required = {
             "public": "archive::public(",
+            "temporary review": "review_keyboard(",
             "health": "archive::public_health(",
             "deliver": "archive::deliver(",
             "ephemeral": "with_captcha_ephemeral_parameters(",
@@ -65,6 +95,8 @@ def audit(path, source):
         }.get(policy)
         if not required or required not in body:
             raise ValueError(f"unclassified delivery {path}::{name}")
+    if deletions != DELETES.get(path, {}):
+        raise ValueError(f"review deletion inventory for {path}: {deletions}")
     if calls != {k: v[0] for k, v in expected.items()}:
         raise ValueError(f"review delivery inventory for {path}: {calls}")
     if path == "telegram/service_messages.rs" and not re.search(r"archive::deliver\(\s*chat_id,\s*audience,\s*html_transport\(", src):
@@ -74,9 +106,14 @@ def audit(path, source):
 def main():
     for path in ROOT.rglob("*.rs"):
         audit(str(path.relative_to(ROOT)), path.read_text())
-    for name in set(SITES) | set(SCOPES):
+    for name in set(SITES) | set(SCOPES) | set(DELETES):
         assert (ROOT / name).is_file()
     for path, src in [
+        ("telegram/callbacks.rs", (ROOT / "telegram/callbacks.rs").read_text().replace("mark_message_deleted_by_bot(", "lost(")),
+        ("features/first_comment/pipeline.rs", (ROOT / "features/first_comment/pipeline.rs").read_text().replace("archive::committed(", "bypass(")),
+        ("features/spam_review.rs", (ROOT / "features/spam_review.rs").read_text().replace("bot.edit_message_text(", "archive::public(chat, bot.edit_message_text(")),
+        ("other.rs", "async fn bypass(){bot.delete_message(chat,id).await;}"),
+        ("telegram/service_messages.rs", (ROOT / "telegram/service_messages.rs").read_text().replace("chat_id, audience, async", "chat_id, MessageAudience::Public, async")),
         ("other.rs", "async fn bypass(){bot.send_photo(photo).await;}"),
         ("telegram/render.rs", (ROOT / "telegram/render.rs").read_text().replace("archive::public(", "bypass(")),
         ("telegram/updates.rs", (ROOT / "telegram/updates.rs").read_text().replace("archive::scope(", "ignore(")),

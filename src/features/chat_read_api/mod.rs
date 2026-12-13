@@ -208,7 +208,7 @@ impl ChatReadApi {
                 ids.push(replied_to.message_id);
             }
         }
-        let polls = polls::projections(&self.pool, self.scope.discussion_chat_id, &ids).await?;
+        let polls = polls::projections(&self.pool, self.scope.discussion_chat_id, &ids).await;
         let projections = self
             .rich_message_projections(
                 &ids,
@@ -233,7 +233,7 @@ impl ChatReadApi {
             .iter()
             .map(|message| message.message_id)
             .collect::<Vec<_>>();
-        let polls = polls::projections(&self.pool, self.scope.discussion_chat_id, &ids).await?;
+        let polls = polls::projections(&self.pool, self.scope.discussion_chat_id, &ids).await;
         let projections = self
             .rich_message_projections(
                 &ids,

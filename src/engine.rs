@@ -9,7 +9,7 @@ use anatase_engine_api::{Conversation, Forgotten};
 use anatase_engine_api::{Failure, Statistics, StatsPeriod};
 
 pub(crate) struct Invocation<'a> {
-    failure: std::sync::OnceLock<anyhow::Error>,
+    failure: std::sync::Mutex<Option<anyhow::Error>>,
     config: &'a Config,
     pool: &'a sqlx::PgPool,
     chat: i64,
@@ -106,7 +106,10 @@ impl Conversation for Invocation<'_> {
             match root {
                 Ok(Some(root)) => root,
                 Ok(None) => return Ok(Forgotten::UnknownThread),
-                Err(error) => return Err(self.unavailable("thread_root", error)),
+                Err(error) => {
+                    self.unavailable("thread_root", error);
+                    return Ok(Forgotten::UnknownThread);
+                }
             }
         } else {
             0
@@ -296,8 +299,9 @@ impl Invocation<'_> {
     fn unavailable(&self, operation: &'static str, cause: impl Into<anyhow::Error>) -> Failure {
         // Keep the real typed chain local to this invocation. Neither the
         // engine-api error nor ordinary tracing fields expose database values.
-        let error = self.failure.get_or_init(|| cause.into().context(operation));
-        diagnose(operation, error);
+        let error = cause.into().context(operation);
+        diagnose(operation, &error);
+        *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
         Failure::Unavailable
     }
 }
@@ -320,12 +324,62 @@ pub(crate) fn diagnose(operation: &'static str, cause: &anyhow::Error) {
     let io = cause
         .chain()
         .find_map(|e| e.downcast_ref::<std::io::Error>().map(|e| e.kind()));
-    tracing::error!(target:"anatase::engine",operation,class,?code,?io,depth=cause.chain().count(),"scoped operation failed");
+    let pg = sql
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|db| db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>());
+    // Do not log server detail, query arguments, raw causes or request URLs.
+    let table = pg.and_then(|e| e.table());
+    let column = pg.and_then(|e| e.column());
+    let constraint = pg.and_then(|e| e.constraint());
+    tracing::error!(target:"anatase::engine",operation,class,?code,?io,?table,?column,?constraint,depth=cause.chain().count(),"scoped operation failed");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "ask")]
+    #[tokio::test]
+    async fn unavailable_thread_returns_the_safe_no_mutation_response() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        pool.close().await;
+        let mut config = crate::config::test_config();
+        config.ask_enabled = true;
+        config.discussion_chat_id = -1002;
+        config.agent_profile = Some(crate::features::ask::profile::AgentProfile {
+            key: "test".to_string(),
+            identity: "Custom".to_string(),
+            display_name: "Custom".to_string(),
+            community_context: "Test".to_string(),
+            system_prompt: "prompt".to_string(),
+            response_style: String::new(),
+            capability_document: None,
+            model_route: "ask".to_string(),
+            tool_allowlist: Vec::new(),
+            budgets: crate::llm::profiles::AgentBudgets {
+                max_steps: 1,
+                max_tool_calls: 1,
+                action_timeout_sec: 1,
+                total_timeout_sec: 1,
+                max_output_tokens: 1,
+            },
+            memory: crate::llm::profiles::AgentMemoryConfig {
+                enabled: false,
+                ..crate::llm::profiles::AgentMemoryConfig::default()
+            },
+        });
+        let state = crate::state::AppState::new(pool, config);
+        let msg=serde_json::from_value(serde_json::json!({"message_id":7,"date":1,"chat":{"id":-1002,"type":"supergroup","title":"fixture"},"from":{"id":123,"is_bot":false,"first_name":"test"},"text":"/forget","reply_to_message":{"message_id":5,"date":1,"chat":{"id":-1002,"type":"supergroup"},"text":"test"}})).unwrap();
+        let invocation = Invocation::bind(&state, &msg);
+        assert!(matches!(
+            invocation.forget().await,
+            Ok(Forgotten::UnknownThread)
+        ));
+        let failure = invocation.failure.lock().unwrap();
+        assert_eq!(failure.as_ref().unwrap().to_string(), "thread_root");
+    }
+
     #[tokio::test]
     async fn closed_database_preserves_cause_only_in_bound_diagnostics() {
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -339,12 +393,23 @@ mod tests {
             invocation.report(StatsPeriod::Day).await,
             Err(Failure::Unavailable)
         ));
-        let cause = invocation.failure.get().unwrap();
+        let cause = invocation.failure.lock().unwrap().take().unwrap();
         assert_eq!(cause.to_string(), "chat_report");
         assert!(matches!(
             cause.downcast_ref::<sqlx::Error>(),
             Some(sqlx::Error::PoolClosed)
         ));
         assert_eq!(format!("{:?}", Failure::Unavailable), "Unavailable");
+        invocation.unavailable("another", sqlx::Error::RowNotFound);
+        assert_eq!(
+            invocation
+                .failure
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .to_string(),
+            "another"
+        );
     }
 }

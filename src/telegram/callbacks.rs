@@ -182,6 +182,17 @@ async fn handle_spam_review_callback(
                 .await?;
             if let Some(message) = query.regular_message() {
                 bot.delete_message(message.chat.id, message.id).await?;
+                if let Err(error) = crate::db::telegram::mark_message_deleted_by_bot(
+                    &state.pool,
+                    message.chat.id.0,
+                    message.id.0,
+                    Some(reviewer_id),
+                    Some("spam_review"),
+                )
+                .await
+                {
+                    crate::engine::diagnose("review_tombstone", &error);
+                }
             }
         }
         Ok(None) => {

@@ -84,8 +84,28 @@ impl Drop for Pending {
     }
 }
 
+enum Write {
+    Message(Pending),
+    #[cfg(any(feature = "auto-comment", feature = "ask", test))]
+    Fence(tokio::sync::oneshot::Sender<bool>),
+    Unverified,
+}
+
+const WRITE_BUDGET: Duration = Duration::from_secs(2);
+
+// Only durable job transitions need a commit acknowledgement. Report pages
+// can continue sending while earlier writes complete.
+#[cfg(any(feature = "auto-comment", feature = "ask", test))]
+pub(crate) async fn committed() -> bool {
+    let Ok((_, writer)) = OUTBOX.try_with(Clone::clone) else {
+        return false;
+    };
+    let (ack, wait) = tokio::sync::oneshot::channel();
+    writer.send(Write::Fence(ack)).await.is_ok() && wait.await.unwrap_or(false)
+}
+
 tokio::task_local! {
-    static OUTBOX: (Option<i64>, mpsc::Sender<Pending>);
+    static OUTBOX: (Option<i64>, mpsc::Sender<Write>);
     static REPLY: Reply;
 }
 
@@ -93,11 +113,42 @@ tokio::task_local! {
 // consumer still drains every prior confirmation before returning the error.
 pub(crate) async fn scope<T>(state: &AppState, work: impl Future<Output = T> + Send) -> T {
     let work: std::pin::Pin<Box<dyn Future<Output = T> + Send + '_>> = Box::pin(work);
-    let (tx, mut rx) = mpsc::channel::<Pending>(32);
+    let (tx, mut rx) = mpsc::channel::<Write>(32);
     let send = async move { OUTBOX.scope((state.archive_bot_id, tx), work).await };
     let store = async {
-        while let Some(pending) = rx.recv().await {
-            store_pending(&state.pool, &state.config, pending).await;
+        let mut budget = WRITE_BUDGET;
+        let mut ok = true;
+        while let Some(write) = rx.recv().await {
+            match write {
+                #[cfg(any(feature = "auto-comment", feature = "ask", test))]
+                Write::Fence(ack) => {
+                    let _ = ack.send(ok);
+                }
+                Write::Unverified => ok = false,
+                Write::Message(pending) => {
+                    // Charge DB time, never Telegram latency. Once exhausted,
+                    // Pending::drop diagnoses every remaining confirmation.
+                    if budget.is_zero() {
+                        ok = false;
+                        continue;
+                    }
+                    let started = tokio::time::Instant::now();
+                    let stored = tokio::time::timeout(
+                        budget,
+                        store_pending(&state.pool, &state.config, pending),
+                    )
+                    .await;
+                    budget = budget.saturating_sub(started.elapsed());
+                    if stored.is_err() {
+                        tracing::error!("outgoing archive scope exhausted its write budget");
+                        budget = Duration::ZERO;
+                    }
+                    ok &= stored.unwrap_or(false);
+                }
+            }
+        }
+        if !ok {
+            tracing::warn!("one or more confirmed sends need archive reconciliation");
         }
     };
     tokio::join!(send, store).0
@@ -184,6 +235,11 @@ impl HealthArchive {
         let chat_id = pending.sent.chat.id.0;
         let message_id = pending.sent.id.0;
         if let Err(error) = self.0.try_send(pending) {
+            health::worker_polled(
+                WorkerId::HealthArchive.as_str(),
+                WorkerOutcome::Failed,
+                Duration::ZERO,
+            );
             let reason = match &error {
                 mpsc::error::TrySendError::Full(_) => "full",
                 mpsc::error::TrySendError::Closed(_) => "closed",
@@ -265,7 +321,9 @@ pub(crate) async fn deliver<E>(
             Ok((bot, tx)) => {
                 if let Some(pending) = Pending::capture(&sent, chat, bot, audience) {
                     // Dropping a failed enqueue also runs Pending's diagnostic.
-                    let _ = tx.send(pending).await;
+                    let _ = tx.send(Write::Message(pending)).await;
+                } else {
+                    let _ = tx.send(Write::Unverified).await;
                 }
             }
             Err(_) => tracing::error!(
@@ -333,6 +391,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_writes_share_one_budget_and_fail_the_commit_fence() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy(&format!(
+                "postgres://unused@{}/unused",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+        let mut state = AppState::new(pool, crate::config::test_config());
+        state.archive_bot_id = Some(777001);
+        assert!(state.config.chat_allows(-1002, |c| c.ingest));
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            scope(&state, async {
+                for id in 1..=40 {
+                    let sent = public(ChatId(-1002), async {
+                        Ok::<_, ()>(fixture(id, "confirmed", None))
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(sent.id.0, id);
+                }
+                assert!(!committed().await);
+            }),
+        )
+        .await
+        .expect("one stalled DB must not multiply the budget by page count");
+    }
+
+    #[tokio::test]
     async fn storage_failure_does_not_repeat_a_send_or_mask_transport_errors() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")
@@ -394,11 +484,12 @@ mod tests {
 
         let calls = Arc::new(AtomicI32::new(0));
         let sent = Arc::clone(&calls);
-        let app = Router::new().fallback(post(move || {
+        let app = Router::new().fallback(post(move |uri:axum::http::Uri| {
             let sent = Arc::clone(&sent);
             async move {
-                let id = 1700000300 + sent.fetch_add(1, Ordering::SeqCst);
-                Json(serde_json::json!({"ok": true, "result": fixture(id, "😀 22:13", None)}))
+                let edit=uri.path().to_ascii_lowercase().contains("edit");
+                let id = if edit { 1700000302 } else {1700000300 + sent.fetch_add(1, Ordering::SeqCst)};
+                Json(serde_json::json!({"ok": true, "result": fixture(id, "😀 22:13", edit.then_some(1700000010))}))
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -429,7 +520,6 @@ mod tests {
             Ok::<_, teloxide::RequestError>(())
         })
         .await;
-        server.abort();
         handlers.expect("health handler waited for a saturated archive")?;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let mut first = stalled_rx.try_recv()?;
@@ -439,6 +529,28 @@ mod tests {
             stalled_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+        let valid = serde_json::from_value(serde_json::json!({
+            "chat":{"id":-1002,"type":"supergroup","title":"fixture"},
+            "message_id":83,"date":1700000000,"text":"/ping",
+            "from":{"id":777002,"is_bot":false,"first_name":"fixture"}
+        }))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::telegram::command_handler::handle_command(
+                bot,
+                valid,
+                crate::telegram::commands::Command::parse("/ping", "fixture").unwrap(),
+                state,
+            ),
+        )
+        .await??;
+        server.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let mut final_edit = stalled_rx.try_recv()?;
+        assert_eq!(final_edit.sent.id.0, 1700000302);
+        assert!(final_edit.sent.edit_date().is_some());
+        final_edit.saved = true;
+        assert!(stalled_rx.try_recv().is_err());
         Ok(())
     }
 

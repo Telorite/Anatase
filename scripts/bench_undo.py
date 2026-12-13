@@ -63,6 +63,7 @@ async fn compare() -> anyhow::Result<()> {
         println!("UNDO {} n=100 statements={} hold_p50_us={} hold_p95_us={}",
             ["base","head","base-replay","head-replay"][k],calls[k][49],samples[k][49],samples[k][94]);
     }
+    assert!(calls.iter().flatten().all(|n|*n>0),"pg_stat_statements did not observe the workload");
     assert!(calls[1][49] <= calls[0][49] && calls[3][49] <= calls[2][49]);
     Ok(())
 }

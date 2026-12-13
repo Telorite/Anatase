@@ -736,7 +736,7 @@ mod tests {
             crate::features::stats::render_html::user_stats(Some(&data), None, -1001, &strings);
         for expected in [
             r#"<tg-time unix="1795523640" format=""#,
-            "2026-11-24 12:34",
+            "2026-11-24 15:34",
             r#"<tg-time unix="1795523601""#,
             r#"<tg-time unix="1795523650""#,
             r#"<tg-time unix="1795523701""#,

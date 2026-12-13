@@ -84,6 +84,7 @@ async fn disposable_poll_ingress_and_public_reads() -> Result<()> {
             let votes:Value=sqlx::query_scalar("select option_ids from telegram_poll_answers where chat_id=$1 and message_id=$2").bind(chat).bind(own).fetch_one(&pool).await?;
             ensure!(votes==json!(selected));
         }
+        verify_optional_poll_grant(&pool,&url,&cfg,parent).await?;
         let start=||{
         let mut command=tokio::process::Command::new(env!("CARGO_BIN_EXE_chat_db_mcp"));
         command.env_clear().env("ASK_DATABASE_URL",&url).env("MCP_MANIFEST",manifest_path())
@@ -123,6 +124,14 @@ async fn disposable_poll_ingress_and_public_reads() -> Result<()> {
         ensure!(apply_update(&pool,&update,bot,allowed).await?==1);
         ensure!(apply_update(&pool,&update,bot,allowed).await?==0);
         ingest_message(&pool,&original,&cfg).await?;
+        let mut wire=serde_json::to_value(&original)?;
+        wire["edit_date"]=json!(1700000200);
+        let edited: Message=serde_json::from_value(wire)?;
+        for _ in 0..2 {
+            tg_ai_bot_teloxide::db::telegram::save_edited_telegram_message(&pool,&edited,&cfg).await?;
+        }
+        let count:i32=sqlx::query_scalar("select edit_count from telegram_messages where chat_id=$1 and message_id=$2").bind(chat).bind(parent).fetch_one(&pool).await?;
+        ensure!(count==1);
         client.close().await?;
         let mut client=().serve(TokioChildProcess::new(start())?).await?;
         let reopened=raw_mcp_call(&mut client,"chat.get_message",json!({"message_id":parent})).await?;
@@ -175,23 +184,13 @@ async fn disposable_poll_upgrade_replays_only_same_chat_service_history() -> Res
         sqlx::query("insert into telegram_messages(chat_id,message_id,user_id,raw_json) values($1,$2,$3,$4)")
             .bind(chat).bind(id).bind(unique_user_id()).bind(raw).execute(&mut *tx).await?;
     }
-    let migration = include_str!("../../migrations/20261213121500_telegram_poll_updates.sql");
-    let start = migration.find("with events as (").unwrap();
-    let end = migration
-        .find("create function public.telegram_poll_overlay")
-        .unwrap();
-    sqlx::raw_sql(&migration[start..end])
+    for _ in 0..2 {
+        sqlx::raw_sql(include_str!(
+            "../../migrations/polls/20261213151200_history.sql"
+        ))
         .execute(&mut *tx)
         .await?;
-    let start = migration
-        .find("update public.telegram_messages m set poll_options")
-        .unwrap();
-    let end = migration
-        .find("create view mcp_private.telegram_poll_status")
-        .unwrap();
-    sqlx::raw_sql(&migration[start..end])
-        .execute(&mut *tx)
-        .await?;
+    }
     let row: (String, Value) = sqlx::query_as(
         "select text,poll_options from telegram_messages where chat_id=$1 and message_id=$2",
     )
@@ -202,5 +201,146 @@ async fn disposable_poll_upgrade_replays_only_same_chat_service_history() -> Res
     ensure!(row.0 == "Q\nFirst\noption-2");
     ensure!(row.1[1]["persistent_id"] == "kept" && row.1[1].get("voter_count").is_none());
     tx.rollback().await?;
+    Ok(())
+}
+
+#[ignore = "requires a migrated disposable TEST_DATABASE_URL"]
+#[tokio::test]
+async fn disposable_poll_events_before_parent_survive_restart_and_replay() -> Result<()> {
+    let _guard = MCP_TEST_ENV_LOCK.lock().await;
+    let url = std::env::var("TEST_DATABASE_URL")?;
+    let pool = sqlx::PgPool::connect(&url).await?;
+    let mut cfg = Config::from_env()?;
+    cfg.community.moderation.enabled = false;
+    cfg.community.moderation.qr_evidence_enabled = false;
+    cfg.chat_retrieval_embeddings_enabled = false;
+    let chat = cfg.discussion_chat_id;
+    let bot = unique_user_id();
+    let user = unique_user_id();
+    let mut ids = [0; 3].map(|_| unique_public_fixture_message_id());
+    ids.sort();
+    let [own, parent, service] = ids;
+    let id = format!("early-{own}");
+    let other = format!("dynamic-{parent}");
+    let meta = json!({"id":chat,"type":"supergroup"});
+    let mut poll = json!({"id":id,"question":"Early?","type":"regular","is_anonymous":false,
+        "is_closed":false,"allows_multiple_answers":true,"total_voter_count":0,
+        "options":[{"persistent_id":"first","text":"One","voter_count":0}]});
+    let owner = json!({"id":bot,"is_bot":true,"first_name":"test"});
+    let message: Message = serde_json::from_value(json!({"message_id":own,"date":1700000000,
+        "from":owner,"chat":meta,"poll":poll}))?;
+    poll["is_closed"] = json!(true);
+    poll["total_voter_count"] = json!(1);
+    poll["options"][0]["voter_count"] = json!(1);
+    let close: Update = serde_json::from_value(json!({"update_id":100,"poll":poll}))?;
+    let answer: Update = serde_json::from_value(
+        json!({"update_id":99,"poll_answer":{"poll_id":id,
+        "user":{"id":user,"is_bot":false,"first_name":"test"},"option_ids":[0],"option_persistent_ids":["first"]}}),
+    )?;
+    let option: Message = serde_json::from_value(
+        json!({"message_id":service,"date":1700000001,"from":owner,"chat":meta,
+        "poll_option_added":{"poll_message":{"date":0,"message_id":parent,"chat":meta},
+        "option_persistent_id":"second","option_text":"Second"}}),
+    )?;
+    for u in [&close, &answer, &close] {
+        ensure!(apply_update(&pool, u, bot, |c| c == chat).await? == 0);
+    }
+    ingest_message(&pool, &option, &cfg).await?;
+    pool.close().await;
+    let pool = sqlx::PgPool::connect(&url).await?;
+    poll["id"] = json!(other);
+    poll["is_closed"] = json!(false);
+    let dynamic: Message = serde_json::from_value(json!({"message_id":parent,"date":1700000000,
+        "from":owner,"chat":meta,"poll":poll}))?;
+    for m in [&message, &dynamic, &message] {
+        ingest_message(&pool, m, &cfg).await?;
+    }
+    let snapshot: (String, i64, i64) = sqlx::query_as(
+        "select raw_json#>>'{poll,is_closed}',poll_update_id,
+        (select count(*) from telegram_poll_answers where chat_id=$1 and message_id=$2)
+        from telegram_messages where chat_id=$1 and message_id=$2",
+    )
+    .bind(chat)
+    .bind(own)
+    .fetch_one(&pool)
+    .await?;
+    ensure!(snapshot == ("true".into(), 100, 1));
+    let text: String =
+        sqlx::query_scalar("select text from telegram_messages where chat_id=$1 and message_id=$2")
+            .bind(chat)
+            .bind(parent)
+            .fetch_one(&pool)
+            .await?;
+    ensure!(text.contains("Second"));
+    let pending: i64 =
+        sqlx::query_scalar("select count(*) from telegram_poll_inbox where target=any($1)")
+            .bind(vec![
+                format!("poll:{id}"),
+                format!("option:{chat}:{parent}"),
+            ])
+            .fetch_one(&pool)
+            .await?;
+    ensure!(pending == 0);
+    sqlx::query("delete from telegram_messages where chat_id=$1 and message_id=any($2)")
+        .bind(chat)
+        .bind(ids.as_slice())
+        .execute(&pool)
+        .await?;
+    sqlx::query("delete from telegram_chat_users where chat_id=$1 and telegram_user_id=$2")
+        .bind(chat)
+        .bind(bot)
+        .execute(&pool)
+        .await?;
+    sqlx::query("delete from telegram_user_profiles where telegram_user_id=$1")
+        .bind(bot)
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+async fn verify_optional_poll_grant(
+    pool: &sqlx::PgPool,
+    url: &str,
+    cfg: &Config,
+    id: i32,
+) -> Result<()> {
+    use tg_ai_bot_teloxide::features::chat_read_api::{ChatReadApi, catalog::PublicCatalog};
+    let reader = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("set role nedobot_mcp_ro").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await?;
+    let scope = cfg.mcp_read_scope()?;
+    let catalog = PublicCatalog::load(manifest_path().to_str().unwrap(), &scope)?;
+    let api = ChatReadApi::new(reader, scope, catalog)?;
+    ensure!(
+        api.message_context(id, 0, 0)
+            .await?
+            .iter()
+            .any(|m| m.message_id == id && m.poll.is_some())
+    );
+    sqlx::query("revoke select on mcp_private.telegram_poll_status from nedobot_mcp_ro")
+        .execute(pool)
+        .await?;
+    let degraded = api.message_context(id, 0, 0).await;
+    sqlx::query("grant select on mcp_private.telegram_poll_status to nedobot_mcp_ro")
+        .execute(pool)
+        .await?;
+    ensure!(
+        degraded?
+            .iter()
+            .any(|m| m.message_id == id && m.poll.is_none())
+    );
+    ensure!(
+        api.message_context(id, 0, 0)
+            .await?
+            .iter()
+            .any(|m| m.message_id == id && m.poll.is_some())
+    );
     Ok(())
 }

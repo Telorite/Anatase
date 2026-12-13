@@ -91,14 +91,30 @@ pub async fn handle_poll_update(update: Update, state: AppState) -> ResponseResu
     let Some(bot) = state.archive_bot_id else {
         return Ok(());
     };
-    match crate::db::polls::apply_update(&state.pool, &update, bot, |chat| {
-        managed_chat_allows(&state.config, chat, |c| c.ingest)
-    })
-    .await
-    {
-        Ok(0) => tracing::debug!(update_id = update.id.0, "duplicate or unmatched poll event"),
-        Ok(_) => tracing::debug!(update_id = update.id.0, "poll event persisted"),
-        Err(err) => tracing::error!(update_id=update.id.0,%err,"failed to persist poll event"),
+    for attempt in 0..3 {
+        match crate::db::polls::apply_update(&state.pool, &update, bot, |chat| {
+            managed_chat_allows(&state.config, chat, |c| c.ingest)
+        })
+        .await
+        {
+            Ok(changed) => {
+                tracing::debug!(update_id = update.id.0, changed, "poll event processed");
+                return Ok(());
+            }
+            Err(err) => {
+                crate::engine::diagnose("poll_update", &err);
+                if attempt == 2 {
+                    tracing::error!(
+                        update_id = update.id.0,
+                        "poll update could not be committed"
+                    );
+                    return Err(teloxide::RequestError::Io(
+                        std::io::Error::other("poll storage unavailable").into(),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 << attempt)).await;
+            }
+        }
     }
     Ok(())
 }

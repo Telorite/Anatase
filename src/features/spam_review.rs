@@ -400,7 +400,9 @@ async fn send_review_message(
     bot: &Bot,
     review: &SpamReview,
 ) -> Result<i32, teloxide::RequestError> {
-    crate::telegram::archive::public(ChatId(review.destination_chat_id), async {
+    // Temporary reviewer controls carry sensitive risk signals. Never
+    // publish a review card or its edits in the public read model.
+    async {
         let result = if let Some(message_id) = review.notification_message_id {
             bot.edit_message_text(
                 ChatId(review.destination_chat_id),
@@ -469,7 +471,7 @@ async fn send_review_message(
             }
             Err(error) => Err(error),
         }
-    })
+    }
     .await
     .map(|sent| sent.id.0)
 }

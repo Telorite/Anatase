@@ -61,7 +61,13 @@ impl AppState {
     /// Operator jobs bypass the dispatcher's preflight.
     pub async fn bind_archive_identity(mut self, bot: &teloxide::Bot) -> anyhow::Result<Self> {
         use teloxide::prelude::Requester;
-        self.archive_bot_id = Some(i64::try_from(bot.get_me().await?.id.0)?);
+        let me = tokio::time::timeout(std::time::Duration::from_secs(8), bot.get_me()).await??;
+        let id = i64::try_from(me.id.0)?;
+        if let Some(expected) = std::env::var_os("ANATASE_EXPECTED_BOT_ID") {
+            let parsed = expected.to_str().and_then(|v| v.parse::<i64>().ok());
+            anyhow::ensure!(parsed == Some(id), "unexpected operator bot identity");
+        }
+        self.archive_bot_id = Some(id);
         Ok(self)
     }
 

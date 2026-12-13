@@ -1137,3 +1137,80 @@ async fn simultaneous_undo_deliveries_revoke_one_warning_once() -> anyhow::Resul
     cleanup(&pool, &[user], &[batch.id, undo.id]).await;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "run against the disposable local test database"]
+async fn undo_facts_distinguish_inflight_restore_and_expiration() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let user = Utc::now().timestamp_micros() + 7_000_000_000;
+    let actor = user + 1;
+    let batch = |command| {
+        create_batch(
+            &pool,
+            CHAT_ID,
+            actor,
+            MESSAGE_ID.fetch_add(1, Ordering::Relaxed),
+            command,
+        )
+    };
+    let original = batch("mute").await?;
+    let undo = batch("undo").await?;
+    let restore = batch("undo").await?;
+    let later = batch("undo").await?;
+    let id = prepare_action(
+        &pool,
+        ActionPreparation {
+            batch_id: original.id,
+            chat_id: CHAT_ID,
+            target_user_id: user,
+            actor_user_id: actor,
+            action: "mute",
+            reason: None,
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            automatic: false,
+        },
+    )
+    .await?
+    .unwrap();
+    mark_action_succeeded(&pool, id).await?;
+    let claim = |attempt, target| claim_undo_action(&pool, attempt, target, id, actor);
+    assert_eq!(
+        claim(undo.id, original.id).await?,
+        UndoClaim::RestrictionClaimed
+    );
+    assert_eq!(claim(restore.id, original.id).await?, UndoClaim::Conflict);
+    assert!(start_undo_operation(&pool, undo.id, id).await?);
+    assert_eq!(claim(undo.id, original.id).await?, UndoClaim::Conflict);
+    finish_undo(&pool, undo.id, id, actor, true, false, false).await?;
+    for _ in 0..2 {
+        assert_eq!(
+            claim(restore.id, undo.id).await?,
+            UndoClaim::RestrictionReapplyClaimed
+        );
+    }
+    assert!(start_undo_operation(&pool, restore.id, id).await?);
+    finish_undo(&pool, restore.id, id, actor, true, false, true).await?;
+    sqlx::query(
+        "update manual_moderation_actions set created_at=now()-interval '1 hour',expires_at=now()-interval '1 second' where id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await?;
+    assert_eq!(claim(later.id, restore.id).await?, UndoClaim::Expired);
+    let facts: (String, Vec<String>) = sqlx::query_as(
+        "select status,array(select operation_kind::text from manual_moderation_operations
+        where action_id=$1 order by id) from manual_moderation_actions where id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(facts.0, "expired");
+    assert_eq!(facts.1, ["apply", "undo", "restore"]);
+    cleanup(
+        &pool,
+        &[user],
+        &[original.id, undo.id, restore.id, later.id],
+    )
+    .await;
+    Ok(())
+}

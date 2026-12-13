@@ -293,6 +293,21 @@ pub(crate) async fn save_update_message(
     config: &Config,
     update: Option<i64>,
 ) -> anyhow::Result<MessagePersistenceOutcome> {
+    if msg.poll().is_some()
+        || matches!(
+            msg.kind,
+            teloxide::types::MessageKind::PollOptionAdded(_)
+                | teloxide::types::MessageKind::PollOptionDeleted(_)
+        )
+    {
+        for delay in [100, 200] {
+            match save_message(pool, msg, config, false, None, update).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => crate::engine::diagnose("poll_message_retry", &error),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+    }
     save_message(pool, msg, config, false, None, update).await
 }
 
@@ -338,7 +353,9 @@ async fn save_message(
         upsert_user_profile(pool, reply_user).await?;
     }
     let mut tx = pool.begin().await?;
-    let old_outgoing = if outgoing {
+    super::polls::lock_parent(&mut tx, msg).await?;
+    let poll_edit = msg.poll().is_some() && msg.edit_date().is_some();
+    let old_outgoing = if outgoing || poll_edit {
         // A row lock alone cannot serialize two first observations of a
         // missing row. Scope the transaction lock to the Telegram message.
         sqlx::query("select pg_advisory_xact_lock(hashtextextended(format('anatase:confirmed:%s:%s', $1::bigint, $2::integer), 0))")
@@ -351,6 +368,21 @@ async fn save_message(
     } else {
         None
     };
+    if poll_edit && let Some(old) = old_outgoing.as_ref() {
+        // A message edit can carry a stale copy of a closed poll. Keep the
+        // standalone Poll snapshot, and merge service options into search text.
+        let (snapshot,options):(Option<i64>,Option<serde_json::Value>)=sqlx::query_as(
+            "select poll_update_id,poll_options from telegram_messages where chat_id=$1 and message_id=$2")
+            .bind(msg.chat.id.0).bind(msg.id.0).fetch_one(&mut *tx).await?;
+        if snapshot.is_some() && old.raw_json["poll"]["id"] == projection.raw_json["poll"]["id"] {
+            projection.raw_json["poll"] = old.raw_json["poll"].clone();
+        }
+        projection.text = sqlx::query_scalar("select public.telegram_poll_text($1,$2)")
+            .bind(&projection.raw_json["poll"])
+            .bind(options)
+            .fetch_one(&mut *tx)
+            .await?;
+    }
     let updated: Option<(bool,)> = sqlx::query_as(
         r#"
         insert into telegram_messages
@@ -381,8 +413,10 @@ async fn save_message(
             edited_at = coalesce(excluded.edited_at, telegram_messages.edited_at),
             updated_at = now()
         where ((telegram_messages.raw_json ? 'poll') is not true or
-             (excluded.edited_at is not null and telegram_messages.poll_update_id is null
-              and telegram_messages.poll_options is null)) and ($22::timestamptz is null or (
+             (excluded.edited_at is not null
+              and telegram_messages.raw_json#>>'{poll,id}'=excluded.raw_json#>>'{poll,id}'
+              and (telegram_messages.edited_at is null or excluded.edited_at>telegram_messages.edited_at)
+              and telegram_messages.raw_json is distinct from excluded.raw_json)) and ($22::timestamptz is null or (
             telegram_messages.user_id = excluded.user_id and
             (telegram_messages.edited_at is null or excluded.edited_at >= telegram_messages.edited_at)
             and telegram_messages.raw_json is distinct from excluded.raw_json
@@ -412,7 +446,7 @@ async fn save_message(
     .bind(projection.has_links)
     .bind(projection.is_forwarded)
     .bind(outgoing.then_some(msg.date))
-    .bind(if outgoing {msg.edit_date().copied()} else {None})
+    .bind(if outgoing || poll_edit {msg.edit_date().copied()} else {None})
     .fetch_optional(&mut *tx)
     .await?;
     let Some((inserted,)) = updated else {
@@ -423,7 +457,9 @@ async fn save_message(
             inserted: false,
         });
     };
-    super::polls::on_message(&mut tx, msg, outgoing, update).await?;
+    if config.chat_allows(msg.chat.id.0, |c| c.ingest) {
+        super::polls::on_message(&mut tx, msg, outgoing, update).await?;
+    }
     if inserted {
         upsert_chat_user_activity(&mut tx, msg, projection.source_channel_id).await?;
     }
@@ -441,7 +477,7 @@ async fn save_message(
         )
         .await?;
     }
-    if outgoing {
+    if outgoing || poll_edit {
         store_confirmed_effects(&mut tx, msg, config, &projection, old_outgoing.as_ref()).await?;
         tx.commit().await?;
         return Ok(MessagePersistenceOutcome {
@@ -551,6 +587,17 @@ pub async fn save_edited_telegram_message(
     msg: &Message,
     config: &Config,
 ) -> anyhow::Result<MessagePersistenceOutcome> {
+    if msg.poll().is_some() && msg.edit_date().is_some() {
+        let saved = save_telegram_message(pool, msg, config).await?;
+        enqueue_message_embedding_if_enabled(
+            pool,
+            config.chat_retrieval_embeddings_enabled,
+            msg.chat.id.0,
+            msg.id.0,
+        )
+        .await?;
+        return Ok(saved);
+    }
     let old = load_message_snapshot(pool, msg.chat.id.0, msg.id.0).await?;
     let new_text = message_text(msg);
     let new_raw_json = crate::telegram::entities::serialize_stored_message(msg)?;
