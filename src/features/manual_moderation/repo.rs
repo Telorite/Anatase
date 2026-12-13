@@ -51,12 +51,9 @@ pub enum WarningSelection {
     Id(i64),
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct PreparedAction {
-    pub id: i64,
-    pub status: String,
-    pub expires_at: Option<DateTime<Utc>>,
-}
+// The fork's PreparedAction is field-identical; sqlx::FromRow is the
+// only local addition, applied by mapping tuples at the two query sites.
+pub use teloxide_moderation::PreparedAction;
 
 #[derive(Debug, Clone)]
 pub struct PreparedRestrictionRevoke {
@@ -522,7 +519,7 @@ async fn prepare_action_locked(
     expire_target_actions(tx, chat_id, target_user_id).await?;
 
     if idempotent {
-        let existing = sqlx::query_as::<_, PreparedAction>(
+        let existing = sqlx::query_as::<_, (i64, String, Option<DateTime<Utc>>)>(
             r#"select id, status, expires_at
                from manual_moderation_actions
                where batch_id = $1 and target_user_id = $2 and action = $3
@@ -532,7 +529,12 @@ async fn prepare_action_locked(
         .bind(target_user_id)
         .bind(action)
         .fetch_optional(&mut **tx)
-        .await?;
+        .await?
+        .map(|(id, status, expires_at)| PreparedAction {
+            id,
+            status,
+            expires_at,
+        });
         if existing.is_some() {
             return Ok(existing);
         }
@@ -660,14 +662,18 @@ async fn prepare_action_locked(
         None,
     )
     .await?;
-    let prepared = sqlx::query_as::<_, PreparedAction>(
+    let (id, status, expires_at) = sqlx::query_as::<_, (i64, String, Option<DateTime<Utc>>)>(
         r#"select id, status, expires_at
            from manual_moderation_actions where id = $1"#,
     )
     .bind(action_id)
     .fetch_one(&mut **tx)
     .await?;
-    Ok(Some(prepared))
+    Ok(Some(PreparedAction {
+        id,
+        status,
+        expires_at,
+    }))
 }
 
 pub async fn mark_action_succeeded(pool: &PgPool, action_id: i64) -> anyhow::Result<()> {
