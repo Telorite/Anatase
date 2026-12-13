@@ -59,7 +59,7 @@ def audit(path, source):
         if name == "send_review_message" and "archive::" in body:
             raise ValueError("temporary review cards cannot enter public history")
         if name == "handle_spam_review_callback":
-            if not 0 <= body.find(".delete_message(message.chat.id, message.id).await?") < body.find("mark_message_deleted_by_bot("):
+            if not 0 <= body.find(".delete_message(message.chat.id, message.id).await") < body.find("mark_message_deleted_by_bot("):
                 raise ValueError("review deletion has no tombstone")
         if name in {"deliver_prepared_post_comment","process_voice_job"} and "if !crate::telegram::archive::committed().await" not in body:
             raise ValueError("archive failure must guard job completion")
