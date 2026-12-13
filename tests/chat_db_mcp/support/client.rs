@@ -119,6 +119,10 @@ cp "$root/source.vtt" "$(dirname -- "$output")/fixture.ru.vtt"
 "##,
     )?;
     std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755))?;
+    // Keep the synthetic provider output on the same filesystem as its fixture.
+    if std::env::var_os("TMPDIR").is_some() {
+        config.ask_db_mcp_env.push("TMPDIR".into());
+    }
     config.youtube_subtitles_enabled = true;
     config.youtube_subtitles_command = Some(command.to_str().unwrap().to_owned());
     config.youtube_subtitles_languages = vec!["ru".into()];

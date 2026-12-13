@@ -31,9 +31,8 @@ use crate::features::first_comment::clean::{clean_post_for_llm, should_generate_
 #[cfg(feature = "auto-comment")]
 use crate::features::first_comment::render::build_comment_html;
 use crate::features::ingest::{ingest_message, is_managed_chat, managed_chat_allows};
-use crate::features::stats::report::send_user_stats;
-use crate::features::stats::strings::StatsStrings;
-use crate::features::stats::types::{StatsPeriod, StatsRender};
+#[cfg(test)]
+use crate::features::stats::types::StatsRender;
 #[cfg(feature = "moderation")]
 use crate::features::{
     labels,
@@ -52,11 +51,28 @@ use crate::telegram::media::{download_ask_sandbox_document, download_largest_pho
 #[cfg(feature = "ask")]
 use crate::telegram::render::escape_html;
 use crate::telegram::service_messages::{self, MessageAudience};
+#[cfg(test)]
+use crate::{
+    features::stats::types::StatsPeriod,
+    telegram::commands::{parse_top_word_args, parse_user_stats_args, status_period_from_args},
+};
+#[cfg(test)]
+use anatase_commands::render_from_args;
 
 mod actions;
 mod read_only;
 
 pub async fn handle_command(
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: Message,
+    cmd: Command,
+    state: AppState,
+) -> ResponseResult<()> {
+    crate::telegram::archive::scope(&state.clone(), handle_command_scoped(bot, msg, cmd, state))
+        .await
+}
+
+async fn handle_command_scoped(
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     msg: Message,
     cmd: Command,
@@ -166,15 +182,6 @@ fn command_audience(msg: &Message, state: &AppState) -> Option<MessageAudience> 
     command_audience_with_ephemeral_override(msg, state, false)
 }
 
-fn command_audience_for_args(
-    msg: &Message,
-    state: &AppState,
-    args: &str,
-) -> Option<MessageAudience> {
-    let request_ephemeral = args.split_whitespace().any(is_ephemeral_flag);
-    command_audience_with_ephemeral_override(msg, state, request_ephemeral)
-}
-
 fn command_audience_with_ephemeral_override(
     msg: &Message,
     state: &AppState,
@@ -217,21 +224,6 @@ async fn send_command_reply_html(
     text: impl Into<String>,
 ) -> ResponseResult<Option<Message>> {
     let Some(audience) = command_audience(msg, state) else {
-        return Ok(None);
-    };
-    service_messages::send_html_reply(bot, msg.chat.id, msg.id, text, audience)
-        .await
-        .map(Some)
-}
-
-async fn send_command_reply_html_for_args(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    msg: &Message,
-    state: &AppState,
-    args: &str,
-    text: impl Into<String>,
-) -> ResponseResult<Option<Message>> {
-    let Some(audience) = command_audience_for_args(msg, state, args) else {
         return Ok(None);
     };
     service_messages::send_html_reply(bot, msg.chat.id, msg.id, text, audience)
@@ -632,31 +624,56 @@ async fn handle_ask_command(
     };
     let (stop_heartbeat, mut heartbeat_stop) = tokio::sync::oneshot::channel();
     let (lease_lost_tx, lease_lost_rx) = tokio::sync::oneshot::channel();
+    // Once the pre-delivery fence passes, a late heartbeat failure must
+    // not cancel the in-flight send: Telegram may already have accepted
+    // the answer, and cancelling here risks a duplicate on redelivery.
+    let delivery_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let heartbeat_delivery_started = delivery_started.clone();
     let heartbeat_pool = state.pool.clone();
     let heartbeat_instance = instance_id.clone();
     let heartbeat_chat_id = msg.chat.id.0;
     let heartbeat_message_id = msg.id.0;
     let heartbeat = tokio::spawn(async move {
         let mut lease_lost_tx = Some(lease_lost_tx);
+        // One transient renew failure must not cancel a healthy
+        // generation: the lease outlives several 60s ticks, so only
+        // sustained failure (or an explicit not-renewed) loses it.
+        let mut consecutive_errors: u32 = 0;
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
                     match crate::features::ask::gateway::renew_update(
                         &heartbeat_pool, &heartbeat_instance, heartbeat_chat_id, heartbeat_message_id, claim_token,
                     ).await {
-                        Ok(true) => {}
+                        Ok(true) => consecutive_errors = 0,
                         Ok(false) => {
+                            if heartbeat_delivery_started
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                tracing::warn!("ask lease lost after delivery started; not cancelling the send");
+                                break;
+                            }
                             if let Some(sender) = lease_lost_tx.take() {
                                 let _ = sender.send(());
                             }
                             break;
                         }
                         Err(error) => {
-                            tracing::error!(%error, "failed to renew ask update idempotency lease");
-                            if let Some(sender) = lease_lost_tx.take() {
-                                let _ = sender.send(());
+                            consecutive_errors += 1;
+                            if consecutive_errors >= 5 {
+                                if heartbeat_delivery_started
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    tracing::warn!("ask lease renewals failing after delivery started; not cancelling the send");
+                                    break;
+                                }
+                                tracing::error!(%error, consecutive_errors, "ask update idempotency lease renewals keep failing; cancelling generation");
+                                if let Some(sender) = lease_lost_tx.take() {
+                                    let _ = sender.send(());
+                                }
+                                break;
                             }
-                            break;
+                            tracing::warn!(%error, consecutive_errors, "transient ask lease renew failure; retrying next tick");
                         }
                     }
                 }
@@ -665,7 +682,7 @@ async fn handle_ask_command(
         }
     });
     let result = crate::features::ask::gateway::run_while_claimed(
-        run_ask_command(bot, msg, state, question, claim_token),
+        run_ask_command(bot, msg, state, question, claim_token, delivery_started),
         lease_lost_rx,
     )
     .await;
@@ -747,6 +764,7 @@ async fn run_ask_command(
     state: &AppState,
     question: &str,
     claim_token: uuid::Uuid,
+    delivery_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> ResponseResult<()> {
     let config = &state.config;
     let Some(user) = msg.from.as_ref() else {
@@ -912,7 +930,9 @@ async fn run_ask_command(
     )
     .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            delivery_started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(false) => {
             tracing::warn!(
                 message_id = msg.id.0,
@@ -932,25 +952,17 @@ async fn run_ask_command(
             let ask_run_id = answer.ask_run_id;
             let pending_conversation_memory = answer.pending_conversation_memory;
             let rendered = answer.rendered;
-            match drafter
-                .finish(rendered.rich_message.skip_entity_detection(true))
-                .await
+            match crate::telegram::archive::reply(
+                msg,
+                None,
+                crate::telegram::archive::public(
+                    msg.chat.id,
+                    drafter.finish(rendered.rich_message.skip_entity_detection(true)),
+                ),
+            )
+            .await
             {
-                Ok(sent) => {
-                    if let Err(err) = ingest_message(&state.pool, &sent, &state.config).await {
-                        tracing::warn!(%err, message_id = sent.id.0, "failed to save /ask answer message");
-                    }
-                    if let Err(err) = crate::db::telegram::record_bot_reply(
-                        &state.pool,
-                        sent.chat.id.0,
-                        sent.id.0,
-                        msg,
-                        None,
-                    )
-                    .await
-                    {
-                        tracing::warn!(%err, "failed to save /ask reply relationship");
-                    }
+                Ok(_) => {
                     record_ask_delivery(
                         state,
                         ask_run_id,
@@ -983,14 +995,19 @@ async fn run_ask_command(
             tracing::warn!(%err, error_kind = err.kind.as_str(), "ask assistant failed");
             let ask_run_id = err.ask_run_id;
             let failure_message = ask_failure_message(err.kind);
-            match drafter
-                .finish(InputRichMessage::markdown(failure_message).skip_entity_detection(true))
-                .await
+            match crate::telegram::archive::reply(
+                msg,
+                Some(failure_message),
+                crate::telegram::archive::public(
+                    msg.chat.id,
+                    drafter.finish(
+                        InputRichMessage::markdown(failure_message).skip_entity_detection(true),
+                    ),
+                ),
+            )
+            .await
             {
-                Ok(sent) => {
-                    if let Err(err) = ingest_message(&state.pool, &sent, &state.config).await {
-                        tracing::warn!(%err, message_id = sent.id.0, "failed to save /ask failure message");
-                    }
+                Ok(_) => {
                     record_ask_delivery(
                         state,
                         ask_run_id,
@@ -1027,100 +1044,18 @@ async fn handle_forget_command(
     msg: &Message,
     state: &AppState,
 ) -> ResponseResult<()> {
-    let Some(user) = msg.from.as_ref().filter(|user| !user.is_bot) else {
-        return Ok(());
-    };
-    let config = &state.config;
-    let default_chat = config
-        .community
-        .ask
-        .default_chat
-        .as_deref()
-        .and_then(|key| config.chat_by_key(key))
-        .map(|chat| chat.config.id);
-    let private_allowed = msg.chat.is_private()
-        && default_chat.is_some()
-        && config.ask_private_user_ids.contains(&(user.id.0 as i64));
-    let chat_allowed = managed_chat_allows(config, msg.chat.id.0, |chat| chat.ask);
-    if !config.ask_enabled || (!private_allowed && !chat_allowed) {
-        return Ok(());
-    }
-    let retrieval_scope_chat_id =
-        ask_retrieval_scope_chat_id(msg.chat.id.0, msg.chat.is_private(), default_chat);
-    if !msg.chat.is_private()
-        && config
-            .mcp_read_scope_for_chat(retrieval_scope_chat_id)
-            .is_err()
-    {
-        send_command_html(bot, msg, state, "Не могу проверить область этого диалога.").await?;
-        return Ok(());
-    }
-    let Some(profile) = config.agent_profile.as_ref() else {
-        return Ok(());
-    };
-    // Private messages are never ingested into the group read model. Their
-    // memory is scoped to the actual DM chat with root 0, so /forget can never
-    // resolve a coincidentally equal group message ID.
-    let thread_root_message_id = if msg.chat.is_private() {
-        0
-    } else if let Some(reply) = msg.reply_to_message() {
-        let root = sqlx::query_scalar::<_, i32>(
-            r#"with recursive chain(message_id, reply_to_message_id, depth) as (
-                   select message_id, reply_to_message_id, 0 from telegram_messages
-                   where chat_id = $1 and message_id = $2 and not is_automatic_forward
-                   union all
-                   select parent.message_id, parent.reply_to_message_id, child.depth + 1
-                   from telegram_messages parent join chain child
-                     on parent.message_id = child.reply_to_message_id
-                   where parent.chat_id = $1 and not parent.is_automatic_forward and child.depth < 100
-               ) select message_id from chain where reply_to_message_id is null
-                 order by depth desc limit 1"#,
-        )
-        .bind(retrieval_scope_chat_id)
-        .bind(reply.id.0)
-        .fetch_optional(&state.pool)
-        .await;
-        match root {
-            Ok(Some(root)) => root,
-            _ => {
-                send_command_html(
-                    bot,
-                    msg,
-                    state,
-                    "Не могу подтвердить цепочку ответа; память не изменена.",
-                )
-                .await?;
-                return Ok(());
-            }
+    use anatase_engine_api::Failure;
+    let engine = crate::engine::Invocation::bind(state, msg);
+    let response = match anatase_commands::forget(&engine).await {
+        Err(Failure::Denied) => return Ok(()),
+        Err(Failure::Unavailable) => {
+            "Не удалось подтвердить удаление памяти. Повторите /forget позже."
         }
-    } else {
-        0
+        Ok(response) => response,
     };
-    let mut scope = crate::features::ask::conversation_memory::ConversationScope {
-        instance_id: config.community.instance.id.clone(),
-        profile_key: profile.key.clone(),
-        chat_id: msg.chat.id.0,
-        thread_root_message_id,
-        participant_user_id: user.id.0 as i64,
-        memory_epoch: 0,
-    };
-    scope.memory_epoch =
-        crate::features::ask::conversation_memory::capture_epoch(&state.pool, &scope)
-            .await
-            .map_err(|error| {
-                tracing::error!(%error, "failed to capture conversation memory epoch for /forget");
-                teloxide::RequestError::Io(
-                    std::io::Error::other("forget scope validation failed").into(),
-                )
-            })?;
-    crate::features::ask::conversation_memory::forget_conversation(&state.pool, &scope)
+    send_command_html(bot, msg, state, response)
         .await
-        .map_err(|error| {
-            tracing::error!(%error, "failed to forget conversation memory");
-            teloxide::RequestError::Io(std::io::Error::other("forget failed").into())
-        })?;
-    send_command_html(bot, msg, state, "Память этого диалога забыта.").await?;
-    Ok(())
+        .map(|_| ())
 }
 
 #[cfg(feature = "ask")]
@@ -1176,7 +1111,7 @@ async fn fallback_after_finish_error(
         certainty,
         fallback.status,
         || async {
-            let sent = send_ask_fallback(bot, command, state, &fallback.text).await;
+            let sent = send_ask_fallback(bot, command, &fallback.text).await;
             if sent.is_ok() {
                 commit_delivered_conversation_memory(state, fallback.pending_conversation_memory)
                     .await;
@@ -1258,6 +1193,13 @@ async fn record_ask_delivery(
     let Some(ask_run_id) = ask_run_id else {
         return;
     };
+    let outcome = if outcome.ends_with("_delivered") && !crate::telegram::archive::committed().await
+    {
+        tracing::error!(ask_run_id, "delivered answer needs archive reconciliation");
+        "delivered_archive_failed"
+    } else {
+        outcome
+    };
     if let Err(error) =
         repo::finish_delivery(&state.pool, ask_run_id, status, outcome, certainty).await
     {
@@ -1269,34 +1211,25 @@ async fn record_ask_delivery(
 async fn send_ask_fallback(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     command: &Message,
-    state: &AppState,
     markdown: &str,
 ) -> ResponseResult<()> {
-    let sent = if let Some(html) = ask_fallback_html(markdown) {
-        crate::telegram::render::send_html_reply(bot, command.chat.id, command.id, html).await?
-    } else {
-        bot.send_document(
-            InputFile::memory(markdown.as_bytes().to_vec()).file_name("ask-answer.md"),
-        )
-        .chat_id(command.chat.id)
-        .reply_parameters(ReplyParameters::new(command.id).allow_sending_without_reply())
-        .await?
-    };
-    if let Err(error) = ingest_message(&state.pool, &sent, &state.config).await {
-        tracing::warn!(%error, "failed to save /ask fallback message");
-    }
-    if let Err(error) = crate::db::telegram::record_bot_reply(
-        &state.pool,
-        sent.chat.id.0,
-        sent.id.0,
-        command,
-        Some(markdown),
-    )
+    crate::telegram::archive::reply(command, Some(markdown), async {
+        if let Some(html) = ask_fallback_html(markdown) {
+            crate::telegram::render::send_html_reply(bot, command.chat.id, command.id, html).await
+        } else {
+            crate::telegram::archive::public(command.chat.id, async {
+                bot.send_document(
+                    InputFile::memory(markdown.as_bytes().to_vec()).file_name("ask-answer.md"),
+                )
+                .chat_id(command.chat.id)
+                .reply_parameters(ReplyParameters::new(command.id).allow_sending_without_reply())
+                .await
+            })
+            .await
+        }
+    })
     .await
-    {
-        tracing::warn!(%error, "failed to save /ask fallback reply");
-    }
-    Ok(())
+    .map(|_| ())
 }
 
 #[cfg(feature = "ask")]
@@ -1471,41 +1404,17 @@ pub async fn handle_reply_user_stats_command(
     msg: Message,
     state: AppState,
 ) -> ResponseResult<bool> {
-    if !is_bare_userstats_command(&msg) {
-        return Ok(false);
-    }
-
-    let pool = &state.pool;
-    let config = &state.config;
-    let strings = StatsStrings::for_locale(&config.stats_locale);
-
-    if is_managed_chat(config, msg.chat.id.0)
-        && let Err(err) = ingest_message(pool, &msg, config).await
-    {
-        tracing::error!(%err, "failed to ingest command message");
-        return Ok(false);
-    }
-
-    let render = msg
+    // This fallback runs after the update pipeline has persisted the message.
+    let Some(command) = msg
         .text()
         .or_else(|| msg.caption())
-        .map(render_from_args)
-        .unwrap_or(StatsRender::Rich);
-
-    send_user_stats(
-        &bot,
-        msg.chat.id,
-        pool,
-        config,
-        msg.chat.id.0,
-        None,
-        reply_user_id(&msg).or_else(|| sender_user_id(&msg)),
-        render,
-        &strings,
-        command_audience(&msg, &state),
-    )
-    .await?;
-
+        .and_then(|text| bare_userstats(text, &state.command_usernames))
+    else {
+        return Ok(false);
+    };
+    if stats_available(&state.config, msg.chat.id.0, msg.chat.is_private()) {
+        read_only::dispatch(&bot, &msg, &state, command).await?;
+    }
     Ok(true)
 }
 
@@ -1519,122 +1428,41 @@ fn sender_user_id(msg: &Message) -> Option<i64> {
     msg.from.as_ref().map(|user| user.id.0 as i64)
 }
 
-fn is_bare_userstats_command(msg: &Message) -> bool {
-    let Some(text) = msg.text().or_else(|| msg.caption()) else {
-        return false;
-    };
-
+fn bare_userstats(text: &str, names: &[String]) -> Option<Command> {
     let mut parts = text.split_whitespace();
-    let command = parts.next().unwrap_or_default();
+    let token = parts.next()?;
     if parts.next().is_some() {
-        return false;
-    }
-
-    matches!(command, "/userstats" | "/userstatus")
-        || command
-            .strip_prefix("/userstats@")
-            .or_else(|| command.strip_prefix("/userstatus@"))
-            .is_some_and(|bot_name| !bot_name.is_empty())
-}
-
-fn render_from_message_or_args(msg: &Message, args: &str) -> StatsRender {
-    raw_message_args(msg)
-        .filter(|raw_args| has_render_flag(raw_args))
-        .map(render_from_args)
-        .unwrap_or_else(|| render_from_args(args))
-}
-
-fn raw_message_args(msg: &Message) -> Option<&str> {
-    msg.text()
-        .or_else(|| msg.caption())
-        .and_then(raw_command_args)
-}
-
-struct UserStatsArgs {
-    target: Option<String>,
-    render: StatsRender,
-}
-
-fn parse_user_stats_args(args: &str) -> UserStatsArgs {
-    let target = strip_output_flags(args);
-    UserStatsArgs {
-        target: (!target.is_empty()).then_some(target),
-        render: render_from_args(args),
-    }
-}
-
-fn render_from_args(args: &str) -> StatsRender {
-    if args.split_whitespace().any(is_plain_render_flag) {
-        StatsRender::Html
-    } else {
-        StatsRender::Rich
-    }
-}
-
-struct TopWordArgs {
-    word: String,
-    render: StatsRender,
-}
-
-fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
-    let word = strip_output_flags(args);
-    let mut parts = word.split_whitespace();
-    let word = parts.next()?;
-    if parts.next().is_some()
-        || word.chars().count() > 64
-        || !word.chars().all(char::is_alphanumeric)
-    {
         return None;
     }
-
-    Some(TopWordArgs {
-        word: word.to_string(),
-        render: render_from_args(args),
-    })
+    let username = match token.split_once('@') {
+        Some((_, name)) if !name.is_empty() => names
+            .iter()
+            .find(|valid| valid.eq_ignore_ascii_case(name))?
+            .as_str(),
+        Some(_) => return None,
+        None => "",
+    };
+    match Command::parse(token, username).ok()? {
+        cmd @ (Command::UserStats(_) | Command::UserStatus(_)) => Some(cmd),
+        _ => None,
+    }
 }
 
-fn has_render_flag(args: &str) -> bool {
-    args.split_whitespace()
-        .any(|part| is_rich_render_flag(part) || is_plain_render_flag(part))
-}
-
-fn is_rich_render_flag(part: &str) -> bool {
-    matches!(part, "-r" | "--rich")
-}
-
-fn is_plain_render_flag(part: &str) -> bool {
-    matches!(part, "-p" | "--plain" | "--poor")
-}
-
-fn is_ephemeral_flag(part: &str) -> bool {
-    part == "-e"
-}
-
-fn raw_command_args(text: &str) -> Option<&str> {
-    let mut parts = text.trim().splitn(2, char::is_whitespace);
-    parts.next()?;
-    Some(parts.next().unwrap_or_default().trim())
-}
-
-fn strip_output_flags(args: &str) -> String {
-    args.split_whitespace()
-        .filter(|part| {
-            !is_rich_render_flag(part) && !is_plain_render_flag(part) && !is_ephemeral_flag(part)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn status_period_from_args(args: &str) -> Option<StatsPeriod> {
-    strip_output_flags(args)
-        .split_whitespace()
-        .next()
-        .and_then(|period| match period.to_lowercase().as_str() {
-            "day" | "daily" | "день" | "дня" => Some(StatsPeriod::Day),
-            "week" | "weekly" | "неделя" | "неделю" => Some(StatsPeriod::Week),
-            "month" | "monthly" | "месяц" => Some(StatsPeriod::Month),
-            _ => None,
-        })
+#[test]
+fn fallback_accepts_only_our_bare_stats_commands() {
+    let names = ["BotName".to_owned(), "Alias".to_owned()];
+    for text in ["/userstats", " /userstatus@botname  ", "/userstats@ALIAS"] {
+        assert!(bare_userstats(text, &names).is_some());
+    }
+    for text in [
+        "/userstats@foreign",
+        "/userstatus@",
+        "/me",
+        "/userstats 123",
+        "/userstats@Alias -e",
+    ] {
+        assert!(bare_userstats(text, &names).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -1711,13 +1539,14 @@ mod tests {
     }
 
     #[test]
-    fn reads_raw_command_args_from_full_message_text() {
-        assert_eq!(raw_command_args("/stats_day -r"), Some("-r"));
-        assert_eq!(
-            raw_command_args("/userstats 445144708 -r"),
-            Some("445144708 -r")
+    fn reads_typed_command_args_from_full_message_text() {
+        assert!(
+            matches!(Command::parse("/stats_day -r","bot"),Ok(Command::StatsDay(a)) if a.render==StatsRender::Rich)
         );
-        assert_eq!(raw_command_args("/topmsg"), Some(""));
+        assert!(
+            matches!(Command::parse("/userstats 445144708 -r","bot"),Ok(Command::UserStats(a)) if a.target.as_deref()==Some("445144708") && a.render==StatsRender::Rich)
+        );
+        assert!(matches!(Command::parse("/topmsg","bot"),Ok(Command::TopMsg(a)) if !a.ephemeral));
     }
 
     #[test]

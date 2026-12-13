@@ -1,0 +1,11 @@
+[package]
+name = "anatase-commands"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+ask = ["anatase-engine-api/ask"]
+
+[dependencies]
+anatase-engine-api = { path = "../engine-api" }

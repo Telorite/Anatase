@@ -1777,6 +1777,21 @@ async fn assert_voice_transcription_job_lifecycle(pool: &PgPool) {
         .await
         .expect("terminal retry fixture must update attempts");
     terminal_job.attempts = 6;
+    // Claim attempts alone must not exhaust the budget: six claims with
+    // zero recorded failures still get the first retry (failure_count is
+    // the retry ordinal, attempts stays the CAS token).
+    assert_eq!(
+        mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "crash-only claims")
+            .await
+            .expect("crash-only claims must not exhaust retries"),
+        VoiceTransition::RetryScheduled
+    );
+    query("update voice_transcription_jobs set failure_count = 5 where id = $1")
+        .bind(terminal_id)
+        .execute(pool)
+        .await
+        .expect("terminal retry fixture must update failure_count");
+    terminal_job.failure_count = 5;
     mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "retry budget exhausted")
         .await
         .expect("exhausted voice retry budget must be finalized");
@@ -1998,6 +2013,7 @@ async fn assert_embedding_job_finalization_requires_current_claim(pool: &PgPool)
     const STALE_MESSAGE_ID: i32 = 9_300_001;
     const RETRY_MESSAGE_ID: i32 = 9_300_002;
     const FAILED_MESSAGE_ID: i32 = 9_300_003;
+    const LONG_RETRY_MESSAGE_ID: i32 = 9_300_004;
     const TEXT: &str = "embedding finalization CAS";
     const USER_ID: i64 = 9_300_000;
 
@@ -2006,7 +2022,12 @@ async fn assert_embedding_job_finalization_requires_current_claim(pool: &PgPool)
         .execute(pool)
         .await
         .expect("embedding source profile must be inserted");
-    for message_id in [STALE_MESSAGE_ID, RETRY_MESSAGE_ID, FAILED_MESSAGE_ID] {
+    for message_id in [
+        STALE_MESSAGE_ID,
+        RETRY_MESSAGE_ID,
+        FAILED_MESSAGE_ID,
+        LONG_RETRY_MESSAGE_ID,
+    ] {
         query("insert into telegram_messages (chat_id, message_id, user_id, text) values ($1, $2, $3, $4)")
             .bind(CHAT_ID)
             .bind(message_id)
@@ -2086,7 +2107,10 @@ async fn assert_embedding_job_finalization_requires_current_claim(pool: &PgPool)
     assert_eq!(ready_state, ("ready".to_string(), false, false));
 
     assert_embedding_failure_clears_claim(pool, CHAT_ID, RETRY_MESSAGE_ID, 1, "retry_wait").await;
-    assert_embedding_failure_clears_claim(pool, CHAT_ID, FAILED_MESSAGE_ID, 5, "failed").await;
+    // The long retry tail: five failures are no longer terminal.
+    assert_embedding_failure_clears_claim(pool, CHAT_ID, LONG_RETRY_MESSAGE_ID, 5, "retry_wait")
+        .await;
+    assert_embedding_failure_clears_claim(pool, CHAT_ID, FAILED_MESSAGE_ID, 9, "failed").await;
 }
 
 async fn assert_embedding_failure_clears_claim(
@@ -6834,6 +6858,25 @@ async fn assert_mcp_readonly_role_permissions(
             .await
             .expect("read-only MCP role must resolve media through the private view");
 
+    query_scalar::<_, i64>("select count(*) from mcp_private.telegram_poll_status")
+        .fetch_one(&mut *connection)
+        .await
+        .expect("read-only role must see scoped poll freshness");
+    for table in [
+        "public.telegram_poll_answers",
+        "public.telegram_poll_inbox",
+        "public.telegram_poll_option_events",
+    ] {
+        let granted: bool = query_scalar("select has_table_privilege(current_user,$1,'select')")
+            .bind(table)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert!(
+            !granted,
+            "raw vote and option identities must remain private"
+        );
+    }
     let base_table_read = query_scalar::<_, i64>("select count(*) from public.telegram_messages")
         .fetch_one(&mut *connection)
         .await;
@@ -7929,12 +7972,37 @@ async fn assert_rich_backfill_and_exact_word_counts(pool: &PgPool) {
         .bind(CHAT).bind(FOREIGN).execute(pool).await.unwrap();
 }
 
+#[path = "../testing/cohort_fixture.rs"]
+mod cohort_fixture;
+
 async fn assert_retention_keeps_true_first_seen(pool: &PgPool) {
+    use cohort_fixture::*;
+    const FIXTURE_CHAT: i64 = -1001932061940;
+    for (i, &(author, at)) in EVENTS.iter().enumerate() {
+        query("insert into telegram_messages (chat_id,message_id,user_id,text,created_at) values ($1,$2,$3,'example',$4)")
+            .bind(FIXTURE_CHAT).bind(i as i32+1).bind(author).bind(chrono::DateTime::from_timestamp(at,0).unwrap()).execute(pool).await.unwrap();
+    }
+    let mut days = stats_repo::cohort_activity(
+        pool,
+        FIXTURE_CHAT,
+        chrono::DateTime::from_timestamp(START, 0).unwrap(),
+        chrono::DateTime::from_timestamp(CUTOFF, 0).unwrap(),
+    )
+    .await
+    .unwrap();
+    days.sort_unstable();
+    assert_eq!(days, EXPECTED);
+    query("delete from telegram_messages where chat_id=$1 and user_id between 889401 and 889405")
+        .bind(FIXTURE_CHAT)
+        .execute(pool)
+        .await
+        .unwrap();
+
     const CHAT: i64 = -1001932061163;
     let since = Utc::now() - Duration::days(60);
     query("insert into telegram_messages (chat_id,message_id,user_id,text,created_at) values ($1,880011,880010,'old',$2),($1,880012,880010,'recent',$3),($1,880013,880011,'new',$3)")
         .bind(CHAT).bind(since-Duration::days(100)).bind(since+Duration::days(1)).execute(pool).await.unwrap();
-    let activity = stats_repo::cohort_activity(pool, CHAT, since)
+    let activity = stats_repo::cohort_activity(pool, CHAT, since, Utc::now())
         .await
         .unwrap();
     assert!(!activity.iter().any(|(user, _)| *user == 880010));
@@ -8668,7 +8736,8 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
         .expect("period bot comments query must succeed");
     assert_eq!(summary.messages, 2, "summary must use the fixed window");
     assert_eq!(
-        summary.bot_comments, 1,
+        summary.bot_comments,
+        Some(1),
         "summary must include only comments sent inside the fixed window"
     );
     assert_eq!(top_users.len(), 2, "top users must use the fixed window");
@@ -8679,19 +8748,20 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
     );
     assert_eq!(bot_comments[0].source_message_id, 911);
     assert_eq!(
-        attraction.messages_5m, "0.00",
+        attraction.messages_5m.as_deref(),
+        Some("0.00"),
         "the mature five-minute cohort must start when the comment was sent"
     );
     assert_eq!(
-        attraction.messages_30m, "-",
+        attraction.messages_30m, None,
         "an incomplete 30-minute cohort must not be reported as zero"
     );
     assert_eq!(
-        attraction.messages_24h, "-",
+        attraction.messages_24h, None,
         "an incomplete 24-hour cohort must not be reported as zero"
     );
     assert_eq!(
-        attraction.users_30m, "-",
+        attraction.users_30m, None,
         "an incomplete 30-minute user cohort must be unavailable"
     );
     assert_eq!(
@@ -8749,12 +8819,12 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
     let data = ChatStatsReportData {
         period: StatsPeriod::Day,
         summary: summary.clone(),
-        attraction: AttractionMetrics {
+        attraction: Some(AttractionMetrics {
             messages_5m: attraction.messages_5m,
             messages_30m: attraction.messages_30m,
             messages_24h: attraction.messages_24h,
             users_30m: attraction.users_30m,
-        },
+        }),
         top_users: Vec::new(),
         bot_comments: Vec::new(),
         reaction_sentiment: teloxide_statistics::sentiment::SentimentCounts {
@@ -8782,6 +8852,16 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
     assert!(html.contains(strings.sentiment_mood));
     assert!(rich.contains(strings.sentiment_mood));
     assert!(html.contains("позитив"));
+    assert!(html.contains(strings.attraction) && rich.contains(strings.details_attraction));
+    let mut disabled = data;
+    disabled.attraction = None;
+    let html = render_html::chat_stats(&disabled, &time, &strings);
+    let rich = render_rich::chat_stats(&disabled, CHAT_ID, &time, &strings);
+    for report in [html, rich] {
+        assert!(!report.contains(strings.attraction));
+        assert!(!report.contains(strings.details_bot_comments));
+        assert!(!report.contains(strings.bot_comment_reactions));
+    }
 }
 
 async fn assert_stats_rank_ties_follow_the_reference_order(pool: &PgPool) {
@@ -9610,7 +9690,7 @@ async fn assert_user_stats_username_uses_fresh_unique_alias(pool: &PgPool) {
         .bind(name).bind(old_owner).bind(current_owner).execute(pool).await.unwrap();
     let target = "@FIXTURE_STATS_ALIAS";
     let resolve = |chat_id, target, reply| async move {
-        user_stats_report_data(pool, chat_id, target, reply, 0)
+        user_stats_report_data(pool, chat_id, target, reply, 0, Default::default())
             .await
             .unwrap()
             .map(|data| data.user.user_id)
@@ -10662,4 +10742,169 @@ async fn assert_spammer_avatar_embedding_label_gate(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("avatar dataset fixture profiles must be removable");
+}
+
+#[tokio::test]
+#[ignore = "run on disposable migrated PostgreSQL"]
+async fn disabled_report_features_do_not_read_their_tables() -> anyhow::Result<()> {
+    use tg_ai_bot_teloxide::features::stats::{
+        service::{UserMetrics, chat_stats_report_data, user_stats_report_data},
+        types::StatsPeriod,
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL")?)
+        .await?;
+    // Deliberately incompatible session-local shadows. Verify the controls
+    // fail at the same scope where disabled reads must succeed.
+    sqlx::raw_sql("create temporary table post_comment_jobs (trap int);create temporary table manual_moderation_actions (trap int);").execute(&pool).await?;
+    let chat = -1001310000001;
+    let get = |comments, moderation| {
+        user_stats_report_data(
+            &pool,
+            chat,
+            None,
+            Some(31337),
+            0,
+            UserMetrics {
+                comments,
+                moderation,
+            },
+        )
+    };
+    let report = get(false, false).await?.unwrap();
+    assert!(report.moderation.is_none());
+    assert_eq!(report.activity_extras.replies_to_bot, None);
+    assert_eq!(report.activity.messages, 0);
+    assert!(get(false, true).await.is_err());
+    assert!(get(true, false).await.is_err());
+    let chat_report = chat_stats_report_data(&pool, chat, StatsPeriod::Day, false).await?;
+    assert_eq!(chat_report.summary.bot_comments, None);
+    assert_eq!(chat_report.summary.messages, 0);
+    assert!(chat_report.retention.d1.is_none());
+    assert!(
+        chat_stats_report_data(&pool, chat, StatsPeriod::Day, true)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run on disposable migrated PostgreSQL"]
+async fn reply_thread_reports_truncation_beyond_the_depth_cap() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let chat_id: i64 = query_scalar(
+        "select discussion_chat_id from mcp_private.instance_scope where scope_key = true",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let base: i32 = 880_000_100;
+    let cleanup = |ids: Vec<i32>| {
+        let pool = pool.clone();
+        async move {
+            query("delete from telegram_messages where chat_id = $1 and message_id = any($2)")
+                .bind(chat_id)
+                .bind(&ids)
+                .execute(&pool)
+                .await
+        }
+    };
+    cleanup((base..base + 5).collect()).await?;
+    // Linear chain of five: the descendants cap (depth < 3) cuts the fifth.
+    for offset in 0..5_i32 {
+        query(
+            "insert into telegram_messages (chat_id, message_id, user_id, text, reply_to_message_id, created_at) \
+             values ($1, $2, 880000001, $3, $4, now() + ($5 * interval '1 second'))",
+        )
+        .bind(chat_id)
+        .bind(base + offset)
+        .bind(format!("thread-probe-{offset}"))
+        .bind(if offset == 0 {
+            None
+        } else {
+            Some(base + offset - 1)
+        })
+        .bind(offset)
+        .execute(&pool)
+        .await?;
+    }
+    let (messages, truncated) =
+        tg_ai_bot_teloxide::features::chat_search::reply_thread(&pool, chat_id, base).await?;
+    assert!(truncated, "depth-capped descendant must report truncation");
+    assert_eq!(messages.len(), 4, "root plus depths 1..3");
+
+    // A complete sub-chain must not report truncation.
+    let (messages, truncated) =
+        tg_ai_bot_teloxide::features::chat_search::reply_thread(&pool, chat_id, base + 2).await?;
+    assert!(!truncated, "complete sub-chain must not report truncation");
+    assert_eq!(messages.len(), 5, "ancestors plus descendants within caps");
+
+    cleanup((base..base + 5).collect()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run on disposable migrated PostgreSQL"]
+async fn poll_maintainer_tolerates_out_of_range_option_targets() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let chat_id: i64 = -100_777_001;
+    let mut config = tg_ai_bot_teloxide::config::Config::from_env().expect("test config must load");
+    let chat = config
+        .community
+        .chats
+        .get_mut("main")
+        .expect("default fixture chat must exist");
+    chat.id = chat_id;
+    chat.ingest = true;
+    config.chat_registry = tg_ai_bot_teloxide::community::ChatRegistry::new(&config.community)?;
+
+    let corrupt_targets = [
+        format!("option:{chat_id}:2147483648"),
+        "option:-100777001999999999999:5".to_string(),
+    ];
+    query("delete from telegram_poll_inbox where target = any($1)")
+        .bind(&corrupt_targets)
+        .execute(&pool)
+        .await?;
+    query("delete from telegram_messages where chat_id = $1 and message_id = 880000200")
+        .bind(chat_id)
+        .execute(&pool)
+        .await?;
+    query(
+        "insert into telegram_messages (chat_id, message_id, user_id, text, raw_json) values ($1, 880000200, 880000001, 'maintainer probe', \
+         '{\"poll\":{\"id\":\"maintainer-probe\",\"question\":\"Q?\",\"options\":[],\"total_voter_count\":0,\"is_closed\":false,\"is_anonymous\":false,\"type\":\"regular\"}}'::jsonb)",
+    )
+    .bind(chat_id)
+    .execute(&pool)
+    .await?;
+    for target in &corrupt_targets {
+        query(
+            "insert into telegram_poll_inbox (target, seq, bot_id, event) values ($1, 1, null, '{}'::jsonb)",
+        )
+        .bind(target)
+        .execute(&pool)
+        .await?;
+    }
+
+    tg_ai_bot_teloxide::db::polls::maintain(&pool, &config)
+        .await
+        .expect("maintainer must tolerate out-of-range corrupt targets");
+
+    let remaining: i64 =
+        query_scalar("select count(*) from telegram_poll_inbox where target = any($1)")
+            .bind(&corrupt_targets)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(remaining, 2, "corrupt rows stay for expiry, unconsumed");
+
+    query("delete from telegram_poll_inbox where target = any($1)")
+        .bind(&corrupt_targets)
+        .execute(&pool)
+        .await?;
+    query("delete from telegram_messages where chat_id = $1 and message_id = 880000200")
+        .bind(chat_id)
+        .execute(&pool)
+        .await?;
+    Ok(())
 }

@@ -1526,7 +1526,10 @@ mod tests {
             ]),
             &mut evidence,
         );
-        assert_eq!(available_evidence_aliases(&evidence), "source_1, source_2");
+        assert_eq!(
+            available_evidence_aliases(&evidence),
+            "source_1=https://example.com/one, source_2=https://example.com/two"
+        );
     }
 
     #[test]

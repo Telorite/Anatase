@@ -9,8 +9,8 @@ use sqlx::{FromRow, PgPool};
 use teloxide::types::{Message, MessageEntityKind};
 use teloxide_antispam::{
     flood::{
-        ConversationMessage, FloodActor, FloodAssessment, FloodMetricKind, MAX_WINDOW_MESSAGES,
-        analyze_window,
+        ConversationMessage, FloodActor, FloodAssessment, FloodMetricKind, MAX_TOKEN_BYTES,
+        MAX_TOKENS_PER_MESSAGE, MAX_TOTAL_TOKENS, MAX_WINDOW_MESSAGES, analyze_window,
     },
     preprocess::{prepare_text, word_sequence},
 };
@@ -71,6 +71,23 @@ pub async fn observe_chat(
             messages.push(projected);
         }
     }
+    // analyze_window rejects the whole window above MAX_TOTAL_TOKENS;
+    // enforce the budget here (newest messages keep their tokens) so one
+    // long-post window does not blind the shadow until it ages out.
+    let mut remaining = MAX_TOTAL_TOKENS;
+    let mut kept_reversed: Vec<ConversationMessage> = Vec::with_capacity(messages.len());
+    for mut message in messages.into_iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        if message.tokens.len() > remaining {
+            message.tokens.truncate(remaining);
+        }
+        remaining -= message.tokens.len();
+        kept_reversed.push(message);
+    }
+    kept_reversed.reverse();
+    let messages = kept_reversed;
 
     let now_micros = u64::try_from(now.timestamp_micros())
         .map_err(|_| anyhow::anyhow!("current timestamp predates Unix epoch"))?;
@@ -108,7 +125,23 @@ fn project_message(
     let prepared = prepare_text(&text);
     // Keep source word order here. The flood core independently derives
     // trigrams; classifier `word_tokens` intentionally includes bigrams.
-    let tokens = word_sequence(&prepared.canonical);
+    // Project within the core's input bounds: oversized tokens/messages
+    // otherwise make analyze_window reject the entire window.
+    let tokens = word_sequence(&prepared.canonical)
+        .into_iter()
+        .take(MAX_TOKENS_PER_MESSAGE)
+        .map(|token| {
+            if token.len() <= MAX_TOKEN_BYTES {
+                token
+            } else {
+                let mut end = MAX_TOKEN_BYTES;
+                while !token.is_char_boundary(end) {
+                    end -= 1;
+                }
+                token[..end].to_string()
+            }
+        })
+        .collect();
     let entities = message
         .entities()
         .into_iter()

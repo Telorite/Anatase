@@ -53,7 +53,11 @@ pub async fn handle(
                 .reply_parameters(ReplyParameters::new(msg.id).allow_sending_without_reply())
                 .await
         };
-        let _ = tokio::time::timeout(Duration::from_secs(2), send).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::telegram::archive::public_health(state, msg.chat.id, send),
+        )
+        .await;
         return Ok(());
     };
 
@@ -149,7 +153,16 @@ pub async fn handle(
 
     let final_snapshot = health.snapshot();
     let final_text = render(&final_snapshot, state, mode, true, Some(send_ms));
-    match tokio::time::timeout(Duration::from_secs(2), drafter.finish(rich(final_text))).await {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::telegram::archive::public_health(
+            state,
+            msg.chat.id,
+            drafter.finish(rich(final_text)),
+        ),
+    )
+    .await
+    {
         Ok(Ok(_)) => {}
         Ok(Err(_)) | Err(_) => {
             // Existing real message remains visible (KeepPreview). Sending

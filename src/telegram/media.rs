@@ -6,8 +6,10 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-#[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
-use teloxide::{net::Download, prelude::*, types::FileId};
+#[cfg(any(feature = "auto-comment", feature = "ask"))]
+use teloxide::types::FileId;
+#[cfg(any(feature = "ask", feature = "auto-comment"))]
+use teloxide::{net::Download, prelude::*};
 #[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
 use tokio::io::AsyncWrite;
 
@@ -33,7 +35,7 @@ pub(crate) async fn download_largest_photo_base64(
     download_photo_base64(bot, image_file_id, config).await
 }
 
-#[cfg(feature = "auto-comment")]
+#[cfg(any(feature = "auto-comment", feature = "ask"))]
 pub(crate) async fn download_photo_base64(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     image_file_id: Option<&str>,

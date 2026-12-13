@@ -400,75 +400,80 @@ async fn send_review_message(
     bot: &Bot,
     review: &SpamReview,
 ) -> Result<i32, teloxide::RequestError> {
-    let result = if let Some(message_id) = review.notification_message_id {
-        bot.edit_message_text(
-            ChatId(review.destination_chat_id),
-            MessageId(message_id),
-            &review.text,
-        )
-        .parse_mode(ParseMode::Html)
-        .link_preview_options(disabled_link_preview())
-        .reply_markup(review_keyboard(review.id))
-        .await
-        .map(|_| message_id)
-    } else {
-        let mut request = bot
-            .send_message(&review.text)
-            .chat_id(ChatId(review.destination_chat_id))
+    // Temporary reviewer controls carry sensitive risk signals. Never
+    // publish a review card or its edits in the public read model.
+    async {
+        let result = if let Some(message_id) = review.notification_message_id {
+            bot.edit_message_text(
+                ChatId(review.destination_chat_id),
+                MessageId(message_id),
+                &review.text,
+            )
             .parse_mode(ParseMode::Html)
             .link_preview_options(disabled_link_preview())
-            .reply_markup(review_keyboard(review.id));
-        if review.destination_chat_id == review.chat_id
-            && let Some(message_id) = review.first_message_id
-        {
-            request = request.reply_parameters(
-                ReplyParameters::new(MessageId(message_id)).allow_sending_without_reply(),
-            );
-        }
-        request.await.map(|message| message.id.0)
-    };
-
-    match result {
-        Ok(message_id) => Ok(message_id),
-        Err(error)
-            if crate::telegram::service_messages::should_fallback_after_payload_rejection(
-                &error,
-            ) =>
-        {
-            tracing::warn!(
-                %error,
-                request_id = review.id,
-                "Telegram rejected HTML spam-review card; retrying as plain text"
-            );
-            let text = crate::telegram::service_messages::html_to_plain_text(&review.text);
-            if let Some(message_id) = review.notification_message_id {
-                bot.edit_message_text(
-                    ChatId(review.destination_chat_id),
-                    MessageId(message_id),
-                    text,
-                )
+            .reply_markup(review_keyboard(review.id))
+            .await
+        } else {
+            let mut request = bot
+                .send_message(&review.text)
+                .chat_id(ChatId(review.destination_chat_id))
+                .parse_mode(ParseMode::Html)
                 .link_preview_options(disabled_link_preview())
-                .reply_markup(review_keyboard(review.id))
-                .await
-                .map(|_| message_id)
-            } else {
-                let mut request = bot
-                    .send_message(text)
-                    .chat_id(ChatId(review.destination_chat_id))
-                    .link_preview_options(disabled_link_preview())
-                    .reply_markup(review_keyboard(review.id));
-                if review.destination_chat_id == review.chat_id
-                    && let Some(message_id) = review.first_message_id
-                {
-                    request = request.reply_parameters(
-                        ReplyParameters::new(MessageId(message_id)).allow_sending_without_reply(),
-                    );
-                }
-                request.await.map(|message| message.id.0)
+                .reply_markup(review_keyboard(review.id));
+            if review.destination_chat_id == review.chat_id
+                && let Some(message_id) = review.first_message_id
+            {
+                request = request.reply_parameters(
+                    ReplyParameters::new(MessageId(message_id)).allow_sending_without_reply(),
+                );
             }
+            request.await
+        };
+
+        match result {
+            Ok(sent) => Ok(sent),
+            Err(error)
+                if crate::telegram::service_messages::should_fallback_after_payload_rejection(
+                    &error,
+                ) =>
+            {
+                tracing::warn!(
+                    %error,
+                    request_id = review.id,
+                    "Telegram rejected HTML spam-review card; retrying as plain text"
+                );
+                let text = crate::telegram::service_messages::html_to_plain_text(&review.text);
+                if let Some(message_id) = review.notification_message_id {
+                    bot.edit_message_text(
+                        ChatId(review.destination_chat_id),
+                        MessageId(message_id),
+                        text,
+                    )
+                    .link_preview_options(disabled_link_preview())
+                    .reply_markup(review_keyboard(review.id))
+                    .await
+                } else {
+                    let mut request = bot
+                        .send_message(text)
+                        .chat_id(ChatId(review.destination_chat_id))
+                        .link_preview_options(disabled_link_preview())
+                        .reply_markup(review_keyboard(review.id));
+                    if review.destination_chat_id == review.chat_id
+                        && let Some(message_id) = review.first_message_id
+                    {
+                        request = request.reply_parameters(
+                            ReplyParameters::new(MessageId(message_id))
+                                .allow_sending_without_reply(),
+                        );
+                    }
+                    request.await
+                }
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     }
+    .await
+    .map(|sent| sent.id.0)
 }
 
 fn disabled_link_preview() -> LinkPreviewOptions {
@@ -723,6 +728,34 @@ async fn mark_review_delivery_failed(
     .execute(pool)
     .await?;
     CasResult::from_rows_affected(rows.rows_affected())
+}
+
+pub(crate) async fn decided_card(
+    pool: &PgPool,
+    config: &crate::config::Config,
+    request: i64,
+    chat: i64,
+    message: i32,
+) -> anyhow::Result<bool> {
+    let review_chat = config
+        .community
+        .moderation
+        .review_chat
+        .as_deref()
+        .and_then(|key| config.chat_by_key(key))
+        .map(|chat| chat.config.id);
+    Ok(sqlx::query_scalar(
+        "select exists(select from spam_review_requests
+        where id=$1 and notification_message_id=$2 and chat_id=$4
+          and ($3::bigint is null or $3=$4)
+          and status in ('confirmed_spam','confirmed_not_spam'))",
+    )
+    .bind(request)
+    .bind(message)
+    .bind(review_chat)
+    .bind(chat)
+    .fetch_one(pool)
+    .await?)
 }
 
 pub async fn apply_callback(
@@ -1079,15 +1112,19 @@ use crate::features::jobs::worker::{
 pub fn spawn_delivery_worker(
     supervisor: &mut WorkerSupervisor,
     bot: teloxide::prelude::Bot,
-    pool: sqlx::PgPool,
-    config: std::sync::Arc<crate::config::Config>,
+    state: crate::state::AppState,
 ) {
     supervisor.spawn(WorkerId::SpamReviewDelivery, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::SpamReviewDelivery, EXTERNAL_ANALYSIS_POLL),
             shutdown,
             || async {
-                match process_next_review_delivery(&bot, &pool, &config).await {
+                match crate::telegram::archive::scope(
+                    &state,
+                    process_next_review_delivery(&bot, &state.pool, &state.config),
+                )
+                .await
+                {
                     Ok(true) => PollOutcome::Processed,
                     Ok(false) => PollOutcome::Idle,
                     Err(_) => PollOutcome::Failed("delivery_operation_failed"),

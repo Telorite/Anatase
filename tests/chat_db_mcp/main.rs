@@ -5,6 +5,7 @@ mod limits;
 mod load;
 mod media;
 mod pagination;
+mod polls;
 mod rich_message;
 mod schema;
 mod semantic;

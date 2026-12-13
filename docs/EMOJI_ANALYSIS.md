@@ -24,9 +24,9 @@ Emoji occurrences retain the exact input sequence and fallback text. Their
 logical Unicode identity uses `emojis::Emoji::as_str()`, so minimally-qualified
 forms such as U+1F43F group with their fully-qualified canonical sequence
 without rewriting source text or offsets. The opt-in
-`emoji-legacy-differential` feature runs the old `unicode-segmentation = 1.13.3`
-implementation against the same official corpus; its ten Unicode 18 boundary
-deltas are explicitly pinned in the feature-matrix test.
+`emoji-legacy-differential` feature checks `unicode-segmentation = 1.14.0`
+against all 853 official Unicode 18 cases. The new tables resolve all ten
+differences measured with 1.13.3. The feature name remains compatible.
 
 Telegram custom entities are supplied as UTF-16 ranges. The adapter checks
 addition overflow, text bounds, scalar boundaries, grapheme boundaries, and

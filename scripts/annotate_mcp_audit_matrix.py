@@ -282,7 +282,7 @@ def result(row: dict[str, str]) -> tuple[str, str, str]:
         if target == "poll" and scenario == "ingest":
             return "VERIFIED", "tests/postgres_migrations.rs::clean_test_database_applies_migrations_and_preserves_comment_job_lifecycle; tests/support/ingress_persistence.rs::assert_message_persistence_effects", "A disposable current Bot API Poll quiz message passes typed deserialize, persistence, and safe public aggregate/option projection checks; private poll ID, quiz answer, explanation, option ID, and contributor identity remain only in internal raw_json."
         if target == "poll" and scenario in {"get_message", "recent", "context", "thread"}:
-            return "NOT_APPLICABLE", "tests/chat_db_mcp.rs::public_snapshot_poll_projection_exposes_only_safe_aggregate_data; docs/MCP_TELEGRAM_CONTENT_INVENTORY.md", "Poll-specific data is exposed through the dedicated telegram_messages/telegram_poll_options DB projections and verified via the official MCP client; generic chat-message tools intentionally do not model Poll fields."
+            return "VERIFIED", "tests/chat_db_mcp/polls.rs::disposable_poll_ingress_and_public_reads", "The official MCP client receives a typed snapshot with freshness, option events and nullable counters. Individual voters and raw identifiers remain private."
         if target == "album" and scenario == "db_projection":
             return "VERIFIED", "tests/chat_db_mcp.rs::fixture_media_lookup_returns_all_photos_from_an_album; tests/chat_db_mcp.rs::local_production_media_lookup_returns_the_complete_album", "Disposable and read-only snapshot oracles confirm the private media-group projection returns every file-bearing album member, including LivePhoto components."
         if target == "album" and scenario == "ingest":
@@ -393,7 +393,7 @@ def main() -> None:
         raise SystemExit("archived and supplemental matrix case IDs must be unique")
     fields = list(rows[0]) + ["execution_status", "evidence", "notes"]
     with OUTPUT.open("w", newline="", encoding="utf-8") as output:
-        writer = csv.DictWriter(output, fieldnames=fields)
+        writer = csv.DictWriter(output, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
         for row in rows:
             row["execution_status"], row["evidence"], row["notes"] = result(row)

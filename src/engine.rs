@@ -1,0 +1,415 @@
+//! Trusted adapter binds an invocation once. Command crates cannot construct it.
+pub mod activity;
+use crate::{
+    config::Config,
+    features::stats::{service, types::ChatStatsReportData},
+};
+#[cfg(feature = "ask")]
+use anatase_engine_api::{Conversation, Forgotten};
+use anatase_engine_api::{Failure, Statistics, StatsPeriod};
+
+pub(crate) struct Invocation<'a> {
+    failure: std::sync::Mutex<Option<anyhow::Error>>,
+    config: &'a Config,
+    pool: &'a sqlx::PgPool,
+    chat: i64,
+    private: bool,
+    #[cfg(feature = "ask")]
+    human: Option<i64>,
+    #[cfg(feature = "ask")]
+    reply: Option<i32>,
+}
+
+impl<'a> Invocation<'a> {
+    pub(crate) fn bind(state: &'a crate::state::AppState, msg: &teloxide::types::Message) -> Self {
+        Self {
+            failure: Default::default(),
+            config: &state.config,
+            pool: &state.pool,
+            chat: msg.chat.id.0,
+            private: msg.chat.is_private(),
+            #[cfg(feature = "ask")]
+            human: msg
+                .from
+                .as_ref()
+                .filter(|u| !u.is_bot)
+                .and_then(|u| i64::try_from(u.id.0).ok()),
+            #[cfg(feature = "ask")]
+            reply: msg.reply_to_message().map(|m| m.id.0),
+        }
+    }
+}
+
+impl Statistics for Invocation<'_> {
+    type Report = (i64, ChatStatsReportData);
+    async fn report(&self, period: StatsPeriod) -> Result<Self::Report, Failure> {
+        let id = self.stats_scope()?;
+        let comments = self.comments_enabled(id);
+        service::chat_stats_report_data(self.pool, id, period, comments)
+            .await
+            .map(|report| (id, report))
+            .map_err(|cause| self.unavailable("chat_report", cause))
+    }
+}
+
+#[cfg(feature = "ask")]
+impl Conversation for Invocation<'_> {
+    async fn forget(&self) -> Result<Forgotten, Failure> {
+        let actor = self.human.ok_or(Failure::Denied)?;
+        let config = self.config;
+        let default_chat = config
+            .community
+            .ask
+            .default_chat
+            .as_deref()
+            .and_then(|key| config.chat_by_key(key))
+            .map(|chat| chat.config.id);
+        let private_allowed =
+            self.private && default_chat.is_some() && config.ask_private_user_ids.contains(&actor);
+        let chat_allowed = config.chat_allows(self.chat, |chat| chat.ask);
+        if !config.ask_enabled || (!private_allowed && !chat_allowed) {
+            return Err(Failure::Denied);
+        }
+        let retrieval_scope_chat_id = self.chat;
+        if !self.private
+            && config
+                .mcp_read_scope_for_chat(retrieval_scope_chat_id)
+                .is_err()
+        {
+            return Ok(Forgotten::UnknownScope);
+        }
+        let Some(profile) = config.agent_profile.as_ref() else {
+            return Err(Failure::Denied);
+        };
+        // Private messages are never ingested into the group read model. Their
+        // memory is scoped to the actual DM chat with root 0, so /forget can never
+        // resolve a coincidentally equal group message ID.
+        let thread_root_message_id = if self.private {
+            0
+        } else if let Some(reply) = self.reply {
+            let root = sqlx::query_scalar::<_, i32>(
+            r#"with recursive chain(message_id, reply_to_message_id, depth) as (
+                   select message_id, reply_to_message_id, 0 from telegram_messages
+                   where chat_id = $1 and message_id = $2 and not is_automatic_forward
+                   union all
+                   select parent.message_id, parent.reply_to_message_id, child.depth + 1
+                   from telegram_messages parent join chain child
+                     on parent.message_id = child.reply_to_message_id
+                   where parent.chat_id = $1 and not parent.is_automatic_forward and child.depth < 100
+               ) select message_id from chain where reply_to_message_id is null
+                 order by depth desc limit 1"#,
+        )
+        .bind(retrieval_scope_chat_id)
+        .bind(reply)
+        .fetch_optional(self.pool)
+        .await;
+            match root {
+                Ok(Some(root)) => root,
+                Ok(None) => return Ok(Forgotten::UnknownThread),
+                Err(error) => {
+                    self.unavailable("thread_root", error);
+                    return Ok(Forgotten::UnknownThread);
+                }
+            }
+        } else {
+            0
+        };
+        let mut scope = crate::features::ask::conversation_memory::ConversationScope {
+            instance_id: config.community.instance.id.clone(),
+            profile_key: profile.key.clone(),
+            chat_id: self.chat,
+            thread_root_message_id,
+            participant_user_id: actor,
+            memory_epoch: 0,
+        };
+        scope.memory_epoch =
+            crate::features::ask::conversation_memory::capture_epoch(self.pool, &scope)
+                .await
+                .map_err(|cause| self.unavailable("capture_epoch", cause))?;
+        crate::features::ask::conversation_memory::forget_conversation(self.pool, &scope)
+            .await
+            .map_err(|cause| self.unavailable("forget", cause))?;
+        Ok(Forgotten::Done)
+    }
+}
+
+impl Invocation<'_> {
+    fn comments_enabled(&self, id: i64) -> bool {
+        cfg!(feature = "auto-comment")
+            && self.config.community.first_comment.enabled
+            && self
+                .config
+                .first_comment_route_for_chat(id)
+                .next()
+                .is_some()
+    }
+    fn stats_scope(&self) -> Result<i64, Failure> {
+        let id = if self.private {
+            self.config.discussion_chat_id
+        } else {
+            self.chat
+        };
+        if !self.config.chat_allows(id, |c| c.stats) {
+            return Err(Failure::Denied);
+        }
+
+        Ok(id)
+    }
+}
+
+use crate::features::stats::types::{
+    TopMessagesReportData, TopReactedReportData, TopWordReportData,
+};
+use anatase_engine_api::{Ranking, Rankings};
+
+pub(crate) enum RankingReport {
+    Top(TopMessagesReportData),
+    Bottom(TopMessagesReportData),
+    Reactions(i64, TopReactedReportData),
+    Word(TopWordReportData),
+}
+
+/// Refreshes are best effort and may run only after checking the bound scope.
+pub(crate) struct RankingService<'a>(
+    pub &'a Invocation<'a>,
+    pub &'a teloxide::adaptors::DefaultParseMode<teloxide::Bot>,
+);
+
+impl Rankings for RankingService<'_> {
+    type Report = RankingReport;
+    async fn ranking(&self, query: Ranking<'_>) -> Result<Self::Report, Failure> {
+        use service::STATS_TOP_LIMIT;
+        let id = self.0.stats_scope()?;
+        let pool = self.0.pool;
+        match query {
+            Ranking::TopMessages | Ranking::BottomMessages => {
+                service::refresh_top_message_users(self.1, pool, id).await;
+                if query == Ranking::TopMessages {
+                    service::top_messages_report_data(pool, id, STATS_TOP_LIMIT)
+                        .await
+                        .map(RankingReport::Top)
+                } else {
+                    service::bottom_messages_report_data(pool, id, STATS_TOP_LIMIT)
+                        .await
+                        .map(RankingReport::Bottom)
+                }
+            }
+            Ranking::Reactions => {
+                service::refresh_top_reacted_users(self.1, pool, id).await;
+                service::top_reacted_report_data(pool, id, STATS_TOP_LIMIT)
+                    .await
+                    .map(|data| RankingReport::Reactions(id, data))
+            }
+            Ranking::Word(word) => service::top_word_report_data(pool, id, word, 20)
+                .await
+                .map(RankingReport::Word),
+        }
+        .map_err(|cause| self.0.unavailable("ranking", cause))
+    }
+}
+
+use std::time::Instant;
+
+pub(crate) struct UserStatsService<'a> {
+    pub engine: &'a Invocation<'a>,
+    pub bot: &'a teloxide::adaptors::DefaultParseMode<teloxide::Bot>,
+    pub reply_user_id: Option<i64>,
+    pub trace_id: u64,
+}
+
+impl anatase_engine_api::UserStatistics for UserStatsService<'_> {
+    type Report = (
+        i64,
+        Option<crate::features::stats::types::UserStatsReportData>,
+    );
+    async fn user_report(&self, target: Option<&str>) -> Result<Self::Report, Failure> {
+        let stats_scope_chat_id = self.engine.stats_scope()?;
+        let pool = self.engine.pool;
+        let (bot, reply_user_id, trace_id) = (self.bot, self.reply_user_id, self.trace_id);
+        let profile_refresh_started = Instant::now();
+        let refresh_user_id = target
+            .and_then(|id| id.parse::<i64>().ok())
+            .or(reply_user_id);
+        if let Some(user_id) = refresh_user_id {
+            service::refresh_user_profile(bot, pool, stats_scope_chat_id, user_id, trace_id).await;
+        }
+        log_user_stats_stage(
+            trace_id,
+            "profile_refresh",
+            profile_refresh_started,
+            if refresh_user_id.is_some() {
+                "best_effort"
+            } else {
+                "skipped"
+            },
+        );
+
+        let report_data_started = Instant::now();
+        let report_data_result = service::user_stats_report_data(
+            pool,
+            stats_scope_chat_id,
+            target,
+            reply_user_id,
+            trace_id,
+            service::UserMetrics {
+                comments: self.engine.comments_enabled(stats_scope_chat_id),
+                #[cfg(feature = "manual-moderation")]
+                moderation: self
+                    .engine
+                    .config
+                    .manual_moderation_enabled_for_chat(stats_scope_chat_id),
+                #[cfg(not(feature = "manual-moderation"))]
+                moderation: false,
+            },
+        )
+        .await;
+        log_user_stats_stage(
+            trace_id,
+            "report_data",
+            report_data_started,
+            if report_data_result.is_ok() {
+                "ok"
+            } else {
+                "error"
+            },
+        );
+        report_data_result
+            .map(|data| (stats_scope_chat_id, data))
+            .map_err(|cause| self.engine.unavailable("user_report", cause))
+    }
+}
+
+pub(crate) fn log_user_stats_stage(
+    trace_id: u64,
+    stage: &'static str,
+    started: Instant,
+    outcome: &'static str,
+) {
+    tracing::info!(
+        target: "nedobot::stats::perf",
+        trace_id,
+        stage,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
+        outcome,
+        "userstatus timing"
+    );
+}
+
+impl Invocation<'_> {
+    fn unavailable(&self, operation: &'static str, cause: impl Into<anyhow::Error>) -> Failure {
+        // Keep the real typed chain local to this invocation. Neither the
+        // engine-api error nor ordinary tracing fields expose database values.
+        let error = cause.into().context(operation);
+        diagnose(operation, &error);
+        *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        Failure::Unavailable
+    }
+}
+
+pub(crate) fn diagnose(operation: &'static str, cause: &anyhow::Error) {
+    let sql = cause.downcast_ref::<sqlx::Error>();
+    let class = match sql {
+        Some(sqlx::Error::Database(_)) => "database",
+        Some(sqlx::Error::PoolClosed) => "pool_closed",
+        Some(sqlx::Error::PoolTimedOut) => "pool_timeout",
+        Some(sqlx::Error::RowNotFound) => "missing_row",
+        Some(sqlx::Error::Io(_)) => "database_io",
+        Some(sqlx::Error::ColumnDecode { .. }) => "column_decode",
+        Some(_) => "sqlx",
+        None => "application",
+    };
+    let code = sql
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|db| db.code());
+    let io = cause
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>().map(|e| e.kind()));
+    let pg = sql
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|db| db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>());
+    // Do not log server detail, query arguments, raw causes or request URLs.
+    let table = pg.and_then(|e| e.table());
+    let column = pg.and_then(|e| e.column());
+    let constraint = pg.and_then(|e| e.constraint());
+    tracing::error!(target:"anatase::engine",operation,class,?code,?io,?table,?column,?constraint,depth=cause.chain().count(),"scoped operation failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "ask")]
+    #[tokio::test]
+    async fn unavailable_thread_returns_the_safe_no_mutation_response() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        pool.close().await;
+        let mut config = crate::config::test_config();
+        config.ask_enabled = true;
+        config.discussion_chat_id = -1002;
+        config.agent_profile = Some(crate::features::ask::profile::AgentProfile {
+            key: "test".to_string(),
+            identity: "Custom".to_string(),
+            display_name: "Custom".to_string(),
+            community_context: "Test".to_string(),
+            system_prompt: "prompt".to_string(),
+            response_style: String::new(),
+            capability_document: None,
+            model_route: "ask".to_string(),
+            tool_allowlist: Vec::new(),
+            budgets: crate::llm::profiles::AgentBudgets {
+                max_steps: 1,
+                max_tool_calls: 1,
+                action_timeout_sec: 1,
+                total_timeout_sec: 1,
+                max_output_tokens: 1,
+            },
+            memory: crate::llm::profiles::AgentMemoryConfig {
+                enabled: false,
+                ..crate::llm::profiles::AgentMemoryConfig::default()
+            },
+        });
+        let state = crate::state::AppState::new(pool, config);
+        let msg=serde_json::from_value(serde_json::json!({"message_id":7,"date":1,"chat":{"id":-1002,"type":"supergroup","title":"fixture"},"from":{"id":123,"is_bot":false,"first_name":"test"},"text":"/forget","reply_to_message":{"message_id":5,"date":1,"chat":{"id":-1002,"type":"supergroup"},"text":"test"}})).unwrap();
+        let invocation = Invocation::bind(&state, &msg);
+        assert!(matches!(
+            invocation.forget().await,
+            Ok(Forgotten::UnknownThread)
+        ));
+        let failure = invocation.failure.lock().unwrap();
+        assert_eq!(failure.as_ref().unwrap().to_string(), "thread_root");
+    }
+
+    #[tokio::test]
+    async fn closed_database_preserves_cause_only_in_bound_diagnostics() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        pool.close().await;
+        let state = crate::state::AppState::new(pool, crate::config::test_config());
+        let msg=serde_json::from_value(serde_json::json!({"message_id":7,"date":1,"chat":{"id":-1002,"type":"supergroup","title":"fixture"},"text":"/status"})).unwrap();
+        let invocation = Invocation::bind(&state, &msg);
+        assert!(matches!(
+            invocation.report(StatsPeriod::Day).await,
+            Err(Failure::Unavailable)
+        ));
+        let cause = invocation.failure.lock().unwrap().take().unwrap();
+        assert_eq!(cause.to_string(), "chat_report");
+        assert!(matches!(
+            cause.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::PoolClosed)
+        ));
+        assert_eq!(format!("{:?}", Failure::Unavailable), "Unavailable");
+        invocation.unavailable("another", sqlx::Error::RowNotFound);
+        assert_eq!(
+            invocation
+                .failure
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .to_string(),
+            "another"
+        );
+    }
+}

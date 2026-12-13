@@ -9,7 +9,9 @@ use crate::{
         save_message_reaction_count,
     },
     features::{
-        ingest::{IngressOutcome, ingest_message, is_managed_chat, managed_chat_allows},
+        ingest::{
+            IngressOutcome, is_managed_chat, managed_chat_allows, service::ingest_update_message,
+        },
         member_greetings::handle_chat_member_update,
         service_message_cleanup::maybe_delete_join_leave_message,
         user_profiles::enrichment::{ProfileRefreshEnqueueResult, ProfileRefreshQueue},
@@ -58,6 +60,18 @@ pub async fn handle_chat_member(
     member: ChatMemberUpdated,
     state: AppState,
 ) -> ResponseResult<()> {
+    crate::telegram::archive::scope(
+        &state.clone(),
+        handle_chat_member_scoped(bot, member, state),
+    )
+    .await
+}
+
+async fn handle_chat_member_scoped(
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    member: ChatMemberUpdated,
+    state: AppState,
+) -> ResponseResult<()> {
     if !is_managed_chat(&state.config, member.chat.id.0) {
         return Ok(());
     }
@@ -73,7 +87,63 @@ pub async fn handle_chat_member(
     Ok(())
 }
 
+pub async fn handle_poll_update(update: Update, state: AppState) -> ResponseResult<()> {
+    let Some(bot) = state.archive_bot_id else {
+        return Ok(());
+    };
+    for attempt in 0..3 {
+        match crate::db::polls::apply_update(&state.pool, &update, bot, |chat| {
+            managed_chat_allows(&state.config, chat, |c| c.ingest)
+        })
+        .await
+        {
+            Ok(changed) => {
+                tracing::debug!(update_id = update.id.0, changed, "poll event processed");
+                return Ok(());
+            }
+            Err(err) => {
+                crate::engine::diagnose("poll_update", &err);
+                if attempt == 2 {
+                    tracing::error!(
+                        update_id = update.id.0,
+                        "poll update could not be committed"
+                    );
+                    return Err(teloxide::RequestError::Io(
+                        std::io::Error::other("poll storage unavailable").into(),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 << attempt)).await;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn handle_message(
+    update: Update,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: Message,
+    state: AppState,
+    profile_refresh_queue: ProfileRefreshQueue,
+    #[cfg(feature = "ask")] me: BotFullInfo,
+) -> ResponseResult<()> {
+    crate::telegram::archive::scope(
+        &state.clone(),
+        handle_message_scoped(
+            i64::from(update.id.0),
+            bot,
+            msg,
+            state,
+            profile_refresh_queue,
+            #[cfg(feature = "ask")]
+            me,
+        ),
+    )
+    .await
+}
+
+async fn handle_message_scoped(
+    update_id: i64,
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     msg: Message,
     state: AppState,
@@ -95,15 +165,32 @@ pub async fn handle_message(
     let mut message_ingested = false;
     if !msg.chat.is_private() {
         maybe_delete_join_leave_message(&bot, &msg, &state.config).await;
-        match ingest_message(&state.pool, &msg, &state.config).await {
-            Ok(IngressOutcome::Persisted(_)) => message_ingested = true,
-            // Ask activation is independently gated by ask_enabled and
-            // chats.<key>.ask, so ingest=false must not suppress an explicit
-            // mention or direct reply trigger.
-            Ok(IngressOutcome::Ignored { .. }) => {}
-            Err(err) => {
-                tracing::error!(%err, chat_id = msg.chat.id.0, "failed to ingest message");
-                return Ok(());
+        // Transient DB failures retry before giving up: swallowing the
+        // first error here silently drops the update for every downstream
+        // pipeline (ask/voice/stats) because the handler returns Ok.
+        let mut attempt = 0u32;
+        loop {
+            match ingest_update_message(&state.pool, &msg, &state.config, Some(update_id)).await {
+                Ok(IngressOutcome::Persisted(_)) => {
+                    message_ingested = true;
+                    break;
+                }
+                // Ask activation is independently gated by ask_enabled and
+                // chats.<key>.ask, so ingest=false must not suppress an explicit
+                // mention or direct reply trigger.
+                Ok(IngressOutcome::Ignored { .. }) => break,
+                Err(err) => {
+                    attempt += 1;
+                    crate::engine::diagnose("ingest_message", &err);
+                    if attempt >= 3 {
+                        tracing::error!(%err, chat_id = msg.chat.id.0, "failed to ingest message after retries");
+                        return Err(teloxide::RequestError::Io(
+                            std::io::Error::other("message ingest unavailable").into(),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1)))
+                        .await;
+                }
             }
         }
         if message_ingested {
@@ -208,8 +295,28 @@ pub async fn handle_edited_message(msg: Message, state: AppState) -> ResponseRes
     if !managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ingest) {
         return Ok(());
     }
-    match save_edited_telegram_message(&state.pool, &msg, &state.config).await {
-        Ok(_) => {
+    // Revision saves are fenced/idempotent, so a transient DB failure is
+    // safely retried here instead of silently losing the edit.
+    let mut attempt = 0u32;
+    let saved = loop {
+        match save_edited_telegram_message(&state.pool, &msg, &state.config).await {
+            Ok(result) => break result,
+            Err(err) => {
+                attempt += 1;
+                crate::engine::diagnose("ingest_edited_message", &err);
+                if attempt >= 3 {
+                    tracing::error!(%err, chat_id = msg.chat.id.0, "failed to save edited message after retries");
+                    return Err(teloxide::RequestError::Io(
+                        std::io::Error::other("edited message ingest unavailable").into(),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1))).await;
+            }
+        }
+    };
+    match saved {
+        result if !result.applied => return Ok(()),
+        _ => {
             #[cfg(feature = "flood")]
             if state.config.flood_shadow_enabled
                 && let Err(error) = crate::features::flood_shadow::observe_chat(
@@ -247,7 +354,6 @@ pub async fn handle_edited_message(msg: Message, state: AppState) -> ResponseRes
                 }
             }
         }
-        Err(err) => tracing::error!(%err, "failed to save edited message"),
     }
 
     Ok(())

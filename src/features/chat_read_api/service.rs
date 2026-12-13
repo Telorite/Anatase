@@ -11,7 +11,9 @@ use crate::features::memory::embedding::{
     CHAT_EMBEDDING_DIMENSIONS, embed_chat_query_at, pgvector_literal_for_dimensions,
 };
 
-const MAX_QUERY_CHARS: usize = 240;
+#[cfg(test)]
+use anatase_engine_api::MAX_QUERY_CHARS;
+use anatase_engine_api::first_chars;
 pub(crate) const MAX_RESULT_LIMIT: i64 = 50;
 pub(crate) const MAX_SEARCH_OFFSET: i64 = 10_000;
 const MAX_CONTEXT_MESSAGES: i64 = 5;
@@ -32,6 +34,33 @@ const MIN_SEMANTIC_RELEVANCE: f32 = 0.60;
 const SEMANTIC_HNSW_EF_SEARCH: &str = "200";
 const SEMANTIC_HNSW_ITERATIVE_SCAN: &str = "strict_order";
 
+// The private media view filters deleted/spam but not senderless rows;
+// search/recent/context hide those, so media must apply the same public
+// visibility predicate before exposing file identifiers.
+async fn visible_media_ids(
+    pool: &PgPool,
+    chat_id: i64,
+    ids: &[i32],
+) -> anyhow::Result<std::collections::HashSet<i32>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let rows: Vec<i32> = sqlx::query_scalar(
+        r#"
+        select message_id from mcp_public.telegram_messages
+        where chat_id = $1 and message_id = any($2)
+          and deleted_by_bot_at is null
+          and spam_marked_at is null
+          and (user_id is not null or sender_chat_id is not null or coalesce(is_automatic_forward, false))
+        "#,
+    )
+    .bind(chat_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn message_media(
     pool: &PgPool,
     chat_id: i64,
@@ -48,7 +77,7 @@ pub async fn message_media(
         return Ok(Vec::new());
     };
 
-    let message_ids = if let Some(media_group_id) = target_group {
+    let mut message_ids = if let Some(media_group_id) = target_group {
         sqlx::query_scalar::<_, i32>(
             "select message_id from mcp_private.telegram_media_group_members where chat_id = $1 and media_group_id = $2 order by message_id",
         )
@@ -62,6 +91,11 @@ pub async fn message_media(
     if message_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let visible = visible_media_ids(pool, chat_id, &message_ids).await?;
+    if !visible.contains(&message_id) {
+        return Ok(Vec::new());
+    }
+    message_ids.retain(|id| visible.contains(id));
 
     Ok(sqlx::query_as::<_, ChatMediaAttachment>(
         r#"
@@ -105,27 +139,46 @@ pub async fn message_media_page(
             total_count: 0,
         });
     };
+    if !visible_media_ids(pool, chat_id, &[message_id])
+        .await?
+        .contains(&message_id)
+    {
+        return Ok(ChatMediaPage {
+            attachments: Vec::new(),
+            total_count: 0,
+        });
+    }
 
     let (total_count, attachments) = if let Some(media_group_id) = target_group {
-        let total_count = sqlx::query_scalar::<_, i64>(
-            r#"
-            select count(*)::bigint
-            from mcp_private.telegram_media_group_members members
-            cross join lateral mcp_private.telegram_media_for_message($1, members.message_id) media
-            where members.chat_id = $1 and members.media_group_id = $2
-            "#,
+        let member_ids: Vec<i32> = sqlx::query_scalar(
+            "select message_id from mcp_private.telegram_media_group_members where chat_id = $1 and media_group_id = $2 order by message_id",
         )
         .bind(chat_id)
         .bind(&media_group_id)
+        .fetch_all(pool)
+        .await?;
+        let visible = visible_media_ids(pool, chat_id, &member_ids).await?;
+        let visible_ids: Vec<i32> = member_ids
+            .into_iter()
+            .filter(|id| visible.contains(id))
+            .collect();
+        let total_count = sqlx::query_scalar::<_, i64>(
+            r#"
+            select count(*)::bigint
+            from unnest($2::integer[]) as selected(message_id)
+            cross join lateral mcp_private.telegram_media_for_message($1, selected.message_id) media
+            "#,
+        )
+        .bind(chat_id)
+        .bind(&visible_ids)
         .fetch_one(pool)
         .await?;
         let attachments = sqlx::query_as::<_, ChatMediaAttachment>(
             r#"
             select media.message_id, media.media_kind, media.file_id,
                    media.file_size, media.file_name, media.mime_type
-            from mcp_private.telegram_media_group_members members
-            cross join lateral mcp_private.telegram_media_for_message($1, members.message_id) media
-            where members.chat_id = $1 and members.media_group_id = $2
+            from unnest($2::integer[]) as selected(message_id)
+            cross join lateral mcp_private.telegram_media_for_message($1, selected.message_id) media
             order by media.message_id,
                      case media.media_kind when 'photo' then 0 else 1 end,
                      media.media_kind
@@ -133,7 +186,7 @@ pub async fn message_media_page(
             "#,
         )
         .bind(chat_id)
-        .bind(media_group_id)
+        .bind(&visible_ids)
         .bind(limit)
         .bind(offset)
         .fetch_all(pool)
@@ -194,6 +247,12 @@ struct MessageRow {
     reply_to_message_id: Option<i32>,
     created_at: DateTime<Utc>,
     relevance: f32,
+    // Only populated by reply_thread's query (computed in the same
+    // statement as the rows); defaults keep every other query unchanged.
+    #[sqlx(default)]
+    thread_truncated: bool,
+    #[sqlx(default)]
+    thread_total: Option<i64>,
 }
 
 #[derive(FromRow)]
@@ -932,7 +991,8 @@ pub async fn message_context(
         where m.chat_id = $1
           and m.deleted_by_bot_at is null
           and m.spam_marked_at is null
-          and m.message_id between $2 - $3 and $2 + $4
+          and (m.user_id is not null or m.sender_chat_id is not null or coalesce(m.is_automatic_forward, false))
+          and m.message_id between $2::bigint - $3 and $2::bigint + $4
         order by m.message_id asc
         "#,
     )
@@ -950,7 +1010,7 @@ pub async fn reply_thread(
     pool: &PgPool,
     chat_id: i64,
     message_id: i32,
-) -> anyhow::Result<Vec<ChatMessage>> {
+) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
     let rows = sqlx::query_as::<_, MessageRow>(r#"
         with recursive ancestors as (
             select m.message_id, m.user_id, m.via_bot_id, m.text, m.reply_to_message_id, m.created_at,
@@ -966,7 +1026,7 @@ pub async fn reply_thread(
                    coalesce(m.has_live_photo, false) as has_live_photo,
                    0 as depth
             from mcp_public.telegram_messages m
-            where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null
+            where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null and (m.user_id is not null or m.sender_chat_id is not null or coalesce(m.is_automatic_forward, false))
             union all
             select parent.message_id, parent.user_id, parent.via_bot_id, parent.text, parent.reply_to_message_id,
                    parent.created_at, parent.is_forwarded, parent.forwarded_from,
@@ -976,7 +1036,7 @@ pub async fn reply_thread(
                    coalesce(parent.has_animation, false), coalesce(parent.has_video_note, false),
                    coalesce(parent.has_live_photo, false), ancestors.depth + 1
             from mcp_public.telegram_messages parent join ancestors on ancestors.reply_to_message_id = parent.message_id
-            where parent.chat_id = $1 and ancestors.depth < 5 and parent.deleted_by_bot_at is null and parent.spam_marked_at is null
+            where parent.chat_id = $1 and ancestors.depth < 5 and parent.deleted_by_bot_at is null and parent.spam_marked_at is null and (parent.user_id is not null or parent.sender_chat_id is not null or coalesce(parent.is_automatic_forward, false))
         ), descendants as (
             select m.message_id, m.user_id, m.via_bot_id, m.text, m.reply_to_message_id, m.created_at,
                    m.is_forwarded, m.forwarded_from,
@@ -991,7 +1051,7 @@ pub async fn reply_thread(
                    coalesce(m.has_live_photo, false) as has_live_photo,
                    0 as depth
             from mcp_public.telegram_messages m
-            where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null
+            where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null and (m.user_id is not null or m.sender_chat_id is not null or coalesce(m.is_automatic_forward, false))
             union all
             select child.message_id, child.user_id, child.via_bot_id, child.text, child.reply_to_message_id,
                    child.created_at, child.is_forwarded, child.forwarded_from,
@@ -1013,6 +1073,7 @@ pub async fn reply_thread(
                   and candidate.reply_to_message_id = descendants.message_id
                   and candidate.deleted_by_bot_at is null
                   and candidate.spam_marked_at is null
+                  and (candidate.user_id is not null or candidate.sender_chat_id is not null or coalesce(candidate.is_automatic_forward, false))
                 order by candidate.created_at asc, candidate.message_id asc
                 limit 5
             ) child on true
@@ -1043,7 +1104,23 @@ pub async fn reply_thread(
                thread.has_video_note,
                thread.has_live_photo,
                transcript.cleaned_text as transcription,
-               thread.reply_to_message_id, thread.created_at, 0::real as relevance
+               thread.reply_to_message_id, thread.created_at, 0::real as relevance,
+               exists(
+                   select 1 from mcp_public.telegram_messages outside
+                   where outside.chat_id = $1
+                     and outside.deleted_by_bot_at is null
+                     and outside.spam_marked_at is null
+                     and (outside.user_id is not null or outside.sender_chat_id is not null or coalesce(outside.is_automatic_forward, false))
+                     and (
+                         -- a visible child the depth/width caps excluded
+                         (outside.reply_to_message_id in (select message_id from thread)
+                          and outside.message_id not in (select message_id from thread))
+                         -- a visible ancestor the depth cap excluded
+                         or (outside.message_id in (select reply_to_message_id from thread where reply_to_message_id is not null)
+                          and outside.message_id not in (select message_id from thread))
+                     )
+               ) as thread_truncated,
+               count(*) over () as thread_total
         from thread
         left join mcp_public.telegram_user_profiles p on p.telegram_user_id = thread.user_id
         left join mcp_public.voice_transcription_jobs transcript
@@ -1053,7 +1130,16 @@ pub async fn reply_thread(
         order by thread.created_at asc, thread.message_id asc
         limit 20
     "#).bind(chat_id).bind(message_id).fetch_all(pool).await?;
-    Ok(map_rows(chat_id, rows))
+    // Truncation is computed in the same statement (no second-query race):
+    // outside-thread relatives mean a cap cut the branch, and the window
+    // count (evaluated before LIMIT) catches the row cap itself.
+    let truncated = rows.first().is_some_and(|row| {
+        row.thread_truncated
+            || row
+                .thread_total
+                .is_some_and(|total| total > rows.len() as i64)
+    });
+    Ok((map_rows(chat_id, rows), truncated))
 }
 
 pub async fn user_interactions(
@@ -1112,6 +1198,9 @@ pub async fn user_interactions(
          and message_transcript.status = 'sent'
         left join mcp_public.telegram_messages replied
           on replied.chat_id = m.chat_id and replied.message_id = m.reply_to_message_id
+         and replied.deleted_by_bot_at is null
+         and replied.spam_marked_at is null
+         and (replied.user_id is not null or replied.sender_chat_id is not null or coalesce(replied.is_automatic_forward, false))
         left join mcp_public.telegram_user_profiles replied_profile on replied_profile.telegram_user_id = replied.user_id
         left join mcp_public.voice_transcription_jobs replied_transcript
           on replied_transcript.chat_id = replied.chat_id
@@ -1150,6 +1239,7 @@ pub async fn user_interactions(
                 forwarded_from: row.forwarded_from,
                 text: first_chars(&row.text, MAX_MESSAGE_PREVIEW_CHARS),
                 rich_message: None,
+                poll: None,
                 media: media_flags([
                     Some(row.has_photo),
                     Some(row.has_video),
@@ -1190,6 +1280,7 @@ pub async fn user_interactions(
                         MAX_MESSAGE_PREVIEW_CHARS,
                     ),
                     rich_message: None,
+                    poll: None,
                     media: media_flags([
                         row.replied_to_has_photo,
                         row.replied_to_has_video,
@@ -1326,6 +1417,7 @@ fn map_search_page_rows(chat_id: i64, rows: Vec<SearchPageRow>) -> (i64, Vec<Cha
                     MAX_MESSAGE_PREVIEW_CHARS,
                 ),
                 rich_message: None,
+                poll: None,
                 media: media_flags([
                     row.has_photo,
                     row.has_video,
@@ -1366,6 +1458,7 @@ fn map_rows(chat_id: i64, rows: Vec<MessageRow>) -> Vec<ChatMessage> {
                 forwarded_from: row.forwarded_from,
                 text: first_chars(&row.text, MAX_MESSAGE_PREVIEW_CHARS),
                 rich_message: None,
+                poll: None,
                 media: media_flags([
                     Some(row.has_photo),
                     Some(row.has_video),
@@ -1432,23 +1525,8 @@ fn author_url(username: Option<&str>) -> Option<String> {
 }
 
 fn normalized_query(query: &str) -> anyhow::Result<String> {
-    let query = query.split_whitespace().collect::<Vec<_>>().join(" ");
-    if query.is_empty() {
-        anyhow::bail!("message search query must not be empty");
-    }
-    Ok(first_chars(&query, MAX_QUERY_CHARS))
-}
-
-fn first_chars(text: &str, limit: usize) -> String {
-    let mut chars = text.chars();
-    let truncated: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        let visible_limit = limit.saturating_sub(1);
-        let visible: String = truncated.chars().take(visible_limit).collect();
-        format!("{visible}…")
-    } else {
-        truncated
-    }
+    anatase_engine_api::normalized_query(query)
+        .ok_or_else(|| anyhow::anyhow!("message search query must not be empty"))
 }
 
 #[cfg(test)]
@@ -1628,6 +1706,8 @@ mod tests {
                 reply_to_message_id: None,
                 created_at,
                 relevance: 0.75,
+                thread_truncated: false,
+                thread_total: None,
             }],
         );
         assert_eq!(recent[0].user_id, Some(8));

@@ -149,12 +149,7 @@ async fn register_workers(
     if state.config.new_user_audit_enabled
         || review_delivery_enabled(&state.config.community.moderation)
     {
-        features::spam_review::spawn_delivery_worker(
-            workers,
-            bot.inner().clone(),
-            state.pool.clone(),
-            Arc::clone(&state.config),
-        );
+        features::spam_review::spawn_delivery_worker(workers, bot.inner().clone(), state.clone());
     }
     #[cfg(feature = "moderation")]
     if state
@@ -213,8 +208,6 @@ pub async fn run() -> anyhow::Result<()> {
         telegram::preflight::PrivacyPolicy::from_env()?,
     )
     .await?;
-    #[cfg(not(feature = "ask"))]
-    let _ = me;
     #[cfg(feature = "ask")]
     let bot_identity = if config.community.ask.gateway.mention_enabled
         || config.community.ask.gateway.reply_to_bot_enabled
@@ -237,6 +230,7 @@ pub async fn run() -> anyhow::Result<()> {
     } else {
         None
     };
+    let verified_id = AppState::verified_bot_id(me.id.0)?;
     let pool = build_pool().await?;
     migrate(&pool).await?;
     let health = Arc::new(features::health::HealthRegistry::new());
@@ -288,8 +282,17 @@ pub async fn run() -> anyhow::Result<()> {
         None
     };
 
-    let state = AppState::new(pool, config).with_health(health);
-    let (state, profile_refresh_queue) = register_workers(
+    let mut state = AppState::new(pool, config).with_health(health);
+    state.command_usernames = me
+        .username_opt()
+        .into_iter()
+        .chain(me.active_usernames.iter().flatten().map(String::as_str))
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    state.archive_bot_id = Some(verified_id);
+    crate::db::polls::spawn(&mut workers, state.pool.clone(), state.config.clone());
+    let (mut state, profile_refresh_queue) = register_workers(
         &mut workers,
         &bot,
         state,
@@ -300,9 +303,17 @@ pub async fn run() -> anyhow::Result<()> {
     )
     .await?;
 
+    state.health_archive = Some(telegram::archive::HealthArchive::spawn(
+        &mut workers,
+        state.pool.clone(),
+        Arc::clone(&state.config),
+    ));
+
     let handler = telegram::router::build(telegram::router::Routes {
         command: dptree::filter_map(telegram::router::parse_bot_command).endpoint(handle_command),
         message: dptree::endpoint(telegram::updates::handle_message),
+        poll: Update::filter_poll().endpoint(telegram::updates::handle_poll_update),
+        poll_answer: Update::filter_poll_answer().endpoint(telegram::updates::handle_poll_update),
         reaction: Update::filter_message_reaction_updated()
             .endpoint(telegram::updates::handle_message_reaction),
         reaction_count: Update::filter_message_reaction_count_updated()

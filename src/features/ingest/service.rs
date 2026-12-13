@@ -2,7 +2,7 @@ use sqlx::PgPool;
 use teloxide::types::Message;
 
 use crate::config::Config;
-use crate::db::telegram::{MessagePersistenceOutcome, save_telegram_message};
+use crate::db::telegram::{MessagePersistenceOutcome, save_update_message};
 use crate::telegram::entities::TelegramMessageRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +49,15 @@ pub async fn ingest_message(
     msg: &Message,
     config: &Config,
 ) -> anyhow::Result<IngressOutcome> {
+    ingest_update_message(pool, msg, config, None).await
+}
+
+pub(crate) async fn ingest_update_message(
+    pool: &PgPool,
+    msg: &Message,
+    config: &Config,
+    update: Option<i64>,
+) -> anyhow::Result<IngressOutcome> {
     let message = TelegramMessageRef::from_message(msg);
     if !is_managed_chat(config, msg.chat.id.0) {
         return Ok(IngressOutcome::Ignored {
@@ -62,7 +71,7 @@ pub async fn ingest_message(
             reason: IngressSkipReason::IngestDisabled,
         });
     }
-    let persistence = save_telegram_message(pool, msg, config).await?;
+    let persistence = save_update_message(pool, msg, config, update).await?;
     #[cfg(feature = "flood")]
     if config.flood_shadow_enabled
         && let Err(error) = crate::features::flood_shadow::observe_chat(

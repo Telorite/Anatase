@@ -1,3 +1,4 @@
+use super::document::{linked_message, moderation_summary};
 use crate::features::stats::document::Section;
 use crate::features::stats::render_html::{
     human_comment_preview, message_preview, message_url, user_or_message_link,
@@ -43,9 +44,9 @@ pub fn chat_stats(
         summary.start_at.timestamp(),
         DateTimeFormat::DateTime,
     )
-    .expect("Postgres timestamptz must fit into a Telegram timestamp")
-    .to_html();
-    let summary_section = Section {
+    .map(|t| t.to_html())
+    .unwrap_or_else(|_| strings.not_available.into());
+    let mut summary_section = Section {
         title: None,
         rows: vec![
             crate::features::stats::document::Kv {
@@ -77,14 +78,6 @@ pub fn chat_stats(
                 value: bold_num(summary.channel_posts),
             },
             crate::features::stats::document::Kv {
-                label: strings.bot_comments,
-                value: bold_num(summary.bot_comments),
-            },
-            crate::features::stats::document::Kv {
-                label: strings.bot_replies,
-                value: bold_num(summary.replies_to_bot),
-            },
-            crate::features::stats::document::Kv {
                 label: strings.sentiment_mood,
                 value: rich_sentiment_value(&data.reaction_sentiment, strings),
             },
@@ -95,10 +88,6 @@ pub fn chat_stats(
             crate::features::stats::document::Kv {
                 label: strings.messages_with_reaction_count_update,
                 value: bold_num(summary.messages_with_reaction_count_update),
-            },
-            crate::features::stats::document::Kv {
-                label: strings.bot_comment_reactions,
-                value: bold_num(summary.bot_comment_reactions),
             },
             crate::features::stats::document::Kv {
                 label: strings.joins_leaves,
@@ -140,36 +129,19 @@ pub fn chat_stats(
             },
             crate::features::stats::document::Kv {
                 label: strings.returns,
-                value: {
-                    let part = |value: Option<f64>| match value {
-                        Some(rate) => format!("{:.0}%", rate * 100.0),
-                        None => strings.not_available.to_string(),
-                    };
-                    format!(
-                        "D+1 {}, D+7 {}, D+30 {}",
-                        part(data.retention.d1),
-                        part(data.retention.d7),
-                        part(data.retention.d30)
-                    )
-                },
+                value: super::document::returns(&data.retention, strings),
             },
             crate::features::stats::document::Kv {
                 label: strings.engagement,
-                value: match data.member_count.filter(|&total| total > 0) {
-                    Some(total) => {
-                        match teloxide_statistics::engagement::engagement_rate(
-                            summary.active_users.max(0) as u64,
-                            total as u64,
-                        ) {
-                            Some(rate) => format!("{:.1}%", rate * 100.0),
-                            None => strings.not_available.to_string(),
-                        }
-                    }
-                    None => strings.not_available.to_string(),
-                },
+                value: super::document::activity_counts(
+                    summary.active_users,
+                    data.member_count,
+                    strings,
+                ),
             },
         ],
     };
+    super::document::append_comment_summary(&mut summary_section, data, strings, bold_num);
     let summary_table = table_no_header(
         &summary_section
             .emit_rich_rows()
@@ -177,42 +149,44 @@ pub fn chat_stats(
             .map(|row| vec![row[0].clone(), row[1].clone()])
             .collect::<Vec<_>>(),
     );
-    let attraction = table(
-        &[strings.window_col, strings.average_col],
-        &[
-            vec![
-                strings.minutes_5.into(),
-                format!(
-                    "<strong>{}</strong> {}",
-                    escape_html(&data.attraction.messages_5m),
-                    strings.messages_unit
-                ),
+    let attraction = data.attraction.as_ref().map(|a| {
+        table(
+            &[strings.window_col, strings.average_col],
+            &[
+                vec![
+                    strings.minutes_5.into(),
+                    format!(
+                        "<strong>{}</strong> {}",
+                        escape_html(a.messages_5m.as_deref().unwrap_or(strings.not_available)),
+                        strings.messages_unit
+                    ),
+                ],
+                vec![
+                    strings.minutes_30.into(),
+                    format!(
+                        "<strong>{}</strong> {}",
+                        escape_html(a.messages_30m.as_deref().unwrap_or(strings.not_available)),
+                        strings.messages_unit
+                    ),
+                ],
+                vec![
+                    strings.hours_24.into(),
+                    format!(
+                        "<strong>{}</strong> {}",
+                        escape_html(a.messages_24h.as_deref().unwrap_or(strings.not_available)),
+                        strings.messages_unit
+                    ),
+                ],
+                vec![
+                    strings.people_30m.into(),
+                    format!(
+                        "<strong>{}</strong>",
+                        escape_html(a.users_30m.as_deref().unwrap_or(strings.not_available))
+                    ),
+                ],
             ],
-            vec![
-                strings.minutes_30.into(),
-                format!(
-                    "<strong>{}</strong> {}",
-                    escape_html(&data.attraction.messages_30m),
-                    strings.messages_unit
-                ),
-            ],
-            vec![
-                strings.hours_24.into(),
-                format!(
-                    "<strong>{}</strong> {}",
-                    escape_html(&data.attraction.messages_24h),
-                    strings.messages_unit
-                ),
-            ],
-            vec![
-                strings.people_30m.into(),
-                format!(
-                    "<strong>{}</strong>",
-                    escape_html(&data.attraction.users_30m)
-                ),
-            ],
-        ],
-    );
+        )
+    });
     let no_data = format!("<p>{}</p>", strings.no_data);
     let top_users = if data.top_users.is_empty() {
         no_data.clone()
@@ -273,20 +247,31 @@ pub fn chat_stats(
                 .collect::<Vec<_>>(),
         )
     };
-    format!(
-        "<h1>{} {}</h1><details open><summary>{}</summary>{}</details><details open><summary>{}</summary>{}</details><details open><summary>{}</summary>{}</details><details><summary>{}</summary>{}</details><hr/><footer>{}</footer>",
+    let mut out = format!(
+        "<h1>{} {}</h1><details open><summary>{}</summary>{}</details>",
         strings.report_title,
         escape_html(strings.period_title(data.period)),
         strings.details_summary,
-        summary_table,
-        strings.details_attraction,
-        attraction,
-        strings.details_top_users,
-        top_users,
-        strings.details_bot_comments,
-        comments,
-        strings.footer_tables,
-    )
+        summary_table
+    );
+    if let Some(table) = &attraction {
+        out.push_str(&format!(
+            "<details open><summary>{}</summary>{table}</details>",
+            strings.details_attraction
+        ));
+    }
+    out.push_str(&format!(
+        "<details open><summary>{}</summary>{top_users}</details>",
+        strings.details_top_users
+    ));
+    if attraction.is_some() {
+        out.push_str(&format!(
+            "<details><summary>{}</summary>{comments}</details>",
+            strings.details_bot_comments
+        ));
+    }
+    out.push_str(&format!("<hr/><footer>{}</footer>", strings.footer_tables));
+    out
 }
 
 pub fn top_messages(data: &TopMessagesReportData, strings: &StatsStrings) -> String {
@@ -441,6 +426,7 @@ pub fn user_stats(
     data: Option<&UserStatsReportData>,
     requested_target: Option<&str>,
     discussion_chat_id: i64,
+    time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let Some(data) = data else {
@@ -462,10 +448,12 @@ pub fn user_stats(
         strings.name_row.into(),
         user_link(&data.username, data.user.user_id, &data.user.display_name),
     ]];
-    profile_rows.push(vec![
-        strings.moderation_row.into(),
-        moderation_summary(&data.moderation, strings),
-    ]);
+    if let Some(m) = &data.moderation {
+        profile_rows.push(vec![
+            strings.moderation_row.into(),
+            moderation_summary(m, strings, time),
+        ]);
+    }
     profile_rows.push(vec![
         strings.membership_row.into(),
         escape_html(super::document::membership_summary(
@@ -475,7 +463,7 @@ pub fn user_stats(
     ]);
     profile_rows.push(vec![
         strings.status_updated.into(),
-        escape_html(data.observed_at.as_deref().unwrap_or(strings.no_timestamp)),
+        super::document::observed_at(data.observed_at, strings, time),
     ]);
     if let Some(tag) = data
         .written_tag
@@ -486,7 +474,7 @@ pub fn user_stats(
         profile_rows.push(vec![strings.tag_row.into(), escape_html(tag)]);
     }
     let top_words = if data.top_words.is_empty() {
-        strings.no_timestamp.into()
+        "0".to_owned()
     } else {
         data.top_words
             .iter()
@@ -516,14 +504,20 @@ pub fn user_stats(
         table_no_header(&[
             vec![strings.messages.into(), bold_num(data.activity.messages)],
             vec![strings.row_reply.into(), bold_num(data.activity.replies)],
-            vec![
-                strings.comments_pair.into(),
-                format!(
-                    "{} / {}",
-                    bold_num(data.activity_extras.post_comments),
-                    bold_num(data.activity_extras.replies_to_bot)
-                )
-            ],
+            match data.activity_extras.replies_to_bot {
+                Some(n) => vec![
+                    strings.comments_pair.into(),
+                    format!(
+                        "{} / {}",
+                        bold_num(data.activity_extras.post_comments),
+                        bold_num(n)
+                    )
+                ],
+                None => vec![
+                    strings.comments.into(),
+                    bold_num(data.activity_extras.post_comments)
+                ],
+            },
             vec![strings.links.into(), bold_num(data.activity.links)],
             vec![
                 strings.media_voice_pair.into(),
@@ -553,56 +547,27 @@ pub fn user_stats(
                 strings.first_message.into(),
                 linked_message(
                     discussion_chat_id,
-                    &data.first_seen_at,
+                    data.first_seen_at,
                     &data.first_message_id,
                     data.first_seen_days_ago,
                     strings,
+                    time,
                 )
             ],
             vec![
                 strings.last_message.into(),
                 linked_message(
                     discussion_chat_id,
-                    &data.last_seen_at,
+                    data.last_seen_at,
                     &data.last_message_id,
                     data.last_seen_days_ago,
                     strings,
+                    time,
                 )
             ],
             vec![strings.frequent_words.into(), top_words],
         ]),
         strings.details_extra,
-    )
-}
-
-fn moderation_summary(
-    summary: &crate::features::stats::types::UserModerationSummary,
-    strings: &StatsStrings,
-) -> String {
-    let restriction = if summary.unknown_restriction {
-        strings.unknown_measure.to_string()
-    } else if let Some(action) = summary.active_restriction.as_deref() {
-        let label = if action == "ban" {
-            strings.ban_label
-        } else {
-            strings.mute_label
-        };
-        match summary.restriction_expires_at {
-            Some(expires_at) => format!(
-                "{label} {} {} UTC",
-                strings.until_utc,
-                expires_at.format("%d.%m.%Y %H:%M")
-            ),
-            None => format!("{label} {}", strings.forever),
-        }
-    } else {
-        strings.no_active_restrictions.to_string()
-    };
-    format!(
-        "{}; {}: {}/3",
-        escape_html(&restriction),
-        strings.warnings,
-        summary.active_warnings
     )
 }
 
@@ -648,30 +613,6 @@ fn user_link(username: &Option<String>, user_id: i64, display_name: &str) -> Str
         .map(|username| format!("https://t.me/{username}"))
         .unwrap_or_else(|| format!("tg://user?id={user_id}"));
     Html::link(display_name, url).into_string()
-}
-fn linked_message(
-    chat_id: i64,
-    date_label: &str,
-    message_id: &str,
-    days_ago: Option<i64>,
-    strings: &StatsStrings,
-) -> String {
-    let label = days_ago.map_or_else(
-        || date_label.to_string(),
-        |days| format!("{date_label} ({days} {})", strings.days_ago),
-    );
-    match message_id.parse::<i32>() {
-        Ok(message_id) => format!(
-            "{} (#<code>{}</code>)",
-            Html::link(label, message_url(chat_id, message_id)).into_string(),
-            message_id
-        ),
-        Err(_) => format!(
-            "{} (#<code>{}</code>)",
-            escape_html(date_label),
-            escape_html(message_id)
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -754,10 +695,10 @@ mod tests {
             profile_photo_file_id: None,
             profile_photo_file_unique_id: None,
             observed_at: None,
-            moderation: UserModerationSummary::default(),
+            moderation: Some(UserModerationSummary::default()),
             written_tag: None,
-            first_seen_at: "сегодня".to_string(),
-            last_seen_at: "сегодня".to_string(),
+            first_seen_at: None,
+            last_seen_at: None,
             first_message_id: "1".to_string(),
             last_message_id: "1".to_string(),
             first_seen_days_ago: Some(0),
@@ -767,25 +708,47 @@ mod tests {
                 active_days: 0,
                 reactions_given: 0,
                 post_comments: 0,
-                replies_to_bot: 0,
+                replies_to_bot: Some(0),
             },
             top_words: Vec::new(),
         };
 
-        let report = user_stats(Some(&data), None, -1001932061163, &StatsStrings::russian());
+        let zone = teloxide::utils::time::TimeContext::from_name("Europe/Moscow").unwrap();
+        let report = user_stats(
+            Some(&data),
+            None,
+            -1001932061163,
+            &zone,
+            &StatsStrings::russian(),
+        );
 
         assert!(report.contains("Артём"));
         assert!(!report.contains("<img"));
-        data.observed_at = Some("2026-11-24 12:34".into());
+        data.observed_at = chrono::DateTime::from_timestamp(1795523640, 0);
+        data.first_seen_at = chrono::DateTime::from_timestamp(1795523601, 0);
+        data.last_seen_at = chrono::DateTime::from_timestamp(1795523650, 0);
+        data.moderation.as_mut().unwrap().active_restriction = Some("mute".into());
+        data.moderation.as_mut().unwrap().restriction_expires_at =
+            chrono::DateTime::from_timestamp(1795523701, 0);
         data.written_tag = Some("<tag&>".into());
         data.bio = Some("<bio&>".into());
         data.top_words = vec![("<word&>".into(), 17)];
         let strings = StatsStrings::russian();
-        let rich = user_stats(Some(&data), None, -1001, &strings);
-        let html =
-            crate::features::stats::render_html::user_stats(Some(&data), None, -1001, &strings);
+        let zone = teloxide::utils::time::TimeContext::from_name("Europe/Moscow").unwrap();
+        let rich = user_stats(Some(&data), None, -1001, &zone, &strings);
+        let html = crate::features::stats::render_html::user_stats(
+            Some(&data),
+            None,
+            -1001,
+            &zone,
+            &strings,
+        );
         for expected in [
-            "2026-11-24 12:34",
+            r#"<tg-time unix="1795523640" format=""#,
+            "2026-11-24 15:34",
+            r#"<tg-time unix="1795523601""#,
+            r#"<tg-time unix="1795523650""#,
+            r#"<tg-time unix="1795523701""#,
             "&lt;tag&amp;&gt;",
             "&lt;bio&amp;&gt;",
             "&lt;word&amp;&gt; (17)",
@@ -806,11 +769,12 @@ mod tests {
             ),
         ] {
             data.membership_context = context;
-            let rich = user_stats(Some(&data), None, -1001, &StatsStrings::russian());
+            let rich = user_stats(Some(&data), None, -1001, &zone, &StatsStrings::russian());
             let html = crate::features::stats::render_html::user_stats(
                 Some(&data),
                 None,
                 -1001,
+                &zone,
                 &StatsStrings::russian(),
             );
             assert!(rich.contains(expected) && html.contains(expected));

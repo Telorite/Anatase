@@ -1,0 +1,8 @@
+[package]
+name = "turso"
+version = "0.9.0-pre.8.anatase"
+edition = "2024"
+publish = false
+
+[dependencies]
+engine = { package = "turso", version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false }
