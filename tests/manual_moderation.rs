@@ -1091,3 +1091,49 @@ async fn unwarn_defaults_to_latest_and_only_explicit_all_revokes_every_warning()
 
     cleanup(&pool, &[user_id], &batch_ids).await;
 }
+
+#[tokio::test]
+#[ignore = "requires a migrated disposable PostgreSQL"]
+async fn simultaneous_undo_deliveries_revoke_one_warning_once() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let user = Utc::now().timestamp_micros();
+    let actor = user + 1;
+    let batch = create_batch(
+        &pool,
+        CHAT_ID,
+        actor,
+        MESSAGE_ID.fetch_add(1, Ordering::Relaxed),
+        "warn",
+    )
+    .await?;
+    let w = add_warning(
+        &pool,
+        batch.id,
+        CHAT_ID,
+        user,
+        actor,
+        std::time::Duration::from_secs(3600),
+        None,
+    )
+    .await?;
+    let undo = create_batch(
+        &pool,
+        CHAT_ID,
+        actor,
+        MESSAGE_ID.fetch_add(1, Ordering::Relaxed),
+        "undo",
+    )
+    .await?;
+    let claim = || claim_undo_action(&pool, undo.id, batch.id, w.action_id, actor);
+    let (a, b) = tokio::try_join!(claim(), claim())?;
+    assert!(matches!(
+        (a, b),
+        (UndoClaim::WarningRevoked, UndoClaim::Conflict)
+            | (UndoClaim::Conflict, UndoClaim::WarningRevoked)
+    ));
+    assert_eq!(claim().await?, UndoClaim::Conflict);
+    let count:i64=sqlx::query_scalar("select count(*) from manual_moderation_events where batch_id=$1 and action_id=$2 and event='revoked'").bind(undo.id).bind(w.action_id).fetch_one(&pool).await?;
+    assert_eq!(count, 1);
+    cleanup(&pool, &[user], &[batch.id, undo.id]).await;
+    Ok(())
+}

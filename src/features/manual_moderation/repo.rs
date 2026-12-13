@@ -1168,68 +1168,68 @@ pub async fn claim_undo_action(
     let expired = current
         .expires_at
         .is_some_and(|expires| expires <= Utc::now());
-    let was_revoked_by_target_batch: bool = sqlx::query_scalar(
-        "select exists (select 1 from manual_moderation_events where batch_id = $1 and action_id = $2 and event = 'revoked')",
-    )
-    .bind(target_batch_id)
-    .bind(action_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let already_undone: bool = sqlx::query_scalar(
-        r#"select exists (
-             select 1
-             from manual_moderation_events undo_event
-             join manual_moderation_batches undo_batch on undo_batch.id = undo_event.batch_id
-             join manual_moderation_batches target_batch on target_batch.id = $2
-             where undo_event.action_id = $1
-               and undo_event.actor_user_id = $3
-               and undo_batch.command = 'undo'
-               and undo_batch.created_at > target_batch.created_at
-               and undo_event.event in ('applied', 'revoked')
-           )"#,
-    )
-    .bind(action_id)
-    .bind(target_batch_id)
-    .bind(actor_user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let existing_operation: Option<(String, String)> = sqlx::query_as(
-        r#"select operation_kind, status from manual_moderation_operations
-           where batch_id = $1 and action_id = $2
-             and operation_kind in ('undo', 'restore')
-           order by id desc limit 1"#,
-    )
-    .bind(undo_batch_id)
-    .bind(action_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let inflight_operation: bool = sqlx::query_scalar(
-        r#"select exists (
-             select 1 from manual_moderation_operations
-             where chat_id = $1 and target_user_id = $2
-               and status in ('pending', 'processing')
-             union all
-             select 1 from manual_moderation_actions
-             where chat_id = $1 and target_user_id = $2
-               and status in ('pending', 'processing')
-           )"#,
-    )
-    .bind(current.chat_id)
-    .bind(current.target_user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let latest_active_id: Option<i64> = sqlx::query_scalar(
-        r#"select id from manual_moderation_actions
-           where chat_id = $1 and target_user_id = $2 and status = 'applied'
-             and action in ('mute', 'ban', 'auto_mute')
-             and (expires_at is null or expires_at > now())
-           order by created_at desc, id desc limit 1"#,
-    )
-    .bind(current.chat_id)
-    .bind(current.target_user_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-
+    // Keep policy in the fork. Fetch event facts together and avoid touching
+    // restriction state for expiration, duplicate delivery or warnings.
+    let (was_revoked_by_target_batch, already_undone): (bool, bool) = if expired {
+        (false, false)
+    } else {
+        sqlx::query_as(
+            r#"select
+            exists(select 1 from manual_moderation_events
+                   where batch_id=$2 and action_id=$1 and event='revoked'),
+            exists(select 1 from manual_moderation_events e
+                   join manual_moderation_batches u on u.id=e.batch_id
+                   join manual_moderation_batches t on t.id=$2
+                   where e.action_id=$1 and e.actor_user_id=$3 and u.command='undo'
+                     and u.created_at>t.created_at and e.event in ('applied','revoked'))"#,
+        )
+        .bind(action_id)
+        .bind(target_batch_id)
+        .bind(actor_user_id)
+        .fetch_one(&mut *tx)
+        .await?
+    };
+    let (kind, status, inflight_operation, latest_active_id): (
+        Option<String>,
+        Option<String>,
+        bool,
+        Option<i64>,
+    ) = if expired || already_undone || current.action == "warn" {
+        (None, None, false, None)
+    } else {
+        // CASE avoids executing subplans on a retry of an existing operation.
+        sqlx::query_as(
+            r#"with op as (
+                select operation_kind,status from manual_moderation_operations
+                 where batch_id=$1 and action_id=$2 and operation_kind in ('undo','restore')
+                 order by id desc limit 1
+            ), busy as (
+                select case when exists(select from op) then false else exists(
+                    select from manual_moderation_operations where chat_id=$3 and target_user_id=$4
+                         and status in ('pending','processing')
+                    union all
+                    select from manual_moderation_actions where chat_id=$3 and target_user_id=$4
+                         and status in ('pending','processing')
+                ) end as inflight
+            )
+            select op.operation_kind,op.status,busy.inflight,
+                case when op.operation_kind is null and not busy.inflight then (
+                    select id from manual_moderation_actions
+                    where chat_id=$3 and target_user_id=$4 and status='applied'
+                      and action in ('mute','ban','auto_mute')
+                      and (expires_at is null or expires_at>now())
+                    order by created_at desc,id desc limit 1)
+                end
+            from busy left join op on true"#,
+        )
+        .bind(undo_batch_id)
+        .bind(action_id)
+        .bind(current.chat_id)
+        .bind(current.target_user_id)
+        .fetch_one(&mut *tx)
+        .await?
+    };
+    let existing_operation = kind.zip(status);
     let snapshot = teloxide_moderation::UndoClaimSnapshot {
         expired,
         already_undone,
