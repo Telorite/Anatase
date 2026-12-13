@@ -293,6 +293,10 @@ pub(crate) async fn save_confirmed(
     config: &Config,
     reply: Option<(&Message, Option<&str>)>,
 ) -> anyhow::Result<MessagePersistenceOutcome> {
+    anyhow::ensure!(
+        msg.from.as_ref().is_some_and(|user| user.is_bot),
+        "outgoing confirmation does not have a bot sender"
+    );
     save_message(pool, msg, config, true, reply).await
 }
 
@@ -324,6 +328,19 @@ async fn save_message(
         upsert_user_profile(pool, reply_user).await?;
     }
     let mut tx = pool.begin().await?;
+    let old_outgoing = if outgoing {
+        // A row lock alone cannot serialize two first observations of a
+        // missing row. Scope the transaction lock to the Telegram message.
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended(format('anatase:confirmed:%s:%s', $1::bigint, $2::integer), 0))")
+            .bind(msg.chat.id.0).bind(msg.id.0).execute(&mut *tx).await?;
+        if msg.edit_date().is_some() {
+            load_message_snapshot_on(&mut *tx, msg.chat.id.0, msg.id.0, true).await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let updated: Option<(bool,)> = sqlx::query_as(
         r#"
         insert into telegram_messages
@@ -368,7 +385,7 @@ async fn save_message(
     .bind(projection.source_message_id)
     .bind(projection.is_automatic_forward)
     .bind(projection.text.as_deref())
-    .bind(projection.raw_json)
+    .bind(&projection.raw_json)
     .bind(projection.reply_to_message_id)
     .bind(projection.reply_to_user_id)
     .bind(projection.sender_chat_id)
@@ -411,6 +428,15 @@ async fn save_message(
         )
         .await?;
     }
+    if outgoing {
+        store_confirmed_effects(&mut tx, msg, config, &projection, old_outgoing.as_ref()).await?;
+        tx.commit().await?;
+        return Ok(MessagePersistenceOutcome {
+            message,
+            revision,
+            inserted,
+        });
+    }
     tx.commit().await?;
 
     if !teloxide_url::adapter::extract_from_message(msg).is_empty() {
@@ -441,6 +467,70 @@ async fn save_message(
         revision,
         inserted,
     })
+}
+
+// New confirmed writes commit the current row and its derived state together.
+// Replays of the same or an older Telegram revision do not repeat any effect.
+async fn store_confirmed_effects(
+    tx: &mut Transaction<'_, Postgres>,
+    msg: &Message,
+    config: &Config,
+    projection: &TelegramMessageProjection,
+    old: Option<&StoredMessageSnapshot>,
+) -> anyhow::Result<()> {
+    let chat_id = msg.chat.id.0;
+    let message_id = msg.id.0;
+    let qr_enabled = config.community.moderation.qr_evidence_enabled
+        && config
+            .chat_by_id(chat_id)
+            .is_some_and(|chat| chat.config.moderation);
+    let mut clear_qr = false;
+    if let Some(edited_at) = msg.edit_date() {
+        let old_qr_id = old
+            .and_then(|row| {
+                crate::telegram::entities::deserialize_stored_message(row.raw_json.clone()).ok()
+            })
+            .as_ref()
+            .and_then(super::url_evidence::qr_media_candidate)
+            .map(|candidate| candidate.file_unique_id);
+        let new_qr_id =
+            super::url_evidence::qr_media_candidate(msg).map(|candidate| candidate.file_unique_id);
+        clear_qr = old_qr_id != new_qr_id;
+        super::url_evidence::supersede_qr_scan_jobs_on(&mut **tx, msg, qr_enabled).await?;
+        if let Some(old) = old {
+            sqlx::query(
+                r#"insert into telegram_message_edits
+                    (chat_id, message_id, user_id, old_text, new_text, old_raw_json, new_raw_json, edited_at)
+                    values ($1,$2,$3,$4,$5,$6,$7,$8)"#,
+            )
+            .bind(chat_id).bind(message_id).bind(projection.user_id.or(old.user_id))
+            .bind(old.text.as_deref()).bind(projection.text.as_deref())
+            .bind(&old.raw_json).bind(&projection.raw_json).bind(edited_at)
+            .execute(&mut **tx).await?;
+            sqlx::query("update telegram_messages set edit_count = edit_count + 1 where chat_id = $1 and message_id = $2")
+                .bind(chat_id).bind(message_id).execute(&mut **tx).await?;
+            // New bot embeddings are excluded, but a legacy/imported vector
+            // could still match the MCP query. Fence any such vector with the
+            // edit, including an old worker's in-flight result.
+            sqlx::query("delete from public.telegram_message_embeddings_gemma2 where chat_id = $1 and message_id = $2")
+                .bind(chat_id).bind(message_id).execute(&mut **tx).await?;
+        }
+    }
+    if old.is_some() || !teloxide_url::adapter::extract_from_message(msg).is_empty() {
+        super::url_evidence::replace_message_url_evidence_in_transaction(
+            tx,
+            msg,
+            clear_qr.then_some(&[][..]),
+        )
+        .await?;
+    }
+    if qr_enabled {
+        super::url_evidence::enqueue_qr_scan_job_on(&mut **tx, msg).await?;
+    }
+    // Public outgoing confirmations are from this bot. Existing retrieval
+    // policy excludes bot embeddings on enqueue, claim and search.
+    super::membership::observe_service_message_on(&mut **tx, msg).await?;
+    Ok(())
 }
 
 pub async fn save_edited_telegram_message(
@@ -548,17 +638,25 @@ async fn load_message_snapshot(
     chat_id: i64,
     message_id: i32,
 ) -> anyhow::Result<Option<StoredMessageSnapshot>> {
-    let row = sqlx::query_as::<_, (Option<i64>, Option<String>, serde_json::Value)>(
-        r#"
-        select user_id, text, raw_json
-        from telegram_messages
-        where chat_id = $1 and message_id = $2
-        "#,
-    )
-    .bind(chat_id)
-    .bind(message_id)
-    .fetch_optional(pool)
-    .await?;
+    load_message_snapshot_on(pool, chat_id, message_id, false).await
+}
+
+async fn load_message_snapshot_on<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    chat_id: i64,
+    message_id: i32,
+    lock: bool,
+) -> anyhow::Result<Option<StoredMessageSnapshot>> {
+    let sql = if lock {
+        "select user_id, text, raw_json from telegram_messages where chat_id = $1 and message_id = $2 for update"
+    } else {
+        "select user_id, text, raw_json from telegram_messages where chat_id = $1 and message_id = $2"
+    };
+    let row = sqlx::query_as::<_, (Option<i64>, Option<String>, serde_json::Value)>(sql)
+        .bind(chat_id)
+        .bind(message_id)
+        .fetch_optional(executor)
+        .await?;
 
     Ok(row.map(|(user_id, text, raw_json)| StoredMessageSnapshot {
         user_id,
@@ -1506,4 +1604,118 @@ pub async fn record_bot_reply(
         .bind(chat_id).bind(message_id).bind(command.id.0).bind(command.from.as_ref().map(|user| user.id.0 as i64))
         .bind(text_projection).execute(pool).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod confirmed_archive_tests {
+    use super::*;
+
+    const CHAT: i64 = -1002;
+    const ID: i32 = 1700000227;
+
+    fn confirmation(text: &str, edited_at: Option<i64>) -> Message {
+        let mut data = serde_json::json!({
+            "chat": {"id": CHAT, "type": "supergroup", "title": "fixture"},
+            "message_id": ID,
+            "date": 1700000000,
+            "from": {"id": 87700227, "is_bot": true, "first_name": "fixture"},
+            "text": text,
+        });
+        if let Some(at) = edited_at {
+            data["edit_date"] = at.into();
+        }
+        serde_json::from_value(data).unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL"]
+    async fn confirmed_url_failure_rolls_back_and_edits_reconcile_once() -> anyhow::Result<()> {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+        let mut config = crate::config::test_config();
+        config.chat_retrieval_embeddings_enabled = true;
+        sqlx::query("alter table public.telegram_message_url_evidence add constraint test_confirmed_rollback_1700000227 check (message_id != 1700000227) not valid")
+            .execute(&pool).await?;
+        let original = confirmation("See https://example.com/archival", None);
+        let write = save_confirmed(&pool, &original, &config, None).await;
+        sqlx::query("alter table public.telegram_message_url_evidence drop constraint test_confirmed_rollback_1700000227")
+            .execute(&pool).await?;
+        let injected = write.unwrap_err().downcast::<sqlx::Error>()?;
+        assert!(
+            injected
+                .as_database_error()
+                .is_some_and(|db| db.constraint() == Some("test_confirmed_rollback_1700000227"))
+        );
+        let exists: bool = sqlx::query_scalar(
+            "select exists(select 1 from telegram_messages where chat_id = $1 and message_id = $2)",
+        )
+        .bind(CHAT)
+        .bind(ID)
+        .fetch_one(&pool)
+        .await?;
+        assert!(!exists, "failed URL write must roll back the message");
+
+        assert!(
+            save_confirmed(&pool, &original, &config, None)
+                .await?
+                .inserted
+        );
+        let initial_urls: i64 = sqlx::query_scalar("select count(*) from public.telegram_message_url_evidence where chat_id = $1 and message_id = $2")
+            .bind(CHAT).bind(ID).fetch_one(&pool).await?;
+        assert_eq!(initial_urls, 1);
+        let bot_jobs: i64 = sqlx::query_scalar("select count(*) from public.telegram_message_embeddings_gemma2 where chat_id = $1 and message_id = $2")
+            .bind(CHAT).bind(ID).fetch_one(&pool).await?;
+        assert_eq!(
+            bot_jobs, 0,
+            "fresh confirmed bot replies don't enqueue an embedding"
+        );
+        // Seed the legacy/imported vector that MCP could otherwise still see.
+        sqlx::query("insert into public.telegram_message_embeddings_gemma2 (chat_id, message_id, status, embedding, embedding_model) values ($1,$2,'ready',array_fill(0.1::real, array[512])::vector,'fixture')")
+            .bind(CHAT).bind(ID).execute(&pool).await?;
+        let edit = confirmation("Link removed", Some(1700000100));
+        let (a, b) = tokio::join!(
+            save_confirmed(&pool, &edit, &config, None),
+            save_confirmed(&pool, &edit, &config, None)
+        );
+        assert!(!a?.inserted && !b?.inserted);
+        save_confirmed(&pool, &original, &config, None).await?;
+
+        let (text, count): (String, i32) = sqlx::query_as(
+            "select text, edit_count from telegram_messages where chat_id = $1 and message_id = $2",
+        )
+        .bind(CHAT)
+        .bind(ID)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((text.as_str(), count), ("Link removed", 1));
+        let edits: Vec<(String, String)> = sqlx::query_as("select old_text, new_text from telegram_message_edits where chat_id = $1 and message_id = $2")
+            .bind(CHAT).bind(ID).fetch_all(&pool).await?;
+        assert_eq!(
+            edits,
+            [(
+                "See https://example.com/archival".to_owned(),
+                "Link removed".to_owned()
+            )]
+        );
+        let remaining_urls: i64 = sqlx::query_scalar("select count(*) from public.telegram_message_url_evidence where chat_id = $1 and message_id = $2")
+            .bind(CHAT).bind(ID).fetch_one(&pool).await?;
+        assert_eq!(remaining_urls, 0);
+        let embeddings: i64 = sqlx::query_scalar("select count(*) from public.telegram_message_embeddings_gemma2 where chat_id = $1 and message_id = $2")
+            .bind(CHAT).bind(ID).fetch_one(&pool).await?;
+        assert_eq!(
+            embeddings, 0,
+            "confirmed bot replies stay outside the embedding corpus"
+        );
+
+        sqlx::query("delete from telegram_message_edits where chat_id = $1 and message_id = $2")
+            .bind(CHAT)
+            .bind(ID)
+            .execute(&pool)
+            .await?;
+        sqlx::query("delete from telegram_messages where chat_id = $1 and message_id = $2")
+            .bind(CHAT)
+            .bind(ID)
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
 }

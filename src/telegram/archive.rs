@@ -1,7 +1,30 @@
 //! Only explicitly public, confirmed sends are eligible. No sender, transport
 //! or retry handle is available here. A persistence failure must not resend.
-use crate::{state::AppState, telegram::service_messages::MessageAudience};
-use teloxide::types::Message;
+use std::{
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use sqlx::PgPool;
+use teloxide::types::{ChatId, Message};
+use tokio::sync::mpsc;
+
+use crate::{
+    config::Config,
+    features::{
+        health::{self, WorkerOutcome},
+        jobs::worker::{WorkerId, WorkerSupervisor},
+    },
+    state::AppState,
+    telegram::service_messages::MessageAudience,
+};
+
+fn public_candidate(sent: &Message, audience: MessageAudience) -> bool {
+    matches!(audience, MessageAudience::Public)
+        && sent.ephemeral_message_id.is_none()
+        && !sent.chat.is_private()
+}
 
 fn eligible(
     sent: &Message,
@@ -9,9 +32,7 @@ fn eligible(
     bot: Option<i64>,
     audience: MessageAudience,
 ) -> bool {
-    matches!(audience, MessageAudience::Public)
-        && sent.ephemeral_message_id.is_none()
-        && !sent.chat.is_private()
+    public_candidate(sent, audience)
         && sent.chat.id.0 == expected_chat
         && sent.id.0 > 0
         && sent.from.as_ref().is_some_and(|user| {
@@ -19,15 +40,38 @@ fn eligible(
         })
 }
 
-use std::future::Future;
-use teloxide::types::ChatId;
-
 type Reply = (Box<Message>, Option<String>);
 struct Pending {
     sent: Box<Message>,
     reply: Option<Reply>,
     saved: bool,
 }
+impl Pending {
+    fn capture(
+        sent: &Message,
+        chat: ChatId,
+        bot: Option<i64>,
+        audience: MessageAudience,
+    ) -> Option<Self> {
+        if eligible(sent, chat.0, bot, audience) {
+            Some(Self {
+                sent: Box::new(sent.clone()),
+                reply: REPLY.try_with(Clone::clone).ok(),
+                saved: false,
+            })
+        } else {
+            if public_candidate(sent, audience) {
+                tracing::warn!(
+                    chat_id = chat.0,
+                    message_id = sent.id.0,
+                    "unverified outgoing identity"
+                );
+            }
+            None
+        }
+    }
+}
+
 impl Drop for Pending {
     fn drop(&mut self) {
         if !self.saved {
@@ -41,7 +85,7 @@ impl Drop for Pending {
 }
 
 tokio::task_local! {
-    static OUTBOX: (Option<i64>,tokio::sync::mpsc::Sender<Pending>);
+    static OUTBOX: (Option<i64>, mpsc::Sender<Pending>);
     static REPLY: Reply;
 }
 
@@ -49,38 +93,43 @@ tokio::task_local! {
 // consumer still drains every prior confirmation before returning the error.
 pub(crate) async fn scope<T>(state: &AppState, work: impl Future<Output = T> + Send) -> T {
     let work: std::pin::Pin<Box<dyn Future<Output = T> + Send + '_>> = Box::pin(work);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Pending>(32);
+    let (tx, mut rx) = mpsc::channel::<Pending>(32);
     let send = async move { OUTBOX.scope((state.archive_bot_id, tx), work).await };
     let store = async {
-        while let Some(mut pending) = rx.recv().await {
-            for attempt in 1..=2 {
-                match persist(state, &pending).await {
-                    Ok(()) => {
-                        pending.saved = true;
-                        break;
-                    }
-                    Err(error) => {
-                        crate::engine::diagnose("outgoing_archive", &error);
-                        tracing::warn!(
-                            attempt,
-                            message_id = pending.sent.id.0,
-                            "outgoing archive write failed"
-                        );
-                    }
-                }
-            }
+        while let Some(pending) = rx.recv().await {
+            store_pending(&state.pool, &state.config, pending).await;
         }
     };
     tokio::join!(send, store).0
 }
 
-async fn persist(state: &AppState, pending: &Pending) -> anyhow::Result<()> {
+async fn store_pending(pool: &PgPool, config: &Config, mut pending: Pending) -> bool {
+    for attempt in 1..=2 {
+        match persist(pool, config, &pending).await {
+            Ok(()) => {
+                pending.saved = true;
+                return true;
+            }
+            Err(error) => {
+                crate::engine::diagnose("outgoing_archive", &error);
+                tracing::warn!(
+                    attempt,
+                    message_id = pending.sent.id.0,
+                    "outgoing archive write failed"
+                );
+            }
+        }
+    }
+    false
+}
+
+async fn persist(pool: &PgPool, config: &Config, pending: &Pending) -> anyhow::Result<()> {
     let sent = &pending.sent;
-    if state.config.chat_allows(sent.chat.id.0, |c| c.ingest) {
+    if config.chat_allows(sent.chat.id.0, |c| c.ingest) {
         crate::db::telegram::save_confirmed(
-            &state.pool,
+            pool,
             sent,
-            &state.config,
+            config,
             pending
                 .reply
                 .as_ref()
@@ -89,6 +138,109 @@ async fn persist(state: &AppState, pending: &Pending) -> anyhow::Result<()> {
         .await?;
     }
     Ok(())
+}
+
+// A supervisor-owned, best-effort lane for confirmed public health replies.
+// Acquisition, writes and retry are bounded together per item. One stalled
+// database must not stop the next /ping in the chat's sequential dispatcher.
+const HEALTH_ARCHIVE_CAPACITY: usize = 32;
+const HEALTH_ARCHIVE_WRITE_BUDGET: Duration = Duration::from_secs(2);
+
+#[derive(Clone)]
+pub(crate) struct HealthArchive(mpsc::Sender<Pending>);
+
+impl HealthArchive {
+    pub(crate) fn spawn(workers: &mut WorkerSupervisor, pool: PgPool, config: Arc<Config>) -> Self {
+        let (tx, mut rx) = mpsc::channel(HEALTH_ARCHIVE_CAPACITY);
+        workers.spawn(WorkerId::HealthArchive, move |mut shutdown| async move {
+            health::worker_polled(
+                WorkerId::HealthArchive.as_str(),
+                WorkerOutcome::Idle,
+                Duration::ZERO,
+            );
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => {
+                        rx.close();
+                        break;
+                    }
+                    next = rx.recv() => {
+                        let Some(pending) = next else { return };
+                        store_health(&pool, &config, pending).await;
+                    }
+                }
+            }
+            // No new producers after close; each admitted record has its own
+            // budget and the supervisor also bounds the overall drain.
+            while let Some(pending) = rx.recv().await {
+                store_health(&pool, &config, pending).await;
+            }
+        });
+        Self(tx)
+    }
+
+    fn enqueue(&self, pending: Pending) {
+        let chat_id = pending.sent.chat.id.0;
+        let message_id = pending.sent.id.0;
+        if let Err(error) = self.0.try_send(pending) {
+            let reason = match &error {
+                mpsc::error::TrySendError::Full(_) => "full",
+                mpsc::error::TrySendError::Closed(_) => "closed",
+            };
+            tracing::warn!(
+                reason,
+                chat_id,
+                message_id,
+                "confirmed health reply could not enter its bounded archive queue"
+            );
+            // Its Pending value logs the unarchived confirmation on drop.
+        }
+    }
+}
+
+async fn store_health(pool: &PgPool, config: &Config, pending: Pending) {
+    let chat_id = pending.sent.chat.id.0;
+    let message_id = pending.sent.id.0;
+    let started = Instant::now();
+    let outcome = match tokio::time::timeout(
+        HEALTH_ARCHIVE_WRITE_BUDGET,
+        store_pending(pool, config, pending),
+    )
+    .await
+    {
+        Ok(true) => WorkerOutcome::Processed,
+        Ok(false) => WorkerOutcome::Failed,
+        Err(_) => {
+            tracing::warn!(chat_id, message_id, "health reply archive write timed out");
+            WorkerOutcome::Failed
+        }
+    };
+    health::worker_polled(WorkerId::HealthArchive.as_str(), outcome, started.elapsed());
+}
+
+/// Same privacy/identity filter as ordinary delivery, but never waits on Pg.
+pub(crate) async fn public_health<E>(
+    state: &AppState,
+    chat: ChatId,
+    request: impl Future<Output = Result<Message, E>>,
+) -> Result<Message, E> {
+    let sent = request.await?;
+    if state.config.chat_allows(chat.0, |c| c.ingest)
+        && let Some(pending) =
+            Pending::capture(&sent, chat, state.archive_bot_id, MessageAudience::Public)
+    {
+        if let Some(archive) = &state.health_archive {
+            archive.enqueue(pending);
+        } else {
+            tracing::error!(
+                chat_id = chat.0,
+                message_id = sent.id.0,
+                "missing health reply archive queue"
+            );
+        }
+    }
+    Ok(sent)
 }
 
 #[cfg(feature = "ask")]
@@ -108,25 +260,14 @@ pub(crate) async fn deliver<E>(
     request: impl Future<Output = Result<Message, E>>,
 ) -> Result<Message, E> {
     let sent = request.await?;
-    if matches!(audience, MessageAudience::Public)
-        && !sent.chat.is_private()
-        && sent.ephemeral_message_id.is_none()
-    {
+    if public_candidate(&sent, audience) {
         match OUTBOX.try_with(Clone::clone) {
-            Ok((bot, tx)) if eligible(&sent, chat.0, bot, audience) => {
-                let pending = Pending {
-                    sent: Box::new(sent.clone()),
-                    reply: REPLY.try_with(Clone::clone).ok(),
-                    saved: false,
-                };
-                // Dropping a failed enqueue also runs Pending's diagnostic.
-                let _ = tx.send(pending).await;
+            Ok((bot, tx)) => {
+                if let Some(pending) = Pending::capture(&sent, chat, bot, audience) {
+                    // Dropping a failed enqueue also runs Pending's diagnostic.
+                    let _ = tx.send(pending).await;
+                }
             }
-            Ok(_) => tracing::warn!(
-                chat_id = chat.0,
-                message_id = sent.id.0,
-                "unverified outgoing identity"
-            ),
             Err(_) => tracing::error!(
                 chat_id = chat.0,
                 message_id = sent.id.0,
@@ -217,6 +358,112 @@ mod tests {
         .await;
         assert_eq!(sends, 3);
         assert_eq!(result, Err("rejected"));
+    }
+
+    #[test]
+    fn consecutive_same_chat_ping_replies_do_not_wait_for_archive() -> anyhow::Result<()> {
+        // Use the same stack budget as the existing end-to-end typed command
+        // tests; debug builds can overflow a 2 MiB harness stack before I/O.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(check_consecutive_same_chat_ping_replies())
+            })?
+            .join()
+            .expect("health command fixture panicked")
+    }
+
+    async fn check_consecutive_same_chat_ping_replies() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use std::sync::atomic::{AtomicI32, Ordering};
+        use teloxide::{prelude::RequesterExt, types::ParseMode, utils::command::BotCommands};
+
+        // No consumer can drain the full queue while the two handlers run.
+        // If /ping is accidentally routed through the ordinary scoped writer,
+        // its DB acquire also exceeds the shared deadline below.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
+        let mut state = AppState::new(pool, crate::config::test_config());
+        state.archive_bot_id = Some(777001);
+        let (tx, mut stalled_rx) = mpsc::channel(1);
+        state.health_archive = Some(HealthArchive(tx));
+
+        let calls = Arc::new(AtomicI32::new(0));
+        let sent = Arc::clone(&calls);
+        let app = Router::new().fallback(post(move || {
+            let sent = Arc::clone(&sent);
+            async move {
+                let id = 1700000300 + sent.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"ok": true, "result": fixture(id, "😀 22:13", None)}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let bot = teloxide::Bot::new("777001:fixture")
+            .set_api_url(format!("http://{}/", listener.local_addr()?).parse()?)
+            .parse_mode(ParseMode::Html);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let handlers = tokio::time::timeout(Duration::from_secs(3), async {
+            for id in [81, 82] {
+                let text = "/ping invalid";
+                let command = crate::telegram::commands::Command::parse(text, "fixture").unwrap();
+                // Await the first update before taking the second, just like
+                // the default Teloxide dispatcher does for a single chat.
+                crate::telegram::command_handler::handle_command(
+                    bot.clone(),
+                    serde_json::from_value(serde_json::json!({
+                        "chat": {"id": -1002, "type": "supergroup", "title": "fixture"},
+                        "message_id": id, "date": 1700000000, "text": text,
+                        "from": {"id": 777002, "is_bot": false, "first_name": "fixture"}
+                    }))
+                    .unwrap(),
+                    command,
+                    state.clone(),
+                )
+                .await?;
+            }
+            Ok::<_, teloxide::RequestError>(())
+        })
+        .await;
+        server.abort();
+        handlers.expect("health handler waited for a saturated archive")?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let mut first = stalled_rx.try_recv()?;
+        assert_eq!(first.sent.id.0, 1700000300);
+        first.saved = true;
+        assert!(matches!(
+            stalled_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn health_worker_shutdown_bounds_queued_storage_waits() -> anyhow::Result<()> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(20))
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
+        let mut workers = WorkerSupervisor::new();
+        let archive =
+            HealthArchive::spawn(&mut workers, pool, Arc::new(crate::config::test_config()));
+        for id in [83, 84] {
+            archive.enqueue(
+                Pending::capture(
+                    &fixture(id, "health", None),
+                    ChatId(-1002),
+                    Some(777001),
+                    MessageAudience::Public,
+                )
+                .unwrap(),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(8), workers.shutdown_and_drain()).await?;
+        assert!(archive.0.is_closed());
+        Ok(())
     }
 
     #[tokio::test]

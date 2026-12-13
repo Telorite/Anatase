@@ -20,7 +20,7 @@ SITES = {
     "telegram/delivery.rs": {"send_document_reply": (1, "public")},
     "telegram/command_handler.rs": {"run_ask_command": (2, "public"), "send_ask_fallback": (1, "public")},
     "telegram/callbacks.rs": {"handle_report_callback": (2, "public")},
-    "telegram/ping.rs": {"handle": (2, "public")},
+    "telegram/ping.rs": {"handle": (2, "health")},
     "features/spam_review.rs": {"send_review_message": (4, "public")},
     "features/voice/pipeline.rs": {"edit_transcription_message": (1, "public")},
     "features/risk_captcha.rs": {"deliver_challenge": (1, "ephemeral")},
@@ -55,6 +55,7 @@ def audit(path, source):
         policy = expected.get(name, (0, "unknown"))[1]
         required = {
             "public": "archive::public(",
+            "health": "archive::public_health(",
             "deliver": "archive::deliver(",
             "ephemeral": "with_captcha_ephemeral_parameters(",
             "admin DM": "ChatId(admin_user_id)",
@@ -79,6 +80,7 @@ def main():
         ("other.rs", "async fn bypass(){bot.send_photo(photo).await;}"),
         ("telegram/render.rs", (ROOT / "telegram/render.rs").read_text().replace("archive::public(", "bypass(")),
         ("telegram/updates.rs", (ROOT / "telegram/updates.rs").read_text().replace("archive::scope(", "ignore(")),
+        ("telegram/ping.rs", (ROOT / "telegram/ping.rs").read_text().replace("archive::public_health(", "archive::public(")),
     ]:
         try:
             audit(path, src)

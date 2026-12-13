@@ -25,6 +25,7 @@ pub struct AppState {
     pub telegram_bot_identity: Option<TelegramBotIdentity>,
     pub(crate) command_usernames: Arc<[String]>,
     pub(crate) archive_bot_id: Option<i64>,
+    pub(crate) health_archive: Option<crate::telegram::archive::HealthArchive>,
     #[cfg(feature = "moderation")]
     pub url_feed_snapshot: Arc<RwLock<Option<Arc<crate::features::url_feeds::FeedSnapshot>>>>,
     #[cfg(feature = "spam-sync")]
@@ -49,6 +50,7 @@ impl AppState {
             telegram_bot_identity: None,
             command_usernames: Arc::default(),
             archive_bot_id: None,
+            health_archive: None,
             #[cfg(feature = "moderation")]
             url_feed_snapshot: Arc::new(RwLock::new(None)),
             #[cfg(feature = "spam-sync")]

@@ -55,7 +55,7 @@ pub async fn handle(
         };
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            crate::telegram::archive::public(msg.chat.id, send),
+            crate::telegram::archive::public_health(state, msg.chat.id, send),
         )
         .await;
         return Ok(());
@@ -155,7 +155,11 @@ pub async fn handle(
     let final_text = render(&final_snapshot, state, mode, true, Some(send_ms));
     match tokio::time::timeout(
         Duration::from_secs(2),
-        crate::telegram::archive::public(msg.chat.id, drafter.finish(rich(final_text))),
+        crate::telegram::archive::public_health(
+            state,
+            msg.chat.id,
+            drafter.finish(rich(final_text)),
+        ),
     )
     .await
     {

@@ -24,13 +24,13 @@ The comparison uses main at f8bf10f9d264c70589cedfefd5726c15bec9cda4 and the ori
 | Ask success, failure and document fallback | Terminal drafter finish or document delivery. Reply metadata travels with the acknowledgement |
 | Automatic comments, including retries | Claimed job and HTML reply port |
 | Voice | Final text edit, Rich or HTML reply, preview replacement and document port. Initial progress is excluded |
-| Ping | Final edit or usage reply. Drafter updates are excluded |
+| Ping | Final edit or usage reply. Drafter updates are excluded. Dedicated bounded best-effort archive lane never holds up the next same-chat health command; full/closed queue and timed-out storage are reported |
 | Spam review | New card, edit and plain fallback. Chat and bot identity checks still apply |
 | Report callbacks | Confirmed text and keyboard edits pass through the same filter. Direct admin notifications are private. Callback acknowledgements have no Message |
 | Captcha, private and ephemeral | No public writes. Check both the requested audience and response metadata |
 | Standalone development smoke command | Explicitly outside the running application and its database |
 
-Run scripts/check_delivery.py, scripts/check_engine.py and scripts/check_presentation.py with Python 3. Source checks detect known direct bypasses but cannot classify every possible macro. Mock payloads do not establish live Telegram client rendering. The 32-slot queue is joined. Process death before commit still requires reconciliation. Same-second edits have Telegram timestamp granularity.
+Run scripts/check_delivery.py, scripts/check_engine.py and scripts/check_presentation.py with Python 3. Source checks detect known direct bypasses but cannot classify every possible macro. Mock payloads do not establish live Telegram client rendering. Ordinary delivery uses a joined 32-slot queue. Health replies alone enter a separate 32-slot supervised queue without waiting; each write has a two-second total budget and shutdown drains within the supervisor bound. Process death before commit still requires reconciliation. Same-second edits have Telegram timestamp granularity.
 
 ## Undo benchmark
 
@@ -67,7 +67,7 @@ Run cargo test --locked --lib engine::activity -- --nocapture. The synthetic str
 | Rolling median of 31 | 154.61 | 1302.58 |
 | Historical hour of week | 141.76 | 1008.62 |
 
-Historical profiles performed better during silence. The model stays disconnected from scheduling. The 40-minute minimum silence deadline is an experimental cooldown, separate from the one-second observation floor. Stable event timestamps are required. The model ignores late events behind its watermark. Version 1 snapshots lack complete author history and require replay.
+Historical profiles performed better during silence. The model stays disconnected from scheduling. The 40-minute minimum silence deadline is an experimental cooldown, separate from the one-second observation floor. Stable event timestamps are required. The model ignores late events behind its watermark and rejects forecasts before the latest accepted event, including bot events. Version 1 snapshots lack complete author history and require replay.
 
 ## Validation
 

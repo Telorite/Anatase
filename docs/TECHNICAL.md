@@ -864,7 +864,7 @@ cargo run --bin reconcile_comment_delivery -- inspect --job-id 123
 cargo run --bin reconcile_comment_delivery -- mark-delivered --job-id 123 --bot-comment-message-id 456 --actor alice --reason "reply verified in discussion"
 cargo run --bin reconcile_comment_delivery -- mark-failed --job-id 123 --actor alice --reason "no bot reply after manual inspection"
 
-# Риск дубля принят оператором явно. Только после точного claim создаются Config/Bot и запускается настоящий pipeline.
+# Риск дубля принят явно. Проверка Config/Bot/getMe до claim, отправка только после claim.
 cargo run --bin reconcile_comment_delivery -- retry --job-id 123 --actor alice --reason "verified no reply" --acknowledge-duplicate-risk
 ```
 

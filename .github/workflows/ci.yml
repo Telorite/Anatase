@@ -270,6 +270,7 @@ jobs:
         run: |
           python3 scripts/run_cargo_test_checked.py cargo test --locked --features flood --lib features::flood_shadow::tests::observer_reads_only_the_requested_chat_and_topic -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --test postgres_migrations -- --ignored
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::telegram::confirmed_archive_tests::confirmed_url_failure_rolls_back_and_edits_reconcile_once -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --test adversarial_harness post_comment_sql_matches_reference_lease_and_delivery_trace -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --test adversarial_harness generated_post_comment_claims_reject_stale_and_duplicate_delivery -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::saturated_and_closed_queue_preserves_ingested_audit_intents -- --ignored --exact

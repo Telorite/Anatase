@@ -141,10 +141,12 @@ impl Model {
         Ok(true)
     }
 
+    /// Forecast at or after the last accepted event. Retained author history
+    /// does not describe windows that ended before the current watermark.
     pub fn forecast(&self, now: i64) -> Option<Forecast> {
         let s = &self.0;
         let last = s.last_human?;
-        if now < last {
+        if s.watermark.is_some_and(|(at, _)| now < at) {
             return None;
         }
         let local = s.hourly[slot(last)];
@@ -288,6 +290,22 @@ mod tests {
     }
 
     #[test]
+    fn forecast_rejects_already_pruned_windows_after_bot_events() {
+        let mut model = Model::new(scope());
+        model.event(&scope(), 100, 1, Some(1)).unwrap();
+        model.event(&scope(), 200, 2, Some(2)).unwrap();
+        assert_eq!(model.forecast(200).unwrap().recent_authors, 2);
+        model.event(&scope(), 3700, 3, None).unwrap();
+
+        let restored = Model::reopen(&scope(), &model.snapshot().unwrap()).unwrap();
+        for model in [model, restored] {
+            assert!(model.forecast(200).is_none());
+            assert!(model.forecast(3699).is_none());
+            assert_eq!(model.forecast(3700).unwrap().recent_authors, 1);
+        }
+    }
+
+    #[test]
     fn chronological_holdout() {
         let mut model = Model::new(scope());
         let mut t = 0i64;
@@ -386,9 +404,10 @@ mod tests {
                 let f=m.forecast(t).unwrap();
                 assert!((2400..=24000).contains(&(f.deadline-t)));
             }
-            let old=m.forecast(t);
+            let old=m.forecast(t+1);
             m.event(&scope(),t+1,999,None).unwrap();
-            assert_eq!(old,m.forecast(t));
+            assert_eq!(old,m.forecast(t+1));
+            assert!(m.forecast(t).is_none());
             assert_eq!(Model::reopen(&scope(),&m.snapshot().unwrap()).unwrap(),m);
         }
     }

@@ -290,7 +290,7 @@ pub async fn run() -> anyhow::Result<()> {
         .map(str::to_owned)
         .collect();
     state.archive_bot_id = i64::try_from(me.id.0).ok();
-    let (state, profile_refresh_queue) = register_workers(
+    let (mut state, profile_refresh_queue) = register_workers(
         &mut workers,
         &bot,
         state,
@@ -300,6 +300,12 @@ pub async fn run() -> anyhow::Result<()> {
         spam_reputation_store,
     )
     .await?;
+
+    state.health_archive = Some(telegram::archive::HealthArchive::spawn(
+        &mut workers,
+        state.pool.clone(),
+        Arc::clone(&state.config),
+    ));
 
     let handler = telegram::router::build(telegram::router::Routes {
         command: dptree::filter_map(telegram::router::parse_bot_command).endpoint(handle_command),
