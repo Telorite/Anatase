@@ -47,11 +47,11 @@ struct ChatStatsSummaryRow {
     links: i64,
     media: i64,
     channel_posts: i64,
-    bot_comments: i64,
-    replies_to_bot: i64,
+    bot_comments: Option<i64>,
+    replies_to_bot: Option<i64>,
     reaction_additions: i64,
     messages_with_reaction_count_update: i64,
-    bot_comment_reactions: i64,
+    bot_comment_reactions: Option<i64>,
     joins: i64,
     leaves: i64,
 }
@@ -79,10 +79,10 @@ impl From<ChatStatsSummaryRow> for ChatStatsSummary {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AttractionMetricsRow {
-    pub messages_5m: String,
-    pub messages_30m: String,
-    pub messages_24h: String,
-    pub users_30m: String,
+    pub messages_5m: Option<String>,
+    pub messages_30m: Option<String>,
+    pub messages_24h: Option<String>,
+    pub users_30m: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -184,8 +184,8 @@ pub struct ChatMemberSnapshot {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ChatUserStats {
-    pub first_seen_at: Option<String>,
-    pub last_seen_at: Option<String>,
+    pub first_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
     pub first_message_id: Option<i32>,
     pub last_message_id: Option<i32>,
     pub first_seen_days_ago: Option<i64>,
@@ -334,7 +334,7 @@ fn summary_sql(comments: bool) -> String {
     } else {
         (
             "",
-            "0::bigint as bot_comments,0::bigint as replies_to_bot,0::bigint as bot_comment_reactions,",
+            "null::bigint as bot_comments,null::bigint as replies_to_bot,null::bigint as bot_comment_reactions,",
         )
     };
     let sql = r#"
@@ -453,10 +453,10 @@ pub async fn chat_attraction_metrics(
               and j.sent_at >= (select start_at from bounds) and j.sent_at < (select end_at from bounds)
             group by j.sent_at, j.bot_comment_message_id
         )
-        select coalesce(round((avg(messages_5m) filter (where sent_at + interval '5 minutes' <= (select end_at from bounds)))::numeric, 2)::text, '-') as messages_5m,
-               coalesce(round((avg(messages_30m) filter (where sent_at + interval '30 minutes' <= (select end_at from bounds)))::numeric, 2)::text, '-') as messages_30m,
-               coalesce(round((avg(messages_24h) filter (where sent_at + interval '24 hours' <= (select end_at from bounds)))::numeric, 2)::text, '-') as messages_24h,
-               coalesce(round((avg(users_30m) filter (where sent_at + interval '30 minutes' <= (select end_at from bounds)))::numeric, 2)::text, '-') as users_30m
+        select round((avg(messages_5m) filter (where sent_at + interval '5 minutes' <= (select end_at from bounds)))::numeric, 2)::text as messages_5m,
+               round((avg(messages_30m) filter (where sent_at + interval '30 minutes' <= (select end_at from bounds)))::numeric, 2)::text as messages_30m,
+               round((avg(messages_24h) filter (where sent_at + interval '24 hours' <= (select end_at from bounds)))::numeric, 2)::text as messages_24h,
+               round((avg(users_30m) filter (where sent_at + interval '30 minutes' <= (select end_at from bounds)))::numeric, 2)::text as users_30m
         from metrics
         "#;
     let sql = with_human_message_filter(sql, "$2");
@@ -936,8 +936,8 @@ pub async fn chat_user_stats(
 ) -> anyhow::Result<Option<ChatUserStats>> {
     sqlx::query_as(
         r#"
-        select to_char(first_seen_at at time zone 'Europe/Moscow', 'YYYY-MM-DD HH24:MI') as first_seen_at,
-               to_char(last_seen_at at time zone 'Europe/Moscow', 'YYYY-MM-DD HH24:MI') as last_seen_at,
+        select first_seen_at,
+               last_seen_at,
                first_message_id, last_message_id,
                floor(extract(epoch from (now() - first_seen_at)) / 86400)::bigint as first_seen_days_ago,
                floor(extract(epoch from (now() - last_seen_at)) / 86400)::bigint as last_seen_days_ago,
@@ -958,7 +958,16 @@ pub async fn user_activity(
     pool: &PgPool,
     discussion_chat_id: i64,
     user_id: i64,
+    comments: bool,
 ) -> anyhow::Result<UserActivitySummary> {
+    let replies = if comments {
+        r#"count(*) filter (where m.reply_to_message_id in (
+                       select bot_comment_message_id from post_comment_jobs
+                       where discussion_chat_id = $1 and status = 'sent'
+                   ))::bigint"#
+    } else {
+        "0::bigint"
+    };
     let sql = r#"
         with human_messages as (
             select m.*
@@ -985,10 +994,7 @@ pub async fn user_activity(
         message_counts as (
             select {user_activity_message_aggregates},
                    count(distinct date_trunc('day', m.created_at at time zone 'Europe/Moscow' - interval '5 hours'))::bigint as active_days,
-                   count(*) filter (where m.reply_to_message_id in (
-                       select bot_comment_message_id from post_comment_jobs
-                       where discussion_chat_id = $1 and status = 'sent'
-                   ))::bigint as replies_to_bot,
+                   {replies} as replies_to_bot,
                    {user_activity_reactions_received_aggregate}
             from human_messages m
             left join telegram_message_reaction_counts rc
@@ -1000,6 +1006,8 @@ pub async fn user_activity(
                mc.replies_to_bot
         from message_counts mc
         "#;
+    let sql = sql.replace("{replies}", replies);
+    let sql = sql.as_str();
     let sql = with_user_activity_aggregates(&with_human_message_filter(sql, "$3"));
     let row: UserActivityCountsRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)

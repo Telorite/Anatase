@@ -58,6 +58,18 @@ pub async fn handle_chat_member(
     member: ChatMemberUpdated,
     state: AppState,
 ) -> ResponseResult<()> {
+    crate::telegram::archive::scope(
+        &state.clone(),
+        handle_chat_member_scoped(bot, member, state),
+    )
+    .await
+}
+
+async fn handle_chat_member_scoped(
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    member: ChatMemberUpdated,
+    state: AppState,
+) -> ResponseResult<()> {
     if !is_managed_chat(&state.config, member.chat.id.0) {
         return Ok(());
     }
@@ -74,6 +86,27 @@ pub async fn handle_chat_member(
 }
 
 pub async fn handle_message(
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: Message,
+    state: AppState,
+    profile_refresh_queue: ProfileRefreshQueue,
+    #[cfg(feature = "ask")] me: BotFullInfo,
+) -> ResponseResult<()> {
+    crate::telegram::archive::scope(
+        &state.clone(),
+        handle_message_scoped(
+            bot,
+            msg,
+            state,
+            profile_refresh_queue,
+            #[cfg(feature = "ask")]
+            me,
+        ),
+    )
+    .await
+}
+
+async fn handle_message_scoped(
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     msg: Message,
     state: AppState,

@@ -1,3 +1,4 @@
+use super::document::{linked_message, moderation_summary};
 use crate::features::stats::document::Section;
 use crate::features::stats::render_html::{
     human_comment_preview, message_preview, message_url, user_or_message_link,
@@ -43,8 +44,8 @@ pub fn chat_stats(
         summary.start_at.timestamp(),
         DateTimeFormat::DateTime,
     )
-    .expect("Postgres timestamptz must fit into a Telegram timestamp")
-    .to_html();
+    .map(|t| t.to_html())
+    .unwrap_or_else(|_| strings.not_available.into());
     let mut summary_section = Section {
         title: None,
         rows: vec![
@@ -163,7 +164,7 @@ pub fn chat_stats(
                     strings.minutes_5.into(),
                     format!(
                         "<strong>{}</strong> {}",
-                        escape_html(&a.messages_5m),
+                        escape_html(a.messages_5m.as_deref().unwrap_or(strings.not_available)),
                         strings.messages_unit
                     ),
                 ],
@@ -171,7 +172,7 @@ pub fn chat_stats(
                     strings.minutes_30.into(),
                     format!(
                         "<strong>{}</strong> {}",
-                        escape_html(&a.messages_30m),
+                        escape_html(a.messages_30m.as_deref().unwrap_or(strings.not_available)),
                         strings.messages_unit
                     ),
                 ],
@@ -179,13 +180,16 @@ pub fn chat_stats(
                     strings.hours_24.into(),
                     format!(
                         "<strong>{}</strong> {}",
-                        escape_html(&a.messages_24h),
+                        escape_html(a.messages_24h.as_deref().unwrap_or(strings.not_available)),
                         strings.messages_unit
                     ),
                 ],
                 vec![
                     strings.people_30m.into(),
-                    format!("<strong>{}</strong>", escape_html(&a.users_30m)),
+                    format!(
+                        "<strong>{}</strong>",
+                        escape_html(a.users_30m.as_deref().unwrap_or(strings.not_available))
+                    ),
                 ],
             ],
         )
@@ -450,10 +454,12 @@ pub fn user_stats(
         strings.name_row.into(),
         user_link(&data.username, data.user.user_id, &data.user.display_name),
     ]];
-    profile_rows.push(vec![
-        strings.moderation_row.into(),
-        moderation_summary(&data.moderation, strings),
-    ]);
+    if let Some(m) = &data.moderation {
+        profile_rows.push(vec![
+            strings.moderation_row.into(),
+            moderation_summary(m, strings),
+        ]);
+    }
     profile_rows.push(vec![
         strings.membership_row.into(),
         escape_html(super::document::membership_summary(
@@ -504,14 +510,20 @@ pub fn user_stats(
         table_no_header(&[
             vec![strings.messages.into(), bold_num(data.activity.messages)],
             vec![strings.row_reply.into(), bold_num(data.activity.replies)],
-            vec![
-                strings.comments_pair.into(),
-                format!(
-                    "{} / {}",
-                    bold_num(data.activity_extras.post_comments),
-                    bold_num(data.activity_extras.replies_to_bot)
-                )
-            ],
+            match data.activity_extras.replies_to_bot {
+                Some(n) => vec![
+                    strings.comments_pair.into(),
+                    format!(
+                        "{} / {}",
+                        bold_num(data.activity_extras.post_comments),
+                        bold_num(n)
+                    )
+                ],
+                None => vec![
+                    strings.comments.into(),
+                    bold_num(data.activity_extras.post_comments)
+                ],
+            },
             vec![strings.links.into(), bold_num(data.activity.links)],
             vec![
                 strings.media_voice_pair.into(),
@@ -541,7 +553,7 @@ pub fn user_stats(
                 strings.first_message.into(),
                 linked_message(
                     discussion_chat_id,
-                    &data.first_seen_at,
+                    data.first_seen_at,
                     &data.first_message_id,
                     data.first_seen_days_ago,
                     strings,
@@ -551,7 +563,7 @@ pub fn user_stats(
                 strings.last_message.into(),
                 linked_message(
                     discussion_chat_id,
-                    &data.last_seen_at,
+                    data.last_seen_at,
                     &data.last_message_id,
                     data.last_seen_days_ago,
                     strings,
@@ -560,37 +572,6 @@ pub fn user_stats(
             vec![strings.frequent_words.into(), top_words],
         ]),
         strings.details_extra,
-    )
-}
-
-fn moderation_summary(
-    summary: &crate::features::stats::types::UserModerationSummary,
-    strings: &StatsStrings,
-) -> String {
-    let restriction = if summary.unknown_restriction {
-        strings.unknown_measure.to_string()
-    } else if let Some(action) = summary.active_restriction.as_deref() {
-        let label = if action == "ban" {
-            strings.ban_label
-        } else {
-            strings.mute_label
-        };
-        match summary.restriction_expires_at {
-            Some(expires_at) => format!(
-                "{label} {} {} UTC",
-                strings.until_utc,
-                expires_at.format("%d.%m.%Y %H:%M")
-            ),
-            None => format!("{label} {}", strings.forever),
-        }
-    } else {
-        strings.no_active_restrictions.to_string()
-    };
-    format!(
-        "{}; {}: {}/3",
-        escape_html(&restriction),
-        strings.warnings,
-        summary.active_warnings
     )
 }
 
@@ -636,30 +617,6 @@ fn user_link(username: &Option<String>, user_id: i64, display_name: &str) -> Str
         .map(|username| format!("https://t.me/{username}"))
         .unwrap_or_else(|| format!("tg://user?id={user_id}"));
     Html::link(display_name, url).into_string()
-}
-fn linked_message(
-    chat_id: i64,
-    date_label: &str,
-    message_id: &str,
-    days_ago: Option<i64>,
-    strings: &StatsStrings,
-) -> String {
-    let label = days_ago.map_or_else(
-        || date_label.to_string(),
-        |days| format!("{date_label} ({days} {})", strings.days_ago),
-    );
-    match message_id.parse::<i32>() {
-        Ok(message_id) => format!(
-            "{} (#<code>{}</code>)",
-            Html::link(label, message_url(chat_id, message_id)).into_string(),
-            message_id
-        ),
-        Err(_) => format!(
-            "{} (#<code>{}</code>)",
-            escape_html(date_label),
-            escape_html(message_id)
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -742,10 +699,10 @@ mod tests {
             profile_photo_file_id: None,
             profile_photo_file_unique_id: None,
             observed_at: None,
-            moderation: UserModerationSummary::default(),
+            moderation: Some(UserModerationSummary::default()),
             written_tag: None,
-            first_seen_at: "сегодня".to_string(),
-            last_seen_at: "сегодня".to_string(),
+            first_seen_at: None,
+            last_seen_at: None,
             first_message_id: "1".to_string(),
             last_message_id: "1".to_string(),
             first_seen_days_ago: Some(0),
@@ -755,7 +712,7 @@ mod tests {
                 active_days: 0,
                 reactions_given: 0,
                 post_comments: 0,
-                replies_to_bot: 0,
+                replies_to_bot: Some(0),
             },
             top_words: Vec::new(),
         };
@@ -765,6 +722,11 @@ mod tests {
         assert!(report.contains("Артём"));
         assert!(!report.contains("<img"));
         data.observed_at = chrono::DateTime::from_timestamp(1795523640, 0);
+        data.first_seen_at = chrono::DateTime::from_timestamp(1795523601, 0);
+        data.last_seen_at = chrono::DateTime::from_timestamp(1795523650, 0);
+        data.moderation.as_mut().unwrap().active_restriction = Some("mute".into());
+        data.moderation.as_mut().unwrap().restriction_expires_at =
+            chrono::DateTime::from_timestamp(1795523701, 0);
         data.written_tag = Some("<tag&>".into());
         data.bio = Some("<bio&>".into());
         data.top_words = vec![("<word&>".into(), 17)];
@@ -775,6 +737,9 @@ mod tests {
         for expected in [
             r#"<tg-time unix="1795523640" format=""#,
             "2026-11-24 12:34",
+            r#"<tg-time unix="1795523601""#,
+            r#"<tg-time unix="1795523650""#,
+            r#"<tg-time unix="1795523701""#,
             "&lt;tag&amp;&gt;",
             "&lt;bio&amp;&gt;",
             "&lt;word&amp;&gt; (17)",

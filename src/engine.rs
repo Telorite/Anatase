@@ -9,6 +9,7 @@ use anatase_engine_api::{Conversation, Forgotten};
 use anatase_engine_api::{Failure, Statistics, StatsPeriod};
 
 pub(crate) struct Invocation<'a> {
+    failure: std::sync::OnceLock<anyhow::Error>,
     config: &'a Config,
     pool: &'a sqlx::PgPool,
     chat: i64,
@@ -22,6 +23,7 @@ pub(crate) struct Invocation<'a> {
 impl<'a> Invocation<'a> {
     pub(crate) fn bind(state: &'a crate::state::AppState, msg: &teloxide::types::Message) -> Self {
         Self {
+            failure: Default::default(),
             config: &state.config,
             pool: &state.pool,
             chat: msg.chat.id.0,
@@ -42,17 +44,11 @@ impl Statistics for Invocation<'_> {
     type Report = (i64, ChatStatsReportData);
     async fn report(&self, period: StatsPeriod) -> Result<Self::Report, Failure> {
         let id = self.stats_scope()?;
-        let comments = cfg!(feature = "auto-comment")
-            && self.config.community.first_comment.enabled
-            && self
-                .config
-                .first_comment_route_for_chat(id)
-                .next()
-                .is_some();
+        let comments = self.comments_enabled(id);
         service::chat_stats_report_data(self.pool, id, period, comments)
             .await
             .map(|report| (id, report))
-            .map_err(|_| Failure::Unavailable)
+            .map_err(|cause| self.unavailable("chat_report", cause))
     }
 }
 
@@ -109,7 +105,8 @@ impl Conversation for Invocation<'_> {
         .await;
             match root {
                 Ok(Some(root)) => root,
-                _ => return Ok(Forgotten::UnknownThread),
+                Ok(None) => return Ok(Forgotten::UnknownThread),
+                Err(error) => return Err(self.unavailable("thread_root", error)),
             }
         } else {
             0
@@ -125,15 +122,24 @@ impl Conversation for Invocation<'_> {
         scope.memory_epoch =
             crate::features::ask::conversation_memory::capture_epoch(self.pool, &scope)
                 .await
-                .map_err(|_| Failure::Unavailable)?;
+                .map_err(|cause| self.unavailable("capture_epoch", cause))?;
         crate::features::ask::conversation_memory::forget_conversation(self.pool, &scope)
             .await
-            .map_err(|_| Failure::Unavailable)?;
+            .map_err(|cause| self.unavailable("forget", cause))?;
         Ok(Forgotten::Done)
     }
 }
 
 impl Invocation<'_> {
+    fn comments_enabled(&self, id: i64) -> bool {
+        cfg!(feature = "auto-comment")
+            && self.config.community.first_comment.enabled
+            && self
+                .config
+                .first_comment_route_for_chat(id)
+                .next()
+                .is_some()
+    }
     fn stats_scope(&self) -> Result<i64, Failure> {
         let id = if self.private {
             self.config.discussion_chat_id
@@ -195,7 +201,7 @@ impl Rankings for RankingService<'_> {
                 .await
                 .map(RankingReport::Word),
         }
-        .map_err(|_| Failure::Unavailable)
+        .map_err(|cause| self.0.unavailable("ranking", cause))
     }
 }
 
@@ -242,6 +248,16 @@ impl anatase_engine_api::UserStatistics for UserStatsService<'_> {
             target,
             reply_user_id,
             trace_id,
+            service::UserMetrics {
+                comments: self.engine.comments_enabled(stats_scope_chat_id),
+                #[cfg(feature = "manual-moderation")]
+                moderation: self
+                    .engine
+                    .config
+                    .manual_moderation_enabled_for_chat(stats_scope_chat_id),
+                #[cfg(not(feature = "manual-moderation"))]
+                moderation: false,
+            },
         )
         .await;
         log_user_stats_stage(
@@ -256,7 +272,7 @@ impl anatase_engine_api::UserStatistics for UserStatsService<'_> {
         );
         report_data_result
             .map(|data| (stats_scope_chat_id, data))
-            .map_err(|_| Failure::Unavailable)
+            .map_err(|cause| self.engine.unavailable("user_report", cause))
     }
 }
 
@@ -274,4 +290,61 @@ pub(crate) fn log_user_stats_stage(
         outcome,
         "userstatus timing"
     );
+}
+
+impl Invocation<'_> {
+    fn unavailable(&self, operation: &'static str, cause: impl Into<anyhow::Error>) -> Failure {
+        // Keep the real typed chain local to this invocation. Neither the
+        // engine-api error nor ordinary tracing fields expose database values.
+        let error = self.failure.get_or_init(|| cause.into().context(operation));
+        diagnose(operation, error);
+        Failure::Unavailable
+    }
+}
+
+pub(crate) fn diagnose(operation: &'static str, cause: &anyhow::Error) {
+    let sql = cause.downcast_ref::<sqlx::Error>();
+    let class = match sql {
+        Some(sqlx::Error::Database(_)) => "database",
+        Some(sqlx::Error::PoolClosed) => "pool_closed",
+        Some(sqlx::Error::PoolTimedOut) => "pool_timeout",
+        Some(sqlx::Error::RowNotFound) => "missing_row",
+        Some(sqlx::Error::Io(_)) => "database_io",
+        Some(sqlx::Error::ColumnDecode { .. }) => "column_decode",
+        Some(_) => "sqlx",
+        None => "application",
+    };
+    let code = sql
+        .and_then(sqlx::Error::as_database_error)
+        .and_then(|db| db.code());
+    let io = cause
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>().map(|e| e.kind()));
+    tracing::error!(target:"anatase::engine",operation,class,?code,?io,depth=cause.chain().count(),"scoped operation failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn closed_database_preserves_cause_only_in_bound_diagnostics() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        pool.close().await;
+        let state = crate::state::AppState::new(pool, crate::config::test_config());
+        let msg=serde_json::from_value(serde_json::json!({"message_id":7,"date":1,"chat":{"id":-1002,"type":"supergroup","title":"fixture"},"text":"/status"})).unwrap();
+        let invocation = Invocation::bind(&state, &msg);
+        assert!(matches!(
+            invocation.report(StatsPeriod::Day).await,
+            Err(Failure::Unavailable)
+        ));
+        let cause = invocation.failure.get().unwrap();
+        assert_eq!(cause.to_string(), "chat_report");
+        assert!(matches!(
+            cause.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::PoolClosed)
+        ));
+        assert_eq!(format!("{:?}", Failure::Unavailable), "Unavailable");
+    }
 }

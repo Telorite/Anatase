@@ -226,12 +226,18 @@ pub async fn top_reacted_report_data(
     Ok(TopReactedReportData { messages })
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct UserMetrics {
+    pub comments: bool,
+    pub moderation: bool,
+}
 pub async fn user_stats_report_data(
     pool: &PgPool,
     chat_id: i64,
     target: Option<&str>,
     reply_user_id: Option<i64>,
     trace_id: u64,
+    metrics: UserMetrics,
 ) -> anyhow::Result<Option<UserStatsReportData>> {
     let Some(user_id) = timed_user_stats_query(
         trace_id,
@@ -254,11 +260,19 @@ pub async fn user_stats_report_data(
             "sql_chat_member",
             repo::chat_member_snapshot(pool, chat_id, user_id),
         ),
-        timed_user_stats_query(
-            trace_id,
-            "sql_moderation_summary",
-            repo::user_moderation_summary(pool, chat_id, user_id),
-        ),
+        async {
+            if metrics.moderation {
+                timed_user_stats_query(
+                    trace_id,
+                    "sql_moderation_summary",
+                    repo::user_moderation_summary(pool, chat_id, user_id),
+                )
+                .await
+                .map(Some)
+            } else {
+                Ok(None)
+            }
+        },
         timed_user_stats_query(
             trace_id,
             "sql_cached_chat_stats",
@@ -273,7 +287,7 @@ pub async fn user_stats_report_data(
         timed_user_stats_query(
             trace_id,
             "sql_user_activity",
-            repo::user_activity(pool, chat_id, user_id),
+            repo::user_activity(pool, chat_id, user_id, metrics.comments),
         ),
         timed_user_stats_query(
             trace_id,
@@ -285,7 +299,7 @@ pub async fn user_stats_report_data(
     let mut activity_extras = UserActivityExtras {
         active_days: summary.extras.active_days,
         reactions_given: summary.extras.reactions_given,
-        replies_to_bot: summary.extras.replies_to_bot,
+        replies_to_bot: metrics.comments.then_some(summary.extras.replies_to_bot),
         post_comments: summary.extras.post_comments,
     };
 
@@ -329,8 +343,8 @@ pub async fn user_stats_report_data(
     ) = cached.as_ref().filter(|_| has_human_activity).map_or_else(
         || {
             (
-                "нет данных".to_string(),
-                "нет данных".to_string(),
+                None,
+                None,
                 "нет данных".to_string(),
                 "нет данных".to_string(),
                 None,
@@ -339,14 +353,8 @@ pub async fn user_stats_report_data(
         },
         |stats| {
             (
-                stats
-                    .first_seen_at
-                    .clone()
-                    .unwrap_or_else(|| "нет данных".to_string()),
-                stats
-                    .last_seen_at
-                    .clone()
-                    .unwrap_or_else(|| "нет данных".to_string()),
+                stats.first_seen_at,
+                stats.last_seen_at,
                 stats
                     .first_message_id
                     .map(|value| value.to_string())

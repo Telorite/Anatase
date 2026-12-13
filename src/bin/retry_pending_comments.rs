@@ -24,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(pool, config);
     let bot = Bot::from_env().parse_mode(ParseMode::Html);
 
+    let state = state.bind_archive_identity(bot.inner()).await?;
     let mut processed = 0;
     while processed < args.limit && process_next_post_comment_job(&bot, &state).await? {
         processed += 1;

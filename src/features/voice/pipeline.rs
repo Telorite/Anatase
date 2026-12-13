@@ -168,7 +168,8 @@ pub async fn process_next_voice_job(
         "claimed voice transcription job"
     );
     let media = job.media()?;
-    process_claimed_voice_job(bot, state, job, media).await?;
+    crate::telegram::archive::scope(state, process_claimed_voice_job(bot, state, job, media))
+        .await?;
     Ok(true)
 }
 
@@ -267,7 +268,7 @@ async fn ensure_progress_message(
     if let Some(message_id) = job.progress_message_id {
         return Ok(MessageId(message_id));
     }
-    let progress = send_html_reply(
+    let progress = crate::telegram::service_messages::send_preview(
         bot,
         ChatId(job.chat_id),
         MessageId(job.message_id),
@@ -500,7 +501,10 @@ async fn edit_transcription_message(
     message_id: MessageId,
     text: &str,
 ) -> ResponseResult<()> {
-    bot.edit_message_text(chat_id, message_id, text).await?;
+    crate::telegram::archive::public(chat_id, async {
+        bot.edit_message_text(chat_id, message_id, text).await
+    })
+    .await?;
     Ok(())
 }
 

@@ -56,6 +56,13 @@ impl AppState {
         }
     }
 
+    /// Operator jobs bypass the dispatcher's preflight.
+    pub async fn bind_archive_identity(mut self, bot: &teloxide::Bot) -> anyhow::Result<Self> {
+        use teloxide::prelude::Requester;
+        self.archive_bot_id = Some(i64::try_from(bot.get_me().await?.id.0)?);
+        Ok(self)
+    }
+
     pub fn with_health(mut self, health: Arc<HealthRegistry>) -> Self {
         self.health = health;
         self

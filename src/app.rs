@@ -149,12 +149,7 @@ async fn register_workers(
     if state.config.new_user_audit_enabled
         || review_delivery_enabled(&state.config.community.moderation)
     {
-        features::spam_review::spawn_delivery_worker(
-            workers,
-            bot.inner().clone(),
-            state.pool.clone(),
-            Arc::clone(&state.config),
-        );
+        features::spam_review::spawn_delivery_worker(workers, bot.inner().clone(), state.clone());
     }
     #[cfg(feature = "moderation")]
     if state

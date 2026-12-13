@@ -1,3 +1,4 @@
+use super::document::{linked_message, moderation_summary};
 use crate::features::stats::document::{Kv, Section};
 use crate::features::stats::strings::StatsStrings;
 use crate::features::stats::types::{
@@ -109,8 +110,8 @@ pub fn chat_stats(
         summary.start_at.timestamp(),
         DateTimeFormat::DateTime,
     )
-    .expect("Postgres timestamptz must fit into a Telegram timestamp")
-    .to_html();
+    .map(|t| t.to_html())
+    .unwrap_or_else(|_| strings.not_available.into());
     let mut report = format!(
         "<b>{} {}</b>\n{} {}",
         strings.report_title,
@@ -195,13 +196,33 @@ pub fn chat_stats(
             "\n\n{}: {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>",
             strings.attraction,
             strings.window_5m,
-            escape_html(&attraction.messages_5m),
+            escape_html(
+                attraction
+                    .messages_5m
+                    .as_deref()
+                    .unwrap_or(strings.not_available)
+            ),
             strings.window_30m,
-            escape_html(&attraction.messages_30m),
+            escape_html(
+                attraction
+                    .messages_30m
+                    .as_deref()
+                    .unwrap_or(strings.not_available)
+            ),
             strings.window_24h,
-            escape_html(&attraction.messages_24h),
+            escape_html(
+                attraction
+                    .messages_24h
+                    .as_deref()
+                    .unwrap_or(strings.not_available)
+            ),
             strings.people_30m,
-            escape_html(&attraction.users_30m),
+            escape_html(
+                attraction
+                    .users_30m
+                    .as_deref()
+                    .unwrap_or(strings.not_available)
+            ),
         ));
     }
     if !data.top_users.is_empty() {
@@ -442,10 +463,6 @@ pub fn user_stats(
                 value: super::document::observed_at(data.observed_at, strings),
             },
             Kv {
-                label: strings.moderation_row,
-                value: moderation_summary(&data.moderation, strings),
-            },
-            Kv {
                 label: strings.membership_row,
                 value: escape_html(super::document::membership_summary(
                     data.membership_context,
@@ -456,7 +473,7 @@ pub fn user_stats(
                 label: strings.first_message,
                 value: linked_message(
                     discussion_chat_id,
-                    &data.first_seen_at,
+                    data.first_seen_at,
                     &data.first_message_id,
                     data.first_seen_days_ago,
                     strings,
@@ -466,7 +483,7 @@ pub fn user_stats(
                 label: strings.last_message,
                 value: linked_message(
                     discussion_chat_id,
-                    &data.last_seen_at,
+                    data.last_seen_at,
                     &data.last_message_id,
                     data.last_seen_days_ago,
                     strings,
@@ -474,6 +491,12 @@ pub fn user_stats(
             },
         ],
     };
+    if let Some(m) = &data.moderation {
+        head.rows.push(Kv {
+            label: strings.moderation_row,
+            value: moderation_summary(m, strings),
+        });
+    }
     if let Some(tag) = data
         .written_tag
         .as_deref()
@@ -509,7 +532,7 @@ pub fn user_stats(
         label: strings.frequent_words,
         value: top_words,
     });
-    let activity = Section {
+    let mut activity = Section {
         title: None,
         rows: vec![
             Kv {
@@ -523,10 +546,6 @@ pub fn user_stats(
             Kv {
                 label: strings.comments,
                 value: bold_num(data.activity_extras.post_comments),
-            },
-            Kv {
-                label: strings.bot_replies,
-                value: bold_num(data.activity_extras.replies_to_bot),
             },
             Kv {
                 label: strings.links,
@@ -558,42 +577,16 @@ pub fn user_stats(
         strings.user_stats_title,
         data.user.linked_with_badges()
     );
+    if let Some(n) = data.activity_extras.replies_to_bot {
+        activity.rows.push(Kv {
+            label: strings.bot_replies,
+            value: bold_num(n),
+        });
+    }
     report.push_str(&head.emit_html());
     report.push_str("\n\n");
     report.push_str(&activity.emit_html());
     report
-}
-
-fn moderation_summary(
-    summary: &crate::features::stats::types::UserModerationSummary,
-    strings: &StatsStrings,
-) -> String {
-    let restriction = if summary.unknown_restriction {
-        strings.unknown_measure.to_string()
-    } else if let Some(action) = summary.active_restriction.as_deref() {
-        let label = if action == "ban" {
-            strings.ban_label
-        } else {
-            strings.mute_label
-        };
-        match summary.restriction_expires_at {
-            Some(expires_at) => format!(
-                "{label} {} {} UTC",
-                strings.until_utc,
-                expires_at.format("%d.%m.%Y %H:%M")
-            ),
-            None => format!("{label} {}", strings.forever),
-        }
-    } else {
-        strings.no_active_restrictions.to_string()
-    };
-    format!(
-        "{}: {}; {}: {}/3",
-        strings.moderation_line,
-        escape_html(&restriction),
-        strings.warnings,
-        summary.active_warnings
-    )
 }
 
 pub fn message_preview(
@@ -638,31 +631,6 @@ pub fn message_url(chat_id: i64, message_id: i32) -> String {
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| chat_id.abs().to_string());
     format!("https://t.me/c/{internal_chat_id}/{message_id}")
-}
-
-fn linked_message(
-    chat_id: i64,
-    date_label: &str,
-    message_id: &str,
-    days_ago: Option<i64>,
-    strings: &StatsStrings,
-) -> String {
-    let label = days_ago.map_or_else(
-        || date_label.to_string(),
-        |days| format!("{date_label} ({days} {})", strings.days_ago),
-    );
-    match message_id.parse::<i32>() {
-        Ok(message_id) => format!(
-            "{} (#<code>{}</code>)",
-            Html::link(label, message_url(chat_id, message_id)).into_string(),
-            message_id
-        ),
-        Err(_) => format!(
-            "{} (#<code>{}</code>)",
-            escape_html(date_label),
-            escape_html(message_id)
-        ),
-    }
 }
 
 #[cfg(test)]

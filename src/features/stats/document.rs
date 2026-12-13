@@ -109,12 +109,62 @@ pub(super) fn append_comment_summary(
             (strings.bot_replies, summary.replies_to_bot),
             (strings.bot_comment_reactions, summary.bot_comment_reactions),
         ] {
+            let Some(count) = count else { continue };
             section.rows.push(Kv {
                 label,
                 value: format(count),
             });
         }
     }
+}
+
+pub(super) fn linked_message(
+    chat: i64,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+    id: &str,
+    days: Option<i64>,
+    strings: &super::strings::StatsStrings,
+) -> String {
+    let mut label = observed_at(at, strings);
+    if let Some(days) = days {
+        label.push_str(&format!(" ({days} {})", strings.days_ago));
+    }
+    if let Ok(id) = id.parse::<i32>() {
+        let link = crate::telegram::html::Html::link(
+            format!("#{id}"),
+            super::render_html::message_url(chat, id),
+        );
+        label.push_str(&format!(" ({})", link.into_string()));
+    }
+    label
+}
+pub(super) fn moderation_summary(
+    summary: &crate::features::stats::types::UserModerationSummary,
+    strings: &super::strings::StatsStrings,
+) -> String {
+    let restriction = if summary.unknown_restriction {
+        strings.unknown_measure.to_string()
+    } else if let Some(action) = summary.active_restriction.as_deref() {
+        let label = if action == "ban" {
+            strings.ban_label
+        } else {
+            strings.mute_label
+        };
+        match summary.restriction_expires_at {
+            Some(expires_at) => format!(
+                "{label} {} {}",
+                strings.until_utc,
+                observed_at(Some(expires_at), strings)
+            ),
+            None => format!("{label} {}", strings.forever),
+        }
+    } else {
+        strings.no_active_restrictions.to_string()
+    };
+    format!(
+        "{}; {}: {}/3",
+        restriction, strings.warnings, summary.active_warnings
+    )
 }
 
 #[cfg(test)]

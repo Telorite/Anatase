@@ -8693,7 +8693,8 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
         .expect("period bot comments query must succeed");
     assert_eq!(summary.messages, 2, "summary must use the fixed window");
     assert_eq!(
-        summary.bot_comments, 1,
+        summary.bot_comments,
+        Some(1),
         "summary must include only comments sent inside the fixed window"
     );
     assert_eq!(top_users.len(), 2, "top users must use the fixed window");
@@ -8704,19 +8705,20 @@ async fn assert_stats_renderers_share_period_data(pool: &PgPool) {
     );
     assert_eq!(bot_comments[0].source_message_id, 911);
     assert_eq!(
-        attraction.messages_5m, "0.00",
+        attraction.messages_5m.as_deref(),
+        Some("0.00"),
         "the mature five-minute cohort must start when the comment was sent"
     );
     assert_eq!(
-        attraction.messages_30m, "-",
+        attraction.messages_30m, None,
         "an incomplete 30-minute cohort must not be reported as zero"
     );
     assert_eq!(
-        attraction.messages_24h, "-",
+        attraction.messages_24h, None,
         "an incomplete 24-hour cohort must not be reported as zero"
     );
     assert_eq!(
-        attraction.users_30m, "-",
+        attraction.users_30m, None,
         "an incomplete 30-minute user cohort must be unavailable"
     );
     assert_eq!(
@@ -9645,7 +9647,7 @@ async fn assert_user_stats_username_uses_fresh_unique_alias(pool: &PgPool) {
         .bind(name).bind(old_owner).bind(current_owner).execute(pool).await.unwrap();
     let target = "@FIXTURE_STATS_ALIAS";
     let resolve = |chat_id, target, reply| async move {
-        user_stats_report_data(pool, chat_id, target, reply, 0)
+        user_stats_report_data(pool, chat_id, target, reply, 0, Default::default())
             .await
             .unwrap()
             .map(|data| data.user.user_id)
@@ -10697,4 +10699,50 @@ async fn assert_spammer_avatar_embedding_label_gate(pool: &PgPool) {
         .execute(pool)
         .await
         .expect("avatar dataset fixture profiles must be removable");
+}
+
+#[tokio::test]
+#[ignore = "run on disposable migrated PostgreSQL"]
+async fn disabled_report_features_do_not_read_their_tables() -> anyhow::Result<()> {
+    use tg_ai_bot_teloxide::features::stats::{
+        service::{UserMetrics, chat_stats_report_data, user_stats_report_data},
+        types::StatsPeriod,
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("TEST_DATABASE_URL")?)
+        .await?;
+    // Deliberately incompatible session-local shadows. Verify the controls
+    // fail at the same scope where disabled reads must succeed.
+    sqlx::raw_sql("create temporary table post_comment_jobs (trap int);create temporary table manual_moderation_actions (trap int);").execute(&pool).await?;
+    let chat = -1001310000001;
+    let get = |comments, moderation| {
+        user_stats_report_data(
+            &pool,
+            chat,
+            None,
+            Some(31337),
+            0,
+            UserMetrics {
+                comments,
+                moderation,
+            },
+        )
+    };
+    let report = get(false, false).await?.unwrap();
+    assert!(report.moderation.is_none());
+    assert_eq!(report.activity_extras.replies_to_bot, None);
+    assert_eq!(report.activity.messages, 0);
+    assert!(get(false, true).await.is_err());
+    assert!(get(true, false).await.is_err());
+    let chat_report = chat_stats_report_data(&pool, chat, StatsPeriod::Day, false).await?;
+    assert_eq!(chat_report.summary.bot_comments, None);
+    assert_eq!(chat_report.summary.messages, 0);
+    assert!(chat_report.retention.d1.is_none());
+    assert!(
+        chat_stats_report_data(&pool, chat, StatsPeriod::Day, true)
+            .await
+            .is_err()
+    );
+    Ok(())
 }

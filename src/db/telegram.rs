@@ -284,7 +284,36 @@ pub async fn save_telegram_message(
     msg: &Message,
     config: &Config,
 ) -> anyhow::Result<MessagePersistenceOutcome> {
-    let projection = TelegramMessageProjection::from_message(msg)?;
+    save_message(pool, msg, config, false, None).await
+}
+
+pub(crate) async fn save_confirmed(
+    pool: &PgPool,
+    msg: &Message,
+    config: &Config,
+    reply: Option<(&Message, Option<&str>)>,
+) -> anyhow::Result<MessagePersistenceOutcome> {
+    save_message(pool, msg, config, true, reply).await
+}
+
+async fn save_message(
+    pool: &PgPool,
+    msg: &Message,
+    config: &Config,
+    outgoing: bool,
+    reply: Option<(&Message, Option<&str>)>,
+) -> anyhow::Result<MessagePersistenceOutcome> {
+    let mut projection = TelegramMessageProjection::from_message(msg)?;
+    if let Some((command, text)) = reply {
+        anyhow::ensure!(command.chat.id == msg.chat.id, "foreign reply");
+        projection.reply_to_message_id = projection.reply_to_message_id.or(Some(command.id.0));
+        projection.reply_to_user_id = projection
+            .reply_to_user_id
+            .or_else(|| command.from.as_ref().map(|u| u.id.0 as i64));
+        if let Some(text) = text {
+            projection.text = Some(text.to_owned());
+        }
+    }
     let message = projection.message;
     let revision = MessageRevision::from_message(msg);
     if let Some(user) = msg.from.as_ref() {
@@ -295,7 +324,7 @@ pub async fn save_telegram_message(
         upsert_user_profile(pool, reply_user).await?;
     }
     let mut tx = pool.begin().await?;
-    let (inserted,): (bool,) = sqlx::query_as(
+    let updated: Option<(bool,)> = sqlx::query_as(
         r#"
         insert into telegram_messages
             (
@@ -303,9 +332,9 @@ pub async fn save_telegram_message(
                 is_automatic_forward, text, raw_json, reply_to_message_id,
                 reply_to_user_id, sender_chat_id, via_bot_id, has_photo, has_video,
                 has_document, has_audio, has_voice, has_sticker, has_animation,
-                has_links, is_forwarded
+                has_links, is_forwarded, created_at, edited_at
             )
-        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, coalesce($22,now()),$23)
         on conflict (chat_id, message_id) do update set
             text = excluded.text,
             raw_json = excluded.raw_json,
@@ -322,7 +351,13 @@ pub async fn save_telegram_message(
             has_animation = excluded.has_animation,
             has_links = excluded.has_links,
             is_forwarded = excluded.is_forwarded,
+            edited_at = coalesce(excluded.edited_at, telegram_messages.edited_at),
             updated_at = now()
+        where $22::timestamptz is null or (
+            telegram_messages.user_id = excluded.user_id and
+            (telegram_messages.edited_at is null or excluded.edited_at >= telegram_messages.edited_at)
+            and telegram_messages.raw_json is distinct from excluded.raw_json
+        )
         returning (xmax = 0) as inserted
         "#,
     )
@@ -347,8 +382,18 @@ pub async fn save_telegram_message(
     .bind(projection.has_animation)
     .bind(projection.has_links)
     .bind(projection.is_forwarded)
-    .fetch_one(&mut *tx)
+    .bind(outgoing.then_some(msg.date))
+    .bind(if outgoing {msg.edit_date().copied()} else {None})
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some((inserted,)) = updated else {
+        tx.commit().await?;
+        return Ok(MessagePersistenceOutcome {
+            message,
+            revision,
+            inserted: false,
+        });
+    };
     if inserted {
         upsert_chat_user_activity(&mut tx, msg, projection.source_channel_id).await?;
     }

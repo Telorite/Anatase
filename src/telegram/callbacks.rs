@@ -69,6 +69,18 @@ pub async fn handle_callback_query(
     query: CallbackQuery,
     state: AppState,
 ) -> ResponseResult<()> {
+    crate::telegram::archive::scope(
+        &state.clone(),
+        handle_callback_query_scoped(bot, query, state),
+    )
+    .await
+}
+
+async fn handle_callback_query_scoped(
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    query: CallbackQuery,
+    state: AppState,
+) -> ResponseResult<()> {
     match classify_callback(query.data.as_deref()) {
         CallbackKind::RiskCaptcha => handle_risk_captcha_callback(&bot, &query, &state).await,
         CallbackKind::Report(report_id, action) => {
@@ -312,22 +324,26 @@ async fn handle_report_callback(
             if let Some(message) = query.regular_message() {
                 match reports::load_report(&state.pool, report_id).await {
                     Ok(card) => {
-                        if let Err(err) = bot
-                            .inner()
-                            .edit_message_rich_text(
-                                message.chat.id,
-                                message.id,
-                                reports::render_report(&card),
-                            )
-                            .await
+                        if let Err(err) = crate::telegram::archive::public(message.chat.id, async {
+                            bot.inner()
+                                .edit_message_rich_text(
+                                    message.chat.id,
+                                    message.id,
+                                    reports::render_report(&card),
+                                )
+                                .await
+                        })
+                        .await
                         {
                             tracing::warn!(%err, report_id, "failed to update report card after decision");
                         }
-                        if let Err(err) = bot
-                            .inner()
-                            .edit_message_reply_markup(message.chat.id, message.id)
-                            .reply_markup(reports::render_report_keyboard(&card))
-                            .await
+                        if let Err(err) = crate::telegram::archive::public(message.chat.id, async {
+                            bot.inner()
+                                .edit_message_reply_markup(message.chat.id, message.id)
+                                .reply_markup(reports::render_report_keyboard(&card))
+                                .await
+                        })
+                        .await
                         {
                             tracing::warn!(%err, report_id, "failed to update report card buttons after decision");
                         }

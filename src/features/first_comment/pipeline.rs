@@ -175,7 +175,12 @@ pub async fn process_claimed_post_comment_job(
     };
     match outcome {
         JobOutcome::Prepared(completed) => {
-            match deliver_prepared_post_comment(bot, state, job, completed).await? {
+            match crate::telegram::archive::scope(
+                state,
+                deliver_prepared_post_comment(bot, state, job, completed),
+            )
+            .await?
+            {
                 JobOutcome::LeaseLost => tracing::info!(
                     job_id = job.id,
                     "post comment worker lost its current delivery attempt"
@@ -529,14 +534,6 @@ async fn deliver_prepared_post_comment(
         DeliveryEffect::Confirmed(sent) => sent,
         effect => return handle_post_comment_delivery_effect(state, job, effect).await,
     };
-
-    crate::telegram::archive::confirmed(
-        state,
-        &sent,
-        job.discussion_chat_id,
-        crate::telegram::service_messages::MessageAudience::Public,
-    )
-    .await;
 
     finalize_completed_post_comment_job(bot, state, job, completed, sent.id.0).await
 }

@@ -43,8 +43,6 @@ use crate::state::AppState;
 #[cfg(feature = "ask")]
 use crate::telegram::ask_drafter::AskDrafterBackend;
 use crate::telegram::commands::Command;
-#[cfg(test)]
-use crate::telegram::commands::render_from_args;
 use crate::telegram::custom_emoji::send_custom_emoji_ids;
 #[cfg(feature = "ask")]
 use crate::telegram::html::TELEGRAM_TEXT_LIMIT;
@@ -58,11 +56,23 @@ use crate::{
     features::stats::types::StatsPeriod,
     telegram::commands::{parse_top_word_args, parse_user_stats_args, status_period_from_args},
 };
+#[cfg(test)]
+use anatase_commands::render_from_args;
 
 mod actions;
 mod read_only;
 
 pub async fn handle_command(
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: Message,
+    cmd: Command,
+    state: AppState,
+) -> ResponseResult<()> {
+    crate::telegram::archive::scope(&state.clone(), handle_command_scoped(bot, msg, cmd, state))
+        .await
+}
+
+async fn handle_command_scoped(
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     msg: Message,
     cmd: Command,
@@ -914,33 +924,17 @@ async fn run_ask_command(
             let ask_run_id = answer.ask_run_id;
             let pending_conversation_memory = answer.pending_conversation_memory;
             let rendered = answer.rendered;
-            match drafter
-                .finish(rendered.rich_message.skip_entity_detection(true))
-                .await
+            match crate::telegram::archive::reply(
+                msg,
+                None,
+                crate::telegram::archive::public(
+                    msg.chat.id,
+                    drafter.finish(rendered.rich_message.skip_entity_detection(true)),
+                ),
+            )
+            .await
             {
-                Ok(sent) => {
-                    if crate::telegram::archive::confirmed(
-                        state,
-                        &sent,
-                        msg.chat.id.0,
-                        MessageAudience::Public,
-                    )
-                    .await
-                        && crate::db::telegram::record_bot_reply(
-                            &state.pool,
-                            sent.chat.id.0,
-                            sent.id.0,
-                            msg,
-                            None,
-                        )
-                        .await
-                        .is_err()
-                    {
-                        tracing::warn!(
-                            message_id = sent.id.0,
-                            "failed to save confirmed reply relationship"
-                        );
-                    }
+                Ok(_) => {
                     record_ask_delivery(
                         state,
                         ask_run_id,
@@ -973,14 +967,15 @@ async fn run_ask_command(
             tracing::warn!(%err, error_kind = err.kind.as_str(), "ask assistant failed");
             let ask_run_id = err.ask_run_id;
             let failure_message = ask_failure_message(err.kind);
-            match drafter
-                .finish(InputRichMessage::markdown(failure_message).skip_entity_detection(true))
-                .await
+            match crate::telegram::archive::public(
+                msg.chat.id,
+                drafter.finish(
+                    InputRichMessage::markdown(failure_message).skip_entity_detection(true),
+                ),
+            )
+            .await
             {
-                Ok(sent) => {
-                    if let Err(err) = ingest_message(&state.pool, &sent, &state.config).await {
-                        tracing::warn!(%err, message_id = sent.id.0, "failed to save /ask failure message");
-                    }
+                Ok(_) => {
                     record_ask_delivery(
                         state,
                         ask_run_id,
@@ -1017,7 +1012,7 @@ async fn handle_forget_command(
     msg: &Message,
     state: &AppState,
 ) -> ResponseResult<()> {
-    use anatase_engine_api::{Failure, Forgotten};
+    use anatase_engine_api::Failure;
     let engine = crate::engine::Invocation::bind(state, msg);
     let response = match anatase_commands::forget(&engine).await {
         Err(Failure::Denied) => return Ok(()),
@@ -1026,9 +1021,7 @@ async fn handle_forget_command(
                 std::io::Error::other("forget failed").into(),
             ));
         }
-        Ok(Forgotten::UnknownScope) => "Не могу проверить область этого диалога.",
-        Ok(Forgotten::UnknownThread) => "Не могу подтвердить цепочку ответа; память не изменена.",
-        Ok(Forgotten::Done) => "Память этого диалога забыта.",
+        Ok(response) => response,
     };
     send_command_html(bot, msg, state, response)
         .await
@@ -1088,7 +1081,7 @@ async fn fallback_after_finish_error(
         certainty,
         fallback.status,
         || async {
-            let sent = send_ask_fallback(bot, command, state, &fallback.text).await;
+            let sent = send_ask_fallback(bot, command, &fallback.text).await;
             if sent.is_ok() {
                 commit_delivered_conversation_memory(state, fallback.pending_conversation_memory)
                     .await;
@@ -1181,37 +1174,25 @@ async fn record_ask_delivery(
 async fn send_ask_fallback(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     command: &Message,
-    state: &AppState,
     markdown: &str,
 ) -> ResponseResult<()> {
-    let sent = if let Some(html) = ask_fallback_html(markdown) {
-        crate::telegram::render::send_html_reply(bot, command.chat.id, command.id, html).await?
-    } else {
-        bot.send_document(
-            InputFile::memory(markdown.as_bytes().to_vec()).file_name("ask-answer.md"),
-        )
-        .chat_id(command.chat.id)
-        .reply_parameters(ReplyParameters::new(command.id).allow_sending_without_reply())
-        .await?
-    };
-    if crate::telegram::archive::confirmed(state, &sent, command.chat.id.0, MessageAudience::Public)
-        .await
-        && crate::db::telegram::record_bot_reply(
-            &state.pool,
-            sent.chat.id.0,
-            sent.id.0,
-            command,
-            Some(markdown),
-        )
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            message_id = sent.id.0,
-            "failed to save confirmed reply relationship"
-        );
-    }
-    Ok(())
+    crate::telegram::archive::reply(command, Some(markdown), async {
+        if let Some(html) = ask_fallback_html(markdown) {
+            crate::telegram::render::send_html_reply(bot, command.chat.id, command.id, html).await
+        } else {
+            crate::telegram::archive::public(command.chat.id, async {
+                bot.send_document(
+                    InputFile::memory(markdown.as_bytes().to_vec()).file_name("ask-answer.md"),
+                )
+                .chat_id(command.chat.id)
+                .reply_parameters(ReplyParameters::new(command.id).allow_sending_without_reply())
+                .await
+            })
+            .await
+        }
+    })
+    .await
+    .map(|_| ())
 }
 
 #[cfg(feature = "ask")]

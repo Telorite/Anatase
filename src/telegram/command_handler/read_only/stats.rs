@@ -2,9 +2,9 @@ use teloxide::prelude::*;
 
 use crate::features::stats::report::{send_chat_stats, send_ranking, send_user_stats};
 use crate::features::stats::strings::StatsStrings;
-use crate::features::stats::types::{StatsPeriod, StatsRender};
 use crate::state::AppState;
 use crate::telegram::commands::Command;
+use anatase_commands::{Report, StatsCommand as Request};
 
 use super::CommandContext;
 
@@ -14,124 +14,85 @@ pub(super) async fn dispatch(
     state: &AppState,
     command: Command,
 ) -> ResponseResult<()> {
-    let ephemeral = match &command {
-        Command::UserStats(a) | Command::UserStatus(a) | Command::Me(a) => a.ephemeral,
-        Command::Status(a) => a.output.ephemeral,
-        Command::TopWord(a) => a.output.ephemeral,
-        Command::StatsDay(a)
-        | Command::StatsWeek(a)
-        | Command::StatsMonth(a)
-        | Command::TopMsg(a)
-        | Command::TopReact(a)
-        | Command::BottomMsg(a) => a.ephemeral,
-        _ => unreachable!("only stats commands are routed here"),
+    let request = match command {
+        Command::UserStats(a) | Command::UserStatus(a) => Request::User(a),
+        Command::Me(a) => Request::Me(a),
+        Command::Status(a) => Request::Status(a),
+        Command::StatsDay(a) => Request::Day(a),
+        Command::StatsWeek(a) => Request::Week(a),
+        Command::StatsMonth(a) => Request::Month(a),
+        Command::TopMsg(a) => Request::Top(a),
+        Command::BottomMsg(a) => Request::Bottom(a),
+        Command::TopReact(a) => Request::Reactions(a),
+        Command::TopWord(a) => Request::Word(a),
+        _ => unreachable!("only statistics commands"),
     };
-    let context = CommandContext::new(bot, msg, state, ephemeral);
-    let engine = crate::engine::Invocation::bind(state, msg);
-
-    let strings = StatsStrings::for_locale(&context.state.config.stats_locale);
-
-    let report = match &command {
-        Command::StatsDay(args) => Some((StatsPeriod::Day, args.render)),
-        Command::StatsWeek(args) => Some((StatsPeriod::Week, args.render)),
-        Command::StatsMonth(args) => Some((StatsPeriod::Month, args.render)),
-        Command::Status(args) => Some((args.period, args.output.render)),
-        _ => None,
+    let output = request.output();
+    let context = CommandContext::new(bot, msg, state, output.ephemeral);
+    let Some(audience) = context.audience.0 else {
+        return Ok(());
     };
-    if let Some((period, render)) = report {
-        if let Some(audience) = context.audience.0
-            && let Some(sent) = send_chat_stats(
+    let engine = crate::engine::Invocation::bind(context.state, msg);
+    let rankings = crate::engine::RankingService(&engine, context.bot);
+    let users = crate::engine::UserStatsService {
+        engine: &engine,
+        bot,
+        reply_user_id: request.fallback(context.actor.reply_user_id, context.actor.sender_user_id),
+        trace_id: crate::features::stats::report::next_trace(),
+    };
+    let strings = StatsStrings::for_locale(&state.config.stats_locale);
+    let render = output.render;
+    const USAGE: &str = "Использование: /topword <слово> [-r|-p] [-e]. Ищет отдельные вхождения без учета регистра.";
+    match request.handle(&engine, &rankings, &users).await {
+        Err(anatase_engine_api::Failure::Denied) => Ok(()),
+        Err(anatase_engine_api::Failure::Unavailable) => Err(teloxide::RequestError::Io(
+            std::io::Error::other("statistics unavailable").into(),
+        )),
+        Ok(Report::Chat(data)) => {
+            send_chat_stats(
                 bot,
                 msg.chat.id,
-                &engine,
+                data,
                 &state.render_time,
-                period,
                 render,
                 &strings,
-                Some(audience),
+                audience,
             )
-            .await?
-        {
-            crate::telegram::archive::confirmed(state, &sent, msg.chat.id.0, audience).await;
+            .await
         }
-        return Ok(());
-    }
-
-    use anatase_engine_api::Ranking;
-    let ranking = match &command {
-        Command::TopMsg(args) => Some((Ranking::TopMessages, args.render)),
-        Command::BottomMsg(args) => Some((Ranking::BottomMessages, args.render)),
-        Command::TopReact(args) => Some((Ranking::Reactions, args.render)),
-        Command::TopWord(args) => {
-            let Some(word) = args.word.as_deref() else {
-                if let Some(audience) = context.audience.0 {
-                    crate::telegram::service_messages::send_html_reply(bot,msg.chat.id,msg.id,
-                    "Использование: /topword <слово> [-r|-p] [-e]. Ищет отдельные вхождения без учета регистра.",audience).await?;
-                }
-                return Ok(());
-            };
-            Some((Ranking::Word(word), args.output.render))
+        Ok(Report::Ranked(data)) => {
+            send_ranking(bot, msg.chat.id, &strings, data, render, audience).await
         }
-        _ => None,
-    };
-    if let Some((query, render)) = ranking {
-        return send_ranking(
+        Ok(Report::User(data)) => {
+            send_user_stats(
+                bot,
+                msg.chat.id,
+                data,
+                &state.config,
+                request.target(),
+                users.reply_user_id,
+                render,
+                &strings,
+                audience,
+                users.trace_id,
+            )
+            .await
+        }
+        Ok(Report::WordUsage) => crate::telegram::service_messages::send_html_reply(
             bot,
             msg.chat.id,
-            state,
-            &engine,
-            query,
-            render,
-            context.audience.0,
+            msg.id,
+            USAGE,
+            audience,
         )
-        .await;
+        .await
+        .map(|_| ()),
     }
-    match command {
-        Command::UserStats(_target) | Command::UserStatus(_target) => {
-            let (target, fallback_user_id, render) = resolve_user_stats_target(
-                _target,
-                context.actor.reply_user_id,
-                context.actor.sender_user_id,
-                false,
-            );
-            send_user_stats(
-                context.bot,
-                msg.chat.id,
-                &engine,
-                &context.state.config,
-                target.as_deref(),
-                fallback_user_id,
-                render,
-                &strings,
-                context.audience.0,
-            )
-            .await?;
-        }
-        Command::Me(_target) => {
-            let (target, fallback_user_id, render) = resolve_user_stats_target(
-                _target,
-                context.actor.reply_user_id,
-                context.actor.sender_user_id,
-                true,
-            );
-            send_user_stats(
-                context.bot,
-                msg.chat.id,
-                &engine,
-                &context.state.config,
-                target.as_deref(),
-                fallback_user_id,
-                render,
-                &strings,
-                context.audience.0,
-            )
-            .await?;
-        }
-        _ => unreachable!("only stats commands are routed here"),
-    }
-    Ok(())
 }
 
+#[cfg(test)]
+use anatase_commands::StatsRender;
+#[cfg(test)]
 /// Resolve explicit target, fallback user and render for the `/userstats`
 /// family. `force_self` (`/me`) ignores the reply author: without an explicit
 /// target the command always describes its sender.
@@ -141,12 +102,16 @@ fn resolve_user_stats_target(
     sender_user_id: Option<i64>,
     force_self: bool,
 ) -> (Option<String>, Option<i64>, StatsRender) {
-    let fallback_user_id = if force_self {
-        sender_user_id
+    let cmd = if force_self {
+        Request::Me(args)
     } else {
-        reply_user_id.or(sender_user_id)
+        Request::User(args)
     };
-    (args.target, fallback_user_id, args.render)
+    (
+        cmd.target().map(str::to_owned),
+        cmd.fallback(reply_user_id, sender_user_id),
+        cmd.output().render,
+    )
 }
 
 #[cfg(test)]

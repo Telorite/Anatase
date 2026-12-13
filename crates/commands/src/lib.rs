@@ -9,31 +9,238 @@
 //! ```
 use anatase_engine_api::{Failure, Statistics, StatsPeriod};
 
-pub async fn statistics<E: Statistics>(api: &E, period: StatsPeriod) -> Result<E::Report, Failure> {
-    api.report(period).await
+use anatase_engine_api::{Ranking, Rankings, UserStatistics};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatsRender {
+    Html,
+    Rich,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserStatsArgs {
+    pub target: Option<String>,
+    pub render: StatsRender,
+    pub ephemeral: bool,
+}
+
+pub fn parse_user_stats_args(args: &str) -> UserStatsArgs {
+    let target = strip_output_flags(args);
+    UserStatsArgs {
+        target: (!target.is_empty()).then_some(target),
+        render: render_from_args(args),
+        ephemeral: args.split_whitespace().any(is_ephemeral_flag),
+    }
+}
+
+pub fn render_from_args(args: &str) -> StatsRender {
+    if args.split_whitespace().any(is_plain_render_flag) {
+        StatsRender::Html
+    } else {
+        StatsRender::Rich
+    }
+}
+
+pub struct TopWordArgs {
+    pub word: String,
+    pub render: StatsRender,
+}
+
+pub fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
+    let word = strip_output_flags(args);
+    let mut parts = word.split_whitespace();
+    let word = parts.next()?;
+    if parts.next().is_some()
+        || word.chars().count() > 64
+        || !word.chars().all(char::is_alphanumeric)
+    {
+        return None;
+    }
+
+    Some(TopWordArgs {
+        word: word.to_string(),
+        render: render_from_args(args),
+    })
+}
+
+fn is_rich_render_flag(part: &str) -> bool {
+    matches!(part, "-r" | "--rich")
+}
+
+fn is_plain_render_flag(part: &str) -> bool {
+    matches!(part, "-p" | "--plain" | "--poor")
+}
+
+fn is_ephemeral_flag(part: &str) -> bool {
+    part == "-e"
+}
+
+fn strip_output_flags(args: &str) -> String {
+    args.split_whitespace()
+        .filter(|part| {
+            !is_rich_render_flag(part) && !is_plain_render_flag(part) && !is_ephemeral_flag(part)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn status_period_from_args(args: &str) -> Option<StatsPeriod> {
+    strip_output_flags(args)
+        .split_whitespace()
+        .next()
+        .and_then(|period| match period.to_lowercase().as_str() {
+            "day" | "daily" | "день" | "дня" => Some(StatsPeriod::Day),
+            "week" | "weekly" | "неделя" | "неделю" => Some(StatsPeriod::Week),
+            "month" | "monthly" | "месяц" => Some(StatsPeriod::Month),
+            _ => None,
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub render: StatsRender,
+    pub ephemeral: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeriodArgs {
+    pub period: StatsPeriod,
+    pub output: Output,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordArgs {
+    pub word: Option<String>,
+    pub output: Output,
+}
+
+impl std::str::FromStr for Output {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(Self {
+            render: render_from_args(raw),
+            ephemeral: raw.split_whitespace().any(is_ephemeral_flag),
+        })
+    }
+}
+impl std::str::FromStr for PeriodArgs {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(Self {
+            period: status_period_from_args(raw).unwrap_or(StatsPeriod::Day),
+            output: raw.parse()?,
+        })
+    }
+}
+impl std::str::FromStr for WordArgs {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let mut output: Output = raw.parse()?;
+        let word = parse_top_word_args(raw).map(|p| {
+            output.render = p.render;
+            p.word
+        });
+        Ok(Self { word, output })
+    }
+}
+impl std::str::FromStr for UserStatsArgs {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(parse_user_stats_args(raw))
+    }
+}
+
+pub enum StatsCommand {
+    Day(Output),
+    Week(Output),
+    Month(Output),
+    Status(PeriodArgs),
+    Top(Output),
+    Bottom(Output),
+    Reactions(Output),
+    Word(WordArgs),
+    User(UserStatsArgs),
+    Me(UserStatsArgs),
+}
+pub enum Report<C, R, U> {
+    Chat(C),
+    Ranked(R),
+    User(U),
+    WordUsage,
+}
+
+impl StatsCommand {
+    pub fn output(&self) -> Output {
+        match self {
+            Self::User(a) | Self::Me(a) => Output {
+                render: a.render,
+                ephemeral: a.ephemeral,
+            },
+            Self::Status(a) => a.output.clone(),
+            Self::Word(a) => a.output.clone(),
+            Self::Day(o)
+            | Self::Week(o)
+            | Self::Month(o)
+            | Self::Top(o)
+            | Self::Bottom(o)
+            | Self::Reactions(o) => o.clone(),
+        }
+    }
+
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::User(a) | Self::Me(a) => a.target.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn fallback(&self, reply: Option<i64>, sender: Option<i64>) -> Option<i64> {
+        if matches!(self, Self::Me(_)) {
+            sender
+        } else {
+            reply.or(sender)
+        }
+    }
+
+    pub async fn handle<C: Statistics, R: Rankings, U: UserStatistics>(
+        &self,
+        chat: &C,
+        ranks: &R,
+        users: &U,
+    ) -> Result<Report<C::Report, R::Report, U::Report>, Failure> {
+        let period = match self {
+            Self::Day(_) => StatsPeriod::Day,
+            Self::Week(_) => StatsPeriod::Week,
+            Self::Month(_) => StatsPeriod::Month,
+            Self::Status(a) => a.period,
+            Self::User(_) | Self::Me(_) => {
+                return users.user_report(self.target()).await.map(Report::User);
+            }
+            ranking => {
+                let query = match ranking {
+                    Self::Top(_) => Ranking::TopMessages,
+                    Self::Bottom(_) => Ranking::BottomMessages,
+                    Self::Reactions(_) => Ranking::Reactions,
+                    Self::Word(a) => match a.word.as_deref() {
+                        Some(word) => Ranking::Word(word),
+                        None => return Ok(Report::WordUsage),
+                    },
+                    _ => unreachable!(),
+                };
+                return ranks.ranking(query).await.map(Report::Ranked);
+            }
+        };
+        chat.report(period).await.map(Report::Chat)
+    }
 }
 
 #[cfg(feature = "ask")]
-pub async fn forget(
-    api: &impl anatase_engine_api::Conversation,
-) -> Result<anatase_engine_api::Forgotten, Failure> {
-    api.forget().await
+pub async fn forget(api: &impl anatase_engine_api::Conversation) -> Result<&'static str, Failure> {
+    use anatase_engine_api::Forgotten;
+    Ok(match api.forget().await? {
+        Forgotten::UnknownScope => "Не могу проверить область этого диалога.",
+        Forgotten::UnknownThread => "Не могу подтвердить цепочку ответа. Память не изменена.",
+        Forgotten::Done => "Память этого диалога забыта.",
+    })
 }
-
-pub async fn ranking<E: anatase_engine_api::Rankings>(
-    api: &E,
-    query: anatase_engine_api::Ranking<'_>,
-) -> Result<E::Report, Failure> {
-    api.ranking(query).await
-}
-
-pub async fn user_statistics<E: anatase_engine_api::UserStatistics>(
-    api: &E,
-    target: Option<&str>,
-) -> Result<E::Report, Failure> {
-    api.user_report(target).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,6 +255,18 @@ mod tests {
             }
         }
     }
+    impl Rankings for Fake {
+        type Report = ();
+        async fn ranking(&self, _: Ranking<'_>) -> Result<(), Failure> {
+            panic!("unexpected ranking")
+        }
+    }
+    impl UserStatistics for Fake {
+        type Report = ();
+        async fn user_report(&self, _: Option<&str>) -> Result<(), Failure> {
+            panic!("unexpected user")
+        }
+    }
     #[test]
     fn forwards_period_and_denial() {
         use std::future::Future;
@@ -57,8 +276,17 @@ mod tests {
             (StatsPeriod::Week, Ok(StatsPeriod::Week)),
             (StatsPeriod::Month, Err(Failure::Denied)),
         ] {
+            let cmd = StatsCommand::Status(PeriodArgs {
+                period,
+                output: "".parse().unwrap(),
+            });
             assert_eq!(
-                std::pin::pin!(statistics(&Fake, period)).poll(&mut cx),
+                std::pin::pin!(cmd.handle(&Fake, &Fake, &Fake))
+                    .poll(&mut cx)
+                    .map(|result| result.map(|reply| match reply {
+                        Report::Chat(period) => period,
+                        _ => panic!(),
+                    })),
                 Poll::Ready(expected)
             );
         }

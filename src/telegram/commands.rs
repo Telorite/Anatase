@@ -1,4 +1,10 @@
-use crate::features::stats::types::{StatsPeriod, StatsRender};
+#[cfg(test)]
+use anatase_commands::StatsRender;
+pub use anatase_commands::{Output, PeriodArgs, UserStatsArgs, WordArgs};
+#[cfg(test)]
+pub(crate) use anatase_commands::{
+    parse_top_word_args, parse_user_stats_args, status_period_from_args,
+};
 use teloxide::utils::command::BotCommands;
 
 #[cfg(test)]
@@ -358,137 +364,6 @@ mod command_inventory_tests {
     #[test]
     fn format_test_command_is_not_registered_without_auto_comment_feature() {
         assert!(Command::parse("/format_test synthetic", "nedobot").is_err());
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UserStatsArgs {
-    pub target: Option<String>,
-    pub render: StatsRender,
-    pub ephemeral: bool,
-}
-
-pub(crate) fn parse_user_stats_args(args: &str) -> UserStatsArgs {
-    let target = strip_output_flags(args);
-    UserStatsArgs {
-        target: (!target.is_empty()).then_some(target),
-        render: render_from_args(args),
-        ephemeral: args.split_whitespace().any(is_ephemeral_flag),
-    }
-}
-
-pub(crate) fn render_from_args(args: &str) -> StatsRender {
-    if args.split_whitespace().any(is_plain_render_flag) {
-        StatsRender::Html
-    } else {
-        StatsRender::Rich
-    }
-}
-
-pub(crate) struct TopWordArgs {
-    pub word: String,
-    pub render: StatsRender,
-}
-
-pub(crate) fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
-    let word = strip_output_flags(args);
-    let mut parts = word.split_whitespace();
-    let word = parts.next()?;
-    if parts.next().is_some()
-        || word.chars().count() > 64
-        || !word.chars().all(char::is_alphanumeric)
-    {
-        return None;
-    }
-
-    Some(TopWordArgs {
-        word: word.to_string(),
-        render: render_from_args(args),
-    })
-}
-
-fn is_rich_render_flag(part: &str) -> bool {
-    matches!(part, "-r" | "--rich")
-}
-
-fn is_plain_render_flag(part: &str) -> bool {
-    matches!(part, "-p" | "--plain" | "--poor")
-}
-
-fn is_ephemeral_flag(part: &str) -> bool {
-    part == "-e"
-}
-
-fn strip_output_flags(args: &str) -> String {
-    args.split_whitespace()
-        .filter(|part| {
-            !is_rich_render_flag(part) && !is_plain_render_flag(part) && !is_ephemeral_flag(part)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub(crate) fn status_period_from_args(args: &str) -> Option<StatsPeriod> {
-    strip_output_flags(args)
-        .split_whitespace()
-        .next()
-        .and_then(|period| match period.to_lowercase().as_str() {
-            "day" | "daily" | "день" | "дня" => Some(StatsPeriod::Day),
-            "week" | "weekly" | "неделя" | "неделю" => Some(StatsPeriod::Week),
-            "month" | "monthly" | "месяц" => Some(StatsPeriod::Month),
-            _ => None,
-        })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Output {
-    pub render: StatsRender,
-    pub ephemeral: bool,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeriodArgs {
-    pub period: StatsPeriod,
-    pub output: Output,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WordArgs {
-    pub word: Option<String>,
-    pub output: Output,
-}
-
-impl std::str::FromStr for Output {
-    type Err = std::convert::Infallible;
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Ok(Self {
-            render: render_from_args(raw),
-            ephemeral: raw.split_whitespace().any(is_ephemeral_flag),
-        })
-    }
-}
-impl std::str::FromStr for PeriodArgs {
-    type Err = std::convert::Infallible;
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Ok(Self {
-            period: status_period_from_args(raw).unwrap_or(StatsPeriod::Day),
-            output: raw.parse()?,
-        })
-    }
-}
-impl std::str::FromStr for WordArgs {
-    type Err = std::convert::Infallible;
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let mut output: Output = raw.parse()?;
-        let word = parse_top_word_args(raw).map(|p| {
-            output.render = p.render;
-            p.word
-        });
-        Ok(Self { word, output })
-    }
-}
-impl std::str::FromStr for UserStatsArgs {
-    type Err = std::convert::Infallible;
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Ok(parse_user_stats_args(raw))
     }
 }
 

@@ -144,6 +144,14 @@ async fn main() -> anyhow::Result<()> {
             };
             let state = AppState::new(pool.clone(), config);
             let bot = Bot::new(token).parse_mode(ParseMode::Html);
+            let state = match state.bind_archive_identity(bot.inner()).await {
+                Ok(state) => state,
+                Err(error) => {
+                    mark_operator_retry_post_comment_terminal_failed(&pool,&job,
+                        tg_ai_bot_teloxide::features::first_comment::repo::CommentErrorKind::Configuration).await?;
+                    return Err(error.context("operator retry could not verify bot identity"));
+                }
+            };
             process_claimed_post_comment_job(&bot, &state, &job).await?;
             println!("operator retry processed post comment job {}", job.id);
         }
