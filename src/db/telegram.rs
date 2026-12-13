@@ -529,7 +529,7 @@ async fn store_confirmed_effects(
     }
     // Public outgoing confirmations are from this bot. Existing retrieval
     // policy excludes bot embeddings on enqueue, claim and search.
-    super::membership::observe_service_message_on(&mut **tx, msg).await?;
+    super::membership::observe_service_message_on(tx, msg).await?;
     Ok(())
 }
 
