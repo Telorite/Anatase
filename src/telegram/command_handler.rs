@@ -624,6 +624,11 @@ async fn handle_ask_command(
     };
     let (stop_heartbeat, mut heartbeat_stop) = tokio::sync::oneshot::channel();
     let (lease_lost_tx, lease_lost_rx) = tokio::sync::oneshot::channel();
+    // Once the pre-delivery fence passes, a late heartbeat failure must
+    // not cancel the in-flight send: Telegram may already have accepted
+    // the answer, and cancelling here risks a duplicate on redelivery.
+    let delivery_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let heartbeat_delivery_started = delivery_started.clone();
     let heartbeat_pool = state.pool.clone();
     let heartbeat_instance = instance_id.clone();
     let heartbeat_chat_id = msg.chat.id.0;
@@ -642,6 +647,12 @@ async fn handle_ask_command(
                     ).await {
                         Ok(true) => consecutive_errors = 0,
                         Ok(false) => {
+                            if heartbeat_delivery_started
+                                .load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                tracing::warn!("ask lease lost after delivery started; not cancelling the send");
+                                break;
+                            }
                             if let Some(sender) = lease_lost_tx.take() {
                                 let _ = sender.send(());
                             }
@@ -650,6 +661,12 @@ async fn handle_ask_command(
                         Err(error) => {
                             consecutive_errors += 1;
                             if consecutive_errors >= 5 {
+                                if heartbeat_delivery_started
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    tracing::warn!("ask lease renewals failing after delivery started; not cancelling the send");
+                                    break;
+                                }
                                 tracing::error!(%error, consecutive_errors, "ask update idempotency lease renewals keep failing; cancelling generation");
                                 if let Some(sender) = lease_lost_tx.take() {
                                     let _ = sender.send(());
@@ -665,7 +682,7 @@ async fn handle_ask_command(
         }
     });
     let result = crate::features::ask::gateway::run_while_claimed(
-        run_ask_command(bot, msg, state, question, claim_token),
+        run_ask_command(bot, msg, state, question, claim_token, delivery_started),
         lease_lost_rx,
     )
     .await;
@@ -747,6 +764,7 @@ async fn run_ask_command(
     state: &AppState,
     question: &str,
     claim_token: uuid::Uuid,
+    delivery_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> ResponseResult<()> {
     let config = &state.config;
     let Some(user) = msg.from.as_ref() else {
@@ -912,7 +930,9 @@ async fn run_ask_command(
     )
     .await
     {
-        Ok(true) => {}
+        Ok(true) => {
+            delivery_started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(false) => {
             tracing::warn!(
                 message_id = msg.id.0,

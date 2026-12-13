@@ -70,29 +70,6 @@ fn is_transient_replay_error(err: &anyhow::Error) -> bool {
     }
 }
 
-#[cfg(test)]
-mod replay_classification_tests {
-    use super::is_transient_replay_error;
-
-    #[test]
-    fn pool_and_io_failures_are_transient_but_payload_errors_are_not() {
-        assert!(is_transient_replay_error(&anyhow::Error::new(
-            sqlx::Error::PoolTimedOut
-        )));
-        assert!(is_transient_replay_error(&anyhow::Error::new(
-            sqlx::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "reset",
-            ))
-        )));
-        // Serde/deserialize failures arrive as plain anyhow errors: the
-        // stored payload is deterministically unusable and quarantines.
-        assert!(!is_transient_replay_error(&anyhow::anyhow!(
-            "poll event did not match authorized parent"
-        )));
-    }
-}
-
 async fn replay(c: &mut PgConnection, msg: &Message, poll: &Poll) -> Result<()> {
     let chat = msg.chat.id.0;
     let mid = msg.id.0;
@@ -505,4 +482,27 @@ async fn apply_answer(
     .execute(c)
     .await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod replay_classification_tests {
+    use super::is_transient_replay_error;
+
+    #[test]
+    fn pool_and_io_failures_are_transient_but_payload_errors_are_not() {
+        assert!(is_transient_replay_error(&anyhow::Error::new(
+            sqlx::Error::PoolTimedOut
+        )));
+        assert!(is_transient_replay_error(&anyhow::Error::new(
+            sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            ))
+        )));
+        // Serde/deserialize failures arrive as plain anyhow errors: the
+        // stored payload is deterministically unusable and quarantines.
+        assert!(!is_transient_replay_error(&anyhow::anyhow!(
+            "poll event did not match authorized parent"
+        )));
+    }
 }

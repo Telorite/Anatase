@@ -165,6 +165,9 @@ spam cards already exposed by a preview deployment need separate review.
 | Expected-bot-id mismatch had no diagnostics; migrator lock wait was silent | Both IDs are logged on mismatch (never the token); the migrator logs while waiting for a concurrent migrator. |
 | Duplicated fork logic | Returns now delegate to `teloxide_statistics::engagement::cumulative_returns` from the pinned fork; undo execution runs through the fork's `execute_undo_claimed` with `PgUndoStore`/`UndoTelegram` adapters. Observed-at rendering uses the configured render timezone instead of a hardcoded Moscow context. |
 
+| Ask alias collisions and lease TOCTOU | Continuation prompts spell out the alias -> URL mapping (author URLs share the source_N pool) and state that memory-turn aliases are per-turn; a heartbeat failure after the pre-delivery fence no longer cancels the in-flight send. Malformed observed URLs are filtered at collection instead of sinking rendering. |
+| Retrieval and flood shadow blind spots | Lexical candidates now order by `lexical_score` (not just freshness), literal variants are deduplicated, and an embedding outage degrades shadow retrieval to lexical-only instead of aborting it. The embedding retry policy gained a long tail so a multi-minute provider outage no longer buries messages permanently. Flood projection truncates tokens to the core bounds and enforces the total window budget, newest first. |
+
 Remaining limitations: enrichments still load poll/Rich projections in
 separate queries, so a concurrent edit between them can mix revisions in
 one response. Direct startup of the preview binary on the split schema

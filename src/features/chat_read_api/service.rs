@@ -51,7 +51,7 @@ async fn visible_media_ids(
         where chat_id = $1 and message_id = any($2)
           and deleted_by_bot_at is null
           and spam_marked_at is null
-          and (user_id is not null or sender_chat_id is not null)
+          and (user_id is not null or sender_chat_id is not null or coalesce(is_automatic_forward, false))
         "#,
     )
     .bind(chat_id)
@@ -985,7 +985,7 @@ pub async fn message_context(
         where m.chat_id = $1
           and m.deleted_by_bot_at is null
           and m.spam_marked_at is null
-          and (m.user_id is not null or m.sender_chat_id is not null)
+          and (m.user_id is not null or m.sender_chat_id is not null or coalesce(m.is_automatic_forward, false))
           and m.message_id between $2::bigint - $3 and $2::bigint + $4
         order by m.message_id asc
         "#,
@@ -1020,7 +1020,7 @@ pub async fn reply_thread(
                    coalesce(m.has_live_photo, false) as has_live_photo,
                    0 as depth
             from mcp_public.telegram_messages m
-            where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null and (m.user_id is not null or m.sender_chat_id is not null)
+            where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null and (m.user_id is not null or m.sender_chat_id is not null or coalesce(m.is_automatic_forward, false))
             union all
             select parent.message_id, parent.user_id, parent.via_bot_id, parent.text, parent.reply_to_message_id,
                    parent.created_at, parent.is_forwarded, parent.forwarded_from,
@@ -1030,7 +1030,7 @@ pub async fn reply_thread(
                    coalesce(parent.has_animation, false), coalesce(parent.has_video_note, false),
                    coalesce(parent.has_live_photo, false), ancestors.depth + 1
             from mcp_public.telegram_messages parent join ancestors on ancestors.reply_to_message_id = parent.message_id
-            where parent.chat_id = $1 and ancestors.depth < 5 and parent.deleted_by_bot_at is null and parent.spam_marked_at is null and (parent.user_id is not null or parent.sender_chat_id is not null)
+            where parent.chat_id = $1 and ancestors.depth < 5 and parent.deleted_by_bot_at is null and parent.spam_marked_at is null and (parent.user_id is not null or parent.sender_chat_id is not null or coalesce(parent.is_automatic_forward, false))
         ), descendants as (
             select m.message_id, m.user_id, m.via_bot_id, m.text, m.reply_to_message_id, m.created_at,
                    m.is_forwarded, m.forwarded_from,
@@ -1045,7 +1045,7 @@ pub async fn reply_thread(
                    coalesce(m.has_live_photo, false) as has_live_photo,
                    0 as depth
             from mcp_public.telegram_messages m
-            where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null and (m.user_id is not null or m.sender_chat_id is not null)
+            where m.chat_id = $1 and m.message_id = $2 and m.deleted_by_bot_at is null and m.spam_marked_at is null and (m.user_id is not null or m.sender_chat_id is not null or coalesce(m.is_automatic_forward, false))
             union all
             select child.message_id, child.user_id, child.via_bot_id, child.text, child.reply_to_message_id,
                    child.created_at, child.is_forwarded, child.forwarded_from,
@@ -1067,7 +1067,7 @@ pub async fn reply_thread(
                   and candidate.reply_to_message_id = descendants.message_id
                   and candidate.deleted_by_bot_at is null
                   and candidate.spam_marked_at is null
-                  and (candidate.user_id is not null or candidate.sender_chat_id is not null)
+                  and (candidate.user_id is not null or candidate.sender_chat_id is not null or coalesce(candidate.is_automatic_forward, false))
                 order by candidate.created_at asc, candidate.message_id asc
                 limit 5
             ) child on true
@@ -1121,7 +1121,7 @@ pub async fn reply_thread(
                     from mcp_public.telegram_messages
                     where chat_id = $1 and reply_to_message_id = any($2)
                       and deleted_by_bot_at is null and spam_marked_at is null
-                      and (user_id is not null or sender_chat_id is not null)
+                      and (user_id is not null or sender_chat_id is not null or coalesce(is_automatic_forward, false))
                     group by reply_to_message_id
                     having count(*) > 5
                 ) wide
@@ -1133,7 +1133,7 @@ pub async fn reply_thread(
                       select 1 from mcp_public.telegram_messages p
                       where p.chat_id = $1 and p.message_id = m.reply_to_message_id
                         and p.deleted_by_bot_at is null and p.spam_marked_at is null
-                        and (p.user_id is not null or p.sender_chat_id is not null)
+                        and (p.user_id is not null or p.sender_chat_id is not null or coalesce(p.is_automatic_forward, false))
                   )
                   and m.reply_to_message_id <> all($2)
             )
@@ -1205,7 +1205,7 @@ pub async fn user_interactions(
           on replied.chat_id = m.chat_id and replied.message_id = m.reply_to_message_id
          and replied.deleted_by_bot_at is null
          and replied.spam_marked_at is null
-         and (replied.user_id is not null or replied.sender_chat_id is not null)
+         and (replied.user_id is not null or replied.sender_chat_id is not null or coalesce(replied.is_automatic_forward, false))
         left join mcp_public.telegram_user_profiles replied_profile on replied_profile.telegram_user_id = replied.user_id
         left join mcp_public.voice_transcription_jobs replied_transcript
           on replied_transcript.chat_id = replied.chat_id
