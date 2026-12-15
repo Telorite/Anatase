@@ -63,13 +63,13 @@ pub struct ProfileRefreshQueue {
 }
 
 #[derive(Clone, Copy)]
-struct ProfileRefreshJob {
+pub(crate) struct ProfileRefreshJob {
     chat_id: i64,
     user_id: i64,
 }
 
 impl ProfileRefreshQueue {
-    fn new(
+    pub(crate) fn new(
         capacity: usize,
     ) -> (
         Self,

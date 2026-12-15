@@ -38,6 +38,8 @@ TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --bin export_url_inventory tests
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --lib features::url_relations::tests::current_username_aliases_resolve_only_fresh_unique_owners -- --ignored --exact
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --features manual-moderation --test manual_moderation -- --ignored
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --lib db::tests::migration_lock_wait_is_bounded -- --ignored --exact
+TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --lib db::inbox::tests::inbox_claim_done_replay_and_prune_lifecycle -- --ignored --exact
+TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --lib telegram::updates::tests::replay_pending_inbox_processes_seeded_message_exactly_once -- --ignored --exact
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --lib db::tests::journal_check_detects_drift_on_scratch_database -- --ignored --exact
 TEST_DATABASE_URL="$TEST_DATABASE_URL" E2E_BOT_BINARY="$PWD/target/debug/tg_ai_bot_teloxide" E2E_MIGRATE_BINARY="$PWD/target/debug/migrate" E2E_PSQL="${E2E_PSQL:-psql}" python3 scripts/e2e_mock_gate.py
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --test chat_db_mcp transport::ask_mcp_client_starts_canonical_rmcp_child_with_env_clear_allowlist -- --ignored --exact

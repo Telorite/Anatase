@@ -1404,7 +1404,14 @@ pub async fn save_chat_member_event(
                 chat_id, telegram_user_id, actor_user_id, old_status, new_status,
                 invite_link, via_chat_folder_invite_link, raw_json, event_at
             )
-        values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        select $1, $2, $3, $4, $5, $6, $7, $8, $9
+        where not exists (
+            select 1 from public.telegram_chat_member_events e
+            where e.chat_id = $1 and e.telegram_user_id = $2 and e.actor_user_id = $3
+              and e.old_status is not distinct from $4
+              and e.new_status is not distinct from $5
+              and e.event_at = $9
+        )
         "#,
     )
     .bind(member.chat.id.0)

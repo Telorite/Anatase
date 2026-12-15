@@ -1,6 +1,7 @@
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::collections::HashSet;
 
+pub mod inbox;
 pub mod membership;
 pub mod polls;
 pub mod telegram;

@@ -95,6 +95,7 @@ class MockBotApi:
         self.http429_served = 0
         self.fail_429_remaining = 0
         self.max_offset_seen = 0
+        self.forced = []
 
     def enqueue(self, kind_payload):
         with self.lock:
@@ -104,6 +105,14 @@ class MockBotApi:
             self.updates.append(update)
             self.lock.notify_all()
             return self.next_update_id, time.monotonic()
+
+    def force_redeliver(self, updates):
+        """Deliver these exact updates on the next getUpdates call,
+        regardless of the bot's offset watermark (Telegram redelivery
+        after a crash before offset confirmation)."""
+        with self.lock:
+            self.forced = list(updates)
+            self.lock.notify_all()
 
     def message_update(self, message_id, user_id, text):
         now = int(time.time())
@@ -129,6 +138,9 @@ class MockBotApi:
                     return 429, {"ok": False, "error_code": 429,
                                  "description": "Too Many Requests: retry after 1",
                                  "parameters": {"retry_after": 1}}
+                if self.forced:
+                    ready, self.forced = self.forced, []
+                    return 200, {"ok": True, "result": ready}
                 # Long-poll: wait (releasing the lock) until updates
                 # arrive or the requested timeout elapses, capped so
                 # control changes (429 injection) stay responsive.
@@ -365,6 +377,8 @@ def main():
             total += segment.decode(errors="replace").count("ERROR")
         text2 = Path(workdir, "bot-2.log").read_bytes() if Path(workdir, "bot-2.log").exists() else b""
         total += text2.decode(errors="replace").count("ERROR")
+        text3 = Path(workdir, "bot-3.log").read_bytes() if Path(workdir, "bot-3.log").exists() else b""
+        total += text3.decode(errors="replace").count("ERROR")
         return total
 
     error_windows = []
@@ -452,6 +466,43 @@ def main():
         restarted_ingest = wait_for(lambda: count_messages([801]) == 1, 20)
         if not restarted_ingest:
             failures.append("restart: post-restart message never ingested")
+
+        # Duplicate delivery: Telegram redelivers an already-processed
+        # update (offset unconfirmed at crash). The durable inbox must
+        # turn it into a no-op: DB effects exactly once.
+        with mock.lock:
+            first_update = dict(mock.updates[0])
+        before_redelivery = count_messages()
+        mock.force_redeliver([first_update])
+        time.sleep(3)
+        after_redelivery = count_messages()
+        metrics["messages_after_redelivery"] = after_redelivery
+        print(f"metric messages_after_redelivery={after_redelivery} before={before_redelivery}")
+        if after_redelivery != before_redelivery:
+            failures.append(
+                f"redelivery duplicated effects: {before_redelivery} -> {after_redelivery}")
+
+        # Unclean crash (SIGKILL) + restart: inbox rows left pending
+        # by the crash replay at startup; already-done rows are not
+        # reprocessed. Assert totals are unchanged after respawn.
+        proc.kill()
+        proc.wait(timeout=10)
+        with mock.lock:
+            calls_before_respawn = mock.get_updates_calls
+        proc3, started3, _ = spawn_bot("3")
+        proc = proc3
+        ready3 = wait_for(lambda: mock.get_updates_calls > calls_before_respawn and proc3.poll() is None,
+                          GATE["restart_readiness_s"])
+        metrics["crash_restart_ready"] = bool(ready3)
+        print(f"metric crash_restart_ready={bool(ready3)}")
+        if not ready3:
+            failures.append("crash restart: bot never resumed polling")
+        time.sleep(2)
+        after_crash = count_messages()
+        metrics["messages_after_crash_restart"] = after_crash
+        print(f"metric messages_after_crash_restart={after_crash} before={before_redelivery}")
+        if after_crash != before_redelivery:
+            failures.append(f"crash restart changed message totals: {before_redelivery} -> {after_crash}")
         total = count_messages()
         distinct = int(sql(f"select count(distinct message_id) from telegram_messages where chat_id = {CHAT_ID}"))
         metrics["messages_total"] = total

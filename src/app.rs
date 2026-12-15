@@ -333,6 +333,45 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&state.config),
     ));
 
+    // Durable ingress: replay updates recorded before a crash or DB
+    // outage whose handlers never finished, before polling resumes.
+    let replayed = telegram::updates::replay_pending_inbox(
+        bot.clone(),
+        state.clone(),
+        profile_refresh_queue.clone(),
+        #[cfg(feature = "ask")]
+        me.clone(),
+    )
+    .await?;
+    if replayed > 0 {
+        tracing::info!(replayed, "replayed pending inbox updates at startup");
+    }
+
+    // Periodic inbox retention for long-running processes (startup
+    // replay prunes once; this keeps done/dead rows bounded after).
+    {
+        use crate::features::jobs::policy::WorkerPollPolicy;
+        use crate::features::jobs::worker::{PollOutcome, WorkerId, WorkerSpec, run_poll_worker};
+        let prune_pool = state.pool.clone();
+        workers.spawn(WorkerId::UpdateInboxPrune, move |shutdown| async move {
+            run_poll_worker(
+                WorkerSpec::new(WorkerId::UpdateInboxPrune, WorkerPollPolicy::new(3600, 60)),
+                shutdown,
+                || {
+                    let prune_pool = prune_pool.clone();
+                    async move {
+                        match crate::db::inbox::prune_done(&prune_pool, 7).await {
+                            Ok(0) => PollOutcome::Idle,
+                            Ok(_) => PollOutcome::Processed,
+                            Err(_) => PollOutcome::Failed("inbox_prune_failed"),
+                        }
+                    }
+                },
+            )
+            .await;
+        });
+    }
+
     let handler = telegram::router::build(telegram::router::Routes {
         command: dptree::filter_map(telegram::router::parse_bot_command).endpoint(handle_command),
         message: dptree::endpoint(telegram::updates::handle_message),

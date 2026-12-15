@@ -341,6 +341,16 @@ jobs:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
         run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test manual_moderation -- --ignored
 
+      - name: Run migration lock, journal preflight and inbox lifecycle tests
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          RUST_MIN_STACK: "8388608"
+        run: |
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::tests::migration_lock_wait_is_bounded -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::tests::journal_check_detects_drift_on_scratch_database -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::inbox::tests::inbox_claim_done_replay_and_prune_lifecycle -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib telegram::updates::tests::replay_pending_inbox_processes_seeded_message_exactly_once -- --ignored --exact
+
       - name: Run mock Bot API E2E gate with numeric thresholds
         env:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
