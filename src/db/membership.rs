@@ -53,7 +53,7 @@ pub async fn record_confirmed_membership(
     record_confirmed_membership_on(pool, chat_id, user_id, observed_at).await
 }
 
-async fn record_confirmed_membership_on<'e>(
+pub(crate) async fn record_confirmed_membership_on<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     chat_id: i64,
     user_id: i64,

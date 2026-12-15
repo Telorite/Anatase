@@ -138,7 +138,7 @@ pub async fn observe_message(
           coalesce(m.raw_json->'entities',m.raw_json->'caption_entities','[]'::jsonb) as entities,
           extract(epoch from (now()-u.first_seen_at))::bigint as age_seconds,
           coalesce(l.id,0) as label_id,coalesce(l.label='not_spam',false) as normal_veto,
-          (coalesce(p.is_bot,false) or coalesce(s.is_admin,false)) as trusted,
+          (coalesce(p.is_bot,false) or (coalesce(s.is_admin,false) and coalesce(s.is_present,false) and s.observed_at >= now() - interval '30 days')) as trusted,
           p.first_name,
           p.profile_photo_file_id as avatar_file_id,p.profile_photo_file_unique_id as avatar_unique_id
         from telegram_messages m join telegram_chat_users u on u.chat_id=m.chat_id and u.telegram_user_id=m.user_id

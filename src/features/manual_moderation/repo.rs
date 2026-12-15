@@ -1448,6 +1448,117 @@ pub async fn start_undo_operation(
     .fetch_one(&mut *tx)
     .await?;
     lock_target(&mut tx, chat_id, target_user_id).await?;
+    // Revalidate under the target lock at claim->processing: facts can
+    // change between claim commit and start (expiry passage,
+    // superseding actions, a competing undo finishing first). Starting
+    // without this check applies a Telegram effect for an action that
+    // is no longer undoable. The fork executor treats `false` as
+    // AlreadyRunning and applies no effect, so fail closed here and
+    // settle the pending operation instead of stranding it.
+    let action = load_action(&mut tx, action_id).await?;
+    let operation: Option<(String, i64)> = sqlx::query_as(
+        r#"select operation_kind, actor_user_id from manual_moderation_operations
+           where batch_id = $1 and action_id = $2
+             and operation_kind in ('undo', 'restore') and status = 'pending'
+           order by id desc limit 1"#,
+    )
+    .bind(undo_batch_id)
+    .bind(action_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((operation_kind, operation_actor)) = operation else {
+        tx.commit().await?;
+        return Ok(false);
+    };
+    let expired = action
+        .expires_at
+        .is_some_and(|expires| expires <= Utc::now());
+    let status_ok = match operation_kind.as_str() {
+        "restore" => action.status == "revoked",
+        _ => action.status == "applied",
+    };
+    let actor_owns_batch: bool = sqlx::query_scalar(
+        "select exists(select 1 from manual_moderation_batches where id = $1 and actor_user_id = $2)",
+    )
+    .bind(undo_batch_id)
+    .bind(operation_actor)
+    .fetch_one(&mut *tx)
+    .await?;
+    let latest_ok = if operation_kind == "restore" {
+        // Reapplying is only valid while no other restriction is active.
+        sqlx::query_scalar(
+            r#"select exists(select 1 from manual_moderation_actions
+               where chat_id = $1 and target_user_id = $2 and status = 'applied'
+                 and action in ('mute', 'ban', 'auto_mute')
+                 and (expires_at is null or expires_at > now()))"#,
+        )
+        .bind(action.chat_id)
+        .bind(action.target_user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map(|active: bool| !active)?
+    } else {
+        sqlx::query_scalar::<_, Option<i64>>(
+            r#"select id from manual_moderation_actions
+               where chat_id = $1 and target_user_id = $2 and status = 'applied'
+                 and action in ('mute', 'ban', 'auto_mute')
+                 and (expires_at is null or expires_at > now())
+               order by created_at desc, id desc limit 1"#,
+        )
+        .bind(action.chat_id)
+        .bind(action.target_user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map(|latest| latest.flatten() == Some(action_id))?
+    };
+    let refusal = if expired {
+        Some("action expired before undo start")
+    } else if !status_ok {
+        Some("action status changed before undo start")
+    } else if !actor_owns_batch {
+        Some("undo operation actor does not own the undo batch")
+    } else if !latest_ok {
+        Some("action is no longer the latest active restriction")
+    } else {
+        None
+    };
+    if let Some(reason) = refusal {
+        sqlx::query(
+            r#"update manual_moderation_operations
+               set status = 'failed', lease_expires_at = null, details = $3, updated_at = now()
+               where batch_id = $1 and action_id = $2
+                 and operation_kind = $4 and status = 'pending'"#,
+        )
+        .bind(undo_batch_id)
+        .bind(action_id)
+        .bind(reason)
+        .bind(&operation_kind)
+        .execute(&mut *tx)
+        .await?;
+        if expired {
+            sqlx::query(
+                "update manual_moderation_actions set status = 'expired' where id = $1 and status in ('applied', 'revoked')",
+            )
+            .bind(action_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        insert_event(
+            &mut tx,
+            undo_batch_id,
+            Some(action_id),
+            action.chat_id,
+            Some(action.target_user_id),
+            operation_actor,
+            "undo_skipped",
+            action.reason.as_deref(),
+            Some(reason),
+        )
+        .await?;
+        tx.commit().await?;
+        tracing::warn!(action_id, reason, "undo start refused by revalidation");
+        return Ok(false);
+    }
     let changed = sqlx::query(
         r#"update manual_moderation_operations
            set status = 'processing', lease_expires_at = now() + $3::interval,

@@ -39,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
         &config,
         GenerateChatOptions {
             fallback_offset: 0,
-            route: "ask",
+            route: config.ask_agent_route(),
             system_prompt: Some("Диагностика native tools. Верни вызов inspect с query=test."),
             messages: vec![ChatMessage::user(MessageContent::from_parts(parts))],
             tools: Some(vec![tool]),

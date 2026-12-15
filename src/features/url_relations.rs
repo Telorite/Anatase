@@ -594,12 +594,14 @@ pub async fn recent_link_relationship_summary(
                  on message.chat_id = evidence.chat_id and message.message_id = evidence.message_id
                where message.chat_id = $1 and message.user_id = $2
                  and message.created_at >= now() - interval '24 hours'
+                 and evidence.parser_version = $3
                  and evidence.source = 'qr' and evidence.kind = 'url'
                order by message.created_at desc, message.message_id desc
                limit 128"#,
         )
         .bind(chat_id)
         .bind(telegram_user_id)
+        .bind(crate::db::url_evidence::URL_EVIDENCE_PARSER_VERSION)
         .fetch_all(pool)
         .await?;
         verified_threat_feed_hit |= qr_hashes

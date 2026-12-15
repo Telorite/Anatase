@@ -705,7 +705,11 @@ mod tests {
                 }
                 assert_eq!(method.ends_with("sendrichmessage"),matches!(idx,0|2));
                 if idx==2 {return reject();}
-                Json(serde_json::json!({"ok":true,"result":fixture(id+idx,"😀 22:13",None)}))
+                let mut result=fixture(id+idx,"😀 22:13",None);
+                // idx 4 is the ephemeral send; Telegram confirms it
+                // with ephemeral_message_id (enforced by the transport).
+                if idx==4 {result.ephemeral_message_id=Some(id+idx);}
+                Json(serde_json::json!({"ok":true,"result":result}))
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

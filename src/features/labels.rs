@@ -144,16 +144,34 @@ pub async fn record_not_spam_in_transaction(
     .bind(operator_id)
     .execute(&mut **tx)
     .await?;
-    sqlx::query("update telegram_chat_users set is_spammer = false, spam_score = 0, spam_last_marked_at = null, spam_reason = null, spam_type = null, spam_types = coalesce(spam_types, '{}'::jsonb) - 'llm_generic_comment', updated_at = now() where chat_id = $1 and telegram_user_id = $2")
-        .bind(chat_id)
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
     sqlx::query("update telegram_messages set spam_marked_at = null, spam_reason = null, spam_source = null where chat_id = $1 and user_id = $2 and source_channel_id is null and spam_source in ('manual_owner_confirmation', 'system_automatic')")
         .bind(chat_id)
         .bind(user_id)
         .execute(&mut **tx)
         .await?;
+    // Recompute the public counters from the messages that remain marked
+    // (other sources may still apply); leaving stale counts behind made
+    // confirmed-normal users look like spammers in the public view.
+    sqlx::query(
+        r#"update telegram_chat_users
+           set is_spammer = false, spam_score = 0, spam_last_marked_at = null, spam_reason = null, spam_type = null,
+               spam_message_count = (select count(*) from telegram_messages where chat_id = $1 and user_id = $2 and spam_marked_at is not null),
+               spam_types = coalesce((
+                   select jsonb_object_agg(subtype, cnt)
+                   from (
+                       select spam_type as subtype, count(*) as cnt
+                       from telegram_messages
+                       where chat_id = $1 and user_id = $2 and spam_marked_at is not null and spam_type is not null
+                       group by spam_type
+                   ) grouped
+               ), '{}'::jsonb),
+               updated_at = now()
+           where chat_id = $1 and telegram_user_id = $2"#,
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query(
         "delete from spammer_avatar_embeddings where chat_id = $1 and telegram_user_id = $2",
     )

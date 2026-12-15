@@ -126,6 +126,8 @@ fn parse_args() -> anyhow::Result<Args> {
         }
     }
 
+    anyhow::ensure!(limit >= 0, "--limit must be >= 0");
+
     Ok(Args {
         chat_id,
         limit,

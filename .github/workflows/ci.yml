@@ -50,6 +50,7 @@ jobs:
       - name: Check release installer isolation and concurrency
         run: |
           python3 tests/release_install.py
+          python3 tests/require_ci_checks.py
           python3 tests/reviewed_spam_training.py
           python3 tests/test_cargo_test_checked.py
 
@@ -277,6 +278,7 @@ jobs:
           python3 scripts/run_cargo_test_checked.py cargo test --locked --test adversarial_harness post_comment_sql_matches_reference_lease_and_delivery_trace -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --test adversarial_harness generated_post_comment_claims_reject_stale_and_duplicate_delivery -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::saturated_and_closed_queue_preserves_ingested_audit_intents -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::intent_insert_failure_rolls_back_the_message_atomically -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::two_chats_share_profile_fetch_but_keep_both_audits -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::fast_audit_ack_fences_revisions_and_reclaims -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::qr_url::tests::qr_worker_persists_fresh_alias_relation_and_rejects_superseded_media -- --ignored --exact
@@ -339,6 +341,28 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
         run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test manual_moderation -- --ignored
+
+      - name: Run migration lock, journal preflight and inbox lifecycle tests
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          RUST_MIN_STACK: "8388608"
+        run: |
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::tests::migration_lock_wait_is_bounded -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::tests::journal_check_detects_drift_on_scratch_database -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::inbox::tests::inbox_claim_done_replay_and_prune_lifecycle -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib telegram::updates::tests::replay_pending_inbox_processes_seeded_message_exactly_once -- --ignored --exact
+
+      - name: Run mock Bot API E2E gate with numeric thresholds
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          RUST_MIN_STACK: "8388608"
+        run: |
+          python3 scripts/e2e_mock_gate.py --selftest
+          cargo build --locked --bin tg_ai_bot_teloxide --bin migrate --bin provision_mcp_instance_scope --bin generate_mcp_db_manifest --bin chat_db_mcp
+          E2E_BOT_BINARY="$PWD/target/debug/tg_ai_bot_teloxide" \
+          E2E_MIGRATE_BINARY="$PWD/target/debug/migrate" \
+          E2E_PSQL=psql \
+          python3 scripts/e2e_mock_gate.py
 
   # Keep the existing required "rust" check name; a skipped or cancelled
   # lane must not be reported as a successful aggregate.
