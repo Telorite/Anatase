@@ -356,7 +356,7 @@ jobs:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
           RUST_MIN_STACK: "8388608"
         run: |
-          cargo build --locked --bin tg_ai_bot_teloxide --bin migrate
+          cargo build --locked --bin tg_ai_bot_teloxide --bin migrate --bin provision_mcp_instance_scope --bin generate_mcp_db_manifest --bin chat_db_mcp
           E2E_BOT_BINARY="$PWD/target/debug/tg_ai_bot_teloxide" \
           E2E_MIGRATE_BINARY="$PWD/target/debug/migrate" \
           E2E_PSQL=psql \

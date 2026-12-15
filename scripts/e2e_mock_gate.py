@@ -49,6 +49,7 @@ GATE = {
 }
 DB_B = DB + "_b"
 CHAT_ID_B = CHAT_ID - 1
+INSTANCE_ID = "nedonews"  # instance.id in config/llm_profiles.toml.example
 
 
 def pg_env():
@@ -264,6 +265,94 @@ def build_config(workdir, chat_id=CHAT_ID):
     return path
 
 
+class McpStdioClient:
+    """Minimal MCP stdio client: newline-delimited JSON-RPC 2.0."""
+
+    def __init__(self, binary, env):
+        self.proc = subprocess.Popen(
+            [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1, env=env)
+        self.next_id = 1
+        self.buffer = ""
+
+    def _send(self, message):
+        self.proc.stdin.write(json.dumps(message) + "\n")
+        self.proc.stdin.flush()
+
+    def _read_until_id(self, request_id, timeout_s=30):
+        import select
+        deadline = time.monotonic() + timeout_s
+        fd = self.proc.stdout.fileno()
+        while time.monotonic() < deadline:
+            newline = self.buffer.find("\n")
+            if newline >= 0:
+                line, self.buffer = self.buffer[:newline], self.buffer[newline + 1:]
+                if not line.strip():
+                    continue
+                message = json.loads(line)
+                if message.get("id") == request_id:
+                    return message
+                continue
+            ready, _, _ = select.select([fd], [], [], 0.5)
+            if ready:
+                chunk = os.read(fd, 65536).decode(errors="replace")
+                if not chunk:
+                    break
+                self.buffer += chunk
+        stderr_tail = ""
+        try:
+            if self.proc.stderr:
+                import fcntl
+                flags = fcntl.fcntl(self.proc.stderr, fcntl.F_GETFL)
+                fcntl.fcntl(self.proc.stderr, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+                stderr_tail = self.proc.stderr.read() or ""
+        except Exception:
+            pass
+        raise TimeoutError(
+            f"MCP response id={request_id} not received "
+            f"(rc={self.proc.poll()}, stderr={stderr_tail.strip()[-400:]!r})")
+
+    def request(self, method, params):
+        request_id = self.next_id
+        self.next_id += 1
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        return self._read_until_id(request_id)
+
+    def initialize(self):
+        response = self.request("initialize", {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "e2e-mock-gate", "version": "1"}})
+        if "result" not in response:
+            raise RuntimeError(f"MCP initialize failed: {response}")
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def call_tool(self, name, arguments):
+        response = self.request("tools/call", {"name": name, "arguments": arguments})
+        if "error" in response:
+            return {"_error": response["error"]}
+        result = response.get("result", {})
+        texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
+        parsed = None
+        for text in texts:
+            try:
+                parsed = json.loads(text)
+                break
+            except json.JSONDecodeError:
+                continue
+        return {"is_error": bool(result.get("isError")), "texts": texts, "parsed": parsed}
+
+    def close(self):
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+            self.proc.wait(timeout=10)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
 def wait_for(predicate, timeout_s, interval=0.1):
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -287,7 +376,11 @@ def main():
     bot_binary = os.environ.get("E2E_BOT_BINARY") or str(REPO / "target/debug/tg_ai_bot_teloxide")
     migrate_binary = (os.environ.get("E2E_MIGRATE_BINARY")
                       or str(Path(bot_binary).with_name("migrate")))
-    for path in (bot_binary, migrate_binary):
+    sibling = Path(bot_binary).parent
+    provision_binary = os.environ.get("E2E_PROVISION_BINARY") or str(sibling / "provision_mcp_instance_scope")
+    generate_binary = os.environ.get("E2E_GENERATE_MANIFEST_BINARY") or str(sibling / "generate_mcp_db_manifest")
+    mcp_binary = os.environ.get("E2E_MCP_BINARY") or str(sibling / "chat_db_mcp")
+    for path in (bot_binary, migrate_binary, provision_binary, generate_binary, mcp_binary):
         if not Path(path).is_file():
             print(f"missing binary: {path}", file=sys.stderr)
             return 2
@@ -437,6 +530,28 @@ def main():
         burst_s = round(time.monotonic() - burst_started, 3) if burst_drained else 999.0
         metrics["burst_messages"] = len(burst_ids)
         gate("burst_drain_s", burst_s, GATE["burst_drain_s"])
+
+        # Queue saturation: 300 further messages from distinct users
+        # overflow the bounded in-memory profile-refresh queue (256);
+        # durable intents must still be recorded for every user.
+        saturation_ids = list(range(3001, 3301))
+        saturation_started = time.monotonic()
+        for mid in saturation_ids:
+            mock.message_update(mid, USER_BASE + 1000 + (mid - 3001), "saturation")
+        saturation_drained = wait_for(
+            lambda: count_messages(saturation_ids) == len(saturation_ids), 150)
+        saturation_s = (round(time.monotonic() - saturation_started, 3)
+                        if saturation_drained else 999.0)
+        metrics["saturation_messages"] = len(saturation_ids)
+        gate("saturation_drain_s", saturation_s, 120.0)
+        saturation_intents = int(sql(
+            "select count(*) from telegram_profile_refresh_intents "
+            f"where telegram_user_id between {USER_BASE + 1000} and {USER_BASE + 1299}"))
+        metrics["saturation_intents_recorded"] = saturation_intents
+        print(f"metric saturation_intents_recorded={saturation_intents}")
+        if saturation_intents < 300:
+            failures.append(
+                f"saturation: only {saturation_intents}/300 durable intents recorded")
 
         # DB outage measurement (recorded, not gated: known #5 limit).
         container = os.environ.get("E2E_PG_CONTAINER", "tg-ai-bot-postgres-dev")
@@ -628,6 +743,113 @@ def main():
         print(f"metric messages_total={total} distinct={distinct}")
         if total != distinct:
             failures.append(f"duplicates after restart: total={total} distinct={distinct}")
+
+        # MCP phase: provision scope + generate manifest per DB, then
+        # scoped read-only queries over stdio JSON-RPC. Cross-chat
+        # queries must be scope-rejected; cross-DB rows invisible.
+        def provision_and_manifest(db_url, cfg_path, manifest):
+            env_op = {**pg_env(), "DATABASE_URL": db_url,
+                      "LLM_PROFILES_PATH": str(cfg_path)}
+            for binary, args in (
+                (provision_binary, ["--confirm-scope-change"]),
+                (generate_binary, [str(manifest)]),
+            ):
+                done = subprocess.run([binary, *args], env=env_op,
+                                      capture_output=True, text=True, timeout=180)
+                if done.returncode != 0:
+                    tail = (done.stdout + done.stderr).strip()
+                    if db_url in tail:
+                        tail = tail.replace(db_url, "<database-url>")
+                    raise RuntimeError(
+                        f"{Path(binary).name} failed: {tail[-400:]}")
+
+        def mcp_env(db_url, manifest, discussion_chat_id):
+            # Scope env must match the generated manifest's [scope]
+            # exactly; parse it instead of hardcoding (the seeded
+            # source_channel_id survives provisioning when the
+            # profile configures one).
+            text = Path(manifest).read_text()
+            scope_section = text.split("[scope]", 1)[1].split("[", 1)[0]
+            def scope_value(key):
+                match = re.search(rf"^{key} = (.+)$", scope_section, re.M)
+                return match.group(1).strip().strip('"') if match else None
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "ASK_DATABASE_URL": db_url,
+                "MCP_MANIFEST": str(manifest),
+                "MCP_INSTANCE_ID": scope_value("instance_id") or INSTANCE_ID,
+                "MCP_DISCUSSION_CHAT_ID": scope_value("discussion_chat_id") or str(discussion_chat_id),
+            }
+            source = scope_value("source_channel_id")
+            if source:
+                env["MCP_SOURCE_CHANNEL_ID"] = source
+            return env
+
+        def mcp_select(client, table, columns, filters):
+            return client.call_tool("db.select", {
+                "table": table, "columns": columns, "filters": filters, "limit": 5})
+
+        mcp_ok = True
+        try:
+            manifest_a = Path(workdir) / "mcp_manifest_a.toml"
+            provision_and_manifest(database_url, config_path, manifest_a)
+            client_a = McpStdioClient(mcp_binary, mcp_env(database_url, manifest_a, CHAT_ID))
+            try:
+                client_a.initialize()
+                found = mcp_select(client_a, "telegram_messages",
+                                   ["chat_id", "message_id", "text"],
+                                   [{"column": "chat_id", "op": "eq", "value": CHAT_ID},
+                                    {"column": "message_id", "op": "eq", "value": 2001}])
+                rows_a = (found.get("parsed") or {}).get("rows") or []
+                mcp_ok = mcp_ok and len(rows_a) == 1 and rows_a[0].get("text") == "for A only"
+                print(f"metric mcp_a_scoped_read_rows={len(rows_a)} ok={mcp_ok}")
+                cross = mcp_select(client_a, "telegram_messages",
+                                   ["chat_id", "message_id"],
+                                   [{"column": "chat_id", "op": "eq", "value": CHAT_ID_B}])
+                rejection_text = json.dumps(cross)
+                # Require the canonical scope phrase, not just any
+                # error: an unrelated failure must not pass as scope
+                # enforcement.
+                scope_rejected = "outside the configured instance scope" in rejection_text
+                metrics["mcp_cross_chat_scope_rejected"] = bool(scope_rejected)
+                print(f"metric mcp_cross_chat_scope_rejected={bool(scope_rejected)}")
+                mcp_ok = mcp_ok and bool(scope_rejected)
+                leaked = mcp_select(client_a, "telegram_messages",
+                                    ["chat_id", "message_id"],
+                                    [{"column": "chat_id", "op": "eq", "value": CHAT_ID},
+                                     {"column": "message_id", "op": "eq", "value": 2002}])
+                leaked_rows = (leaked.get("parsed") or {}).get("rows") or []
+                if leaked.get("is_error") or leaked.get("_error"):
+                    mcp_ok = False
+                    print(f"metric mcp_cross_db_query_errored={leaked.get('_error', leaked.get('texts'))}")
+                metrics["mcp_cross_db_rows_leaked"] = len(leaked_rows)
+                print(f"metric mcp_cross_db_rows_leaked={len(leaked_rows)}")
+                mcp_ok = mcp_ok and len(leaked_rows) == 0
+            finally:
+                client_a.close()
+
+            manifest_b = Path(workdir) / "instance-b" / "mcp_manifest_b.toml"
+            provision_and_manifest(env_b["DATABASE_URL"], config_b, manifest_b)
+            client_b = McpStdioClient(mcp_binary, mcp_env(env_b["DATABASE_URL"], manifest_b, CHAT_ID_B))
+            try:
+                client_b.initialize()
+                found_b = mcp_select(client_b, "telegram_messages",
+                                     ["chat_id", "message_id", "text"],
+                                     [{"column": "chat_id", "op": "eq", "value": CHAT_ID_B},
+                                      {"column": "message_id", "op": "eq", "value": 2002}])
+                rows_b = (found_b.get("parsed") or {}).get("rows") or []
+                b_ok = len(rows_b) == 1 and rows_b[0].get("text") == "for B only"
+                metrics["mcp_b_scoped_read_ok"] = bool(b_ok)
+                print(f"metric mcp_b_scoped_read_ok={bool(b_ok)} rows={len(rows_b)}")
+                mcp_ok = mcp_ok and b_ok
+            finally:
+                client_b.close()
+        except Exception as err:
+            mcp_ok = False
+            print(f"metric mcp_phase_error={err}", file=sys.stderr)
+        metrics["mcp_phase_ok"] = bool(mcp_ok)
+        if not mcp_ok:
+            failures.append("MCP phase failed (see metrics above)")
 
         # Queue ages at snapshot. The intent metric is only meaningful
         # if intents were actually recorded (audit enabled above).
