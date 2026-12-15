@@ -23,7 +23,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let args = parse_args()?;
     let database_url = required_env("DATABASE_URL")?;
     let embedding_url = required_env("RAG_EMBEDDING_URL")?;

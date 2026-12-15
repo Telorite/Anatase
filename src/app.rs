@@ -35,15 +35,23 @@ use crate::features::user_profiles::enrichment::spawn_profile_refresh_workers;
 #[cfg(feature = "ask")]
 use crate::state;
 
-fn load_environment() -> anyhow::Result<()> {
-    let explicit_env_file = std::env::var("ENV_FILE").ok();
-    let env_file = explicit_env_file.as_deref().unwrap_or(".env");
-    if explicit_env_file.is_some() {
-        dotenvy::from_filename(env_file)
-            .map_err(|error| anyhow::anyhow!("failed to load {env_file}: {error}"))?;
+/// Load the dotenv file honouring an explicit `ENV_FILE`. Operator
+/// binaries must use this too: plain `dotenvy::dotenv()` silently
+/// ignores `ENV_FILE` and can pick up a different `.env` (wrong
+/// database!) than the main process was started with.
+pub fn load_env_file() -> anyhow::Result<()> {
+    if let Some(path) = std::env::var_os("ENV_FILE") {
+        let path = std::path::Path::new(&path);
+        dotenvy::from_path(path)
+            .map_err(|_| anyhow::anyhow!("failed to load dotenv file {}", path.display()))?;
     } else {
         dotenvy::dotenv().ok();
     }
+    Ok(())
+}
+
+fn load_environment() -> anyhow::Result<()> {
+    load_env_file()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

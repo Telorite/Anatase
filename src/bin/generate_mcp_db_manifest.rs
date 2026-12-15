@@ -49,7 +49,7 @@ const RETIRED_LEGACY_VIEWS: &[&str] = &[
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let database_url = env::var("DATABASE_URL")
         .or_else(|_| env::var("ASK_DATABASE_URL"))
         .context("DATABASE_URL or ASK_DATABASE_URL is required")?;

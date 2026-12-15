@@ -20,7 +20,7 @@ const ROUTES: &[&str] = &[
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     ensure_no_arguments()?;
 
     let config = Config::from_env()?;

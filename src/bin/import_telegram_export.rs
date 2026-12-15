@@ -113,7 +113,7 @@ struct ImportStats {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
 
     let args = parse_args()?;
     let (root, snapshot_hash): (ExportRoot, Option<String>) = if args.reaction_gaps_only {

@@ -35,7 +35,7 @@ fn output(path: &str, value: &Value) -> anyhow::Result<()> {
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     ensure!(
         args.len() >= 3,

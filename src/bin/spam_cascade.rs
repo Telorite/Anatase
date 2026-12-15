@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
         Some("export") if args.len() == 2 => {
-            dotenvy::dotenv().ok();
+            tg_ai_bot_teloxide::app::load_env_file()?;
             let config = Config::from_env()?;
             ensure!(
                 config.discussion_chat_id < 0,
