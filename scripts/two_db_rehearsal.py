@@ -10,7 +10,8 @@ For each of two scratch databases (A and B, different synthetic data):
   6. rollback attempt with the previous binary (expected to refuse:
      the post-120f3cc additive migration is missing from its source)
   7. documented rollback procedure: delete exactly the
-     20261213170000 journal row, previous binary then starts cleanly
+     post-prev journal rows (20261213170000, 20261215180000),
+     previous binary then starts cleanly
   8. insert a rollback-era row at the previous schema
   9. re-upgrade to candidate; the additive migration re-applies and
      its backfill rewrites failure_count := attempts for in-flight
@@ -39,6 +40,9 @@ import sys
 import time
 
 ADDITIVE_VERSION = 20261213170000
+# Migrations present at HEAD but not at prev (120f3cc): the voice
+# failure_count column and the update inbox table. Both additive.
+POST_PREV_VERSIONS = (20261213170000, 20261215180000)
 DATABASES = ("rehearsal_a", "rehearsal_b")
 EXPECTED = {
     "rehearsal_a": {"instance": "rehearsal-a", "chat": -1002101, "user_base": 881100000},
@@ -116,6 +120,7 @@ select json_build_object(
   'poll_views_exist', to_regclass('mcp_private.telegram_poll_status') is not null
       and to_regclass('mcp_public.telegram_poll_options') is not null,
   'poll_option_events', 0,
+  'inbox_rows', 0,
   'db_bytes', pg_database_size(current_database())
 )
 """ % ADDITIVE_VERSION
@@ -134,6 +139,9 @@ def snapshot(db):
     if events == "t":
         data["poll_option_events"] = int(
             sql(db, "select count(*) from telegram_poll_option_events"))
+    inbox = sql(db, "select to_regclass('public.telegram_update_inbox') is not null")
+    if inbox == "t":
+        data["inbox_rows"] = int(sql(db, "select count(*) from telegram_update_inbox"))
     return data
 
 
@@ -256,8 +264,9 @@ def rehearsal(db, cfg, prev_binary, current_binary):
 
     # Documented rollback procedure.
     started = time.monotonic()
-    deleted = sql(db, "delete from _sqlx_migrations where version = %d" % ADDITIVE_VERSION)
-    assert_eq(deleted, "DELETE 1", "exactly the additive journal row deleted")
+    for version in POST_PREV_VERSIONS:
+        deleted = sql(db, f"delete from _sqlx_migrations where version = {version}")
+        assert_eq(deleted, "DELETE 1", f"exactly the {version} journal row deleted")
     _, phases["rollback_prev_migrate_s"] = run_binary(prev_binary, db)
     rolled_back = snapshot(db)
     assert_eq(rolled_back["poll_journal"], 4, "poll journal untouched by prev binary")
@@ -283,7 +292,7 @@ def rehearsal(db, cfg, prev_binary, current_binary):
 
     run_binary(current_binary, db, check_only=True)
     final = snapshot(db)
-    assert_eq(final["main_journal_max"], ADDITIVE_VERSION, "final main journal at additive version")
+    assert_eq(final["main_journal_max"], POST_PREV_VERSIONS[-1], "final main journal at newest version")
     assert_eq(final["invalid_indexes"], 0, "no invalid indexes at end")
     assert_eq(final["poll_index_ready"], True, "poll index valid+ready")
     assert_eq(final["profiles"], before["profiles"] + 1, "profiles: set1 + set2 profile")
@@ -297,25 +306,97 @@ def rehearsal(db, cfg, prev_binary, current_binary):
     counted = ("profiles", "messages", "voice_jobs", "intents")
     expected_total = sum(before[k] for k in counted) + 1 + 1 + 6 + 1
     rows_lost = expected_total - sum(final[k] for k in counted)
+    restore = restore_phase(db, cfg, current_binary)
     print(f"  final: {final}")
     print(f"  phases: {phases}")
+    print(f"  restore: {restore}")
     return {"database": db, "before_upgrade": before, "after_upgrade": upgraded,
-            "final": final, "phases_s": phases,
+            "final": final, "phases_s": phases, "restore": restore,
             "rows_lost_by_rollback_procedure": rows_lost}
 
 
-def dump_size(db):
-    # Restore-path space/RTO data point via pg_dump inside the container
-    # when available through the psql prefix; otherwise skip.
+def tool_cmd(name):
     prefix = psql_prefix()
     if "podman" in prefix:
-        cmd = prefix[:-1] + ["pg_dump", "-Fc", "-U", pg_env()["PGUSER"], "-d", db]
-        started = time.monotonic()
-        result = subprocess.run(cmd, capture_output=True, timeout=300)
-        if result.returncode == 0:
-            return {"bytes": len(result.stdout),
-                    "seconds": round(time.monotonic() - started, 3)}
-    return None
+        return prefix[:-1] + [name]
+    return [name]
+
+
+def pg_dump(db):
+    # Under `podman exec` the host PG* env is not inherited; the dev
+    # container's local socket trust auth is what makes this work.
+    # With a native psql prefix, pg_env() above supplies credentials.
+    cmd = tool_cmd("pg_dump") + ["-Fc", "-U", pg_env()["PGUSER"], "-d", db]
+    started = time.monotonic()
+    result = subprocess.run(cmd, env=pg_env(), capture_output=True, timeout=300)
+    if result.returncode != 0:
+        raise RuntimeError(f"pg_dump failed on {db}: {result.returncode}")
+    return result.stdout, round(time.monotonic() - started, 3)
+
+
+def pg_restore(db, dump_bytes):
+    # Fresh empty database (created by caller) + pg_restore from stdin.
+    cmd = tool_cmd("pg_restore") + ["-U", pg_env()["PGUSER"], "-d", db]
+    started = time.monotonic()
+    result = subprocess.run(cmd, env=pg_env(), input=dump_bytes,
+                            capture_output=True, timeout=600)
+    elapsed = round(time.monotonic() - started, 3)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"pg_restore failed on {db} rc={result.returncode}: "
+            f"{result.stderr.decode(errors='replace')[-2000:]}")
+    return elapsed
+
+
+def restore_phase(db, cfg, current_binary):
+    """Dump the rehearsed DB, insert post-dump rows into the source,
+    restore the dump into a scratch DB, and reconcile. The rows lost
+    versus the source are exactly the post-dump inserts: that count
+    is the measured RPO (in rows) of the restore path, and the
+    restore wall time is its RTO data point on this synthetic size."""
+    print(f"  restore phase for {db}...")
+    dump_bytes_data, dump_s = pg_dump(db)
+    at_dump = snapshot(db)
+    u = cfg["user_base"]
+    sql(db, "insert into telegram_user_profiles (telegram_user_id, first_name) values "
+            f"({u+90}, 'Post-dump profile')")
+    sql(db, "insert into telegram_messages (chat_id, message_id, user_id, text) values "
+            f"({cfg['chat']}, 901, {u+90}, 'post-dump message')")
+    sql(db, "insert into voice_transcription_jobs (chat_id, message_id, user_id, file_id, media_kind, status, attempts, failure_count) values "
+            f"({cfg['chat']}, 901, {u+90}, 'file-post-dump', 'voice', 'sent', 2, 3)")
+    sql(db, "insert into telegram_profile_refresh_intents (instance_id, chat_id, telegram_user_id) values "
+            f"('{cfg['instance']}', {cfg['chat']}, {u+90})")
+    sql(db, "insert into telegram_update_inbox (bot_id, update_id, kind, payload) values "
+            f"(424242, {1700000000 + (u % 100000)}, 'message', '{{\"rehearsal\":\"post-dump\"}}'::jsonb)")
+    current = snapshot(db)
+
+    restore_db = f"{db}_restore"
+    sql("postgres", f"drop database if exists {restore_db} with (force)")
+    sql("postgres", f"create database {restore_db}")
+    try:
+        restore_s = pg_restore(restore_db, dump_bytes_data)
+        restored = snapshot(restore_db)
+        for key in ("profiles", "messages", "voice_jobs", "intents",
+                    "inbox_rows", "main_journal", "poll_journal",
+                    "poll_option_events", "mcp_ro_grants"):
+            assert_eq(restored.get(key), at_dump.get(key),
+                      f"restore: {key} matches dump-time source")
+        lost = {k: current[k] - restored[k]
+                for k in ("profiles", "messages", "voice_jobs", "intents", "inbox_rows")}
+        assert_eq(lost, {"profiles": 1, "messages": 1, "voice_jobs": 1,
+                         "intents": 1, "inbox_rows": 1},
+                  "restore RPO is exactly the post-dump inserts")
+        assert_eq(sql(restore_db, f"select text from telegram_messages where chat_id = {cfg['chat']} and message_id = 101"),
+                  "synthetic pre-upgrade 1", "restore: pre-upgrade content intact")
+        assert_eq(sql(restore_db, f"select failure_count from voice_transcription_jobs where chat_id = {cfg['chat']} and message_id = 201"),
+                  "5", "restore: post-upgrade failure_count backfill intact")
+        run_binary(current_binary, restore_db, check_only=True)
+        return {"dump_bytes": len(dump_bytes_data), "dump_s": dump_s,
+                "restore_s": restore_s, "at_dump": at_dump,
+                "rows_lost_vs_source": lost,
+                "restored_db_bytes": restored["db_bytes"]}
+    finally:
+        sql("postgres", f"drop database if exists {restore_db} with (force)")
 
 
 def main(argv):
@@ -327,7 +408,6 @@ def main(argv):
     results = []
     for db in DATABASES:
         entry = rehearsal(db, EXPECTED[db], prev_binary, current_binary)
-        entry["pg_dump"] = dump_size(db)
         results.append(entry)
     keep = "--keep" in argv
     if not keep:
@@ -342,15 +422,17 @@ def main(argv):
                "psql_prefix": " ".join(psql_prefix()),
                "pg_version": sql("postgres", "select version()").split(" ")[0:2],
                "rollback_procedure": (
-                   f"stop writers and the current binary, take a backup, verify "
-                   f"{ADDITIVE_VERSION} is additive, delete its _sqlx_migrations row, "
-                   "then run previous binary; re-upgrade re-applies it and its "
-                   "backfill rewrites in-flight voice failure_count := attempts"),
+                   "stop writers and the current binary, take a backup, verify "
+                   f"{POST_PREV_VERSIONS} are additive, delete their _sqlx_migrations "
+                   "rows, then run previous binary; re-upgrade re-applies them and "
+                   "the voice backfill rewrites in-flight failure_count := attempts"),
                "rpo_rows_lost_via_journal_procedure": sum(
                    r["rows_lost_by_rollback_procedure"] for r in results),
-               "note": ("synthetic near-empty DBs; restore-from-backup path not "
-                        "exercised; pg_dump sizes reported per DB; timings are "
-                        "single-host debug-binary figures, not production RTO")}
+               "note": ("synthetic near-empty DBs; restore phase dumps at final "
+                        "state, inserts post-dump rows, restores into a scratch "
+                        "DB and reconciles (rows lost vs source == post-dump "
+                        "inserts); timings are single-host debug-binary "
+                        "figures, not production RTO")}
     text = json.dumps(payload, indent=2, sort_keys=True)
     print(text)
     out = os.environ.get("REHEARSAL_OUTPUT")
