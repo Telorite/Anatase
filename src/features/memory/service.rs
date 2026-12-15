@@ -43,6 +43,15 @@ pub struct HistoryEntryClaim {
     bot_comment: String,
     used_search_result: Option<Value>,
     pub attempts: i32,
+    // Summary preserved from a previous attempt whose generation
+    // succeeded but embedding failed: retry embedding only, never pay
+    // for a second generation.
+    stored_summary: Option<String>,
+    stored_entities: Vec<String>,
+    stored_used_angle: Option<String>,
+    stored_external_fact: Option<String>,
+    stored_provider: Option<String>,
+    stored_model: Option<String>,
 }
 
 pub struct HistoryEntryCompletion {
@@ -223,9 +232,68 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
         return Ok(false);
     };
 
-    let outcome = build_history_entry(config, &entry).await;
+    let outcome = match entry.stored_summary.clone() {
+        Some(stored_summary) => Ok((
+            None,
+            MemorySummaryOutput {
+                summary: Some(stored_summary),
+                entities: entry.stored_entities.clone(),
+                used_angle: entry.stored_used_angle.clone(),
+                external_fact: entry.stored_external_fact.clone(),
+                skip_reason: None,
+            },
+        )),
+        None => build_history_entry(config, &entry)
+            .await
+            .map(|(generation, summary)| (Some(generation), summary)),
+    };
     match outcome {
-        Ok((generation, summary, embedding)) => {
+        Ok((generation, summary)) => {
+            // Embedding is a separate failure domain from generation:
+            // preserve the validated summary and retry embedding only,
+            // instead of burning generation attempts (and paid calls).
+            let embedding = match summary.summary.as_deref() {
+                Some(_) => match embed_rag_document(config, &embedding_text(&summary)).await {
+                    Ok(embedding) => Some(embedding),
+                    Err(err) => {
+                        let error_kind = classify_error(&err);
+                        let provider = generation
+                            .as_ref()
+                            .map(|g| g.provider.clone())
+                            .or_else(|| entry.stored_provider.clone())
+                            .unwrap_or_default();
+                        let model = generation
+                            .as_ref()
+                            .map(|g| g.model.clone())
+                            .or_else(|| entry.stored_model.clone())
+                            .unwrap_or_default();
+                        finalize_history_preserve_summary(
+                            pool,
+                            &entry,
+                            &summary,
+                            &provider,
+                            &model,
+                            &error_kind,
+                        )
+                        .await?;
+                        tracing::warn!(
+                            %err,
+                            history_entry_id = entry.id,
+                            attempts = entry.attempts,
+                            "post history embedding failed; validated summary preserved for embedding-only retry"
+                        );
+                        return Ok(true);
+                    }
+                },
+                None => None,
+            };
+            let (provider, model) = match &generation {
+                Some(generation) => (generation.provider.clone(), generation.model.clone()),
+                None => (
+                    entry.stored_provider.clone().unwrap_or_default(),
+                    entry.stored_model.clone().unwrap_or_default(),
+                ),
+            };
             let saved = finalize_history_entry(
                 pool,
                 &entry,
@@ -235,8 +303,8 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
                     used_angle: summary.used_angle,
                     external_fact: summary.external_fact,
                     skip_reason: summary.skip_reason,
-                    provider: generation.provider,
-                    model: generation.model,
+                    provider,
+                    model,
                     embedding,
                     embedding_model: config.rag_embedding_model.clone(),
                 },
@@ -292,7 +360,23 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
 }
 
 pub async fn claim_next_history_entry(pool: &PgPool) -> anyhow::Result<Option<HistoryEntryClaim>> {
-    let row = sqlx::query_as::<_, (i64, i32, String, String, Option<Value>, i32)>(
+    let row = sqlx::query_as::<
+        _,
+        (
+            i64,
+            i32,
+            String,
+            String,
+            Option<Value>,
+            i32,
+            Option<String>,
+            Vec<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
         r#"
         with candidate as (
             select id
@@ -319,7 +403,13 @@ pub async fn claim_next_history_entry(pool: &PgPool) -> anyhow::Result<Option<Hi
                   entry.post_text,
                   entry.bot_comment,
                   entry.used_search_result,
-                  entry.attempts
+                  entry.attempts,
+                  entry.summary,
+                  entry.entities,
+                  entry.used_angle,
+                  entry.external_fact,
+                  entry.provider,
+                  entry.model
         "#,
     )
     .bind(POST_HISTORY_LEASE.seconds() as f64)
@@ -327,15 +417,32 @@ pub async fn claim_next_history_entry(pool: &PgPool) -> anyhow::Result<Option<Hi
     .await?;
 
     Ok(row.map(
-        |(id, source_message_id, post_text, bot_comment, used_search_result, attempts)| {
-            HistoryEntryClaim {
-                id,
-                source_message_id,
-                post_text,
-                bot_comment,
-                used_search_result,
-                attempts,
-            }
+        |(
+            id,
+            source_message_id,
+            post_text,
+            bot_comment,
+            used_search_result,
+            attempts,
+            stored_summary,
+            stored_entities,
+            stored_used_angle,
+            stored_external_fact,
+            stored_provider,
+            stored_model,
+        )| HistoryEntryClaim {
+            id,
+            source_message_id,
+            post_text,
+            bot_comment,
+            used_search_result,
+            attempts,
+            stored_summary,
+            stored_entities,
+            stored_used_angle,
+            stored_external_fact,
+            stored_provider,
+            stored_model,
         },
     ))
 }
@@ -343,11 +450,7 @@ pub async fn claim_next_history_entry(pool: &PgPool) -> anyhow::Result<Option<Hi
 async fn build_history_entry(
     config: &Config,
     entry: &HistoryEntryClaim,
-) -> anyhow::Result<(
-    crate::llm::types::GeneratedText,
-    MemorySummaryOutput,
-    Option<Vec<f32>>,
-)> {
+) -> anyhow::Result<(crate::llm::types::GeneratedText, MemorySummaryOutput)> {
     let prompt = build_memory_prompt(entry);
     let schema = memory_summary_schema();
     let validator = |value: &str| parse_memory_summary(value).map(|_| ());
@@ -374,11 +477,7 @@ async fn build_history_entry(
             "external_fact requires used_search_result",
         )));
     }
-    let embedding = match summary.summary.as_deref() {
-        Some(_) => Some(embed_rag_document(config, &embedding_text(&summary)).await?),
-        None => None,
-    };
-    Ok((generation, summary, embedding))
+    Ok((generation, summary))
 }
 
 pub async fn finalize_history_entry(
@@ -433,6 +532,64 @@ pub async fn finalize_history_entry(
     .bind(completion.model)
     .bind(embedding)
     .bind(completion.embedding_model)
+    .bind(claim.attempts)
+    .execute(pool)
+    .await?;
+    CasResult::from_rows_affected(result.rows_affected())
+}
+
+/// Persist a validated generation whose embedding failed, so the next
+/// attempt embeds the stored summary instead of regenerating (and
+/// re-paying for) it. Status follows the normal retry policy; the
+/// summary stays diagnosable even on terminal failure.
+async fn finalize_history_preserve_summary(
+    pool: &PgPool,
+    claim: &HistoryEntryClaim,
+    summary: &MemorySummaryOutput,
+    provider: &str,
+    model: &str,
+    error_kind: &str,
+) -> anyhow::Result<CasResult> {
+    let (status, delay_seconds) = match history_retry_action(claim.attempts) {
+        HistoryRetryAction::Retry { delay_seconds } => ("retry", delay_seconds),
+        HistoryRetryAction::Fail => ("failed", 0),
+    };
+    let result = sqlx::query(
+        r#"
+        update post_history_entries
+        set summary = $2,
+            entities = $3,
+            used_angle = $4,
+            external_fact = $5,
+            external_source_url = case
+                when $5::text is not null then used_search_result ->> 'url'
+                else null
+            end,
+            skip_reason = $6,
+            provider = $7,
+            model = $8,
+            status = $9,
+            next_attempt_at = now() + make_interval(secs => $10::double precision),
+            error_kind = $11,
+            processing_started_at = null,
+            lease_expires_at = null,
+            updated_at = now()
+        where id = $1
+          and status = 'processing'
+          and attempts = $12
+        "#,
+    )
+    .bind(claim.id)
+    .bind(&summary.summary)
+    .bind(&summary.entities)
+    .bind(&summary.used_angle)
+    .bind(&summary.external_fact)
+    .bind(&summary.skip_reason)
+    .bind(provider)
+    .bind(model)
+    .bind(status)
+    .bind(delay_seconds as f64)
+    .bind(error_kind)
     .bind(claim.attempts)
     .execute(pool)
     .await?;
@@ -807,6 +964,12 @@ mod tests {
             bot_comment: "комментарий".to_string(),
             used_search_result: None,
             attempts: 1,
+            stored_summary: None,
+            stored_entities: Vec::new(),
+            stored_used_angle: None,
+            stored_external_fact: None,
+            stored_provider: None,
+            stored_model: None,
         };
         let prompt = build_memory_prompt(&entry);
         assert!(prompt.contains("недоверенные данные"));

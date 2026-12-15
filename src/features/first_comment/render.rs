@@ -6,7 +6,29 @@ use crate::features::first_comment::prompt::search_result_source_name;
 use crate::features::search::types::SearchResult;
 use crate::features::search::{mcp::is_safe_fetch_url, policy::is_allowed_source_url};
 use crate::telegram::html::{Html, link};
-use crate::text::{normalize_ai_markers, strip_links};
+use crate::text::normalize_ai_markers;
+
+/// The fork's `strip_links` slices the original string at an index found
+/// in its lowercased copy. Characters whose lowercase form changes byte
+/// length (e.g. `İ`) therefore panic or cut at the wrong boundary, and a
+/// single poisoned LLM generation then breaks every later job. Stabilize
+/// only those characters to their lowercase expansion first; everything
+/// else keeps its case and byte positions.
+pub(crate) fn strip_links_safe(text: &str) -> String {
+    let stabilized: String = text
+        .chars()
+        .flat_map(|character| {
+            let lowered: Vec<char> = character.to_lowercase().collect();
+            let lowered_len: usize = lowered.iter().map(|c| c.len_utf8()).sum();
+            if lowered_len != character.len_utf8() {
+                lowered
+            } else {
+                vec![character]
+            }
+        })
+        .collect();
+    crate::text::strip_links(&stabilized)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatLinkTarget {
@@ -51,7 +73,7 @@ pub fn build_comment_html_with_context_and_emoji_fallback(
     emoji_fallback: Option<&str>,
 ) -> String {
     // The model decides the wording; code owns links and custom emoji markup.
-    let clean_body = normalize_ai_markers(&strip_links(llm_body))
+    let clean_body = normalize_ai_markers(&strip_links_safe(llm_body))
         .trim()
         .to_string();
 
@@ -284,6 +306,19 @@ use std::collections::HashMap;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_links_safe_survives_expanding_lowercase_chars() {
+        // İ lowercases to a multi-char sequence; the fork's strip_links
+        // panics slicing the original at lowercased indices.
+        let poisoned = format!("{}http://é.example/path", "İ".repeat(8));
+        let cleaned = strip_links_safe(&poisoned);
+        assert!(!cleaned.contains("http://"));
+        assert_eq!(
+            strip_links_safe("Обычный текст без ссылок"),
+            "Обычный текст без ссылок"
+        );
+    }
     use crate::config::SearchMcpTools;
     use proptest::{
         collection,

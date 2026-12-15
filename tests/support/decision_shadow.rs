@@ -255,7 +255,7 @@ async fn assert_short_bait_enqueue_gate(pool: &PgPool, config: &Config) {
             .bind(avatar.then_some("synthetic-file")).bind(avatar.then_some("synthetic-unique"))
             .execute(pool).await.unwrap();
         if veto == "admin" {
-            query("insert into telegram_chat_member_snapshots (chat_id,telegram_user_id,status,is_admin) values ($1,$2,'administrator',true)")
+            query("insert into telegram_chat_member_snapshots (chat_id,telegram_user_id,status,is_admin,is_present) values ($1,$2,'administrator',true,true)")
                 .bind(CHAT).bind(user).execute(pool).await.unwrap();
         }
         if veto == "normal" {

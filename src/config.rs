@@ -1301,9 +1301,10 @@ where
 }
 
 fn require_positive_f64(errors: &mut Vec<String>, key: &str, value: f64) {
-    // NaN and infinity are not meaningful retrieval half-lives.
-    if !value.is_finite() || value <= 0.0 {
-        errors.push(format!("{key} must be finite and greater than 0"));
+    // `value <= 0` alone lets NaN through (comparisons are false), and
+    // `partial_cmp` alone lets infinity through as "greater than 0".
+    if !value.is_finite() || value.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        errors.push(format!("{key} must be greater than 0"));
     }
 }
 

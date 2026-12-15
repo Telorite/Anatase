@@ -79,7 +79,9 @@ async fn download_profile_avatar(
         anyhow::bail!("downloaded profile avatar is empty");
     }
 
-    let tmp_path = path.with_extension("tmp");
+    // Unique temp name per download: parallel refreshes for the same
+    // (user, photo) must not rename each other's partial file.
+    let tmp_path = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
     tokio::fs::write(&tmp_path, bytes).await?;
     tokio::fs::rename(&tmp_path, path).await?;
     Ok(())

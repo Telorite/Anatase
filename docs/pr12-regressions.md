@@ -183,3 +183,19 @@ still requires the scripted transfer above, and that script needs
 | Corrupt poll inbox target could abort the maintainer (`::integer` overflow) | Option targets are range-guarded by length in the keys CTE before any cast; message ids compare as bigint. Regression test inserts out-of-range targets and expects a clean pass. |
 | `thread.truncated` missed descendants beyond the depth cap | Truncation is computed in the same statement as the rows (outside-thread relatives plus a pre-LIMIT window count), covering depth, width, ancestor and row caps with no second-query race. Regression test covers the depth-cut chain and a complete sub-chain. |
 | Unknown spam-review decision tokens ran the authorization path with an empty decision | Unknown tokens classify as unsupported callbacks directly. |
+
+## Sixth review (operator binaries, privacy, memory/enrichment)
+
+| Finding | Fix |
+|---|---|
+| Operator binaries ignored `ENV_FILE` (wrong `.env` / wrong database risk) | Shared `app::load_env_file()` honouring `ENV_FILE` is used by all binaries; an explicit file that fails to load is fatal, as in the main process. |
+| `dev_bot_smoke_send` targeted the production discussion chat from the example profile | The target chat is now a required explicit `--chat-id`. |
+| `apply_review_labels` wrote destructively by default with arbitrary ids | Writes require `--confirm-write`; chat must be configured and the operator must be owner/reviewer, validated even for dry runs. `import_telegram_export` requires `--allow-chat-mismatch` for a chat id differing from the export root, and rebuild preserves `is_admin` when no member snapshot exists. |
+| Config accepted NaN half-lives, zero token budgets, non-finite temperatures and min-score | Startup validation rejects non-finite/non-positive values where they are meaningless; `validate_instance_config` also checks `TELOXIDE_TOKEN`/`DATABASE_URL` presence and proxy construction. Probe/smoke binaries use the configured ask route. |
+| Audit redaction leaked bare invite tokens, domains, e-mails and `tg://` links | `redact_urls` covers any scheme, e-mail shapes, bare hosts and host/path tokens; notes PII filter joins digit groups across separators (phones/cards). |
+| `/qr` published decoded payloads publicly | QR command replies are always ephemeral in groups. |
+| Report resolution and corpus label were not atomic; delivery marks had no lease fence; `record_not_spam` left stale public counters | Resolution + label commit in one transaction; delivery marks fence on `attempt_count`; not-spam recomputes public counters from remaining marks. |
+| Stale member/personal-channel snapshots fed risk scoring and moderator trust | Snapshot joins and trusted/admin checks require observed within 30 days; stale personal-channel fields are dropped from features. |
+| Captcha card could be resent after a lost record response | Recording the sent card retries locally (bounded) and enforces the state fence. |
+| Fork `strip_links` panics on expanding-lowercase characters (poisoned generations); identity homoglyph map missed k/t/h/i/j/s/I/J/S | Anatase-side stabilized `strip_links_safe` at both call sites (with regression test); identity normalization extends the fork map with the missing confusables. |
+| Embedding failure discarded paid memory generations; truncated chat completions accepted as final | Validated summaries are persisted and embedding retried alone; `chat()` rejects max-tokens stop reasons like `generate()`. Profile-refresh intents are no longer acked before an actual refresh; avatar temp files are unique per download; flood shadow skips undeserializable rows instead of losing the window. |

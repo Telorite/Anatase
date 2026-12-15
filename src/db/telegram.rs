@@ -237,11 +237,55 @@ impl ProfileIdentityObservation {
     }
 }
 
+/// The fork's homoglyph map misses several Latin lookalikes of Cyrillic
+/// letters (lowercase k/t/h/i/j/s, uppercase I/J/S). Identity linkage by
+/// display name/username must not be evadable by spelling one of those
+/// in Latin, so extend the fork pass with the missing confusables,
+/// applied only inside tokens that already contain Cyrillic.
+fn normalize_identity_homoglyphs(value: &str) -> String {
+    let mapped = normalize_cyrillic_homoglyphs(value);
+    let mut output = String::with_capacity(mapped.len());
+    let mut token = String::new();
+    let flush = |token: &mut String, output: &mut String| {
+        if token
+            .chars()
+            .any(|ch| matches!(ch, '\u{0400}'..='\u{04ff}'))
+        {
+            for ch in std::mem::take(token).chars() {
+                output.push(match ch {
+                    'k' => 'к',
+                    't' => 'т',
+                    'h' => 'һ',
+                    'i' => 'і',
+                    'j' => 'ј',
+                    's' => 'ѕ',
+                    'I' => 'І',
+                    'J' => 'Ј',
+                    'S' => 'Ѕ',
+                    _ => ch,
+                });
+            }
+        } else {
+            output.push_str(&std::mem::take(token));
+        }
+    };
+    for ch in mapped.chars() {
+        if ch.is_alphanumeric() {
+            token.push(ch);
+        } else {
+            flush(&mut token, &mut output);
+            output.push(ch);
+        }
+    }
+    flush(&mut token, &mut output);
+    output
+}
+
 fn normalize_profile_identifier(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
         .map(|value| value.trim_start_matches('@'))
-        .map(normalize_cyrillic_homoglyphs)
+        .map(normalize_identity_homoglyphs)
         .map(|value| value.replace('ё', "е").to_lowercase())
         .filter(|value| !value.is_empty())
 }
@@ -1348,6 +1392,11 @@ pub async fn save_chat_member_event(
     let is_present = member.new_chat_member.kind.is_present();
     let was_present = member.old_chat_member.kind.is_present();
 
+    // The event row has no unique key, so the event insert, snapshot,
+    // chat-user update and confirmed-membership record must commit or
+    // roll back together; otherwise a caller retry after a partial
+    // failure would duplicate event rows.
+    let mut tx = pool.begin().await?;
     sqlx::query(
         r#"
         insert into telegram_chat_member_events
@@ -1372,11 +1421,11 @@ pub async fn save_chat_member_event(
     .bind(member.via_chat_folder_invite_link)
     .bind(raw_json.clone())
     .bind(member.date)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     upsert_member_snapshot(
-        pool,
+        &mut tx,
         MemberSnapshot {
             chat_id: member.chat.id.0,
             user_id: member.new_chat_member.user.id.0 as i64,
@@ -1390,7 +1439,7 @@ pub async fn save_chat_member_event(
     .await?;
 
     update_chat_user_member_event(
-        pool,
+        &mut tx,
         ChatUserMemberEvent {
             chat_id: member.chat.id.0,
             user_id: member.new_chat_member.user.id.0 as i64,
@@ -1409,8 +1458,8 @@ pub async fn save_chat_member_event(
     // Само событие выхода тоже подтверждает предыдущее членство, даже если
     // вступление произошло до появления бота. Ban -> left этого не доказывает.
     if was_present && !is_present {
-        super::membership::record_confirmed_membership(
-            pool,
+        super::membership::record_confirmed_membership_on(
+            &mut *tx,
             member.chat.id.0,
             member.new_chat_member.user.id.0 as i64,
             member.date,
@@ -1418,6 +1467,7 @@ pub async fn save_chat_member_event(
         .await?;
     }
 
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1455,8 +1505,9 @@ pub async fn refresh_known_member_snapshots(
                 Ok(member) => {
                     upsert_user_profile(pool, &member.user).await?;
                     let raw_json = serde_json::to_value(&member)?;
+                    let mut conn = pool.acquire().await?;
                     upsert_member_snapshot(
-                        pool,
+                        &mut conn,
                         MemberSnapshot {
                             chat_id,
                             user_id,
@@ -1500,8 +1551,9 @@ pub async fn save_chat_member_snapshot(
     member: &teloxide::types::ChatMember,
     observed_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    let mut conn = pool.acquire().await?;
     upsert_member_snapshot(
-        pool,
+        &mut conn,
         MemberSnapshot {
             chat_id,
             user_id: member.user.id.0 as i64,
@@ -1515,7 +1567,10 @@ pub async fn save_chat_member_snapshot(
     .await
 }
 
-async fn upsert_member_snapshot(pool: &PgPool, snapshot: MemberSnapshot) -> anyhow::Result<()> {
+async fn upsert_member_snapshot(
+    executor: &mut sqlx::PgConnection,
+    snapshot: MemberSnapshot,
+) -> anyhow::Result<()> {
     sqlx::query(
         r#"
         insert into telegram_chat_member_snapshots
@@ -1537,7 +1592,7 @@ async fn upsert_member_snapshot(pool: &PgPool, snapshot: MemberSnapshot) -> anyh
     .bind(snapshot.is_present)
     .bind(snapshot.raw_json)
     .bind(snapshot.observed_at)
-    .execute(pool)
+    .execute(&mut *executor)
     .await?;
 
     sqlx::query(
@@ -1566,14 +1621,14 @@ async fn upsert_member_snapshot(pool: &PgPool, snapshot: MemberSnapshot) -> anyh
     .bind(snapshot.is_admin)
     .bind(snapshot.is_present)
     .bind(snapshot.observed_at)
-    .execute(pool)
+    .execute(&mut *executor)
     .await?;
 
     Ok(())
 }
 
 async fn update_chat_user_member_event(
-    pool: &PgPool,
+    executor: &mut sqlx::PgConnection,
     event: ChatUserMemberEvent<'_>,
 ) -> anyhow::Result<()> {
     let is_join = !event.was_present && event.is_present;
@@ -1619,7 +1674,7 @@ async fn update_chat_user_member_event(
     .bind(event.invite_link)
     .bind(event.via_chat_folder_invite_link)
     .bind(is_leave)
-    .execute(pool)
+    .execute(&mut *executor)
     .await?;
 
     Ok(())

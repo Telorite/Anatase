@@ -97,12 +97,11 @@ impl ModerationModel {
                 self.captcha = CaptchaState::Expired;
             }
             Op::UndoManualRestriction => self.manual_restriction = None,
-            Op::TelegramUnknown => {
-                if !self.uncertain_delivery {
-                    self.uncertain_delivery = true;
-                    self.effects_at_uncertain_delivery = Some(self.external_effects);
-                }
+            Op::TelegramUnknown if !self.uncertain_delivery => {
+                self.uncertain_delivery = true;
+                self.effects_at_uncertain_delivery = Some(self.external_effects);
             }
+            Op::TelegramUnknown => {}
             Op::RetryTelegramEffect if !self.uncertain_delivery => self.external_effects += 1,
             Op::RetryTelegramEffect => {}
             Op::DuplicateEvent => self.duplicate_events += 1,

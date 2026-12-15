@@ -1242,6 +1242,27 @@ mod tests {
             bounded_audit_text(Some("(telegram.me/+secret)")),
             Some("[link]".to_string())
         );
+        // Bare invite tokens, e-mails and non-http schemes must not leak
+        // into audit input or the external decision provider.
+        for secret in [
+            "telegram.dog/+SECRETTOKEN",
+            "example.org/invite/SECRETTOKEN",
+            "victim@example.org",
+            "tg://resolve?domain=private_channel",
+            "t.me/+baretoken",
+            "example.org",
+        ] {
+            assert_eq!(
+                bounded_audit_text(Some(&format!("hi {secret} there"))),
+                Some("hi [link] there".to_string()),
+                "{secret} must be redacted"
+            );
+        }
+        // Ordinary prose survives untouched (numbers are not hosts).
+        assert_eq!(
+            bounded_audit_text(Some("price 3.14 and version 1.2.3 today")),
+            Some("price 3.14 and version 1.2.3 today".to_string())
+        );
     }
 
     #[test]

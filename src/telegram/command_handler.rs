@@ -95,11 +95,28 @@ async fn handle_command_scoped(
     {
         return Ok(());
     }
-    if is_managed_chat(config, msg.chat.id.0)
-        && let Err(err) = ingest_message(pool, &msg, config).await
-    {
-        tracing::error!(%err, "failed to ingest command message");
-        return Ok(());
+    if is_managed_chat(config, msg.chat.id.0) {
+        // Same contract as message ingest: retry transient failures,
+        // then surface the error instead of masking it as a handled
+        // command that never ran.
+        let mut attempt = 0u32;
+        loop {
+            match ingest_message(pool, &msg, config).await {
+                Ok(_) => break,
+                Err(err) => {
+                    attempt += 1;
+                    crate::engine::diagnose("ingest_command_message", &err);
+                    if attempt >= 3 {
+                        tracing::error!(%err, chat_id = msg.chat.id.0, "failed to ingest command message after retries");
+                        return Err(teloxide::RequestError::Io(
+                            std::io::Error::other("command ingest unavailable").into(),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1)))
+                        .await;
+                }
+            }
+        }
     }
     let is_stats_command = matches!(
         &cmd,
@@ -147,11 +164,14 @@ async fn handle_command_scoped(
         }
         #[cfg(feature = "moderation")]
         Command::Qr => {
+            // Decoded QR payloads are untrusted private content (documents,
+            // contacts, arbitrary text): always ephemeral in groups,
+            // never public/archived, regardless of chat config.
             crate::features::qr_url::handle_qr_command(
                 &bot,
                 &msg,
                 &state,
-                command_audience(&msg, &state),
+                command_audience_with_ephemeral_override(&msg, &state, true),
             )
             .await?;
         }

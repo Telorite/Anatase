@@ -64,9 +64,29 @@ pub async fn observe_chat(
 
     let mut messages = Vec::with_capacity(rows.len());
     for row in rows {
-        let message = deserialize_stored_message(row.raw_json)?;
-        let event_at = u64::try_from(message.date.timestamp_micros())
-            .map_err(|_| anyhow::anyhow!("stored message timestamp predates Unix epoch"))?;
+        // One unparseable stored row must not blind the whole window on
+        // every subsequent message until it ages out; skip it (the
+        // window is already marked incomplete).
+        let message = match deserialize_stored_message(row.raw_json) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    message_id = row.message_id,
+                    %error,
+                    "flood shadow: skipping undeserializable stored message"
+                );
+                continue;
+            }
+        };
+        let Ok(event_at) = u64::try_from(message.date.timestamp_micros()) else {
+            tracing::warn!(
+                chat_id,
+                message_id = row.message_id,
+                "flood shadow: skipping message with pre-epoch timestamp"
+            );
+            continue;
+        };
         if let Some(projected) = project_message(&message, row.message_id, event_at) {
             messages.push(projected);
         }

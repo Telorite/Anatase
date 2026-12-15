@@ -119,6 +119,14 @@ fn parse_args() -> anyhow::Result<Args> {
         }
     }
 
+    if let Some(limit) = limit {
+        anyhow::ensure!(limit >= 0, "--limit must be >= 0");
+    }
+    anyhow::ensure!(
+        user_ids_file.is_none() || (limit.is_none() && !all),
+        "--user-ids-file cannot be combined with --limit/--all (file contents are used as-is)"
+    );
+
     Ok(Args {
         chat_id,
         limit,

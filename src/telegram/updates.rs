@@ -34,11 +34,25 @@ pub async fn handle_message_reaction(
     if !managed_chat_allows(&state.config, reaction.chat.id.0, |chat| chat.ingest) {
         return Ok(());
     }
-    if let Err(err) = save_message_reaction(&state.pool, &reaction).await {
-        tracing::error!(%err, "failed to save message reaction");
+    // A failed durable write must not be masked as success: retry
+    // transient failures, then surface the error like message ingest.
+    let mut attempt = 0u32;
+    loop {
+        match save_message_reaction(&state.pool, &reaction).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                crate::engine::diagnose("save_message_reaction", &err);
+                if attempt >= 3 {
+                    tracing::error!(%err, chat_id = reaction.chat.id.0, "failed to save message reaction after retries");
+                    return Err(teloxide::RequestError::Io(
+                        std::io::Error::other("message reaction storage unavailable").into(),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1))).await;
+            }
+        }
     }
-
-    Ok(())
 }
 
 pub async fn handle_message_reaction_count(
@@ -48,11 +62,25 @@ pub async fn handle_message_reaction_count(
     if !managed_chat_allows(&state.config, reaction_count.chat.id.0, |chat| chat.ingest) {
         return Ok(());
     }
-    if let Err(err) = save_message_reaction_count(&state.pool, &reaction_count).await {
-        tracing::error!(%err, "failed to save message reaction count");
+    // Same contract as save_message_reaction: never mask a failed
+    // durable write as success.
+    let mut attempt = 0u32;
+    loop {
+        match save_message_reaction_count(&state.pool, &reaction_count).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                crate::engine::diagnose("save_message_reaction_count", &err);
+                if attempt >= 3 {
+                    tracing::error!(%err, chat_id = reaction_count.chat.id.0, "failed to save message reaction count after retries");
+                    return Err(teloxide::RequestError::Io(
+                        std::io::Error::other("message reaction count storage unavailable").into(),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1))).await;
+            }
+        }
     }
-
-    Ok(())
 }
 
 pub async fn handle_chat_member(
@@ -75,10 +103,28 @@ async fn handle_chat_member_scoped(
     if !is_managed_chat(&state.config, member.chat.id.0) {
         return Ok(());
     }
-    if managed_chat_allows(&state.config, member.chat.id.0, |chat| chat.ingest)
-        && let Err(err) = save_chat_member_event(&state.pool, &member).await
-    {
-        tracing::error!(%err, "failed to save chat member event");
+    if managed_chat_allows(&state.config, member.chat.id.0, |chat| chat.ingest) {
+        // The greeting/farewell effect below must not run without the
+        // durable membership record; surface the failure instead of
+        // masking it as success.
+        let mut attempt = 0u32;
+        loop {
+            match save_chat_member_event(&state.pool, &member).await {
+                Ok(()) => break,
+                Err(err) => {
+                    attempt += 1;
+                    crate::engine::diagnose("save_chat_member_event", &err);
+                    if attempt >= 3 {
+                        tracing::error!(%err, chat_id = member.chat.id.0, "failed to save chat member event after retries");
+                        return Err(teloxide::RequestError::Io(
+                            std::io::Error::other("chat member storage unavailable").into(),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1)))
+                        .await;
+                }
+            }
+        }
     }
     if let Err(err) = handle_chat_member_update(&bot, &member, &state.config).await {
         tracing::warn!(%err, chat_id = member.chat.id.0, "failed to send configured welcome or farewell message");
@@ -278,11 +324,14 @@ fn enqueue_message_author_profile_refresh(
             tracing::debug!(user_id, "coalesced duplicate profile refresh event");
         }
         ProfileRefreshEnqueueResult::Full => {
+            // The durable refresh intent was already recorded at ingest;
+            // the reconciler keeps it pending until a refresh lands
+            // instead of materializing an audit from the stale profile.
             tracing::warn!(
                 user_id,
                 chat_id = msg.chat.id.0,
                 queue_full = profile_refresh_queue.full_events(),
-                "bounded profile refresh queue is full"
+                "bounded profile refresh queue is full; durable intent left pending for reconciler"
             );
         }
         ProfileRefreshEnqueueResult::Closed => {
@@ -465,5 +514,97 @@ mod tests {
             let update = bot_membership_update(old, new);
             assert_eq!(bot_membership_lost_capabilities(&update), expected);
         }
+    }
+
+    fn dead_pool_state() -> AppState {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://user:pass@127.0.0.1:1/test")
+            .expect("lazy pool must not connect");
+        AppState::new(pool, crate::config::test_config())
+    }
+
+    fn reaction_update(chat_id: i64) -> MessageReactionUpdated {
+        let update: Update = serde_json::from_value(serde_json::json!({
+            "update_id": 9002,
+            "message_reaction": {
+                "chat": {"id": chat_id, "type": "supergroup"},
+                "message_id": 55,
+                "user": {"id": 7001, "is_bot": false, "first_name": "Fixture"},
+                "date": 1700000000,
+                "old_reaction": [],
+                "new_reaction": [{"type": "emoji", "emoji": "👍"}]
+            }
+        }))
+        .unwrap();
+        let UpdateKind::MessageReaction(reaction) = update.kind else {
+            panic!("expected MessageReaction update fixture")
+        };
+        reaction
+    }
+
+    fn reaction_count_update(chat_id: i64) -> MessageReactionCountUpdated {
+        let update: Update = serde_json::from_value(serde_json::json!({
+            "update_id": 9003,
+            "message_reaction_count": {
+                "chat": {"id": chat_id, "type": "supergroup"},
+                "message_id": 55,
+                "date": 1700000000,
+                "reactions": [{"type": {"type": "emoji", "emoji": "👍"}, "total_count": 3}]
+            }
+        }))
+        .unwrap();
+        let UpdateKind::MessageReactionCount(reaction_count) = update.kind else {
+            panic!("expected MessageReactionCount update fixture")
+        };
+        reaction_count
+    }
+
+    // test_config registers chat -1002 with ingest enabled; -1003 is unknown.
+    #[tokio::test]
+    async fn reaction_storage_failure_is_not_masked_as_success() {
+        let state = dead_pool_state();
+        let result = handle_message_reaction(reaction_update(-1002), state).await;
+        assert!(result.is_err(), "dead DB must surface as Err, not Ok");
+    }
+
+    #[tokio::test]
+    async fn reaction_count_storage_failure_is_not_masked_as_success() {
+        let state = dead_pool_state();
+        let result = handle_message_reaction_count(reaction_count_update(-1002), state).await;
+        assert!(result.is_err(), "dead DB must surface as Err, not Ok");
+    }
+
+    #[tokio::test]
+    async fn unmanaged_chat_reaction_still_short_circuits_before_db() {
+        let state = dead_pool_state();
+        let result = handle_message_reaction(reaction_update(-1003), state).await;
+        assert!(result.is_ok(), "unmanaged chat must be ignored pre-DB");
+    }
+
+    #[tokio::test]
+    async fn chat_member_storage_failure_is_not_masked_as_success() {
+        use teloxide::types::ParseMode;
+        let state = dead_pool_state();
+        let bot = Bot::new("123456:fixture-token").parse_mode(ParseMode::Html);
+        let member = {
+            let update: Update = serde_json::from_value(serde_json::json!({
+                "update_id": 9004,
+                "chat_member": {
+                    "chat": {"id": -1002, "type": "supergroup"},
+                    "from": {"id": 7001, "is_bot": false, "first_name": "Fixture"},
+                    "date": 1700000000,
+                    "old_chat_member": {"status": "left", "user": {"id": 7002, "is_bot": false, "first_name": "Member"}},
+                    "new_chat_member": {"status": "member", "user": {"id": 7002, "is_bot": false, "first_name": "Member"}}
+                }
+            }))
+            .unwrap();
+            let UpdateKind::ChatMember(member) = update.kind else {
+                panic!("expected ChatMember update fixture")
+            };
+            member
+        };
+        let result = handle_chat_member_scoped(bot, member, state).await;
+        assert!(result.is_err(), "dead DB must surface as Err, not Ok");
     }
 }

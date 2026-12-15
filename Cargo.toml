@@ -91,7 +91,12 @@ required-features = ["moderation"]
 [[bin]]
 name = "llm_profile_smoke"
 path = "src/bin/llm_profile_smoke.rs"
-required-features = ["moderation"]
+required-features = ["moderation", "ask"]
+
+[[bin]]
+name = "probe_ask_route"
+path = "src/bin/probe_ask_route.rs"
+required-features = ["ask"]
 
 [[bin]]
 name = "probe_new_user_audit"

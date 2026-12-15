@@ -184,15 +184,26 @@ impl GenAiTransport {
             None,
             request.extra_body,
         );
-        self.exec_chat(
-            request.model,
-            chat_request,
-            options,
-            request.timeout,
-            request.egress,
-            false,
-        )
-        .await
+        let response = self
+            .exec_chat(
+                request.model,
+                chat_request,
+                options,
+                request.timeout,
+                request.egress,
+                false,
+            )
+            .await?;
+        // A response cut off by the output budget (possibly mid tool-call
+        // arguments) is not a complete answer; mirror generate().
+        if response
+            .stop_reason
+            .as_ref()
+            .is_some_and(StopReason::is_max_tokens)
+        {
+            return Err(LlmTransportError::invalid_response());
+        }
+        Ok(response)
     }
 
     async fn exec_chat(
