@@ -59,6 +59,15 @@ class ReleaseInstall(unittest.TestCase):
         return subprocess.run(["bash", str(SCRIPT), "--restore", str(backup)], env=self.env,
                               capture_output=True, check=False)
 
+    def backups(self):
+        # The durable journal.log deliberately survives partial-backup
+        # cleanup; only release.* directories are install backups.
+        return sorted(p for p in (self.root / "backups").iterdir() if p.is_dir())
+
+    def the_backup(self):
+        backup, = self.backups()
+        return backup
+
     def test_bundle_matches_installer_after_staging_and_mode_loss(self):
         build = self.stage("built")
         bundle = self.root / "bundle"
@@ -89,7 +98,7 @@ class ReleaseInstall(unittest.TestCase):
         }
         result = self.invoke(stage, "--backup")
         self.assertEqual(result.returncode, 0, result.stderr)
-        backup, = (self.root / "backups").iterdir()
+        backup = self.the_backup()
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=backup,
                        check=True, capture_output=True)
         self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
@@ -126,14 +135,18 @@ class ReleaseInstall(unittest.TestCase):
     def test_backup_failure_changes_neither_instance(self):
         (self.root / "etc" / "pvo-llm_profiles.toml").unlink()
         self.assertNotEqual(self.invoke(self.stage("candidate"), "--backup").returncode, 0)
-        self.assertEqual(list((self.root / "backups").iterdir()), [])
+        self.assertEqual(self.backups(), [])
+        # The failure itself is journaled durably in the backups root.
+        journal = self.root / "backups" / "journal.log"
+        self.assertTrue(journal.is_file())
+        self.assertIn("install_started", journal.read_text())
         for destination in self.destinations:
             self.assertEqual((destination / "tg_ai_bot_teloxide").read_text(), "old")
 
     def test_rollback_rejects_corrupt_backup_before_changing_installation(self):
         result = self.invoke(self.stage("candidate"), "--backup")
         self.assertEqual(result.returncode, 0, result.stderr)
-        backup, = (self.root / "backups").iterdir()
+        backup = self.the_backup()
         (backup / "tg-ai-bot-teloxide" / "tg_ai_bot_teloxide").write_text("corrupt")
         restore = self.restore(backup)
         self.assertNotEqual(restore.returncode, 0)
@@ -146,7 +159,7 @@ class ReleaseInstall(unittest.TestCase):
         missing.unlink()
         result = self.invoke(self.stage("candidate"), "--backup")
         self.assertEqual(result.returncode, 0, result.stderr)
-        backup, = (self.root / "backups").iterdir()
+        backup = self.the_backup()
         restore = self.restore(backup)
         self.assertEqual(restore.returncode, 0, restore.stderr)
         self.assertFalse(missing.exists())
@@ -233,6 +246,102 @@ class ReleaseInstall(unittest.TestCase):
         for destination in self.destinations:
             for binary in BINARIES:
                 self.assertEqual((destination / binary).read_text(), "old")
+
+    def test_journal_records_phases_and_restore_preserves_operator_edits(self):
+        result = self.invoke(self.stage("candidate"), "--backup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup = self.the_backup()
+        journal = self.root / "backups" / "journal.log"
+        text = journal.read_text()
+        for phase in ("install_started", "backup_verified", "swap_complete",
+                      "installed_complete", "install_exit status=0"):
+            self.assertIn(phase, text)
+        # Operator edits the live .env and a TOML profile after backup;
+        # rollback must restore the backup contents live while keeping
+        # the edited versions as .pre-rollback.* siblings.
+        env_file = self.root / "opt" / "tg-ai-bot-teloxide" / ".env"
+        env_file.write_text("operator edited after backup\n")
+        profile = self.root / "etc" / "llm_profiles.toml"
+        profile.write_text("operator profile edit\n")
+        restored = self.restore(backup)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(env_file.read_text(), "synthetic tg-ai-bot-teloxide")
+        preserved = list(env_file.parent.glob(".env.pre-rollback.*"))
+        self.assertEqual(len(preserved), 1)
+        self.assertEqual(preserved[0].read_text(), "operator edited after backup\n")
+        self.assertEqual(profile.read_text(), "synthetic llm_profiles.toml")
+        preserved_profiles = list(profile.parent.glob("llm_profiles.toml.pre-rollback.*"))
+        self.assertEqual(len(preserved_profiles), 1)
+        self.assertEqual(preserved_profiles[0].read_text(), "operator profile edit\n")
+        self.assertIn("rollback_complete", journal.read_text())
+
+    def test_copy_failure_changes_neither_instance_and_journals_it(self):
+        # Simulated ENOSPC: every cp fails. Backup copies use cp for
+        # .env, so the install must abort before any swap, remove the
+        # partial backup, and leave the journal as durable evidence.
+        stub = self.root / "stubbin"
+        stub.mkdir()
+        failing_cp = stub / "cp"
+        failing_cp.write_text("#!/bin/sh\necho 'No space left on device' >&2\nexit 28\n")
+        failing_cp.chmod(0o755)
+        env = {**self.env, "PATH": f"{stub}:{os.environ['PATH']}"}
+        result = subprocess.run(["bash", str(SCRIPT), str(self.stage("candidate")), "--backup"],
+                                env=env, capture_output=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.backups(), [])
+        for destination in self.destinations:
+            self.assertEqual((destination / "tg_ai_bot_teloxide").read_text(), "old")
+            self.assertFalse(list(destination.glob(".release.*")))
+        journal = (self.root / "backups" / "journal.log").read_text()
+        self.assertIn("install_started", journal)
+        self.assertIn("partial_backup_removed", journal)
+
+    def test_sigterm_during_staging_changes_neither_instance(self):
+        # ln stub sleeps on its 40th invocation (staging copies after
+        # the backup phase), giving the test a deterministic window
+        # to SIGTERM the installer before any swap mv happens.
+        import signal
+        import time
+        stub = self.root / "stubbin"
+        stub.mkdir()
+        real_ln = os.path.realpath(os.environ.get("LN_PATH", "/usr/bin/ln"))
+        counter = self.root / "ln-count"
+        slow_ln = stub / "ln"
+        slow_ln.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            count=$(cat {counter} 2>/dev/null || echo 0)
+            count=$((count + 1))
+            printf %s "$count" > {counter}
+            if [ "$count" -eq 40 ]; then sleep 10; fi
+            exec {real_ln} "$@"
+            """))
+        slow_ln.chmod(0o755)
+        env = {**self.env, "PATH": f"{stub}:{os.environ['PATH']}"}
+        process = subprocess.Popen(
+            ["bash", str(SCRIPT), str(self.stage("candidate")), "--backup"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if counter.exists() and counter.read_text().strip() == "40":
+                break
+            if process.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertEqual(counter.read_text().strip(), "40")
+        process.send_signal(signal.SIGTERM)
+        _, stderr = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 143, stderr.decode())
+        for destination in self.destinations:
+            for binary in BINARIES:
+                self.assertEqual((destination / binary).read_text(), "old")
+            self.assertFalse(list(destination.glob(".release.*")))
+        journal = (self.root / "backups" / "journal.log").read_text()
+        self.assertIn("install_started", journal)
+        self.assertIn("install_exit status=143", journal)
+        self.assertNotIn("swap_complete", journal)
+        # The verified backup survives a staging-phase TERM, so a
+        # later rollback remains possible.
+        self.assertEqual(len(self.backups()), 1)
 
     def test_concurrent_installs_keep_one_complete_release_in_both_instances(self):
         stages = [self.stage("alpha"), self.stage("beta")]

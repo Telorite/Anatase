@@ -12,6 +12,11 @@ fn main() -> anyhow::Result<()> {
             "{variable} must be set (non-empty)"
         );
     }
+    // Mirror the main process's startup-mode parse so a typo'd
+    // ANATASE_STARTUP_MIGRATION_MODE fails this pre-restart gate
+    // instead of passing validation and failing at startup.
+    tg_ai_bot_teloxide::db::startup_migration_mode()?;
+    tg_ai_bot_teloxide::db::expected_database_name()?;
     let config = Config::from_env()?;
     config.validate_runtime_secrets()?;
     GenAiTransport::cached(config.llm_proxy_url.as_deref())?;

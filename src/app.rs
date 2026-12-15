@@ -18,7 +18,10 @@ use teloxide::{
 use crate::{
     config::Config,
     db::telegram::refresh_known_member_snapshots,
-    db::{build_pool, migrate},
+    db::{
+        StartupMigrationMode, build_pool, check_expected_database, migrate, startup_migration_mode,
+        verify_migration_journals,
+    },
     features::{self, jobs::worker::WorkerSupervisor},
     llm::genai_transport::GenAiTransport,
     state::AppState,
@@ -193,6 +196,9 @@ pub async fn run() -> anyhow::Result<()> {
 
     let config = Config::from_env()?;
     config.validate_runtime_secrets()?;
+    // Parse the migration startup mode next to the other startup-critical
+    // validation, before any Telegram preflight side effects.
+    let migration_mode = startup_migration_mode()?;
     #[cfg(feature = "ask")]
     if config.ask_python_sandbox_enabled {
         features::ask::python_sandbox::AskPythonSandbox::validate_runtime(&config).await?;
@@ -240,7 +246,17 @@ pub async fn run() -> anyhow::Result<()> {
     };
     let verified_id = AppState::verified_bot_id(me.id.0)?;
     let pool = build_pool().await?;
-    migrate(&pool).await?;
+    check_expected_database(&pool).await?;
+    match migration_mode {
+        StartupMigrationMode::Migrate => migrate(&pool).await?,
+        StartupMigrationMode::Verify => {
+            // Release mode: schema is verified read-only; applying
+            // migrations or GRANTs is a separate operator procedure
+            // (`migrate` binary) run before startup.
+            verify_migration_journals(&pool).await?;
+            tracing::info!("startup schema verification passed (verify mode)");
+        }
+    }
     let health = Arc::new(features::health::HealthRegistry::new());
     features::health::HealthRegistry::install_global(Arc::clone(&health));
     let mut workers = WorkerSupervisor::new();

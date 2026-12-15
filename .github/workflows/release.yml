@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  checks: read
 
 concurrency:
   group: nedobot-production-release
@@ -58,6 +59,23 @@ jobs:
             test "$(git rev-parse "$tag^{commit}")" = "$(git rev-parse HEAD)"
             git merge-base --is-ancestor HEAD origin/main
           fi
+      - name: Require successful required CI on exact SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The gate script must never come from the candidate tree
+          # being gated (`inputs.ref` checkout above): fetch it from
+          # the workflow's own commit ($GITHUB_SHA; for deploy=true
+          # that is main, enforced by the source step above) via the
+          # API instead. Build-only dispatches from other refs fetch
+          # from their own dispatch commit and must not be promoted
+          # manually; the deploy job is main/tag-gated regardless.
+          gh api "repos/${GITHUB_REPOSITORY}/contents/scripts/require_ci_checks.py?ref=${GITHUB_SHA}" \
+            -H "Accept: application/vnd.github.raw" \
+            > "$RUNNER_TEMP/require_ci_checks.py"
+          test -s "$RUNNER_TEMP/require_ci_checks.py"
+          python3 "$RUNNER_TEMP/require_ci_checks.py" "$(git rev-parse HEAD)" \
+            unit features postgres fuzz embedded-turso
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -66,19 +84,20 @@ jobs:
           cache-on-failure: true
       - name: Build release (default features = full single binary)
         run: cargo build --locked --release
-      - name: Guard production glibc compatibility (<= 2.39)
-        run: |
-          max_glibc=$(objdump -T target/release/tg_ai_bot_teloxide \
-            | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
-          echo "max required glibc: $max_glibc"
-          if [ "$(printf '%s\n%s\n' "$max_glibc" "GLIBC_2.39" | sort -V | tail -1)" != "GLIBC_2.39" ]; then
-            echo "binary requires newer glibc than production (2.39)" >&2
-            exit 1
-          fi
       - name: Collect artifacts
         run: |
           bash scripts/release_bundle.sh pack target/release dist
           while IFS= read -r binary; do
+            max_glibc=$(objdump -T "dist/$binary" \
+              | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 || true)
+            if [ -z "$max_glibc" ]; then
+              echo "could not determine glibc requirement for $binary; refusing" >&2
+              exit 1
+            fi
+            if [ "$(printf '%s\n%s\n' "$max_glibc" "GLIBC_2.39" | sort -V | tail -1)" != "GLIBC_2.39" ]; then
+              echo "$binary requires glibc $max_glibc, newer than production (2.39)" >&2
+              exit 1
+            fi
             dependencies=$(readelf -d "dist/$binary")
             if grep -Eq 'NEEDED.*\[lib(ssl|crypto)\.so' <<< "$dependencies"; then
               echo "unexpected OpenSSL dependency: $binary" >&2
@@ -87,6 +106,8 @@ jobs:
           done < <(bash dist/install_release_binaries.sh --list-binaries)
           rustc --version > dist/BUILD_INFO.txt
           git rev-parse HEAD >> dist/BUILD_INFO.txt
+          ( cd dist && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS )
+          bash dist/release_bundle.sh verify dist
       - uses: actions/upload-artifact@v4
         with:
           name: nedobot-release-${{ steps.source.outputs.commit }}
@@ -132,7 +153,7 @@ jobs:
             exit 1
           fi
           echo "STAGE_DIR=$stage" >> "$GITHUB_ENV"
-      - name: Atomic install, restart, verify
+      - name: Install, restart and verify (rollout-wide lock)
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -158,6 +179,24 @@ jobs:
             exit "$status"
           }
           trap cleanup_stage_on_exit EXIT
+          # One rollout-wide lock for preflight/install/restart/
+          # health/rollback below; the installer and its --restore
+          # path honour NEDOBOT_RELEASE_LOCK_HELD=1 instead of
+          # re-acquiring. Bounded wait: a still-running previous
+          # rollout fails this one closed instead of queueing blindly.
+          # The stage-cleanup trap above is already armed, so a refused
+          # lock does not leak the stage directory.
+          exec 9>/var/lock/nedobot-release.lock
+          flock -w 60 9 || { echo "previous rollout still holds the release lock; refusing" >&2; exit 1; }
+          export NEDOBOT_RELEASE_LOCK_HELD=1
+          install -d -m 0700 -- /var/backups/nedobot
+          touch /var/backups/nedobot/journal.log
+          chmod 0600 /var/backups/nedobot/journal.log
+          release_journal() {
+            printf '%s rollout %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" \
+              >> /var/backups/nedobot/journal.log 2>/dev/null || true
+          }
+          release_journal "started stage=$stage_dir expected_migration=$expected_migration_version"
           deploy_started_at=$(date --iso-8601=seconds)
           main_restarts_before=$(systemctl show tg-ai-bot-teloxide -p NRestarts --value)
           pvo_restarts_before=$(systemctl show nedobot-pvo -p NRestarts --value)
@@ -190,7 +229,9 @@ jobs:
           assert_database_at_expected_migration tg_ai_bot
           assert_database_at_expected_migration tg_ai_bot_pvo
           # Preflight uses systemd's EnvironmentFile parser, exactly like each service.
-          # Profiles and secrets are operator-owned and are never overwritten by CI.
+          # Profiles and secrets are operator-owned: the forward path never
+          # overwrites them; rollback restores the verified backup copies and
+          # preserves differing current files as *.pre-rollback.* siblings.
           for instance in tg-ai-bot-teloxide nedobot-pvo; do
             if [ "$instance" = tg-ai-bot-teloxide ]; then
               profile=/etc/tg-ai-bot/llm_profiles.toml
@@ -204,9 +245,11 @@ jobs:
               "$stage_dir/dist/validate_instance_config"
           done
 
+          release_journal "preflight_ok"
           rollback_on_failure() {
             status=$?
             trap - EXIT
+            release_journal "exit status=$status deployment_complete=$deployment_complete backup_dir=${backup_dir:-}"
             if [ "$status" -ne 0 ] && [ "$deployment_complete" != true ] \
               && [ -n "$backup_dir" ] && [ -d "$backup_dir" ]; then
               echo "deployment failed; restoring the verified pre-deploy backup"
@@ -269,6 +312,7 @@ jobs:
           fi
           test -n "$backup_dir"
           ( cd "$backup_dir" && sha256sum --strict --check --status SHA256SUMS )
+          release_journal "install_done backup_dir=$backup_dir"
 
           for instance in tg-ai-bot-teloxide nedobot-pvo; do
             bash "$stage_dir/dist/set_privacy_mode_observe.sh" "/opt/$instance/.env"
@@ -390,4 +434,5 @@ jobs:
           wait_for_unit_binary nedonews-mcp "$expected_mcp_sha" "$mcp_restarts_before"
           assert_no_journal_errors tg-ai-bot-teloxide nedobot-pvo nedonews-mcp
           deployment_complete=true
+          release_journal "rollout_complete"
           REMOTE

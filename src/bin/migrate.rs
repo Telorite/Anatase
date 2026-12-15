@@ -1,4 +1,6 @@
-use tg_ai_bot_teloxide::db::{build_pool, check_migration_journals, migrate};
+use tg_ai_bot_teloxide::db::{
+    build_pool, check_expected_database, check_migration_journals, migrate,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -9,6 +11,7 @@ async fn main() -> anyhow::Result<()> {
     if check_only {
         // Read-only operator preflight: report journal drift without
         // applying migrations or touching DDL/ACL.
+        check_expected_database(&pool).await?;
         let report = check_migration_journals(&pool).await?;
         println!("migration journal check: {}", report.describe());
         anyhow::ensure!(
@@ -18,6 +21,7 @@ async fn main() -> anyhow::Result<()> {
         println!("migration journals match the embedded sources");
         return Ok(());
     }
+    // check_expected_database runs inside migrate() itself.
     migrate(&pool).await?;
     println!("database migrations applied");
     Ok(())

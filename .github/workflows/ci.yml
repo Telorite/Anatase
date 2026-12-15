@@ -50,6 +50,7 @@ jobs:
       - name: Check release installer isolation and concurrency
         run: |
           python3 tests/release_install.py
+          python3 tests/require_ci_checks.py
           python3 tests/reviewed_spam_training.py
           python3 tests/test_cargo_test_checked.py
 

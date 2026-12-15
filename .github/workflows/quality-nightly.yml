@@ -23,7 +23,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  embedded-turso:
+  # Distinct job id on purpose: the release CI gate keys check-runs by
+  # name, and ci.yml has its own embedded-turso job for the release SHA.
+  embedded-turso-nightly:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

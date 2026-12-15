@@ -34,15 +34,15 @@ pub async fn build_pool() -> anyhow::Result<PgPool> {
 pub const MIGRATION_LOCK_TIMEOUT_MS: u64 = 120_000;
 
 pub fn migration_lock_timeout() -> anyhow::Result<std::time::Duration> {
-    match std::env::var("MIGRATION_LOCK_TIMEOUT_MS") {
-        Ok(raw) => {
+    match optional_env("MIGRATION_LOCK_TIMEOUT_MS")? {
+        Some(raw) => {
             let ms: u64 = raw.trim().parse().map_err(|_| {
                 anyhow::anyhow!("MIGRATION_LOCK_TIMEOUT_MS must be a positive integer")
             })?;
             anyhow::ensure!(ms > 0, "MIGRATION_LOCK_TIMEOUT_MS must be greater than 0");
             Ok(std::time::Duration::from_millis(ms))
         }
-        Err(_) => Ok(std::time::Duration::from_millis(MIGRATION_LOCK_TIMEOUT_MS)),
+        None => Ok(std::time::Duration::from_millis(MIGRATION_LOCK_TIMEOUT_MS)),
     }
 }
 
@@ -81,6 +81,10 @@ pub async fn acquire_migration_lock(
 }
 
 pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
+    // Single choke point for every entry point (app startup, migrate
+    // binary, helper bins): never apply migrations to a database the
+    // instance is not bound to.
+    check_expected_database(pool).await?;
     // Keep this macro adjacent to migrations so sqlx recompiles embedded migration changes,
     // including the explicit retirement of the unused LOLS mirror.
     // Touched with each migration addition because SQLx embeds this directory at compile time,
@@ -346,6 +350,75 @@ pub async fn check_migration_journals(pool: &PgPool) -> anyhow::Result<Migration
     Ok(report)
 }
 
+/// How the main process treats schema at startup. `Migrate` is the
+/// historical default (apply pending migrations); `Verify` is the
+/// release mode: read-only journal verification, no DDL/ACL, for
+/// operators who migrate both instances in a separate step first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupMigrationMode {
+    Migrate,
+    Verify,
+}
+
+pub fn parse_startup_migration_mode(raw: Option<&str>) -> anyhow::Result<StartupMigrationMode> {
+    match raw.map(str::trim) {
+        None | Some("migrate") => Ok(StartupMigrationMode::Migrate),
+        Some("verify") => Ok(StartupMigrationMode::Verify),
+        Some("") => {
+            anyhow::bail!("ANATASE_STARTUP_MIGRATION_MODE must not be empty when set")
+        }
+        Some(_) => anyhow::bail!("ANATASE_STARTUP_MIGRATION_MODE must be 'migrate' or 'verify'"),
+    }
+}
+
+/// Read an optional env var fail-closed: a present but non-UTF-8 value
+/// is a misconfiguration, not "unset".
+fn optional_env(name: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{name} must be valid UTF-8")
+        }
+    }
+}
+
+pub fn startup_migration_mode() -> anyhow::Result<StartupMigrationMode> {
+    parse_startup_migration_mode(optional_env("ANATASE_STARTUP_MIGRATION_MODE")?.as_deref())
+}
+
+/// Parse ANATASE_EXPECTED_DATABASE_NAME without connecting anywhere,
+/// so `validate_instance_config` can mirror the startup check.
+pub fn expected_database_name() -> anyhow::Result<Option<String>> {
+    let Some(raw) = optional_env("ANATASE_EXPECTED_DATABASE_NAME")? else {
+        return Ok(None);
+    };
+    let expected = raw.trim();
+    anyhow::ensure!(
+        !expected.is_empty(),
+        "ANATASE_EXPECTED_DATABASE_NAME must not be empty when set"
+    );
+    Ok(Some(expected.to_string()))
+}
+
+/// Instance-to-database binding: when ANATASE_EXPECTED_DATABASE_NAME
+/// is set, the connected database must be exactly that name, so a
+/// swapped `.env` fails before any migration or verification runs
+/// against the wrong database. Unset means "no binding configured".
+pub async fn check_expected_database(pool: &PgPool) -> anyhow::Result<()> {
+    let Some(expected) = expected_database_name()? else {
+        return Ok(());
+    };
+    let actual: String = sqlx::query_scalar("select current_database()")
+        .fetch_one(pool)
+        .await?;
+    anyhow::ensure!(
+        actual == expected,
+        "connected to database {actual}, but ANATASE_EXPECTED_DATABASE_NAME expects {expected}; refusing to continue (possible swapped .env)"
+    );
+    Ok(())
+}
+
 /// Verify-only startup gate: succeeds only when both journals fully
 /// match the embedded sources and the poll index is valid and ready.
 pub async fn verify_migration_journals(pool: &PgPool) -> anyhow::Result<MigrationJournalReport> {
@@ -404,6 +477,31 @@ mod tests {
     fn test_url() -> String {
         std::env::var("TEST_DATABASE_URL")
             .expect("TEST_DATABASE_URL must be set by scripts/test.sh")
+    }
+
+    #[test]
+    fn startup_migration_mode_parsing_is_strict() {
+        assert_eq!(
+            parse_startup_migration_mode(None).unwrap(),
+            StartupMigrationMode::Migrate
+        );
+        assert!(parse_startup_migration_mode(Some("")).is_err());
+        assert!(parse_startup_migration_mode(Some("  ")).is_err());
+        assert_eq!(
+            parse_startup_migration_mode(Some(" migrate ")).unwrap(),
+            StartupMigrationMode::Migrate
+        );
+        assert_eq!(
+            parse_startup_migration_mode(Some("verify")).unwrap(),
+            StartupMigrationMode::Verify
+        );
+        // Unknown values fail closed and never echo the raw value,
+        // which could be a mistyped secret.
+        let error = parse_startup_migration_mode(Some("supersecretvalue"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ANATASE_STARTUP_MIGRATION_MODE"), "{error}");
+        assert!(!error.contains("supersecretvalue"), "{error}");
     }
 
     #[tokio::test]
