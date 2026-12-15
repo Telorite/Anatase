@@ -406,18 +406,26 @@ def mcp_require_rows(response):
 
 
 def mcp_require_scope_rejection(response):
-    """Negative-read oracle: the structured error text (rpc error
-    message or tool-error texts) must carry the canonical scope
-    phrase. An empty/ok response or an unrelated error raises."""
-    texts = []
+    """Negative-read oracle: acceptance requires a structured error
+    carrying the canonical scope phrase - either a JSON-RPC
+    ``error.message`` or a tool result with ``is_error=true`` whose
+    text blocks contain the phrase. A successful result that merely
+    contains the phrase somewhere in its payload (e.g. row text)
+    must NOT pass: scope enforcement has to be an error, not data."""
+    phrase = "outside the configured instance scope"
     if response.get("_error") is not None:
         error = response["_error"]
-        texts.append(error.get("message", "") if isinstance(error, dict) else str(error))
-    texts.extend(response.get("texts") or [])
-    joined = "\n".join(texts)
-    if "outside the configured instance scope" not in joined:
-        raise AssertionError(f"expected scope rejection, got: {response!r}")
-    return joined
+        message = error.get("message", "") if isinstance(error, dict) else str(error)
+        if phrase in message:
+            return message
+        raise AssertionError(f"expected scope rejection, got rpc error: {response!r}")
+    if response.get("is_error"):
+        joined = "\n".join(response.get("texts") or [])
+        if phrase in joined:
+            return joined
+        raise AssertionError(f"expected scope rejection, got tool error: {response!r}")
+    raise AssertionError(
+        f"expected structured MCP error, got successful result: {response!r}")
 
 
 def parse_manifest_scope(text):
@@ -488,10 +496,23 @@ def run_selftest():
     expect("scope phrase in tool error accepted",
            lambda: mcp_require_scope_rejection(
                {"is_error": True, "texts": ["outside the configured instance scope"]}), True)
+    expect("scope phrase in rpc error.message accepted",
+           lambda: mcp_require_scope_rejection(
+               {"_error": {"code": -32600,
+                           "message": "bad: outside the configured instance scope"}}), True)
     expect("unrelated error is not scope rejection",
            lambda: mcp_require_scope_rejection({"is_error": True, "texts": ["boom"]}), False)
     expect("ok empty rows is not scope rejection",
            lambda: mcp_require_scope_rejection({"parsed": {"rows": []}}), False)
+    expect("phrase inside successful rows is not scope rejection",
+           lambda: mcp_require_scope_rejection({
+               "is_error": False,
+               "texts": ['{"rows":[{"text":"outside the configured instance scope"}]}'],
+               "parsed": {"rows": [{"text": "outside the configured instance scope"}]}}), False)
+    expect("phrase in rpc error without structure still needs message",
+           lambda: mcp_require_scope_rejection(
+               {"_error": {"code": -32600, "message": "boom"},
+                "texts": ["outside the configured instance scope"]}), False)
 
     def manifest_strict():
         scope = parse_manifest_scope(
@@ -1009,6 +1030,28 @@ def main():
 
         mcp_ok = True
         try:
+            # Cross-DB probes with unambiguous DB isolation: plant a
+            # marker row carrying the OTHER instance's allowed chat_id
+            # ONLY in the other database (message 2003/chat A lives
+            # solely in DB_B; message 2004/chat B solely in DB_A). A
+            # scoped query for that chat+id against this instance's
+            # MCP must return zero rows - anything else means the
+            # client read across databases. (Querying the other
+            # instance's own message instead would conflate chat
+            # scope with DB isolation: a missing row proves neither.)
+            sql(f"insert into telegram_messages (chat_id, message_id, text) values "
+                f"({CHAT_ID}, 2003, 'cross-db-marker-only-in-b')", db=DB_B)
+            sql(f"insert into telegram_messages (chat_id, message_id, text) values "
+                f"({CHAT_ID_B}, 2004, 'cross-db-marker-only-in-a')")
+            markers_planted = (
+                int(sql("select count(*) from telegram_messages where message_id = 2003", db=DB_B)) == 1
+                and int(sql("select count(*) from telegram_messages where message_id = 2003")) == 0
+                and int(sql("select count(*) from telegram_messages where message_id = 2004")) == 1
+                and int(sql("select count(*) from telegram_messages where message_id = 2004", db=DB_B)) == 0)
+            metrics["mcp_cross_db_markers_planted"] = bool(markers_planted)
+            print(f"metric mcp_cross_db_markers_planted={bool(markers_planted)}")
+            mcp_ok = mcp_ok and bool(markers_planted)
+
             manifest_a = Path(workdir) / "mcp_manifest_a.toml"
             provision_and_manifest(database_url, config_path, manifest_a)
             client_a = McpStdioClient(mcp_binary, mcp_env(database_url, manifest_a, config_path))
@@ -1036,7 +1079,7 @@ def main():
                 leaked = mcp_select(client_a, "telegram_messages",
                                     ["chat_id", "message_id"],
                                     [{"column": "chat_id", "op": "eq", "value": CHAT_ID},
-                                     {"column": "message_id", "op": "eq", "value": 2002}])
+                                     {"column": "message_id", "op": "eq", "value": 2003}])
                 # Cross-DB read must succeed as a query and return zero
                 # rows; an errored query is a failure, not an empty read.
                 leaked_rows = check_positive(leaked)
@@ -1075,7 +1118,7 @@ def main():
                 leaked_b = mcp_select(client_b, "telegram_messages",
                                       ["chat_id", "message_id"],
                                       [{"column": "chat_id", "op": "eq", "value": CHAT_ID_B},
-                                       {"column": "message_id", "op": "eq", "value": 2001}])
+                                       {"column": "message_id", "op": "eq", "value": 2004}])
                 leaked_rows_b = check_positive(leaked_b)
                 leaked_b_ok = leaked_rows_b is not None and len(leaked_rows_b) == 0
                 metrics["mcp_b_cross_db_read_ok"] = bool(leaked_b_ok)
