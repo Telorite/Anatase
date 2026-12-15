@@ -9,6 +9,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/install_release_binaries.sh"
 BUNDLE = SCRIPT.with_name("release_bundle.sh")
 PRIVACY_POLICY = SCRIPT.with_name("set_privacy_mode_observe.sh")
+STARTUP_VERIFY_POLICY = SCRIPT.with_name("set_startup_verify_mode.sh")
 WORKFLOW = SCRIPT.parents[1] / ".github/workflows/release.yml"
 BINARIES = ("tg_ai_bot_teloxide", "nedonews_mcp_http", "chat_db_mcp",
             "probe_new_user_audit", "spam_cascade", "spam_decision", "retry_pending_comments", "reconcile_comment_delivery", "backfill_rich_messages",
@@ -193,12 +194,43 @@ class ReleaseInstall(unittest.TestCase):
         self.assertEqual(environment_file.read_text(), expected)
         self.assertNotIn(b"synthetic-secret", result.stdout + result.stderr)
 
+    def test_startup_verify_mode_update_is_idempotent_preserves_other_values_and_file_mode(self):
+        environment_file = self.root / "opt" / "tg-ai-bot-teloxide" / ".env"
+        environment_file.write_text(
+            "TOKEN=synthetic-secret\n"
+            "ANATASE_STARTUP_MIGRATION_MODE=migrate\n"
+            "# ANATASE_STARTUP_MIGRATION_MODE=verify\n"
+            "ANATASE_STARTUP_MIGRATION_MODE = verify\n"
+        )
+        environment_file.chmod(0o640)
+        result = subprocess.run(["bash", str(STARTUP_VERIFY_POLICY), str(environment_file)],
+                                env=self.env, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = (
+            "TOKEN=synthetic-secret\n"
+            "# ANATASE_STARTUP_MIGRATION_MODE=verify\n"
+            "ANATASE_STARTUP_MIGRATION_MODE=verify\n"
+        )
+        self.assertEqual(environment_file.read_text(), expected)
+        self.assertEqual(environment_file.stat().st_mode & 0o777, 0o640)
+        result = subprocess.run(["bash", str(STARTUP_VERIFY_POLICY), str(environment_file)],
+                                env=self.env, capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(environment_file.read_text(), expected)
+        self.assertNotIn(b"synthetic-secret", result.stdout + result.stderr)
+
     def test_release_workflow_shell_syntax_and_sequential_restart_rollback_gates(self):
         workflow = WORKFLOW.read_text()
         self.assertIn(
             "dist/set_privacy_mode_observe.sh \"$VPS_USER@$VPS_HOST:$stage/dist/\"",
             workflow,
         )
+        # Release startup is verify-only and the bundle must not
+        # change ACL: the deploy script prechecks the operator GRANT
+        # read-only instead of issuing it.
+        self.assertIn("set_startup_verify_mode.sh", workflow)
+        self.assertIn("has_column_privilege", workflow)
+        self.assertNotIn("-c 'GRANT SELECT", workflow)
         start = workflow.index("<<'REMOTE'\n") + len("<<'REMOTE'\n")
         end = workflow.index("\n          REMOTE\n", start)
         remote = textwrap.dedent(workflow[start:end])
@@ -237,6 +269,21 @@ class ReleaseInstall(unittest.TestCase):
         self.assertLess(
             remote.index("assert_database_at_expected_migration tg_ai_bot_pvo"),
             remote.index("# Keep the two polling services on separate restart/health steps."),
+        )
+        # Verify contract is mirrored in preflight (staged migrate
+        # --check) and the operator GRANT is prechecked before any
+        # restart; verify-mode is set after install, before restarts.
+        install_at = remote.index(
+            'install_output="$(bash "$stage_dir/dist/install_release_binaries.sh"')
+        self.assertLess(remote.index('"$stage_dir/dist/migrate" --check'), install_at)
+        self.assertLess(remote.index("has_column_privilege"), install_at)
+        self.assertLess(
+            install_at,
+            remote.index('bash "$stage_dir/dist/set_startup_verify_mode.sh"'),
+        )
+        self.assertLess(
+            remote.index('bash "$stage_dir/dist/set_startup_verify_mode.sh"'),
+            rollout,
         )
 
     def test_missing_binary_changes_neither_instance(self):

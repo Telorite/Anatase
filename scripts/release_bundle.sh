@@ -16,6 +16,7 @@ case "${1:-}" in
         done <<< "$names"
         install -m 0755 -- "$installer" "${BASH_SOURCE[0]}" "$bundle/"
         install -m 0755 -- "$script_dir/set_privacy_mode_observe.sh" "$bundle/"
+        install -m 0755 -- "$script_dir/set_startup_verify_mode.sh" "$bundle/"
         ( cd "$bundle" && sha256sum -- * > SHA256SUMS )
         bash "$bundle/release_bundle.sh" verify "$bundle"
         ;;
@@ -23,7 +24,7 @@ case "${1:-}" in
         cd -- "${2:?missing bundle directory}"
         sha256sum --strict --check --status SHA256SUMS
         names="$(bash install_release_binaries.sh --list-binaries)"
-        expected="$(printf '%s\n' "$names" install_release_binaries.sh release_bundle.sh set_privacy_mode_observe.sh | LC_ALL=C sort)"
+        expected="$(printf '%s\n' "$names" install_release_binaries.sh release_bundle.sh set_privacy_mode_observe.sh set_startup_verify_mode.sh | LC_ALL=C sort)"
         # BUILD_INFO.txt is optional at pack time but, when present, it
         # must be covered by SHA256SUMS like every other bundle file.
         if [ -f BUILD_INFO.txt ]; then

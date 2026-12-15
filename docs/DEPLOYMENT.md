@@ -1723,19 +1723,30 @@ git push origin deploy-YYYY-MM-DD-scope
 TOML-профиля в закрытый каталог под `/var/backups/nedobot`, проверяет копии и
 выводит путь в журнал. `ABSENT`, если есть, перечисляет бинарники, которых до
 установки не было. Во время rollout workflow меняет в `.env` только
-`NEDOBOT_PRIVACY_MODE_POLICY=observe`. При ошибке health gate installer
+`NEDOBOT_PRIVACY_MODE_POLICY=observe` и
+`ANATASE_STARTUP_MIGRATION_MODE=verify`. При ошибке health gate installer
 проверяет backup и пытается восстановить бинарники и `.env`, после чего
 workflow по очереди перезапускает сервисы и проверяет их hashes. Если rollback
 или его health check не проходит, job завершится ошибкой и потребует operator
 intervention. Частичные backup удаляются; уже завершённый backup остаётся для
 расследования.
 
-Профили backup-ятся для аудита, но автоматически не восстанавливаются, так как
-workflow их не меняет. Бинарь запускает SQLx migrations при старте, поэтому
-workflow до установки требует, чтобы обе БД уже находились ровно на migration
-version собранного артефакта и не содержали failed migration rows. Обычный
-binary rollout не запускает schema migrations неявно и не требует PostgreSQL
-backup; если gate не проходит, deployment останавливается до замены файлов.
+Профили backup-ятся и при rollback восстанавливаются из проверенного
+бэкапа; отличающиеся текущие версии сохраняются рядом как
+`*.pre-rollback.*`, а не затираются молча. Release rollout выставляет
+`ANATASE_STARTUP_MIGRATION_MODE=verify` в обоих `.env`: бинарь при старте
+только проверяет оба журнала миграций read-only и отказывается стартовать
+при дрейфе, DDL/ACL при старте не меняет. Поэтому workflow до установки
+требует, чтобы обе БД уже находились ровно на migration version собранного
+артефакта и не содержали failed migration rows, а новая схема применялась
+заранее отдельной операторкой процедурой (`migrate`-бинарь + бэкап обеих БД).
+Обычный binary rollout не запускает schema migrations неявно и не требует
+PostgreSQL backup; если gate не проходит, deployment останавливается до
+замены файлов. Грант чтения MCP тоже не выдаётся бандлом: workflow только
+проверяет read-only наличие операторского гранта
+(`GRANT SELECT (chat_id, message_id, embedding, embedding_model, status)
+ON TABLE public.telegram_message_embeddings_gemma2 TO nedobot_mcp_ro`)
+и при отсутствии останавливает rollout до рестартов.
 Намеренная миграция требует отдельной проверенной процедуры с предварительным
 backup обеих БД, проверкой backup и планом восстановления. БД автоматически не
 восстанавливаются, чтобы не терять записи после старта сервисов. Для rollback

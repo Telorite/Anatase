@@ -1,0 +1,17 @@
+{
+  "failures": [],
+  "metrics": {
+    "db_outage_update_recovered": true,
+    "error_log_lines_outside_windows": 0,
+    "http429_served": 1,
+    "ingest_lag_max_s": 0.232,
+    "messages_distinct": 8,
+    "messages_total": 8,
+    "oldest_pending_intent_age_s": 0.0,
+    "pending_voice_jobs": 0,
+    "profile_refresh_intents_total": 8,
+    "readiness_s": 0.1,
+    "restart_readiness_s": 0.301,
+    "sigterm_exit_code": 0
+  }
+}

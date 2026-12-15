@@ -106,6 +106,7 @@ jobs:
           done < <(bash dist/install_release_binaries.sh --list-binaries)
           rustc --version > dist/BUILD_INFO.txt
           git rev-parse HEAD >> dist/BUILD_INFO.txt
+          printf 'cargo_lock_sha256=%s\n' "$(sha256sum Cargo.lock | awk '{print $1}')" >> dist/BUILD_INFO.txt
           ( cd dist && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS )
           bash dist/release_bundle.sh verify dist
       - uses: actions/upload-artifact@v4
@@ -223,9 +224,12 @@ jobs:
               return 1
             fi
           }
-          # Приложение запускает SQLx migrations при старте. Запрещаем незаметно
-          # менять production schema при выкладке бинаря; для этого нужна отдельная
-          # операторская процедура с backup.
+          # Release startup is verify-only (set below): the binary
+          # refuses to start on schema drift instead of applying DDL.
+          # Mirror that contract in preflight (max version here, full
+          # `migrate --check` per instance below) so a drifted DB stops
+          # the rollout before installation, not at first restart.
+          # Schema changes need a separate operator procedure with backup.
           assert_database_at_expected_migration tg_ai_bot
           assert_database_at_expected_migration tg_ai_bot_pvo
           # Preflight uses systemd's EnvironmentFile parser, exactly like each service.
@@ -235,15 +239,52 @@ jobs:
           for instance in tg-ai-bot-teloxide nedobot-pvo; do
             if [ "$instance" = tg-ai-bot-teloxide ]; then
               profile=/etc/tg-ai-bot/llm_profiles.toml
+              database=tg_ai_bot
             else
               profile=/etc/tg-ai-bot/pvo-llm_profiles.toml
+              database=tg_ai_bot_pvo
             fi
             systemd-run --quiet --wait --pipe --collect \
               --property="WorkingDirectory=/opt/$instance" \
               --property="EnvironmentFile=/opt/$instance/.env" \
               --setenv="LLM_PROFILES_PATH=$profile" \
               "$stage_dir/dist/validate_instance_config"
+            # Mirror the verify-only startup contract exactly, with
+            # the shipped binary, before anything is installed: both
+            # journals (versions/checksums/success), poll journal,
+            # poll index validity/readiness, and DB binding. A DB
+            # that passes the max-version assert above but would fail
+            # verify startup must stop the rollout here, not at the
+            # first service restart.
+            systemd-run --quiet --wait --pipe --collect \
+              --property="WorkingDirectory=/opt/$instance" \
+              --property="EnvironmentFile=/opt/$instance/.env" \
+              --setenv="LLM_PROFILES_PATH=$profile" \
+              --setenv="ANATASE_EXPECTED_DATABASE_NAME=$database" \
+              "$stage_dir/dist/migrate" --check
           done
+
+          # The bundle must not change ACL: the MCP read grant is a
+          # separate operator procedure applied before rollout.
+          # Preflight it here, before any restart, and fail closed
+          # if absent instead of granting during deployment.
+          # Required operator GRANT:
+          # GRANT SELECT (chat_id, message_id, embedding,
+          #   embedding_model, status)
+          #   ON TABLE public.telegram_message_embeddings_gemma2
+          #   TO nedobot_mcp_ro;
+          grant_ok="$(podman exec tg-ai-bot-postgres psql -XAt \
+            -v ON_ERROR_STOP=1 -U tg_ai_bot -d tg_ai_bot \
+            -c "select has_column_privilege('nedobot_mcp_ro', 'public.telegram_message_embeddings_gemma2', 'chat_id', 'SELECT')
+              and has_column_privilege('nedobot_mcp_ro', 'public.telegram_message_embeddings_gemma2', 'message_id', 'SELECT')
+              and has_column_privilege('nedobot_mcp_ro', 'public.telegram_message_embeddings_gemma2', 'embedding', 'SELECT')
+              and has_column_privilege('nedobot_mcp_ro', 'public.telegram_message_embeddings_gemma2', 'embedding_model', 'SELECT')
+              and has_column_privilege('nedobot_mcp_ro', 'public.telegram_message_embeddings_gemma2', 'status', 'SELECT')")"
+          if [ "$grant_ok" != t ]; then
+            echo "nedobot_mcp_ro is missing the embeddings SELECT grant; apply the operator GRANT procedure before rollout" >&2
+            exit 1
+          fi
+          release_journal "mcp_grant_prechecked"
 
           release_journal "preflight_ok"
           rollback_on_failure() {
@@ -321,6 +362,22 @@ jobs:
               /usr/bin/env | awk -F= '$1 == "NEDOBOT_PRIVACY_MODE_POLICY" {print $2}')"
             test "$policy_value" = observe
           done
+
+          # Release startup is verify-only: the binary checks both
+          # migration journals read-only and refuses to start on drift
+          # instead of applying DDL/ACL. Schema changes are applied
+          # beforehand by the separate operator `migrate` procedure;
+          # the preflight above already required both DBs at the
+          # artifact's migration version. Rollback restores the
+          # previous .env (and its startup mode) from the backup.
+          for instance in tg-ai-bot-teloxide nedobot-pvo; do
+            bash "$stage_dir/dist/set_startup_verify_mode.sh" "/opt/$instance/.env"
+            verify_value="$(systemd-run --quiet --wait --pipe --collect \
+              --property="EnvironmentFile=/opt/$instance/.env" \
+              /usr/bin/env | awk -F= '$1 == "ANATASE_STARTUP_MIGRATION_MODE" {print $2}')"
+            test "$verify_value" = verify
+          done
+          release_journal "startup_verify_mode_set"
 
           assert_unit_binary() {
             unit="$1"
@@ -427,9 +484,6 @@ jobs:
           assert_privacy_policy nedobot-pvo
           assert_no_journal_errors nedobot-pvo
 
-          podman exec tg-ai-bot-postgres psql -v ON_ERROR_STOP=1 \
-            -U tg_ai_bot -d tg_ai_bot \
-            -c 'GRANT SELECT (chat_id, message_id, embedding, embedding_model, status) ON TABLE public.telegram_message_embeddings_gemma2 TO nedobot_mcp_ro'
           systemctl restart nedonews-mcp
           wait_for_unit_binary nedonews-mcp "$expected_mcp_sha" "$mcp_restarts_before"
           assert_no_journal_errors tg-ai-bot-teloxide nedobot-pvo nedonews-mcp

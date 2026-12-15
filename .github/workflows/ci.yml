@@ -341,6 +341,17 @@ jobs:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
         run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test manual_moderation -- --ignored
 
+      - name: Run mock Bot API E2E gate with numeric thresholds
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          RUST_MIN_STACK: "8388608"
+        run: |
+          cargo build --locked --bin tg_ai_bot_teloxide --bin migrate
+          E2E_BOT_BINARY="$PWD/target/debug/tg_ai_bot_teloxide" \
+          E2E_MIGRATE_BINARY="$PWD/target/debug/migrate" \
+          E2E_PSQL=psql \
+          python3 scripts/e2e_mock_gate.py
+
   # Keep the existing required "rust" check name; a skipped or cancelled
   # lane must not be reported as a successful aggregate.
   rust:

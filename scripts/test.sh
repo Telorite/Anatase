@@ -39,6 +39,7 @@ TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --lib features::url_relations::t
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --features manual-moderation --test manual_moderation -- --ignored
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --lib db::tests::migration_lock_wait_is_bounded -- --ignored --exact
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --lib db::tests::journal_check_detects_drift_on_scratch_database -- --ignored --exact
+TEST_DATABASE_URL="$TEST_DATABASE_URL" E2E_BOT_BINARY="$PWD/target/debug/tg_ai_bot_teloxide" E2E_MIGRATE_BINARY="$PWD/target/debug/migrate" E2E_PSQL="${E2E_PSQL:-psql}" python3 scripts/e2e_mock_gate.py
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --test chat_db_mcp transport::ask_mcp_client_starts_canonical_rmcp_child_with_env_clear_allowlist -- --ignored --exact
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --test chat_db_mcp visibility::public_mcp_projects_bot_sender_chat_and_sent_voice_transcript -- --ignored --exact
 TEST_DATABASE_URL="$TEST_DATABASE_URL" run_test --test chat_db_mcp ingress::disposable_update_ingress_roundtrips_through_official_mcp_client -- --ignored --exact

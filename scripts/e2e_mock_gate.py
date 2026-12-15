@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""Black-box E2E gate: real bot binary vs mock Bot API + disposable PG.
+
+Spawns the bot (TELOXIDE_API_URL -> local mock), feeds Telegram
+updates through the mock's getUpdates, and gates numeric metrics:
+polling readiness, ingest lag, 429 recovery, graceful-stop drain,
+restart resume without duplicates, and queue ages (oldest pending
+profile-refresh intent / voice job). A DB-outage phase measures
+whether the update is recovered after PostgreSQL returns; the
+result is reported but not gated, because offset-at-yield ingest
+is a known structural limitation tracked in
+docs/PROD_READY_GAP_12_14.md (#5) — the gate records it instead of
+hiding it.
+
+Env: E2E_BOT_BINARY, E2E_MIGRATE_BINARY (default: sibling of bot),
+E2E_PSQL (prefix, e.g. "podman exec -i tg-ai-bot-postgres-dev psql"),
+PG* connection settings (defaults: local dev cluster on 5433),
+E2E_KEEP_DB=1 to keep the scratch database.
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+DB = "e2e_mock_gate"
+CHAT_ID = -1002101
+BOT_ID = 123456  # must match the TELOXIDE_TOKEN prefix used below
+USER_BASE = 889900000
+
+# Numeric gate thresholds (seconds unless noted).
+GATE = {
+    "readiness_s": 30.0,
+    "ingest_lag_max_s": 10.0,
+    "drain_sigterm_s": 15.0,
+    "restart_readiness_s": 30.0,
+    "oldest_pending_intent_age_s": 300.0,
+    "errors_outside_outage": 0,
+}
+
+
+def pg_env():
+    env = dict(os.environ)
+    env.setdefault("PGHOST", "127.0.0.1")
+    env.setdefault("PGPORT", "5433")
+    env.setdefault("PGUSER", "tg_ai_bot_dev")
+    env["PGPASSWORD"] = os.environ.get("E2E_PGPASSWORD", "tg_ai_bot_dev")
+    # CI (scripts/test.sh) provides TEST_DATABASE_URL; reuse its
+    # cluster coordinates (the scratch database name stays ours).
+    test_url = env.get("TEST_DATABASE_URL")
+    if test_url:
+        from urllib.parse import urlparse
+        parsed = urlparse(test_url)
+        if parsed.hostname:
+            env["PGHOST"] = parsed.hostname
+        if parsed.port:
+            env["PGPORT"] = str(parsed.port)
+        if parsed.username:
+            env["PGUSER"] = parsed.username
+        if parsed.password:
+            env["PGPASSWORD"] = parsed.password
+    return env
+
+
+def psql_prefix():
+    raw = os.environ.get("E2E_PSQL") or os.environ.get("REHEARSAL_PSQL")
+    return shlex.split(raw) if raw else ["psql"]
+
+
+def sql(query, db=DB, timeout=60):
+    cmd = psql_prefix() + ["-XAt", "-v", "ON_ERROR_STOP=1",
+                           "-U", pg_env()["PGUSER"], "-d", db, "-c", query]
+    result = subprocess.run(cmd, env=pg_env(), capture_output=True, text=True, timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(f"psql failed: {result.stderr.strip()[:300]}")
+    return result.stdout.strip()
+
+
+class MockBotApi:
+    def __init__(self):
+        self.lock = threading.Condition()
+        self.updates = []
+        self.next_update_id = 900000
+        self.effects = []
+        self.get_updates_calls = 0
+        self.http429_served = 0
+        self.fail_429_remaining = 0
+        self.max_offset_seen = 0
+
+    def enqueue(self, kind_payload):
+        with self.lock:
+            self.next_update_id += 1
+            update = {"update_id": self.next_update_id}
+            update.update(kind_payload)
+            self.updates.append(update)
+            self.lock.notify_all()
+            return self.next_update_id, time.monotonic()
+
+    def message_update(self, message_id, user_id, text):
+        now = int(time.time())
+        return self.enqueue({"message": {
+            "message_id": message_id,
+            "date": now,
+            "chat": {"id": CHAT_ID, "type": "supergroup", "title": "E2E synthetic"},
+            "from": {"id": user_id, "is_bot": False, "first_name": "E2E"},
+            "text": text,
+        }})
+
+    def handle(self, method, payload):
+        with self.lock:
+            self.effects.append((method, payload, time.monotonic()))
+            method = method.lower()
+            if method == "getupdates":
+                self.get_updates_calls += 1
+                offset = int(payload.get("offset") or 0)
+                self.max_offset_seen = max(self.max_offset_seen, offset)
+                if self.fail_429_remaining > 0:
+                    self.fail_429_remaining -= 1
+                    self.http429_served += 1
+                    return 429, {"ok": False, "error_code": 429,
+                                 "description": "Too Many Requests: retry after 1",
+                                 "parameters": {"retry_after": 1}}
+                # Long-poll: wait (releasing the lock) until updates
+                # arrive or the requested timeout elapses, capped so
+                # control changes (429 injection) stay responsive.
+                timeout_s = min(float(payload.get("timeout") or 0), 5.0)
+                deadline = time.monotonic() + timeout_s
+                while True:
+                    ready = [u for u in self.updates if u["update_id"] >= offset]
+                    if ready or time.monotonic() >= deadline:
+                        return 200, {"ok": True, "result": ready}
+                    self.lock.wait(timeout=min(deadline - time.monotonic(), 1.0))
+            if method == "getme":
+                return 200, {"ok": True, "result": {
+                    "id": BOT_ID, "is_bot": True, "first_name": "Mock",
+                    "username": "mock_bot", "can_join_groups": True,
+                    "can_read_all_group_messages": True,
+                    "supports_inline_queries": False,
+                    "needs_inline_query_location": False,
+                    "can_connect_to_business": False,
+                    "supports_guest_queries": False,
+                    "supports_join_request_queries": False,
+                    "has_topics_enabled": False,
+                    "allows_users_to_create_topics": False,
+                    "has_topic_sidebar": False,
+                    "can_manage_bots": False,
+                    "has_main_web_app": False}}
+            if method == "getchat":
+                chat_id = payload.get("chat_id", CHAT_ID)
+                return 200, {"ok": True, "result": {
+                    "id": chat_id, "type": "supergroup", "title": "E2E synthetic",
+                    "max_reaction_count": 3,
+                    "accepted_gift_types": {"unlimited_gifts": True,
+                                            "limited_gifts": True,
+                                            "unique_gifts": True,
+                                            "premium_subscription": True}}}
+            if method == "getchatmember":
+                return 200, {"ok": True, "result": {
+                    "status": "member",
+                    "user": {"id": payload.get("user_id", BOT_ID),
+                             "is_bot": payload.get("user_id", BOT_ID) == BOT_ID,
+                             "first_name": "Mock"}}}
+            if method == "sendmessage":
+                return 200, {"ok": True, "result": {
+                    "message_id": 5000 + len(self.effects),
+                    "date": int(time.time()),
+                    "chat": {"id": payload.get("chat_id", CHAT_ID),
+                             "type": "supergroup"}}}
+            if method == "getfile":
+                return 200, {"ok": True, "result": {
+                    "file_id": payload.get("file_id", "fixture"),
+                    "file_unique_id": "fixture-unique", "file_size": 0}}
+            if method == "exportchatinvitelink":
+                return 200, {"ok": True, "result": "https://t.me/+fixture"}
+            if method == "getwebhookinfo":
+                return 200, {"ok": True, "result": {
+                    "url": "", "has_custom_certificate": False,
+                    "pending_update_count": 0}}
+            return 200, {"ok": True, "result": True}
+
+
+def make_handler(mock):
+    class Handler(BaseHTTPRequestHandler):
+        # HTTP/1.0 close-per-request: simplest correct framing for reqwest.
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b"{}"
+            try:
+                payload = json.loads(body or b"{}")
+            except json.JSONDecodeError:
+                payload = {}
+            method = self.path.rsplit("/", 1)[-1]
+            if method.lower() != "getupdates":
+                print(f"mock {self.command} {self.path} body={body[:200]!r}", file=sys.stderr, flush=True)
+            status, data = mock.handle(method, payload)
+            encoded = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                self.wfile.write(encoded)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # bot shut the long-poll down mid-response (SIGTERM)
+
+        do_GET = do_POST
+
+    return Handler
+
+
+def build_config(workdir):
+    text = (REPO / "config" / "llm_profiles.toml.example").read_text()
+    text = text.replace("-1001932061163", str(CHAT_ID))
+    text = text.replace("5939287960", str(USER_BASE + 1))
+    text = text.replace('static_files_dir = "/opt/tg-ai-bot-teloxide/static"',
+                        f'static_files_dir = "{workdir}/static"')
+    text = re.sub(r'sqlite_path = "[^"]*"', f'sqlite_path = "{workdir}/spam.sqlite"', text)
+    # Drop first-comment routes (the synthetic chat is not a discussion
+    # target) and disable the feature block for this harness.
+    text = re.sub(r"\[\[first_comment\.routes\]\][^\[]*?(?=\n\[|\Z)", "", text, flags=re.S)
+    text = text.replace("[first_comment]\nenabled = true", "[first_comment]\nenabled = false")
+    text = text.replace("youtube_subtitles_enabled = true", "youtube_subtitles_enabled = false")
+    # Enable the new-user audit so profile-refresh intents are really
+    # recorded at ingest (otherwise the intent-age metric is vacuous).
+    # With a [moderation] section present, Config derives
+    # new_user_audit_enabled from moderation.enabled, not [runtime].
+    text = text.replace("new_user_audit_enabled = false", "new_user_audit_enabled = true")
+    text = text.replace("[moderation]\nenabled = false", "[moderation]\nenabled = true")
+    # moderation.review_chat = "main" must be a review_destination chat.
+    text = text.replace("moderation = true\n", "moderation = true\nreview_destination = true\n", 1)
+    path = Path(workdir) / "llm_profiles.toml"
+    path.write_text(text)
+    return path
+
+
+def wait_for(predicate, timeout_s, interval=0.1):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            if predicate():
+                return True
+        except Exception:
+            pass
+        time.sleep(interval)
+    return False
+
+
+def count_messages(message_ids=None):
+    where = f"where chat_id = {CHAT_ID}"
+    if message_ids:
+        where += f" and message_id in ({','.join(str(m) for m in message_ids)})"
+    return int(sql(f"select count(*) from telegram_messages {where}"))
+
+
+def main():
+    bot_binary = os.environ.get("E2E_BOT_BINARY") or str(REPO / "target/debug/tg_ai_bot_teloxide")
+    migrate_binary = (os.environ.get("E2E_MIGRATE_BINARY")
+                      or str(Path(bot_binary).with_name("migrate")))
+    for path in (bot_binary, migrate_binary):
+        if not Path(path).is_file():
+            print(f"missing binary: {path}", file=sys.stderr)
+            return 2
+    metrics = {}
+    failures = []
+
+    def gate(name, value, limit):
+        metrics[name] = value
+        ok = value <= limit
+        print(f"metric {name}={value} limit={limit} {'PASS' if ok else 'FAIL'}")
+        if not ok:
+            failures.append(f"{name}={value} > {limit}")
+
+    # Deliberately not auto-deleted: bot logs are the debugging evidence.
+    # Default parent is the local artifacts dir when present (laptop),
+    # else the system temp dir (CI).
+    artifacts = Path("/home/chechulin/Projects/anatase-integration-artifacts")
+    default_parent = str(artifacts) if artifacts.is_dir() else None
+    workdir = tempfile.mkdtemp(
+        prefix="anatase-e2e-mock-",
+        dir=os.environ.get("E2E_TMPDIR", default_parent))
+    print(f"workdir: {workdir}")
+    Path(workdir, "static").mkdir(exist_ok=True)
+    config_path = build_config(workdir)
+
+    sql(f"drop database if exists {DB} with (force)", db="postgres")
+    sql(f"create database {DB}", db="postgres")
+
+    env = dict(pg_env())
+    database_url = (f"postgres://{env['PGUSER']}:{env['PGPASSWORD']}"
+                    f"@{env['PGHOST']}:{env['PGPORT']}/{DB}")
+    common_env = {
+        **env,
+        "DATABASE_URL": database_url,
+        "TELOXIDE_TOKEN": "123456:fixture",
+        "LLM_PROFILES_PATH": str(config_path),
+        "ANATASE_STARTUP_MIGRATION_MODE": "verify",
+        "ANATASE_EXPECTED_DATABASE_NAME": DB,
+        "CHAT_INVITE_URL": "https://t.me/+fixture",
+        "GEMINI_API_KEY": "fixture", "OLLAMA_API_KEY": "fixture",
+        "GROQ_API_KEY": "fixture", "CEREBROS_API_KEY": "fixture",
+        "CEREBRAS_API_KEY": "fixture", "OPENROUTER_API_KEY": "fixture",
+        "OPENAI_COMPAT_API_KEY": "fixture", "CLOUDFLARE_API_TOKEN": "fixture",
+        "CLOUDFLARE_ACCOUNT_ID": "fixture",
+        "RUST_LOG": "info",
+        # The app's startup future overflows the default 2 MiB worker
+        # stack (same reason scripts/test.sh sets this).
+        "RUST_MIN_STACK": "8388608",
+    }
+    print("migrating scratch database with migrate binary (operator step)...")
+    result = subprocess.run([migrate_binary], env=common_env,
+                            capture_output=True, text=True, timeout=300)
+    if result.returncode != 0:
+        print(result.stdout[-2000:], result.stderr[-2000:], file=sys.stderr)
+        return 1
+
+    mock = MockBotApi()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(mock))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    common_env["TELOXIDE_API_URL"] = f"http://127.0.0.1:{port}/"
+    print(f"mock Bot API on :{port}, bot binary {bot_binary}")
+
+    log_path = Path(workdir) / "bot.log"
+
+    def spawn_bot(tag):
+        log = open(Path(workdir) / f"bot-{tag}.log", "w")
+        started = time.monotonic()
+        proc = subprocess.Popen([bot_binary], env=common_env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        return proc, started, log
+
+    def log_offset(tag):
+        time.sleep(0.5)
+        return Path(workdir, f"bot-{tag}.log").stat().st_size
+
+    def error_lines_outside_windows():
+        excluded = []
+        for start, end in error_windows:
+            excluded.append((start, end))
+        total = 0
+        text = Path(workdir, "bot-1.log").read_bytes()
+        segments = []
+        cursor = 0
+        for start, end in sorted(excluded):
+            segments.append(text[cursor:start])
+            cursor = max(cursor, end)
+        segments.append(text[cursor:])
+        for segment in segments:
+            total += segment.decode(errors="replace").count("ERROR")
+        text2 = Path(workdir, "bot-2.log").read_bytes() if Path(workdir, "bot-2.log").exists() else b""
+        total += text2.decode(errors="replace").count("ERROR")
+        return total
+
+    error_windows = []
+    proc = None
+    try:
+        proc, started, _ = spawn_bot("1")
+        ready = wait_for(lambda: mock.get_updates_calls > 0 and proc.poll() is None, GATE["readiness_s"])
+        gate("readiness_s", round(time.monotonic() - started, 3) if ready else 999.0,
+             GATE["readiness_s"])
+        if not ready:
+            print(Path(workdir, "bot-1.log").read_text()[-4000:], file=sys.stderr)
+            return 1
+
+        # Ingest lag over a small batch.
+        lags = []
+        expected_ids = []
+        for i in range(5):
+            update_id, enqueued_at = mock.message_update(501 + i, USER_BASE + 10 + i,
+                                                         f"e2e synthetic {i}")
+            expected_ids.append(501 + i)
+            seen = wait_for(lambda mid=501 + i: count_messages([mid]) == 1, 20)
+            lag = round(time.monotonic() - enqueued_at, 3) if seen else 999.0
+            lags.append(lag)
+            print(f"  message {501+i} ingest lag={lag}s")
+        gate("ingest_lag_max_s", max(lags), GATE["ingest_lag_max_s"])
+
+        # 429 recovery: one synthetic 429 on getUpdates, then delivery.
+        window_429_start = log_offset("1")
+        with mock.lock:
+            mock.fail_429_remaining = 1
+        _, enqueued_at = mock.message_update(601, USER_BASE + 20, "after 429")
+        recovered = wait_for(lambda: count_messages([601]) == 1, 30)
+        error_windows.append((window_429_start, log_offset("1")))
+        metrics["http429_served"] = mock.http429_served
+        print(f"metric http429_served={mock.http429_served} recovered={recovered}")
+        if not recovered:
+            failures.append("429 recovery: message after 429 never ingested")
+
+        # DB outage measurement (recorded, not gated: known #5 limit).
+        container = os.environ.get("E2E_PG_CONTAINER", "tg-ai-bot-postgres-dev")
+        outage_ingested = None
+        if shutil.which("podman") is None:
+            print("metric db_outage_update_recovered=skipped (no podman binary)")
+        else:
+            pause = subprocess.run(["podman", "pause", container], capture_output=True, text=True)
+            if pause.returncode == 0:
+                window_outage_start = log_offset("1")
+                try:
+                    mock.message_update(701, USER_BASE + 30, "during db outage")
+                    time.sleep(6)
+                finally:
+                    subprocess.run(["podman", "unpause", container], capture_output=True)
+                outage_ingested = wait_for(lambda: count_messages([701]) == 1, 15)
+                error_windows.append((window_outage_start, log_offset("1")))
+                print(f"metric db_outage_update_recovered={outage_ingested}")
+            else:
+                print(f"metric db_outage_update_recovered=skipped (podman pause unavailable: {pause.stderr.strip()[:120]})")
+        metrics["db_outage_update_recovered"] = outage_ingested
+
+        # Graceful stop + restart resume.
+        stop_started = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=GATE["drain_sigterm_s"] + 5)
+            drain_s = round(time.monotonic() - stop_started, 3)
+            exited_gracefully = proc.returncode == 0
+        except subprocess.TimeoutExpired:
+            drain_s = 999.0
+            exited_gracefully = False
+            proc.kill()
+        metrics["sigterm_exit_code"] = proc.returncode
+        print(f"metric drain_sigterm_s={drain_s} exit={proc.returncode} graceful={exited_gracefully}")
+        if drain_s > GATE["drain_sigterm_s"] or not exited_gracefully:
+            failures.append(f"graceful stop: drain={drain_s}s exit={proc.returncode}")
+
+        with mock.lock:
+            calls_before_restart = mock.get_updates_calls
+        proc2, started2, _ = spawn_bot("2")
+        proc = proc2
+        ready2 = wait_for(lambda: mock.get_updates_calls > calls_before_restart and proc2.poll() is None,
+                          GATE["restart_readiness_s"])
+        gate("restart_readiness_s", round(time.monotonic() - started2, 3) if ready2 else 999.0,
+             GATE["restart_readiness_s"])
+        mock.message_update(801, USER_BASE + 40, "after restart")
+        restarted_ingest = wait_for(lambda: count_messages([801]) == 1, 20)
+        if not restarted_ingest:
+            failures.append("restart: post-restart message never ingested")
+        total = count_messages()
+        distinct = int(sql(f"select count(distinct message_id) from telegram_messages where chat_id = {CHAT_ID}"))
+        metrics["messages_total"] = total
+        metrics["messages_distinct"] = distinct
+        print(f"metric messages_total={total} distinct={distinct}")
+        if total != distinct:
+            failures.append(f"duplicates after restart: total={total} distinct={distinct}")
+
+        # Queue ages at snapshot. The intent metric is only meaningful
+        # if intents were actually recorded (audit enabled above).
+        intents_total = int(sql("select count(*) from telegram_profile_refresh_intents"))
+        metrics["profile_refresh_intents_total"] = intents_total
+        print(f"metric profile_refresh_intents_total={intents_total}")
+        if intents_total == 0:
+            failures.append("intent metric vacuous: no profile-refresh intents recorded")
+        oldest_intent = sql("select coalesce(extract(epoch from now() - min(created_at)), 0)::int "
+                            "from telegram_profile_refresh_intents where completed_revision is null")
+        gate("oldest_pending_intent_age_s", float(oldest_intent), GATE["oldest_pending_intent_age_s"])
+        pending_voice = sql("select count(*) from voice_transcription_jobs "
+                            "where status in ('pending','retry_wait','processing')")
+        metrics["pending_voice_jobs"] = int(pending_voice)
+        print(f"metric pending_voice_jobs={pending_voice}")
+
+        # Error lines outside the 429/outage windows are gated; the
+        # 429 RetryAfter ERROR and outage acquire errors are expected
+        # and excluded by the recorded windows.
+        time.sleep(0.5)
+        error_lines = error_lines_outside_windows()
+        metrics["error_log_lines_outside_windows"] = error_lines
+        print(f"metric error_log_lines_outside_windows={error_lines}")
+        if error_lines > GATE["errors_outside_outage"]:
+            failures.append(f"error log lines outside outage/429 windows: {error_lines}")
+    finally:
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=10)
+        except Exception:
+            try:
+                if proc is not None:
+                    proc.kill()
+            except Exception:
+                pass
+        server.shutdown()
+        print(f"bot logs kept in {workdir}")
+
+    if not os.environ.get("E2E_KEEP_DB"):
+        try:
+            sql(f"drop database if exists {DB} with (force)", db="postgres")
+        except Exception as err:
+            print(f"warning: scratch DB cleanup failed: {err}", file=sys.stderr)
+
+    print(json.dumps({"metrics": metrics, "failures": failures}, indent=2, sort_keys=True))
+    out = os.environ.get("E2E_OUTPUT")
+    if out:
+        Path(out).write_text(json.dumps({"metrics": metrics, "failures": failures}, indent=2, sort_keys=True) + "\n")
+    if failures:
+        print("E2E GATE: FAIL", file=sys.stderr)
+        return 1
+    print("E2E GATE: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
