@@ -27,7 +27,8 @@
 5. **Атомарность `save_chat_member_event` (P0 #5).** Событие+snapshot+chat_user+confirmed-membership в одной транзакции (раньше ретрай после частичного фейла дублировал события: у таблицы нет unique key). Профильные upsert'ы остались вне (идемпотентны, своя tx). Остаток: неоднозначный commit (потерян ответ после коммита) при ретрае по-прежнему может продублировать событие — нужен unique key отдельной миграцией.
 6. **Ingest команд (P0 #5).** `handle_command_scoped`: ошибка `ingest_message` больше не маскируется `Ok`; ретрай 3× → `Err`. Трассировка показала: все достижимые эффекты ingest конфликт-фестированы — ретрай безопасен. Ping-bypass при недоступной БД сохранён.
 7. **Undo revalidation при claim→processing (P1 #8).** `start_undo_operation` под `lock_target` перепроверяет: expiry, статус по виду операции (`undo`→applied, `restore`→revoked), latest-active (для undo) / отсутствие активного ограничения (для restore), владение батчем актором операции; при отказе операция завершается `failed` + событие `undo_skipped`, при expiry акция → `expired`. Раньше CAS без ревалидации пропускал просроченные/вытесненные действия к Telegram-эффекту. PG-тест: expiry/superseded/latest-мутация/double-start/restore-expiry. Мутант-контроль: на исходном коде новый тест падает.
-8. **Групповой `/qr` (P0 #7).** Аудит подтвердил: `/qr` в группах форсится в ephemeral, нет получателя → подавлен, публичного фолбэка нет, payload не пишется в архив/логи, MCP журнал QR-таблиц не экспонирует. Доказательства живой ephemeral-доставки (`ephemeral_message_id` не проверяется) нет — см. BLOCKED.
+9. **Регрессия шестого батча в profile-refresh intents (найдена CI).** Первый CI-прогон PR упал на ignored enrichment-тестах: deferral материализации аудита при непроведённом refresh'е профиля хоронил интенты одноразовых пользователей (reconciler не умеет запускать refresh, попытки сгорали до `failed_at`). Deferral откачен (option A по ревью), follow-up B (reconciler ставит refresh-jobs в очередь и не сжигает попытки на deferral'ах) — отдельная задача. На `ab5f9446` оба теста зелёные, на шестом батче падали детерминированно.
+10. **Групповой `/qr` (P0 #7).** Аудит подтвердил: `/qr` в группах форсится в ephemeral, нет получателя → подавлен, публичного фолбэка нет, payload не пишется в архив/логи, MCP журнал QR-таблиц не экспонирует. Доказательства живой ephemeral-доставки (`ephemeral_message_id` не проверяется) нет — см. BLOCKED.
 
 ## Команды и результаты (локально, синтетические БД)
 
@@ -46,6 +47,7 @@
 | `migrate --check`: мигрированная БД | PASS exit 0 |
 | `migrate --check`: свежая БД | FAIL exit 1 (все pending — корректно) |
 | `migrate --check`: tamper (checksum/bogus/failed poll) | FAIL exit 1, все три дрейфа в отчёте, allowlisted `20260927120000` не флагается |
+| `./scripts/test.sh` целиком (reset БД, обе БД, workspace, все ignored PG/MCP singles) | PASS exit 0 |
 | Мутант: undo-тест на исходном `start_undo_operation` | FAIL как ожидается (тест ловит дефект) |
 
 Ревью: каждый важный шаг проверялся независимым субагентом (слияние, feature-gate фикс ×2, pc-инвентарь, миграции/preflight аудит, updates/qr/undo аудит, undo-фикс, preflight+tx+ingest фиксы, финальный diff). Блокеров на финальной ревизии нет.

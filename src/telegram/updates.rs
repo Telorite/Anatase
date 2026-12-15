@@ -325,8 +325,9 @@ fn enqueue_message_author_profile_refresh(
         }
         ProfileRefreshEnqueueResult::Full => {
             // The durable refresh intent was already recorded at ingest;
-            // the reconciler keeps it pending until a refresh lands
-            // instead of materializing an audit from the stale profile.
+            // the reconciler materializes the audit from it later. The
+            // snapshot may be stale (profile never refreshed) until a
+            // later message bumps the revision and a refresh lands.
             tracing::warn!(
                 user_id,
                 chat_id = msg.chat.id.0,

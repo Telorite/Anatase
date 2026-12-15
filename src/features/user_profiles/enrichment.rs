@@ -480,22 +480,7 @@ pub async fn reconcile_profile_refresh_intents(
             continue;
         }
         let job = ProfileRefreshJob { chat_id, user_id };
-        // Never materialize+ack while the profile itself is still stale
-        // (e.g. the bounded refresh queue was full at ingest): the audit
-        // snapshot would freeze null bio/photo/channel forever and the
-        // completed revision would suppress any later refresh. Leave the
-        // intent pending (backoff below) until a refresh lands.
-        let still_needs_refresh = crate::db::telegram::user_profile_needs_refresh(pool, user_id)
-            .await
-            .unwrap_or(false);
-        let outcome = if still_needs_refresh {
-            Err(anyhow::anyhow!(
-                "profile refresh still pending; deferring audit materialization"
-            ))
-        } else {
-            materialize_claimed_audit(pool, config, url_feed.clone(), job).await
-        };
-        match outcome {
+        match materialize_claimed_audit(pool, config, url_feed.clone(), job).await {
             Ok(()) => {
                 if !acknowledge_audit_intent(pool, instance_id, job, revision, attempts + 1).await?
                 {
