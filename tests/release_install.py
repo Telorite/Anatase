@@ -300,7 +300,8 @@ class ReleaseInstall(unittest.TestCase):
         backup = self.the_backup()
         journal = self.root / "backups" / "journal.log"
         text = journal.read_text()
-        for phase in ("install_started", "backup_verified", "swap_complete",
+        for phase in ("install_started", "backup_verified", "layout_converted",
+                      "generation_built", "generation_switched",
                       "installed_complete", "install_exit status=0"):
             self.assertIn(phase, text)
         # Operator edits the live .env and a TOML profile after backup;
@@ -344,51 +345,131 @@ class ReleaseInstall(unittest.TestCase):
         self.assertIn("partial_backup_removed", journal)
 
     def test_sigterm_during_staging_changes_neither_instance(self):
-        # ln stub sleeps on its 40th invocation (staging copies after
-        # the backup phase), giving the test a deterministic window
-        # to SIGTERM the installer before any swap mv happens.
+        # ln stub counts only hardlink copies whose source is in the
+        # stage dir (generation staging, after layout conversion and
+        # backup) and sleeps on the 8th, giving a deterministic window
+        # to SIGTERM the installer before any generation flip happens.
         import signal
         import time
         stub = self.root / "stubbin"
         stub.mkdir()
         real_ln = os.path.realpath(os.environ.get("LN_PATH", "/usr/bin/ln"))
+        stage = self.stage("candidate")
         counter = self.root / "ln-count"
         slow_ln = stub / "ln"
         slow_ln.write_text(textwrap.dedent(f"""\
             #!/bin/sh
-            count=$(cat {counter} 2>/dev/null || echo 0)
-            count=$((count + 1))
-            printf %s "$count" > {counter}
-            if [ "$count" -eq 40 ]; then sleep 10; fi
+            case " $* " in
+              *" {stage}/"*)
+                count=$(cat {counter} 2>/dev/null || echo 0)
+                count=$((count + 1))
+                printf %s "$count" > {counter}
+                if [ "$count" -eq 8 ]; then sleep 10; fi
+                ;;
+            esac
             exec {real_ln} "$@"
             """))
         slow_ln.chmod(0o755)
         env = {**self.env, "PATH": f"{stub}:{os.environ['PATH']}"}
         process = subprocess.Popen(
-            ["bash", str(SCRIPT), str(self.stage("candidate")), "--backup"],
+            ["bash", str(SCRIPT), str(stage), "--backup"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        deadline = time.time() + 20
+        deadline = time.time() + 30
         while time.time() < deadline:
-            if counter.exists() and counter.read_text().strip() == "40":
+            if counter.exists() and counter.read_text().strip() == "8":
                 break
             if process.poll() is not None:
                 break
             time.sleep(0.05)
-        self.assertEqual(counter.read_text().strip(), "40")
+        self.assertEqual(counter.read_text().strip(), "8")
         process.send_signal(signal.SIGTERM)
         _, stderr = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 143, stderr.decode())
         for destination in self.destinations:
+            # Conversion already happened (staging is post-conversion):
+            # dest is the legacy generation symlink, still serving old.
+            self.assertTrue(destination.is_symlink())
+            self.assertTrue(os.readlink(destination).startswith("generations/legacy-"))
             for binary in BINARIES:
                 self.assertEqual((destination / binary).read_text(), "old")
             self.assertFalse(list(destination.glob(".release.*")))
         journal = (self.root / "backups" / "journal.log").read_text()
         self.assertIn("install_started", journal)
         self.assertIn("install_exit status=143", journal)
-        self.assertNotIn("swap_complete", journal)
+        self.assertNotIn("generation_switched", journal)
         # The verified backup survives a staging-phase TERM, so a
         # later rollback remains possible.
         self.assertEqual(len(self.backups()), 1)
+
+    def test_generation_layout_switches_atomically_and_retains_previous(self):
+        result = self.invoke(self.stage("candidate"), "--backup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for destination in self.destinations:
+            self.assertTrue(destination.is_symlink())
+            target = (destination.parent / "generations" / destination.resolve().name)
+            self.assertTrue(target.is_dir())
+            self.assertEqual((destination / "tg_ai_bot_teloxide").read_text(),
+                             "candidate" * 10000)
+        result = self.invoke(self.stage("candidate2"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for destination in self.destinations:
+            # Second flip: new generation live, previous retained.
+            self.assertEqual((destination / "tg_ai_bot_teloxide").read_text(),
+                             "candidate2" * 10000)
+            generations = sorted((destination.parent / "generations").iterdir())
+            self.assertGreaterEqual(len(generations), 2)
+
+    def test_failed_switch_leaves_previous_generation_live(self):
+        # mv stub fails only the symlink flip (.release-link), after
+        # staging succeeded: the visible generation must stay the old
+        # one (no mixed set), and no generation_switched is journaled.
+        result = self.invoke(self.stage("candidate"), "--backup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        live_before = {d: os.readlink(d) for d in self.destinations}
+        stub = self.root / "stubbin"
+        stub.mkdir()
+        real_mv = os.path.realpath("/usr/bin/mv")
+        failing_mv = stub / "mv"
+        failing_mv.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            case " $* " in
+              *".release-link"*) echo "mv: simulated switch failure" >&2; exit 1 ;;
+            esac
+            exec {real_mv} "$@"
+            """))
+        failing_mv.chmod(0o755)
+        env = {**self.env, "PATH": f"{stub}:{os.environ['PATH']}"}
+        result = subprocess.run(["bash", str(SCRIPT), str(self.stage("candidate2")), "--backup"],
+                                env=env, capture_output=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        for destination in self.destinations:
+            self.assertTrue(destination.is_symlink())
+            # Symlink target unchanged: the failed flip never went live.
+            self.assertEqual(os.readlink(destination), live_before[destination])
+            self.assertEqual((destination / "tg_ai_bot_teloxide").read_text(),
+                             "candidate" * 10000)
+            self.assertFalse(list(destination.parent.glob(".release-link.*")))
+        journal = (self.root / "backups" / "journal.log").read_text()
+        # The second install journaled the switch failure and contains
+        # no generation_switched lines beyond the first install's two.
+        self.assertIn("generation_switch_failed", journal)
+        self.assertEqual(journal.count("generation_switched"), 2)
+
+    def test_generation_preserves_extras_and_prunes_old_generations(self):
+        for destination in self.destinations:
+            (destination / "operator-extra.txt").write_text("keep me")
+            subdir = destination / "notes"
+            subdir.mkdir(exist_ok=True)
+            (subdir / "note.txt").write_text("keep me too")
+        for name in ("candidate", "candidate2", "candidate3", "candidate4", "candidate5"):
+            result = self.invoke(self.stage(name))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for destination in self.destinations:
+            self.assertEqual((destination / "operator-extra.txt").read_text(), "keep me")
+            self.assertEqual((destination / "notes" / "note.txt").read_text(), "keep me too")
+            generations = list((destination.parent / "generations").iterdir())
+            # Live + newest two others retained; older pruned.
+            self.assertEqual(len(generations), 3)
 
     def test_concurrent_installs_keep_one_complete_release_in_both_instances(self):
         stages = [self.stage("alpha"), self.stage("beta")]
