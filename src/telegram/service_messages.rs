@@ -55,18 +55,47 @@ fn audience_for_command(
     })
 }
 
+/// A group send addressed to one receiver via ephemeral parameters is
+/// only proven private when Telegram confirms it with
+/// `ephemeral_message_id` on the returned message (the same contract
+/// captcha delivery already requires). Without that confirmation the
+/// result must be treated as undelivered: callers must not retry it
+/// as a public message, and `delivery_outcome_is_unknown` keeps
+/// durable senders from re-sending blindly.
+fn ensure_ephemeral_delivered(
+    sent: Message,
+    audience: MessageAudience,
+    chat_id: ChatId,
+) -> ResponseResult<Message> {
+    if matches!(audience, MessageAudience::Ephemeral { .. })
+        && chat_id.0 < 0
+        && sent.ephemeral_message_id.is_none()
+    {
+        tracing::warn!(
+            chat_id = chat_id.0,
+            message_id = sent.id.0,
+            "group ephemeral send was not confirmed ephemeral by Telegram; treating as undelivered"
+        );
+        return Err(RequestError::Io(
+            std::io::Error::other("ephemeral delivery not confirmed").into(),
+        ));
+    }
+    Ok(sent)
+}
+
 pub async fn send_html(
     bot: &DefaultParseMode<Bot>,
     chat_id: ChatId,
     text: impl Into<String>,
     audience: MessageAudience,
 ) -> ResponseResult<Message> {
-    crate::telegram::archive::deliver(
+    let sent = crate::telegram::archive::deliver(
         chat_id,
         audience,
         html_transport(bot, chat_id, text, audience),
     )
-    .await
+    .await?;
+    ensure_ephemeral_delivered(sent, audience, chat_id)
 }
 
 async fn html_transport(
@@ -137,7 +166,7 @@ pub async fn send_html_reply(
     text: impl Into<String>,
     audience: MessageAudience,
 ) -> ResponseResult<Message> {
-    crate::telegram::archive::deliver(chat_id, audience, async {
+    let sent = crate::telegram::archive::deliver(chat_id, audience, async {
         let original_text = text.into();
         let text = match normalize_send_text(original_text.clone()) {
             Ok(text) => text,
@@ -205,7 +234,8 @@ pub async fn send_html_reply(
             Err(error) => Err(error),
         }
     })
-    .await
+    .await?;
+    ensure_ephemeral_delivered(sent, audience, chat_id)
 }
 
 /// Send trusted prebuilt entities without applying the bot's default HTML parse
@@ -218,7 +248,7 @@ pub async fn send_entities(
     entities: Vec<MessageEntity>,
     audience: MessageAudience,
 ) -> ResponseResult<Message> {
-    crate::telegram::archive::deliver(command.chat.id, audience, async {
+    let sent = crate::telegram::archive::deliver(command.chat.id, audience, async {
         let request = bot
             .inner()
             .send_message(text.to_owned())
@@ -252,7 +282,8 @@ pub async fn send_entities(
             }
         }
     })
-    .await
+    .await?;
+    ensure_ephemeral_delivered(sent, audience, command.chat.id)
 }
 
 async fn send_plain_fallback(
@@ -370,7 +401,7 @@ pub async fn send_rich_html(
     html: impl Into<String>,
     audience: MessageAudience,
 ) -> ResponseResult<Message> {
-    crate::telegram::archive::deliver(chat_id, audience, async {
+    let sent = crate::telegram::archive::deliver(chat_id, audience, async {
         let html = normalize_rich_text(html)?;
         let message = InputRichMessage::html(html.clone());
         let result = match audience {
@@ -405,7 +436,8 @@ pub async fn send_rich_html(
             Err(error) => Err(error),
         }
     })
-    .await
+    .await?;
+    ensure_ephemeral_delivered(sent, audience, chat_id)
 }
 
 /// A rich-send retry is safe only when Telegram (or local request validation)
@@ -678,7 +710,8 @@ mod tests {
                         "message_id": 5,
                         "date": 1,
                         "chat": {"id": -1001, "type": "supergroup", "title": "Test"},
-                        "text": "Hello & <world>"
+                        "text": "Hello & <world>",
+                        "ephemeral_message_id": 9
                     }
                 })
                 .to_string();
@@ -704,6 +737,64 @@ mod tests {
 
         server.join().expect("mock server thread");
         assert_eq!(sent.id, MessageId(5));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_send_without_ephemeral_confirmation_is_rejected_without_second_send() {
+        // Negative control for the private-delivery contract: Telegram
+        // accepted the send but did not confirm it ephemeral (no
+        // ephemeral_message_id). The result must be undelivered and
+        // no public retry/fallback send may happen.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock Telegram API");
+        let address = listener.local_addr().expect("mock API address");
+        listener
+            .set_nonblocking(true)
+            .expect("enable nonblocking call counter");
+        let server = thread::spawn(move || {
+            let mut calls = 0;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        calls += 1;
+                        let _request_body = read_request_body(&stream);
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "result": {
+                                "message_id": 5,
+                                "date": 1,
+                                "chat": {"id": -1001, "type": "supergroup", "title": "Test"},
+                                "text": "secret"
+                            }
+                        })
+                        .to_string();
+                        write_json_response(&mut stream, "200 OK", &body);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("mock listener failed: {error}"),
+                }
+            }
+            calls
+        });
+        let bot = Bot::new("123456:TEST_TOKEN")
+            .set_api_url(format!("http://{address}/").parse().expect("mock URL"))
+            .parse_mode(ParseMode::Html);
+
+        let error = super::send_html(
+            &bot,
+            ChatId(-1001),
+            "secret",
+            MessageAudience::Ephemeral {
+                receiver_user_id: UserId(42),
+                message_thread_id: None,
+            },
+        )
+        .await
+        .expect_err("unconfirmed ephemeral delivery must be rejected");
+        assert!(delivery_outcome_is_unknown(&error));
+        assert_eq!(server.join().expect("fake server must finish"), 1);
     }
 
     #[tokio::test]

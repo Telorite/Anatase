@@ -41,11 +41,14 @@ USER_BASE = 889900000
 GATE = {
     "readiness_s": 30.0,
     "ingest_lag_max_s": 10.0,
+    "burst_drain_s": 60.0,
     "drain_sigterm_s": 15.0,
     "restart_readiness_s": 30.0,
     "oldest_pending_intent_age_s": 300.0,
     "errors_outside_outage": 0,
 }
+DB_B = DB + "_b"
+CHAT_ID_B = CHAT_ID - 1
 
 
 def pg_env():
@@ -114,12 +117,12 @@ class MockBotApi:
             self.forced = list(updates)
             self.lock.notify_all()
 
-    def message_update(self, message_id, user_id, text):
+    def message_update(self, message_id, user_id, text, chat_id=CHAT_ID):
         now = int(time.time())
         return self.enqueue({"message": {
             "message_id": message_id,
             "date": now,
-            "chat": {"id": CHAT_ID, "type": "supergroup", "title": "E2E synthetic"},
+            "chat": {"id": chat_id, "type": "supergroup", "title": "E2E synthetic"},
             "from": {"id": user_id, "is_bot": False, "first_name": "E2E"},
             "text": text,
         }})
@@ -236,9 +239,9 @@ def make_handler(mock):
     return Handler
 
 
-def build_config(workdir):
+def build_config(workdir, chat_id=CHAT_ID):
     text = (REPO / "config" / "llm_profiles.toml.example").read_text()
-    text = text.replace("-1001932061163", str(CHAT_ID))
+    text = text.replace("-1001932061163", str(chat_id))
     text = text.replace("5939287960", str(USER_BASE + 1))
     text = text.replace('static_files_dir = "/opt/tg-ai-bot-teloxide/static"',
                         f'static_files_dir = "{workdir}/static"')
@@ -273,11 +276,11 @@ def wait_for(predicate, timeout_s, interval=0.1):
     return False
 
 
-def count_messages(message_ids=None):
-    where = f"where chat_id = {CHAT_ID}"
+def count_messages(message_ids=None, db=DB, chat_id=CHAT_ID):
+    where = f"where chat_id = {chat_id}"
     if message_ids:
         where += f" and message_id in ({','.join(str(m) for m in message_ids)})"
-    return int(sql(f"select count(*) from telegram_messages {where}"))
+    return int(sql(f"select count(*) from telegram_messages {where}", db=db))
 
 
 def main():
@@ -350,10 +353,10 @@ def main():
 
     log_path = Path(workdir) / "bot.log"
 
-    def spawn_bot(tag):
-        log = open(Path(workdir) / f"bot-{tag}.log", "w")
+    def spawn_bot(tag, env=None, log_dir=None):
+        log = open(Path(log_dir or workdir) / f"bot-{tag}.log", "w")
         started = time.monotonic()
-        proc = subprocess.Popen([bot_binary], env=common_env,
+        proc = subprocess.Popen([bot_binary], env=env or common_env,
                                 stdout=log, stderr=subprocess.STDOUT)
         return proc, started, log
 
@@ -379,9 +382,16 @@ def main():
         total += text2.decode(errors="replace").count("ERROR")
         text3 = Path(workdir, "bot-3.log").read_bytes() if Path(workdir, "bot-3.log").exists() else b""
         total += text3.decode(errors="replace").count("ERROR")
+        text4 = Path(workdir, "bot-4.log").read_bytes() if Path(workdir, "bot-4.log").exists() else b""
+        total += text4.decode(errors="replace").count("ERROR")
+        text_b = Path(workdir, "instance-b", "bot-b1.log").read_bytes() \
+            if Path(workdir, "instance-b", "bot-b1.log").exists() else b""
+        total += text_b.decode(errors="replace").count("ERROR")
         return total
 
     error_windows = []
+    extra_servers = []
+    second_procs = []
     proc = None
     try:
         proc, started, _ = spawn_bot("1")
@@ -416,6 +426,17 @@ def main():
         print(f"metric http429_served={mock.http429_served} recovered={recovered}")
         if not recovered:
             failures.append("429 recovery: message after 429 never ingested")
+
+        # Burst drain: 100 messages enqueued at once must all ingest
+        # (backlog drains) within the gate window.
+        burst_ids = list(range(1001, 1101))
+        burst_started = time.monotonic()
+        for mid in burst_ids:
+            mock.message_update(mid, USER_BASE + 50 + (mid % 20), "burst")
+        burst_drained = wait_for(lambda: count_messages(burst_ids) == len(burst_ids), 90)
+        burst_s = round(time.monotonic() - burst_started, 3) if burst_drained else 999.0
+        metrics["burst_messages"] = len(burst_ids)
+        gate("burst_drain_s", burst_s, GATE["burst_drain_s"])
 
         # DB outage measurement (recorded, not gated: known #5 limit).
         container = os.environ.get("E2E_PG_CONTAINER", "tg-ai-bot-postgres-dev")
@@ -503,6 +524,103 @@ def main():
         print(f"metric messages_after_crash_restart={after_crash} before={before_redelivery}")
         if after_crash != before_redelivery:
             failures.append(f"crash restart changed message totals: {before_redelivery} -> {after_crash}")
+
+        # Failed restart: a bot started against the wrong database
+        # must exit nonzero fast (expected-DB binding), and the next
+        # correct start must resume without loss or duplicates.
+        before_failed_restart = count_messages()
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+        bad_env = {**common_env, "ANATASE_EXPECTED_DATABASE_NAME": "definitely_wrong_db"}
+        bad_proc, _, _ = spawn_bot("failed", env=bad_env)
+        bad_exited = wait_for(lambda: bad_proc.poll() is not None, 20)
+        bad_rc = bad_proc.poll() if bad_exited else None
+        metrics["failed_restart_exit_code"] = bad_rc
+        print(f"metric failed_restart_exit_code={bad_rc}")
+        failed_log = Path(workdir, "bot-failed.log").read_text(errors="replace")
+        if "definitely_wrong_db" not in failed_log:
+            failures.append("failed restart: wrong-DB bot exited without the expected-DB refusal")
+        if not bad_exited or bad_rc == 0:
+            failures.append(f"failed restart: wrong-DB bot did not exit nonzero (rc={bad_rc})")
+            if bad_proc.poll() is None:
+                bad_proc.kill()
+        with mock.lock:
+            calls_before_proc4 = mock.get_updates_calls
+        proc4, started4, _ = spawn_bot("4")
+        proc = proc4
+        ready4 = wait_for(lambda: mock.get_updates_calls > calls_before_proc4 and proc4.poll() is None,
+                          GATE["restart_readiness_s"])
+        metrics["failed_restart_recovery_ready"] = bool(ready4)
+        print(f"metric failed_restart_recovery_ready={bool(ready4)}")
+        if not ready4:
+            failures.append("failed restart recovery: bot never resumed polling")
+        mock.message_update(901, USER_BASE + 70, "after failed restart")
+        if not wait_for(lambda: count_messages([901]) == 1, 20):
+            failures.append("failed restart recovery: post-recovery message never ingested")
+        after_failed = count_messages()
+        if after_failed != before_failed_restart + 1:
+            failures.append(
+                f"failed restart changed totals unexpectedly: {before_failed_restart} -> {after_failed}")
+
+        # Second instance on its own database/mock: traffic must stay
+        # isolated (A's message absent from B and vice versa).
+        workdir_b = Path(workdir) / "instance-b"
+        (workdir_b / "static").mkdir(parents=True, exist_ok=True)
+        config_b = build_config(str(workdir_b), chat_id=CHAT_ID_B)
+        sql(f"drop database if exists {DB_B} with (force)", db="postgres")
+        sql(f"create database {DB_B}", db="postgres")
+        env_b = {**common_env,
+                 "DATABASE_URL": database_url.replace(f"/{DB}", f"/{DB_B}"),
+                 "LLM_PROFILES_PATH": str(config_b),
+                 "ANATASE_EXPECTED_DATABASE_NAME": DB_B}
+        migrated_b = subprocess.run([migrate_binary], env=env_b,
+                                    capture_output=True, text=True, timeout=300)
+        if migrated_b.returncode != 0:
+            failures.append(f"second instance migrate failed: {migrated_b.stderr.strip()[-300:]}")
+        mock_b = MockBotApi()
+        server_b = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(mock_b))
+        extra_servers.append(server_b)
+        threading.Thread(target=server_b.serve_forever, daemon=True).start()
+        env_b["TELOXIDE_API_URL"] = f"http://127.0.0.1:{server_b.server_address[1]}/"
+        proc_b, _, _ = spawn_bot("b1", env=env_b, log_dir=str(workdir_b))
+        second_procs.append(proc_b)
+        ready_b = wait_for(lambda: mock_b.get_updates_calls > 0 and proc_b.poll() is None,
+                           GATE["restart_readiness_s"])
+        metrics["second_instance_ready"] = bool(ready_b)
+        print(f"metric second_instance_ready={bool(ready_b)}")
+        if not ready_b:
+            failures.append("second instance: bot never started polling")
+        else:
+            mock.message_update(2001, USER_BASE + 80, "for A only")
+            mock_b.message_update(2002, USER_BASE + 81, "for B only", chat_id=CHAT_ID_B)
+            in_a = wait_for(lambda: count_messages([2001]) == 1, 20)
+            in_b = wait_for(lambda: count_messages([2002], db=DB_B, chat_id=CHAT_ID_B) == 1, 20)
+            time.sleep(2)
+            # Leak counters deliberately ignore chat_id: a row leaked
+            # with the source chat id must still be caught.
+            leaked_a = int(sql("select count(*) from telegram_messages where message_id = 2002"))
+            leaked_b = int(sql("select count(*) from telegram_messages where message_id = 2001", db=DB_B))
+            isolated = in_a and in_b and leaked_a == 0 and leaked_b == 0
+            metrics["second_instance_isolation"] = bool(isolated)
+            print(f"metric second_instance_isolation={bool(isolated)} in_a={in_a} in_b={in_b} leaked_a={leaked_a} leaked_b={leaked_b}")
+            if not isolated:
+                failures.append("second instance isolation violated")
+            proc_b.send_signal(signal.SIGTERM)
+            try:
+                proc_b.wait(timeout=20)
+                b_rc = proc_b.returncode
+            except subprocess.TimeoutExpired:
+                proc_b.kill()
+                b_rc = None
+            metrics["second_instance_exit_code"] = b_rc
+            print(f"metric second_instance_exit_code={b_rc}")
+            if b_rc != 0:
+                failures.append(f"second instance graceful stop failed: rc={b_rc}")
+
         total = count_messages()
         distinct = int(sql(f"select count(distinct message_id) from telegram_messages where chat_id = {CHAT_ID}"))
         metrics["messages_total"] = total
@@ -546,14 +664,30 @@ def main():
                     proc.kill()
             except Exception:
                 pass
+        for extra in second_procs:
+            try:
+                if extra.poll() is None:
+                    extra.send_signal(signal.SIGTERM)
+                    extra.wait(timeout=10)
+            except Exception:
+                try:
+                    extra.kill()
+                except Exception:
+                    pass
+        for extra_server in extra_servers:
+            try:
+                extra_server.shutdown()
+            except Exception:
+                pass
         server.shutdown()
         print(f"bot logs kept in {workdir}")
 
     if not os.environ.get("E2E_KEEP_DB"):
-        try:
-            sql(f"drop database if exists {DB} with (force)", db="postgres")
-        except Exception as err:
-            print(f"warning: scratch DB cleanup failed: {err}", file=sys.stderr)
+        for scratch in (DB, DB_B):
+            try:
+                sql(f"drop database if exists {scratch} with (force)", db="postgres")
+            except Exception as err:
+                print(f"warning: scratch DB {scratch} cleanup failed: {err}", file=sys.stderr)
 
     print(json.dumps({"metrics": metrics, "failures": failures}, indent=2, sort_keys=True))
     out = os.environ.get("E2E_OUTPUT")
