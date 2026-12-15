@@ -861,6 +861,41 @@ impl Config {
         }
         self.validate_chat_retrieval_config(&mut errors);
 
+        // Zero token budgets pass route resolution and fail at the
+        // provider on every job; reject them at startup instead.
+        require_positive(&mut errors, "LLM_MAX_TOKENS", self.llm_max_tokens);
+        require_positive(
+            &mut errors,
+            "MEMORY_LLM_MAX_TOKENS",
+            self.memory_llm_max_tokens,
+        );
+        require_positive(
+            &mut errors,
+            "SEARCH_EXTRACT_MAX_TOKENS",
+            self.search_extract_max_tokens,
+        );
+        require_positive(&mut errors, "ASK_LLM_MAX_TOKENS", self.ask_llm_max_tokens);
+        require_positive(
+            &mut errors,
+            "VOICE_CLEANUP_MAX_TOKENS",
+            self.voice.cleanup_max_tokens,
+        );
+        for (key, value) in [
+            ("LLM_TEMPERATURE", self.llm_temperature),
+            ("MEMORY_LLM_TEMPERATURE", self.memory_llm_temperature),
+            (
+                "SEARCH_EXTRACT_TEMPERATURE",
+                self.search_extract_temperature,
+            ),
+            ("ASK_LLM_TEMPERATURE", self.ask_llm_temperature),
+            ("VOICE_ASR_TEMPERATURE", self.voice.asr_temperature),
+            ("VOICE_CLEANUP_TEMPERATURE", self.voice.cleanup_temperature),
+        ] {
+            if !value.is_finite() {
+                errors.push(format!("{key} must be finite"));
+            }
+        }
+
         if self.new_user_audit_enabled {
             require_positive(
                 &mut errors,
@@ -1101,14 +1136,19 @@ impl Config {
         self.validate_embedding_config(errors);
         require_positive(errors, "RAG_TOP_K", self.rag_top_k);
         require_in_unit_interval(errors, "RAG_MIN_SIMILARITY", self.rag_min_similarity);
-        require_positive(
+        require_positive_f64(
             errors,
             "RAG_TEMPORAL_HALF_LIFE_DAYS",
-            self.rag_temporal_half_life_days,
+            f64::from(self.rag_temporal_half_life_days),
         );
     }
 
     fn validate_chat_retrieval_config(&self, errors: &mut Vec<String>) {
+        if !self.chat_retrieval_evidence_min_score.is_finite()
+            || self.chat_retrieval_evidence_min_score < 0.0
+        {
+            errors.push("CHAT_RETRIEVAL_EVIDENCE_MIN_SCORE must be finite and >= 0".to_string());
+        }
         if self.chat_retrieval_evidence_enabled && !self.chat_retrieval_shadow_enabled {
             errors.push(
                 "CHAT_RETRIEVAL_EVIDENCE_ENABLED=true requires CHAT_RETRIEVAL_SHADOW_ENABLED=true"
@@ -1173,7 +1213,7 @@ impl Config {
             "CHAT_RETRIEVAL_WINDOW_DAYS",
             self.chat_retrieval_window_days,
         );
-        require_positive(
+        require_positive_f64(
             errors,
             "CHAT_RETRIEVAL_HALF_LIFE_DAYS",
             self.chat_retrieval_half_life_days,
@@ -1257,6 +1297,13 @@ where
 {
     if value <= T::from(0) {
         errors.push(format!("{key} must be greater than 0"));
+    }
+}
+
+fn require_positive_f64(errors: &mut Vec<String>, key: &str, value: f64) {
+    // NaN and infinity are not meaningful retrieval half-lives.
+    if !value.is_finite() || value <= 0.0 {
+        errors.push(format!("{key} must be finite and greater than 0"));
     }
 }
 
@@ -2636,6 +2683,30 @@ models = ["primary", "fallback"]
         assert!(error.contains("RAG_TOP_K"));
         assert!(error.contains("RAG_MIN_SIMILARITY"));
         assert!(error.contains("RAG_TEMPORAL_HALF_LIFE_DAYS"));
+    }
+
+    #[test]
+    fn rejects_nonfinite_half_lives_and_inference_settings() {
+        let mut config = config();
+        config.rag_enabled = true;
+        config.rag_temporal_half_life_days = f32::NAN;
+        config.chat_retrieval_embeddings_enabled = true;
+        config.chat_retrieval_half_life_days = f64::INFINITY;
+        config.chat_retrieval_evidence_min_score = f64::NAN;
+        config.llm_max_tokens = 0;
+        config.memory_llm_temperature = f32::INFINITY;
+
+        let error = config.validate_runtime_secrets().unwrap_err().to_string();
+
+        for key in [
+            "RAG_TEMPORAL_HALF_LIFE_DAYS",
+            "CHAT_RETRIEVAL_HALF_LIFE_DAYS",
+            "CHAT_RETRIEVAL_EVIDENCE_MIN_SCORE",
+            "LLM_MAX_TOKENS",
+            "MEMORY_LLM_TEMPERATURE",
+        ] {
+            assert!(error.contains(key), "missing validation for {key}: {error}");
+        }
     }
 
     #[test]

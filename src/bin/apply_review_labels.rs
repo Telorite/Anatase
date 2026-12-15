@@ -122,7 +122,7 @@ async fn apply(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let mut args = std::env::args().skip(1);
     let mut chat_id: Option<i64> = None;
     let mut operator_id: Option<i64> = None;

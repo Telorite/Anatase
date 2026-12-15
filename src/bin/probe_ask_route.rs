@@ -10,7 +10,7 @@ use tg_ai_bot_teloxide::{
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let mut requires_images = false;
     for argument in std::env::args().skip(1) {
         if argument == "--image" {
