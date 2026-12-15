@@ -1,6 +1,6 @@
 {
-  "binary_profile": "debug (local cargo build)",
-  "current_sha": "4e2bf9981bc606c63ef85fe4b613b60fb5e06153",
+  "binary_profile": "current=release bundle 83297908, prev=debug local",
+  "current_sha": "6c8ceb00ca8dc053a065ba47da74293b95f44a90",
   "databases": [
     {
       "after_upgrade": {
@@ -41,7 +41,7 @@
       },
       "database": "rehearsal_a",
       "final": {
-        "db_bytes": 13442071,
+        "db_bytes": 13409303,
         "has_additive": true,
         "inbox_rows": 0,
         "intents": 3,
@@ -59,15 +59,15 @@
         "voice_jobs": 8
       },
       "phases_s": {
-        "prev_migrate_empty_s": 3.146,
-        "reupgrade_s": 0.06,
-        "rollback_prev_migrate_s": 0.064,
-        "rollback_procedure_total_s": 6.246,
-        "upgrade_s": 0.16
+        "prev_migrate_empty_s": 0.947,
+        "reupgrade_s": 0.027,
+        "rollback_prev_migrate_s": 0.068,
+        "rollback_procedure_total_s": 1.533,
+        "upgrade_s": 0.056
       },
       "restore": {
         "at_dump": {
-          "db_bytes": 13442071,
+          "db_bytes": 13409303,
           "has_additive": true,
           "inbox_rows": 0,
           "intents": 3,
@@ -84,9 +84,9 @@
           "profiles": 4,
           "voice_jobs": 8
         },
-        "dump_bytes": 355074,
-        "dump_s": 0.294,
-        "restore_s": 8.287,
+        "dump_bytes": 354006,
+        "dump_s": 0.297,
+        "restore_s": 0.792,
         "restored_db_bytes": 12868631,
         "rows_lost_vs_source": {
           "inbox_rows": 1,
@@ -137,7 +137,7 @@
       },
       "database": "rehearsal_b",
       "final": {
-        "db_bytes": 13433879,
+        "db_bytes": 13409303,
         "has_additive": true,
         "inbox_rows": 0,
         "intents": 3,
@@ -155,15 +155,15 @@
         "voice_jobs": 8
       },
       "phases_s": {
-        "prev_migrate_empty_s": 6.776,
-        "reupgrade_s": 0.058,
-        "rollback_prev_migrate_s": 0.064,
-        "rollback_procedure_total_s": 2.093,
-        "upgrade_s": 0.163
+        "prev_migrate_empty_s": 1.042,
+        "reupgrade_s": 0.021,
+        "rollback_prev_migrate_s": 0.073,
+        "rollback_procedure_total_s": 1.656,
+        "upgrade_s": 0.062
       },
       "restore": {
         "at_dump": {
-          "db_bytes": 13433879,
+          "db_bytes": 13409303,
           "has_additive": true,
           "inbox_rows": 0,
           "intents": 3,
@@ -180,10 +180,10 @@
           "profiles": 4,
           "voice_jobs": 8
         },
-        "dump_bytes": 355075,
-        "dump_s": 0.553,
-        "restore_s": 8.252,
-        "restored_db_bytes": 12901399,
+        "dump_bytes": 354019,
+        "dump_s": 0.286,
+        "restore_s": 0.805,
+        "restored_db_bytes": 12868631,
         "rows_lost_vs_source": {
           "inbox_rows": 1,
           "intents": 1,
@@ -195,14 +195,14 @@
       "rows_lost_by_rollback_procedure": 0
     }
   ],
-  "note": "synthetic near-empty DBs; restore phase dumps at final state, inserts post-dump rows, restores into a scratch DB and reconciles (rows lost vs source == post-dump inserts); timings are single-host debug-binary figures, not production RTO",
-  "pg_target": "127.0.0.1:5433",
+  "note": "synthetic near-empty DBs; restore phase dumps at final state, inserts post-dump rows, restores into a scratch DB and reconciles (rows lost vs source == post-dump inserts); timings are single-host figures with the binary profiles recorded in binary_profile, not production RTO",
+  "pg_target": "127.0.0.1:55433",
   "pg_version": [
     "PostgreSQL",
     "16.14"
   ],
   "prev_sha": "120f3ccd8bb70eb01b215bb00f2bf01d872b1619",
-  "psql_prefix": "podman exec -i tg-ai-bot-postgres-dev psql",
+  "psql_prefix": "podman exec -i anatase-staging-pg psql",
   "rollback_procedure": "stop writers and the current binary, take a backup, verify (20261213170000, 20261215180000) are additive, delete their _sqlx_migrations rows, then run previous binary; re-upgrade re-applies them and the voice backfill rewrites in-flight failure_count := attempts",
   "rpo_rows_lost_via_journal_procedure": 0
 }

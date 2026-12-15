@@ -1713,6 +1713,18 @@ CI не запускает. Скрипт гейта скачивается из 
 чью историю CI-чеков мог загрязнить ночной `embedded-turso` до его
 переименования в `embedded-turso-nightly`, тегом не помечать.
 
+Staging-промоушн (тот же артефакт, что уйдёт в прод): собрать бандл
+(`release_bundle.sh pack` + `BUILD_INFO.txt` с хэшем `Cargo.lock` +
+перегенерация `SHA256SUMS` + `verify`), выгрузить в изолированный staging
+(отдельный каталог и отдельный PostgreSQL-контейнер с лимитом памяти на
+loopback-порту; прод-сервисы, прод-БД и их контейнеры не трогать), на staging
+верифицировать бандл, прогнать `scripts/two_db_rehearsal.py` и
+`scripts/e2e_mock_gate.py` release-бинарями бандла, записать
+promotion-record (SHA коммита, хэш `SHA256SUMS`, результаты) в staging-каталог.
+Такой прогон выполнен 2026-12-15 на `vps-153`
+(`/opt/anatase-staging/promotion-record.txt`); контейнер остановлен после
+прогона, данные staging-БД сохранены в volume для повторных прогонов.
+
 ```bash
 git tag -a deploy-YYYY-MM-DD-scope <merged-main-sha> \
   -m "Deploy NedoBot <merged-main-sha>"

@@ -431,8 +431,9 @@ def main(argv):
                "note": ("synthetic near-empty DBs; restore phase dumps at final "
                         "state, inserts post-dump rows, restores into a scratch "
                         "DB and reconciles (rows lost vs source == post-dump "
-                        "inserts); timings are single-host debug-binary "
-                        "figures, not production RTO")}
+                        "inserts); timings are single-host figures with the "
+                        "binary profiles recorded in binary_profile, not "
+                        "production RTO")}
     text = json.dumps(payload, indent=2, sort_keys=True)
     print(text)
     out = os.environ.get("REHEARSAL_OUTPUT")
