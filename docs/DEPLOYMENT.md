@@ -1724,6 +1724,10 @@ promotion-record (SHA коммита, хэш `SHA256SUMS`, результаты)
 Такой прогон выполнен 2026-12-15 на `vps-153`
 (`/opt/anatase-staging/promotion-record.txt`); контейнер остановлен после
 прогона, данные staging-БД сохранены в volume для повторных прогонов.
+Там же на временных staging-юнитах проверен systemd-цикл: cold start,
+SIGKILL с `Restart=on-failure`, failed-start при неверной привязке БД
+(StartLimit → failed) и восстановление после исправления env
+(`docs/systemd-drill.log`); юниты после дрилла удалены.
 
 ```bash
 git tag -a deploy-YYYY-MM-DD-scope <merged-main-sha> \
