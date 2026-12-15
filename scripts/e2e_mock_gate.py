@@ -102,8 +102,15 @@ class MockBotApi:
         self.forced = []
         # Deterministic consumer backpressure for the saturation
         # phase: profile-refresh workers resolve users via getChat
-        # (and member lookups via getChatMember) per job.
-        self.getchatmember_delay_s = 0.0
+        # (and member lookups via getChatMember) per job. The latch
+        # starts released; the saturation phase clears it to hold
+        # consumers, and MUST set it again in a finally block. The
+        # wait timeout is a failsafe only (a hung harness thread with
+        # the server alive): workers unstick after 180s instead of
+        # hanging forever; past that the phase's own 150s drained
+        # bound has already failed honestly.
+        self.refresh_latch = threading.Event()
+        self.refresh_latch.set()
 
     def enqueue(self, kind_payload):
         with self.lock:
@@ -134,10 +141,11 @@ class MockBotApi:
 
     def handle(self, method, payload):
         # refresh_profile resolves users via getChat (and member
-        # lookups via getChatMember); delaying both holds the
-        # profile-refresh consumers back deterministically.
-        if method.lower() in ("getchatmember", "getchat") and self.getchatmember_delay_s > 0:
-            time.sleep(self.getchatmember_delay_s)
+        # lookups via getChatMember); holding the latch keeps the
+        # profile-refresh consumers parked until the harness releases
+        # them, so queue overflow is deterministic at any ingest rate.
+        if method.lower() in ("getchatmember", "getchat"):
+            self.refresh_latch.wait(timeout=180)
         with self.lock:
             self.effects.append((method, payload, time.monotonic()))
             method = method.lower()
@@ -675,34 +683,63 @@ def main():
         metrics["burst_messages"] = len(burst_ids)
         gate("burst_drain_s", burst_s, GATE["burst_drain_s"])
 
-        # Queue saturation, deterministically: hold profile-refresh
-        # consumers back with a slow mock getChatMember while 300
-        # messages from distinct users ingest, so the bounded queue
-        # (256) must overflow (observed via the bot's own warn log),
-        # and durable intents must still cover exactly those users.
-        mock.getchatmember_delay_s = 10.0
+        # Queue saturation, deterministically: hold the profile-
+        # refresh consumers on the mock latch (getChat/getChatMember
+        # calls park until released; the bot client's 17s request
+        # timeout bounds how long a parked worker can stay parked)
+        # while 300 messages from distinct users ingest. Within the
+        # 150s drained envelope below, at most ~36 jobs can be
+        # received by the 4 workers, so the bounded queue (256) MUST
+        # overflow (capacity and worker count are pinned by the
+        # harness config; a future bump fails this gate honestly).
+        # The queue-full evidence is read only from the log slice
+        # starting at this phase (an earlier phase's warning cannot
+        # satisfy it) and only while the latch is still held. The
+        # latch is released in finally no matter how this phase ends.
         saturation_ids = list(range(3001, 3301))
         saturation_users = [USER_BASE + 1000 + i for i in range(300)]
+
+        def saturation_log_slice():
+            data = Path(workdir, "bot-1.log").read_bytes()
+            return data[saturation_log_start:].decode(errors="replace")
+
+        saturation_log_start = log_offset("1")
+        saturation_drained = False
+        saturation_exact = False
+        full_observed = False
+        ingested_ids = []
+        mock.refresh_latch.clear()
         saturation_started = time.monotonic()
-        for mid in saturation_ids:
-            mock.message_update(mid, USER_BASE + 1000 + (mid - 3001), "saturation")
-        saturation_drained = wait_for(
-            lambda: count_messages(saturation_ids) == len(saturation_ids), 150)
+        try:
+            for mid in saturation_ids:
+                mock.message_update(mid, USER_BASE + 1000 + (mid - 3001), "saturation")
+            saturation_drained = wait_for(
+                lambda: count_messages(saturation_ids) == len(saturation_ids), 150)
+            ingested_text = sql(
+                "select coalesce(array_agg(message_id order by message_id)::text, '{}') "
+                f"from telegram_messages where chat_id = {CHAT_ID} "
+                "and message_id between 3001 and 3300")
+            ingested_ids = [int(v) for v in ingested_text.strip("{}").split(",") if v.strip()]
+            saturation_exact = saturation_drained and ingested_ids == saturation_ids
+            full_observed = wait_for(
+                lambda: "bounded profile refresh queue is full" in saturation_log_slice()
+                and not mock.refresh_latch.is_set(), 30)
+        finally:
+            mock.refresh_latch.set()
         saturation_s = (round(time.monotonic() - saturation_started, 3)
                         if saturation_drained else 999.0)
-        mock.getchatmember_delay_s = 0.0
         metrics["saturation_messages"] = len(saturation_ids)
         metrics["saturation_drain_s"] = saturation_s
+        metrics["saturation_ingested_exact"] = bool(saturation_exact)
         print(f"metric saturation_drain_s={saturation_s}")
-        if not saturation_drained:
-            failures.append("saturation: messages never ingested")
-        full_observed = wait_for(
-            lambda: "bounded profile refresh queue is full"
-            in Path(workdir, "bot-1.log").read_text(errors="replace"), 20)
+        print(f"metric saturation_ingested_exact={bool(saturation_exact)}")
+        if not saturation_exact:
+            failures.append(
+                f"saturation: ingested set mismatch ({len(ingested_ids)}/300 exact)")
         metrics["saturation_queue_full_observed"] = bool(full_observed)
         print(f"metric saturation_queue_full_observed={bool(full_observed)}")
         if not full_observed:
-            failures.append("saturation: queue-full path never observed in bot log")
+            failures.append("saturation: queue-full path never observed in bot log during held latch")
         intent_users_text = sql(
             "select coalesce(array_agg(telegram_user_id order by telegram_user_id)::text, '{}') "
             "from telegram_profile_refresh_intents "
