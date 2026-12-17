@@ -6,7 +6,10 @@ use super::{
 use crate::config_file::DecisionConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub const VERSION: &str = "decision-score-v2";
+pub const VERSION: &str = "decision-score-v3";
+const EXAMPLE_SIMILARITY_THRESHOLD: f64 = 0.9;
+const EXAMPLE_CONFIDENCE_THRESHOLD: f64 = 0.8;
+const EXAMPLE_SCORE_BONUS: i32 = 25;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewBasis {
@@ -25,6 +28,8 @@ pub struct Contribution {
     pub contact_score: i32,
     pub review_candidate: bool,
     pub semantic_probability: f64,
+    #[serde(default)]
+    pub spam_example_bonus: i32,
     #[serde(default)]
     pub review_basis: ReviewBasis,
 }
@@ -66,18 +71,32 @@ pub fn contribution_with_context(
     let grey_zone = !promotion
         && !off_topic
         && a.captcha_verdict() == ShadowVerdict::NoSignal
-        && (semantic >= 0.35
-            || (semantic >= 0.2 && confidence("unsolicited_promotion") < 0.7));
+        && (semantic >= 0.35 || (semantic >= 0.2 && confidence("unsolicited_promotion") < 0.7));
     let candidate = promotion || off_topic || grey_zone;
+    let base_score = if promotion || off_topic {
+        (semantic * f64::from(cfg.score_weight)).round() as i32
+    } else if grey_zone {
+        (semantic * f64::from(cfg.score_weight) * 0.5).round() as i32
+    } else {
+        0
+    };
+    // Similarity is supporting evidence only: it can strengthen an already
+    // positive Decision candidate, but cannot create one by itself.
+    let has_examples = input["spam_examples"]
+        .as_array()
+        .is_some_and(|examples| !examples.is_empty());
+    let spam_example_bonus = if candidate
+        && has_examples
+        && probability("spam_example_similarity") >= EXAMPLE_SIMILARITY_THRESHOLD
+        && confidence("spam_example_similarity") >= EXAMPLE_CONFIDENCE_THRESHOLD
+    {
+        EXAMPLE_SCORE_BONUS
+    } else {
+        0
+    };
     Contribution {
         version: VERSION.into(),
-        decision_score: if promotion || off_topic {
-            (semantic * f64::from(cfg.score_weight)).round() as i32
-        } else if grey_zone {
-            (semantic * f64::from(cfg.score_weight) * 0.5).round() as i32
-        } else {
-            0
-        },
+        decision_score: base_score.saturating_add(spam_example_bonus).min(100),
         contact_score: if contacts.external_candidate() {
             cfg.external_contact_weight
         } else {
@@ -85,6 +104,7 @@ pub fn contribution_with_context(
         },
         review_candidate: candidate,
         semantic_probability: semantic,
+        spam_example_bonus,
         review_basis: if promotion {
             ReviewBasis::Promotion
         } else if off_topic {
@@ -109,7 +129,8 @@ impl Contribution {
             ReviewBasis::None => "decision_review",
         };
         json!([{"class":"decision_content","label":label,"score":self.decision_score,
-            "coefficient":self.decision_score,"version":VERSION,"warning_strength":"strong","auto_ban_eligible":false}])
+            "coefficient":self.decision_score,"version":VERSION,"warning_strength":"strong",
+            "spam_example_bonus":self.spam_example_bonus,"auto_ban_eligible":false}])
     }
     pub fn contact_signals(&self) -> Value {
         if self.contact_score == 0 {
@@ -278,5 +299,158 @@ mod tests {
         let c = contribution(&a, &contacts, &DecisionConfig::default());
         assert!(!c.review_candidate);
         assert_eq!(c.decision_score, 0);
+    }
+
+    #[test]
+    fn confident_example_similarity_adds_twenty_five_only_to_an_existing_candidate() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/decision_response.json"
+        ))
+        .unwrap();
+        body["answers"]["unsolicited_promotion"]["noul"] = json!(0.5);
+        body["answers"]["spam_example_similarity"]["noul"] = json!(0.95);
+        body["answers"]["spam_example_similarity"]["confidence"] = json!(0.9);
+        let assessment: DecisionAssessment = serde_json::from_value(body).unwrap();
+        assert!(assessment.validate().is_ok());
+        let input = json!({"spam_examples":["bounded historical example"]});
+        let contribution = contribution_with_context(
+            &assessment,
+            &ContactFeatures::default(),
+            &DecisionConfig::default(),
+            &input,
+        );
+        assert!(contribution.review_candidate);
+        assert_eq!(contribution.review_basis, ReviewBasis::GreyZone);
+        assert_eq!(contribution.spam_example_bonus, 25);
+        assert_eq!(contribution.decision_score, 48);
+        assert_eq!(contribution.decision_signals()[0]["spam_example_bonus"], 25);
+
+        // A confident match cannot create a review candidate when the regular
+        // Decision policy has no signal.
+        let mut no_signal: DecisionAssessment = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/decision_response.json"
+        ))
+        .unwrap();
+        no_signal.answers.insert(
+            "spam_example_similarity".into(),
+            Answer::Noul {
+                noul: 0.99,
+                confidence: 0.99,
+            },
+        );
+        let no_signal = contribution_with_context(
+            &no_signal,
+            &ContactFeatures::default(),
+            &DecisionConfig::default(),
+            &input,
+        );
+        assert!(!no_signal.review_candidate);
+        assert_eq!(no_signal.spam_example_bonus, 0);
+        assert_eq!(no_signal.decision_score, 0);
+    }
+
+    #[test]
+    fn example_bonus_requires_examples_confidence_and_no_quote_abstention() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/decision_response.json"
+        ))
+        .unwrap();
+        body["answers"]["unsolicited_promotion"]["noul"] = json!(0.5);
+        body["answers"]["spam_example_similarity"]["noul"] = json!(0.95);
+        body["answers"]["spam_example_similarity"]["confidence"] = json!(0.79);
+        let low_confidence: DecisionAssessment = serde_json::from_value(body.clone()).unwrap();
+        let with_examples = json!({"spam_examples":["historical example"]});
+        assert_eq!(
+            contribution_with_context(
+                &low_confidence,
+                &ContactFeatures::default(),
+                &DecisionConfig::default(),
+                &with_examples,
+            )
+            .spam_example_bonus,
+            0
+        );
+
+        body["answers"]["spam_example_similarity"]["confidence"] = json!(0.9);
+        let confident: DecisionAssessment = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            contribution_with_context(
+                &confident,
+                &ContactFeatures::default(),
+                &DecisionConfig::default(),
+                &Value::Null,
+            )
+            .spam_example_bonus,
+            0
+        );
+
+        body["answers"]["quoted_or_discussed_spam"]["noul"] = json!(0.2);
+        let quoted: DecisionAssessment = serde_json::from_value(body).unwrap();
+        let contribution = contribution_with_context(
+            &quoted,
+            &ContactFeatures::default(),
+            &DecisionConfig::default(),
+            &with_examples,
+        );
+        assert!(!contribution.review_candidate);
+        assert_eq!(contribution.spam_example_bonus, 0);
+        assert_eq!(contribution.decision_score, 0);
+    }
+
+    #[test]
+    fn example_similarity_thresholds_are_inclusive_and_fail_closed_below_boundary() {
+        for (similarity, confidence, expected_bonus) in
+            [(0.90, 0.80, 25), (0.899, 0.80, 0), (0.90, 0.799, 0)]
+        {
+            let mut body: Value = serde_json::from_str(include_str!(
+                "../../../tests/fixtures/decision_response.json"
+            ))
+            .unwrap();
+            body["answers"]["unsolicited_promotion"]["noul"] = json!(0.5);
+            body["answers"]["spam_example_similarity"]["noul"] = json!(similarity);
+            body["answers"]["spam_example_similarity"]["confidence"] = json!(confidence);
+            let assessment: DecisionAssessment = serde_json::from_value(body).unwrap();
+            assert!(assessment.validate().is_ok());
+
+            let contribution = contribution_with_context(
+                &assessment,
+                &ContactFeatures::default(),
+                &DecisionConfig::default(),
+                &json!({"spam_examples":["bounded historical example"]}),
+            );
+            assert!(contribution.review_candidate);
+            assert_eq!(contribution.spam_example_bonus, expected_bonus);
+            assert_eq!(contribution.decision_score, 23 + expected_bonus);
+        }
+    }
+
+    #[test]
+    fn example_bonus_never_pushes_decision_content_above_one_hundred() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/decision_response.json"
+        ))
+        .unwrap();
+        body["answers"]["unsolicited_promotion"]["noul"] = json!(1.0);
+        body["answers"]["contextual_relevance"]["score"] = json!(0.0);
+        body["answers"]["contextual_relevance"]["probabilities"] =
+            json!({"0": 1.0, "1": 0.0, "2": 0.0});
+        body["answers"]["spam_campaign_type"]["choice"] = json!("adult_promotion");
+        body["answers"]["spam_campaign_type"]["probabilities"] = json!({
+            "adult_promotion": 1.0, "none": 0.0, "work_dm_bait": 0.0,
+            "financial_promotion": 0.0, "other_promotion": 0.0
+        });
+        body["answers"]["spam_example_similarity"]["noul"] = json!(0.99);
+        body["answers"]["spam_example_similarity"]["confidence"] = json!(0.99);
+        let assessment: DecisionAssessment = serde_json::from_value(body).unwrap();
+        assert!(assessment.validate().is_ok());
+        let contribution = contribution_with_context(
+            &assessment,
+            &ContactFeatures::default(),
+            &DecisionConfig::default(),
+            &json!({"spam_examples":["historical example"]}),
+        );
+        assert!(contribution.review_candidate);
+        assert_eq!(contribution.spam_example_bonus, 25);
+        assert_eq!(contribution.decision_score, 100);
     }
 }

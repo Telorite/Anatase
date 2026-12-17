@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 pub const QUESTIONS: &str = include_str!("questions.json");
-pub const POLICY_VERSION: &str = "decision-score-v5";
+pub const POLICY_VERSION: &str = "decision-score-v6";
 const MAX_RESPONSE_BYTES: usize = 256 * 1_024;
 
 /// Только содержательные поля уходят провайдеру. IDs provenance и mode/hash — private.
@@ -21,6 +21,7 @@ fn external_input(input: &Value) -> Value {
         "text_signals",
         "structural_features",
         "external_contacts",
+        "spam_examples",
     ] {
         if let Some(value) = input.get(key) {
             out.insert(key.into(), value.clone());
@@ -668,12 +669,19 @@ mod topic_context_tests {
     fn outbound_topic_context_excludes_internal_identity_and_provenance() {
         let input = json!({"author_message":"fixture","topic_context":{"chat_topic":"Rust","post_topic":"Ownership","message_id":12345},
             "profile_signals":{"telegram_id_spam_probability":0.9,"first_name":"private-name","user_id":54321},
+            "spam_examples":["исторический текст [link]"],
+            "_spam_example_sources":[{"author_id":54321,"label_event_id":777,"message_id":12345,"source_hash":"private-hash"}],
             "_post_context":{"message_id":12345,"source_channel_id":54321},"configuration_hash":"private-hash","score_captcha":true});
         let external = external_input(&input);
         assert_eq!(external["topic_context"]["post_topic"], "Ownership");
+        assert_eq!(
+            external["spam_examples"],
+            json!(["исторический текст [link]"])
+        );
         for secret in [
             "12345",
             "54321",
+            "777",
             "private-name",
             "private-hash",
             "score_captcha",

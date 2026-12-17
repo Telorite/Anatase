@@ -1,6 +1,7 @@
 //! Реальные PostgreSQL ACL, scope, immutable snapshot, lease и veto для shadow.
 use serde_json::Value;
 use sqlx::{PgPool, query, query_scalar};
+use std::collections::HashSet;
 use tg_ai_bot_teloxide::{
     community::ChatRegistry,
     config::Config,
@@ -10,7 +11,7 @@ use tg_ai_bot_teloxide::{
             repo,
             service::observe_message,
         },
-        labels::record_not_spam,
+        labels::{LabelSource, SpamLabel, record_not_spam, record_spam},
     },
 };
 const CHAT: i64 = -1_009_912_000;
@@ -157,6 +158,7 @@ pub async fn assert_decision_shadow(pool: &PgPool) {
     assert_temporal_id_context_snapshot(pool, &c).await;
     assert_post_topic_provenance(pool, &c).await;
     assert_channel_sender_is_not_a_person(pool, &c).await;
+    assert_confirmed_spam_examples_are_scoped_and_revocable(pool, &c).await;
     // Новые таблицы недоступны настоящей MCP роли и не входят в public views.
     let mut tx = pool.begin().await.unwrap();
     query("set local role nedobot_mcp_ro")
@@ -178,6 +180,229 @@ pub async fn assert_decision_shadow(pool: &PgPool) {
         .await
         .unwrap();
     assert_eq!(audits, 0);
+}
+
+async fn add_labeled_example(
+    pool: &PgPool,
+    chat_id: i64,
+    user_id: i64,
+    message_id: i32,
+    text: &str,
+    source: LabelSource,
+) {
+    query("insert into telegram_chat_users (chat_id,telegram_user_id,first_seen_at,message_count) values ($1,$2,now(),1)")
+        .bind(chat_id).bind(user_id).execute(pool).await.unwrap();
+    query("insert into telegram_messages (chat_id,message_id,user_id,text,created_at) values ($1,$2,$3,$4,now())")
+        .bind(chat_id).bind(message_id).bind(user_id).bind(text).execute(pool).await.unwrap();
+    record_spam(
+        pool,
+        chat_id,
+        user_id,
+        &SpamLabel {
+            subtype: "synthetic_example".into(),
+            source,
+            reason: "synthetic fixture".into(),
+            evidence: serde_json::json!({}),
+            operator_id: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+}
+
+/// Manual account stamps are bounded to one message per distinct author, scoped
+/// to the current chat, stripped from provider provenance, and freshness-fenced.
+async fn assert_confirmed_spam_examples_are_scoped_and_revocable(pool: &PgPool, config: &Config) {
+    let owner = |i: i64| USER + 2_000 + i;
+    for i in 0..7 {
+        add_labeled_example(
+            pool,
+            CHAT,
+            owner(i),
+            2_000 + i as i32,
+            &format!("Предлагаю отдельную работу и контакт https://t.me/campaign{i}"),
+            LabelSource::OwnerReview,
+        )
+        .await;
+    }
+    let repeated_author = owner(0);
+    query("insert into telegram_messages (chat_id,message_id,user_id,text,created_at) values ($1,$2,$3,'A second historical message from the same account',now())")
+        .bind(CHAT).bind(2_010).bind(repeated_author).execute(pool).await.unwrap();
+    record_spam(
+        pool,
+        CHAT,
+        repeated_author,
+        &SpamLabel {
+            subtype: "synthetic_example".into(),
+            source: LabelSource::OwnerReview,
+            reason: "synthetic repeated account label".into(),
+            evidence: serde_json::json!({}),
+            operator_id: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+
+    let corrected = owner(20);
+    add_labeled_example(
+        pool,
+        CHAT,
+        corrected,
+        2_020,
+        "Устаревший пример, отозванный владельцем",
+        LabelSource::OwnerReview,
+    )
+    .await;
+    record_not_spam(
+        pool,
+        CHAT,
+        corrected,
+        "synthetic correction",
+        &serde_json::json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let system_labeled = owner(21);
+    add_labeled_example(
+        pool,
+        CHAT,
+        system_labeled,
+        2_021,
+        "Системная метка не является ручным подтверждением",
+        LabelSource::System,
+    )
+    .await;
+    let other_chat = CHAT - 2;
+    let foreign = owner(22);
+    add_labeled_example(
+        pool,
+        other_chat,
+        foreign,
+        2_022,
+        "Пример из другого чата",
+        LabelSource::OwnerReview,
+    )
+    .await;
+
+    let deleted_before_enqueue = owner(24);
+    add_labeled_example(
+        pool,
+        CHAT,
+        deleted_before_enqueue,
+        2_024,
+        "Уже удалённый ботом текст не должен попадать в corpus",
+        LabelSource::OwnerReview,
+    )
+    .await;
+    query("update telegram_messages set deleted_by_bot_at=now() where chat_id=$1 and message_id=$2 and user_id=$3")
+        .bind(CHAT).bind(2_024).bind(deleted_before_enqueue).execute(pool).await.unwrap();
+
+    // Even an owner-labeled target is not allowed to become its own example.
+    let target = owner(23);
+    add_labeled_example(
+        pool,
+        CHAT,
+        target,
+        2_023,
+        "Обычное сообщение проверяемого автора",
+        LabelSource::OwnerReview,
+    )
+    .await;
+
+    let mut scoped = config.clone();
+    scoped.community.instance.id = "decision_example_fixture".into();
+    scoped.community.moderation.decision.initial_texts = 10;
+    observe_message(pool, &scoped, CHAT, 2_023).await.unwrap();
+    let input: Value = query_scalar(
+        "select input_json from moderation_decision_jobs where instance_id=$1 and chat_id=$2 and message_id=$3",
+    )
+    .bind(&scoped.community.instance.id)
+    .bind(CHAT)
+    .bind(2_023)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    let texts = input["spam_examples"].as_array().unwrap();
+    let sources = input["_spam_example_sources"].as_array().unwrap();
+    assert_eq!(texts.len(), 5);
+    assert_eq!(sources.len(), 5);
+    assert!(texts.iter().all(|text| {
+        text.as_str().is_some_and(|s| {
+            s.chars().count() <= 280 && !s.contains("https://") && s.contains("[link]")
+        })
+    }));
+    let authors: HashSet<i64> = sources
+        .iter()
+        .map(|source| source["author_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(authors.len(), 5);
+    assert!(!authors.contains(&target));
+    assert!(!authors.contains(&corrected));
+    assert!(!authors.contains(&system_labeled));
+    assert!(!authors.contains(&foreign));
+    assert!(!authors.contains(&deleted_before_enqueue));
+
+    let job = repo::claim(pool, &scoped).await.unwrap().unwrap();
+    let revoked_author = job.input_json["_spam_example_sources"][0]["author_id"]
+        .as_i64()
+        .unwrap();
+    record_not_spam(
+        pool,
+        CHAT,
+        revoked_author,
+        "synthetic correction after enqueue",
+        &serde_json::json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!repo::complete(pool, &job, &assessment(), 1).await.unwrap());
+    let status: String = query_scalar("select status from moderation_decision_jobs where id=$1")
+        .bind(job.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "stale");
+
+    // A soft-delete after enqueue revokes the already-snapshotted example before
+    // the provider result can be committed.
+    let deleted_target = owner(25);
+    add_labeled_example(
+        pool,
+        CHAT,
+        deleted_target,
+        2_025,
+        "Проверяемое сообщение для stale-delete fixture",
+        LabelSource::OwnerReview,
+    )
+    .await;
+    observe_message(pool, &scoped, CHAT, 2_025).await.unwrap();
+    let deleted_job = repo::claim(pool, &scoped).await.unwrap().unwrap();
+    let deleted_source = &deleted_job.input_json["_spam_example_sources"][0];
+    query("update telegram_messages set deleted_by_bot_at=now() where chat_id=$1 and message_id=$2 and user_id=$3")
+        .bind(CHAT)
+        .bind(deleted_source["message_id"].as_i64().unwrap() as i32)
+        .bind(deleted_source["author_id"].as_i64().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        !repo::complete(pool, &deleted_job, &assessment(), 1)
+            .await
+            .unwrap()
+    );
+    let deleted_status: String =
+        query_scalar("select status from moderation_decision_jobs where id=$1")
+            .bind(deleted_job.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(deleted_status, "stale");
 }
 
 /// Контрпример старой ветке: второй короткий текст при initial_texts=1.
