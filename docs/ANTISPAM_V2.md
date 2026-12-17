@@ -1,6 +1,8 @@
 # Антиспам v2: локальные признаки и Gemini Decision shadow
 
-`gemini-decision-1` — закрытый классификатор Decisions API, а не генеративная
+`gemini-decision-2` (миграция с `gemini-decision-1`, декабрь 2026; калибровка
+вероятностей изменилась — policy bump до `decision-score-v5`) — закрытый
+классификатор Decisions API, а не генеративная
 Gemma. Native transport отправляет `POST /v1beta/decisions` с
 `x-goog-api-key`. `/ask`, генерация и ASR продолжают пользоваться своими routes.
 Спецификация протокола: https://aistudio.google.com/docs/decisions-api.
