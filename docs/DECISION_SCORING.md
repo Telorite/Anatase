@@ -230,8 +230,9 @@ probability>=0.9 и confidence>=0.8, 1..5 наблюдаемых сообщен�
 captcha_threshold. Это отдельное основание `offtopic_with_context`, не рекламная
 метка и не разрешение прямого автобана. Обычный оффтоп без «приму» этот путь не
 активирует; `contextual_relevance` сохраняет прежние рекламные критерии.
-Policy version изменена на `decision-score-v4`: assessments и jobs старой
-политики не переиспользуются как ответы новой.
+Policy version изменена на `decision-score-v5` (модель
+`gemini-decision-2`; калибровка Decision 2 отличается от Decision 1 —
+assessments и jobs старой политики не переиспользуются как ответы новой).
 
 ## Offline-проверка увеличенного ID-датасета
 

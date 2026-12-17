@@ -395,8 +395,11 @@ running/internal hashes совпали с artifact, Rust ERROR и journal priori
 foreign/forged scope и private memory rejection. Подключённый публичный HTTPS
 MCP также выполнил own-scope SELECT.
 
-В **обоих публичных community** включён нативный `gemini-decision-1` в shadow,
-с аватаром при доступной versioned фотографии, budget=30 попыток/час/instance,
+В **обоих публичных community** включён нативный Decision в shadow
+(мигрировано на `gemini-decision-2`, policy `decision-score-v5`; дефолты в
+коде: budget=600 попыток/час/instance, первые 3 текста новичка — живой
+инстанс-конфиг может отличаться и требует перенастройки под новую модель),
+с аватаром при доступной versioned фотографии,
 backlog≤100. Existing env/secrets, billing, generative routes, enforcement,
 captcha и review-delivery flags сохранены. Слабый work/contact сигнал не
 short-circuit прежний аудит и не передаётся generative judge.

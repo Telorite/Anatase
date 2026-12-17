@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 pub const QUESTIONS: &str = include_str!("questions.json");
-pub const POLICY_VERSION: &str = "decision-score-v4";
+pub const POLICY_VERSION: &str = "decision-score-v5";
 const MAX_RESPONSE_BYTES: usize = 256 * 1_024;
 
 /// Только содержательные поля уходят провайдеру. IDs provenance и mode/hash — private.
