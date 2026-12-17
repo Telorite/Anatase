@@ -230,9 +230,31 @@ probability>=0.9 и confidence>=0.8, 1..5 наблюдаемых сообщен�
 captcha_threshold. Это отдельное основание `offtopic_with_context`, не рекламная
 метка и не разрешение прямого автобана. Обычный оффтоп без «приму» этот путь не
 активирует; `contextual_relevance` сохраняет прежние рекламные критерии.
-Policy version изменена на `decision-score-v5` (модель
-`gemini-decision-2`; калибровка Decision 2 отличается от Decision 1 —
-assessments и jobs старой политики не переиспользуются как ответы новой).
+
+## Поддержка сходства с примерами спам-аккаунтов
+
+При постановке Decision job добавляется до пяти коротких URL-redacted текстов
+из того же чата, максимум один от каждого другого автора. Для bounded SQL-work
+проверяются не более 25 последних owner-labeled аккаунтов и до 100 последних
+сообщений каждого до label-event. Учитывается только актуальная owner-метка
+`spam`; системные метки, удалённые ботом сообщения и текущая `not_spam`
+correction не входят в корпус. `manual_owner_confirmation` — account-level provenance:
+оно не подтверждает отдельно каждый выбранный текст. Это ограничение сообщается
+модели. Идентификаторы label/message и source hashes хранятся только в private
+snapshot; provider получает только тексты. Метка, edit или удаление исходного
+сообщения отзывает snapshot до completion/action.
+
+Независимый Noul-вопрос `spam_example_similarity` оценивает совпадение
+отличительной кампании, а не общих слов или темы. Он **не создаёт candidate**:
+только если обычный Decision scorer уже вернул `review_candidate`, список
+непустой, вероятность сходства >=0.90 и её confidence >=0.80, к content score
+добавляются 25 баллов (cap 100). `quoted_or_discussed_spam` остаётся veto;
+общий `captcha_threshold`, freshness, `not_spam`, scope и прочие action gates
+не меняются. Никакого прямого autoban этот сигнал не разрешает.
+
+Policy version `decision-score-v6` меняет question hash и score semantics;
+старые jobs не переиспользуются как ответы новой политики. Модель по-прежнему
+`gemini-decision-2`; её калибровка отличается от Decision 1.
 
 ## Offline-проверка увеличенного ID-датасета
 

@@ -234,6 +234,7 @@ pub async fn observe_message(
     }
     let settings = &config.community.moderation.decision;
     let post_topic = super::topics::load_post_topic(pool, config, chat_id, message_id).await?;
+    let spam_examples = super::examples::load_for_message(pool, chat_id, source.user_id).await?;
     let id_model = config
         .moderation_risk_profile()
         .and_then(|profile| telegram_id_model_for_date(profile, source.created_at.date_naive()));
@@ -248,6 +249,8 @@ pub async fn observe_message(
             "evaluated_on_utc":source.created_at.date_naive(),"observed_message_count":source.message_count},
         "text_signals":{"short_invitation":short_invitation,"priimu_bait":priimu_bait},
         "topic_context":{"chat_topic":settings.chat_topic,"post_topic":post_topic.as_ref().map(|(text,_)|text)},
+        "spam_examples":spam_examples.texts,
+        "_spam_example_sources":spam_examples.sources,
         "_post_context":post_topic.as_ref().map(|(_,snapshot)|snapshot),
         "score_captcha":settings.mode==crate::config_file::DecisionMode::ScoreCaptcha,
         "configuration_hash":configuration_hash(config)});

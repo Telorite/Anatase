@@ -311,7 +311,13 @@ pub(crate) async fn current_in_tx(
             && label == job.label_event_id
             && !normal
     });
-    Ok(current && super::topics::snapshot_is_current(tx, job.chat_id, &job.input_json).await?)
+    if !current
+        || !super::examples::sources_are_current(tx, job.chat_id, job.user_id, &job.input_json)
+            .await?
+    {
+        return Ok(false);
+    }
+    super::topics::snapshot_is_current(tx, job.chat_id, &job.input_json).await
 }
 
 /// CAS и повторная проверка источника/ручной метки; action outbox только в score_captcha.
@@ -430,7 +436,12 @@ async fn captcha_source_is_current_on(
     let current = !r.normal_veto
         && r.source_edited_at == r.current_edit
         && hash_bytes(r.current_text.as_bytes()) == r.source_hash;
-    Ok(current && super::topics::snapshot_is_current(connection, chat, &r.input_json).await?)
+    if !current
+        || !super::examples::sources_are_current(connection, chat, user, &r.input_json).await?
+    {
+        return Ok(false);
+    }
+    super::topics::snapshot_is_current(connection, chat, &r.input_json).await
 }
 
 #[cfg(test)]
