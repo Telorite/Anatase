@@ -264,6 +264,9 @@ pub enum Failure {
     Timeout,
     Transport,
     Http(u16),
+    /// Upstream safety block (400 с safety-кодом): не ретраить, не трактовать
+    /// как обычный transport сбой; тело ошибки не сохраняется/логируется.
+    SafetyBlocked,
     InvalidResponse,
     Configuration,
     ImageUnavailable,
@@ -277,6 +280,7 @@ impl Failure {
             Self::Http(400) => "http_400",
             Self::Http(401 | 403) => "authentication",
             Self::Http(_) => "http_status",
+            Self::SafetyBlocked => "safety_blocked",
             Self::InvalidResponse => "invalid_response",
             Self::Configuration => "configuration",
             Self::ImageUnavailable => "image_unavailable",
@@ -339,7 +343,27 @@ impl DecisionClient {
             .await
             .map_err(transport_error)?;
         if !response.status().is_success() {
-            return Err(Failure::Http(response.status().as_u16()));
+            let status = response.status().as_u16();
+            // Safety-400: upstream отклонил сам контент. Классифицируем только
+            // по статусным токенам ограниченного error-body; тело не пишем в
+            // логи/БД и не ретраим (внешняя практика UGC-модерации).
+            if status == 400 {
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+                    if body.len().saturating_add(chunk.len()) > 8 * 1024 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                let text = String::from_utf8_lossy(&body).to_ascii_uppercase();
+                if text.contains("PROHIBITED_CONTENT")
+                    || text.contains("IMAGE_SAFETY")
+                    || text.contains("SAFETY")
+                {
+                    return Err(Failure::SafetyBlocked);
+                }
+            }
+            return Err(Failure::Http(status));
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
@@ -507,6 +531,18 @@ mod tests {
             );
             server.abort();
         }
+        // safety-400: отдельный не-ретраиваемый Failure, тело не пробрасывается
+        let (client, server) = mock(
+            400,
+            json!({"error":{"code":400,"status":"FAILED_PRECONDITION","message":"PROHIBITED_CONTENT"}}),
+            false,
+        )
+        .await;
+        let err = client.assess(&json!({}), None).await.unwrap_err();
+        assert_eq!(err, Failure::SafetyBlocked);
+        assert!(!err.retryable());
+        assert_eq!(err.kind(), "safety_blocked");
+        server.abort();
         let (client, server) = mock(200, json!({"answers":{}}), false).await;
         assert_eq!(
             client.assess(&json!({}), None).await.unwrap_err(),
