@@ -7,13 +7,16 @@ use crate::config_file::DecisionConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub const VERSION: &str = "decision-score-v2";
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewBasis {
     #[default]
     None,
     Promotion,
     OfftopicWithContext,
+    /// Серая зона внешней практики UGC-модерации: вероятность заметна, но ниже
+    /// строгого promotion-порога, либо уверенность модели низкая.
+    GreyZone,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Contribution {
@@ -43,9 +46,12 @@ pub fn contribution_with_context(
         Some(Answer::Noul { noul, .. }) => *noul,
         _ => 0.0,
     };
+    let confidence = |key: &str| match a.answers.get(key) {
+        Some(Answer::Noul { confidence, .. }) => *confidence,
+        _ => 0.0,
+    };
     let promotion = a.captcha_verdict() == ShadowVerdict::ReviewCandidate;
     let off_topic = a.off_topic_context_candidate(input);
-    let candidate = promotion || off_topic;
     // Conservative rubric composition: marginal probabilities не перемножаем.
     let semantic = if off_topic {
         probability("offtopic_message")
@@ -53,10 +59,22 @@ pub fn contribution_with_context(
         probability("unsolicited_promotion")
             .max(probability("work_solicitation").min(probability("private_contact_funnel")))
     };
+    // Трёхканальная маршрутизация (внешняя практика Decisions-модерации):
+    // строгий promotion — полный score; серая зона (prob>=0.35, либо prob>=0.2
+    // при confidence<0.7) — review-кандидат с половинным весом; Abstain
+    // (цитата/невалид) в серую зону не попадает.
+    let grey_zone = !promotion
+        && !off_topic
+        && a.captcha_verdict() == ShadowVerdict::NoSignal
+        && (semantic >= 0.35
+            || (semantic >= 0.2 && confidence("unsolicited_promotion") < 0.7));
+    let candidate = promotion || off_topic || grey_zone;
     Contribution {
         version: VERSION.into(),
-        decision_score: if candidate {
+        decision_score: if promotion || off_topic {
             (semantic * f64::from(cfg.score_weight)).round() as i32
+        } else if grey_zone {
+            (semantic * f64::from(cfg.score_weight) * 0.5).round() as i32
         } else {
             0
         },
@@ -71,6 +89,8 @@ pub fn contribution_with_context(
             ReviewBasis::Promotion
         } else if off_topic {
             ReviewBasis::OfftopicWithContext
+        } else if grey_zone {
+            ReviewBasis::GreyZone
         } else {
             ReviewBasis::None
         },
@@ -85,6 +105,7 @@ impl Contribution {
         let label = match self.review_basis {
             ReviewBasis::Promotion => "decision_promotion",
             ReviewBasis::OfftopicWithContext => "decision_offtopic_with_context",
+            ReviewBasis::GreyZone => "decision_grey_zone",
             ReviewBasis::None => "decision_review",
         };
         json!([{"class":"decision_content","label":label,"score":self.decision_score,
@@ -118,6 +139,42 @@ mod tests {
         );
         assert!(!c.review_candidate);
         assert_eq!(c.decision_score, 0);
+    }
+    #[test]
+    fn grey_zone_probability_becomes_half_weight_review_candidate() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/decision_response.json"
+        ))
+        .unwrap();
+        body["answers"]["unsolicited_promotion"]["noul"] = json!(0.5);
+        let assessment: DecisionAssessment = serde_json::from_value(body).unwrap();
+        assert_eq!(assessment.captcha_verdict(), ShadowVerdict::NoSignal);
+        let c = contribution(
+            &assessment,
+            &ContactFeatures::default(),
+            &DecisionConfig::default(),
+        );
+        assert!(c.review_candidate);
+        assert_eq!(c.review_basis, ReviewBasis::GreyZone);
+        // половинный вес серой зоны: round(0.5 * 90 * 0.5) = 23 при дефолте
+        assert_eq!(c.decision_score, 23);
+    }
+    #[test]
+    fn low_confidence_moderate_probability_is_grey_zone() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/decision_response.json"
+        ))
+        .unwrap();
+        body["answers"]["unsolicited_promotion"]["noul"] = json!(0.25);
+        body["answers"]["unsolicited_promotion"]["confidence"] = json!(0.5);
+        let assessment: DecisionAssessment = serde_json::from_value(body).unwrap();
+        let c = contribution(
+            &assessment,
+            &ContactFeatures::default(),
+            &DecisionConfig::default(),
+        );
+        assert!(c.review_candidate);
+        assert_eq!(c.review_basis, ReviewBasis::GreyZone);
     }
     #[test]
     fn standalone_priimu_offtopic_qualifies_without_profile_signals() {
