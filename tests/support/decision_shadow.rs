@@ -252,6 +252,69 @@ async fn assert_sticker_embedding_observation(pool: &PgPool) {
         .await
         .unwrap();
     assert_eq!(none.distinct_authors, 0);
+    assert_eq!(none.nearest_cosine, 0.0);
+
+    // A repeat observation is not another author. Self, old, wrong-model,
+    // pending, and dissimilar rows must not change the exact count.
+    let second_peer = peer_user + 1;
+    let other_model = format!("{}-other-fixture", c.rag_embedding_model);
+    for (message, author, axis, age_days, model) in [
+        (9_004, peer_user, Some(0), 0, c.rag_embedding_model.as_str()),
+        (
+            9_005,
+            second_peer,
+            Some(0),
+            89,
+            c.rag_embedding_model.as_str(),
+        ),
+        (
+            9_006,
+            USER + 9_004,
+            Some(0),
+            91,
+            c.rag_embedding_model.as_str(),
+        ),
+        (9_007, USER + 9_005, Some(0), 0, other_model.as_str()),
+        (9_008, USER + 9_006, None, 0, c.rag_embedding_model.as_str()),
+        (
+            9_009,
+            USER + 9_007,
+            Some(1),
+            0,
+            c.rag_embedding_model.as_str(),
+        ),
+        (
+            9_010,
+            sticker_user,
+            Some(0),
+            0,
+            c.rag_embedding_model.as_str(),
+        ),
+    ] {
+        source(pool, author, message).await;
+        query(
+            "insert into sticker_message_embeddings
+                (chat_id, telegram_user_id, message_id, sticker_file_unique_id, sticker_file_id,
+                 embedding, embedding_model, status, created_at)
+             values ($1,$2,$3,'fixture_unique','fixture_file',$4::vector,$5,$6,
+                     now() - ($7 * interval '1 day'))",
+        )
+        .bind(CHAT)
+        .bind(author)
+        .bind(message)
+        .bind(axis.map(unit))
+        .bind(axis.map(|_| model))
+        .bind(if axis.is_some() { "ready" } else { "pending" })
+        .bind(age_days)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let peers = cluster_peers(pool, &unit(0), &c.rag_embedding_model, sticker_user)
+        .await
+        .unwrap();
+    assert_eq!(peers.distinct_authors, 2);
+    assert!((peers.nearest_cosine - 1.0).abs() < 1e-12);
 }
 
 async fn add_labeled_example(
