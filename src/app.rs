@@ -125,6 +125,12 @@ async fn register_workers(
         state.pool.clone(),
         Arc::clone(&state.config),
     );
+    features::sticker_embeddings::spawn_worker(
+        workers,
+        bot.inner().clone(),
+        state.pool.clone(),
+        Arc::clone(&state.config),
+    );
     #[cfg(feature = "moderation")]
     if state.config.new_user_audit_enabled {
         features::new_user_audit::service::spawn_worker(

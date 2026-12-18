@@ -39,6 +39,8 @@ struct Source {
     label_id: i64,
     normal_veto: bool,
     trusted: bool,
+    sticker_obj: Option<serde_json::Value>,
+    parent_text: Option<String>,
     first_name: Option<String>,
     avatar_file_id: Option<String>,
     avatar_unique_id: Option<String>,
@@ -139,6 +141,8 @@ pub async fn observe_message(
           extract(epoch from (now()-u.first_seen_at))::bigint as age_seconds,
           coalesce(l.id,0) as label_id,coalesce(l.label='not_spam',false) as normal_veto,
           (coalesce(p.is_bot,false) or coalesce(s.is_admin,false)) as trusted,
+          m.raw_json->'sticker' as sticker_obj,
+          parent.text as parent_text,
           p.first_name,
           p.profile_photo_file_id as avatar_file_id,p.profile_photo_file_unique_id as avatar_unique_id
         from telegram_messages m join telegram_chat_users u on u.chat_id=m.chat_id and u.telegram_user_id=m.user_id
@@ -146,6 +150,8 @@ pub async fn observe_message(
         left join telegram_chat_member_snapshots s on s.chat_id=m.chat_id and s.telegram_user_id=m.user_id
         left join lateral (select id,label from spam_label_events where chat_id=m.chat_id and telegram_user_id=m.user_id
           order by created_at desc,id desc limit 1) l on true
+        left join lateral (select p.text from telegram_messages p
+          where p.chat_id=m.chat_id and p.message_id=m.reply_to_message_id limit 1) parent on true
         where m.chat_id=$1 and m.message_id=$2 and m.source_channel_id is null and m.sender_chat_id is null and u.first_seen_at is not null"#)
         .bind(chat_id).bind(message_id).fetch_optional(pool).await?;
     let Some(source) = source else {
@@ -221,6 +227,34 @@ pub async fn observe_message(
     sqlx::query("insert into moderation_text_observations (instance_id,chat_id,message_id,user_id,source_hash,eligible,reason,local_candidate,features) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (instance_id,chat_id,message_id) do update set source_hash=excluded.source_hash,eligible=excluded.eligible,reason=excluded.reason,local_candidate=excluded.local_candidate,features=excluded.features,observed_at=now()")
         .bind(&config.community.instance.id).bind(chat_id).bind(message_id).bind(source.user_id).bind(&source_hash)
         .bind(eligible).bind(reason).bind(local_candidate).bind(&observation).execute(pool).await?;
+    // Shadow-наблюдение статичного стикера eligible-автора: текстовый путь
+    // ниже стикер-only сообщения отсекает, а картинка может быть самой
+    // рекламой. Ошибка постановки не влияет на остальную модерацию.
+    if config
+        .community
+        .moderation
+        .decision
+        .sticker_embeddings_enabled
+        && repo::enabled_for_chat(config, chat_id)
+        && let Some(sticker_obj) = &source.sticker_obj
+        && let Some(sticker_ref) =
+            crate::features::sticker_embeddings::sticker_ref_from_object(sticker_obj)
+        && let Err(error) = crate::features::sticker_embeddings::enqueue_sticker_message(
+            pool,
+            chat_id,
+            source.user_id,
+            message_id,
+            &sticker_ref,
+        )
+        .await
+    {
+        tracing::warn!(
+            chat_id,
+            message_id,
+            error_kind = "sticker_embedding_enqueue_failed",
+            "sticker embedding observation enqueue failed: {error:#}"
+        );
+    }
     // Первые initial_texts авторских текстов проверяются без словарного сигнала;
     // service/media updates не расходуют слоты. Дальше нужен дешёвый сигнал.
     if !repo::enabled_for_chat(config, chat_id)
@@ -247,7 +281,8 @@ pub async fn observe_message(
             "feminine_first_name_pattern":feminine_name_pattern,"avatar_observable":avatar_observable,
             "telegram_id_spam_probability":id_probability,"telegram_id_model_version":id_model.as_ref().map(|model|&model.version),
             "evaluated_on_utc":source.created_at.date_naive(),"observed_message_count":source.message_count},
-        "text_signals":{"short_invitation":short_invitation,"priimu_bait":priimu_bait},
+        "text_signals":{"short_invitation":short_invitation,"priimu_bait":priimu_bait,
+            "rkn_vpn_context":teloxide_antispam::scoring::is_rkn_vpn_restriction_context(source.parent_text.as_deref().unwrap_or_default())},
         "topic_context":{"chat_topic":settings.chat_topic,"post_topic":post_topic.as_ref().map(|(text,_)|text)},
         "spam_examples":spam_examples.texts,
         "_spam_example_sources":spam_examples.sources,
