@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 pub const QUESTIONS: &str = include_str!("questions.json");
-pub const POLICY_VERSION: &str = "decision-score-v6";
+pub const POLICY_VERSION: &str = "decision-score-v7";
 const MAX_RESPONSE_BYTES: usize = 256 * 1_024;
 
 /// Только содержательные поля уходят провайдеру. IDs provenance и mode/hash — private.
@@ -210,6 +210,7 @@ impl DecisionAssessment {
         if promotional_mass >= 0.8
             && relevance <= 0.8
             && (probability("unsolicited_promotion") >= 0.8
+                || probability("vpn_service_promotion") >= 0.8
                 || (probability("work_solicitation") >= 0.8
                     && probability("private_contact_funnel") >= 0.8))
         {
@@ -244,6 +245,7 @@ impl DecisionAssessment {
             && certainty >= 0.5
             && relevance <= 0.8
             && (noul("unsolicited_promotion") >= 0.9
+                || noul("vpn_service_promotion") >= 0.9
                 || (noul("work_solicitation") >= 0.8 && noul("private_contact_funnel") >= 0.8))
         {
             ShadowVerdict::ReviewCandidate

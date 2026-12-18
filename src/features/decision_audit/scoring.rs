@@ -6,7 +6,7 @@ use super::{
 use crate::config_file::DecisionConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub const VERSION: &str = "decision-score-v3";
+pub const VERSION: &str = "decision-score-v4";
 const EXAMPLE_SIMILARITY_THRESHOLD: f64 = 0.9;
 const EXAMPLE_CONFIDENCE_THRESHOLD: f64 = 0.8;
 const EXAMPLE_SCORE_BONUS: i32 = 25;
@@ -62,8 +62,17 @@ pub fn contribution_with_context(
         probability("offtopic_message")
     } else {
         probability("unsolicited_promotion")
+            .max(probability("vpn_service_promotion"))
             .max(probability("work_solicitation").min(probability("private_contact_funnel")))
     };
+    // Grey-zone при низкой уверенности зависит от того, какой именно
+    // контентный сигнал дал semantic.
+    let content_confidence =
+        if probability("vpn_service_promotion") >= probability("unsolicited_promotion") {
+            confidence("vpn_service_promotion")
+        } else {
+            confidence("unsolicited_promotion")
+        };
     // Трёхканальная маршрутизация (внешняя практика Decisions-модерации):
     // строгий promotion — полный score; серая зона (prob>=0.35, либо prob>=0.2
     // при confidence<0.7) — review-кандидат с половинным весом; Abstain
@@ -71,7 +80,7 @@ pub fn contribution_with_context(
     let grey_zone = !promotion
         && !off_topic
         && a.captcha_verdict() == ShadowVerdict::NoSignal
-        && (semantic >= 0.35 || (semantic >= 0.2 && confidence("unsolicited_promotion") < 0.7));
+        && (semantic >= 0.35 || (semantic >= 0.2 && content_confidence < 0.7));
     let candidate = promotion || off_topic || grey_zone;
     let base_score = if promotion || off_topic {
         (semantic * f64::from(cfg.score_weight)).round() as i32
@@ -247,7 +256,7 @@ mod tests {
         body["answers"]["spam_campaign_type"]["choice"] = json!("adult_promotion");
         body["answers"]["spam_campaign_type"]["probabilities"] = json!({
             "adult_promotion": 0.97, "none": 0.03, "work_dm_bait": 0.0,
-            "financial_promotion": 0.0, "other_promotion": 0.0
+            "financial_promotion": 0.0, "vpn_promotion": 0.0, "other_promotion": 0.0
         });
         let decision: DecisionAssessment = serde_json::from_value(body.clone()).unwrap();
         assert!(decision.validate().is_ok());
@@ -266,6 +275,40 @@ mod tests {
         let normal: DecisionAssessment = serde_json::from_value(body).unwrap();
         assert!(normal.validate().is_ok());
         assert_eq!(normal.captcha_verdict(), ShadowVerdict::NoSignal);
+    }
+
+    #[test]
+    fn vpn_service_promotion_alone_can_qualify_through_same_gates() {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/decision_response.json"
+        ))
+        .unwrap();
+        body["answers"]["vpn_service_promotion"]["noul"] = json!(0.95);
+        body["answers"]["contextual_relevance"]["score"] = json!(0.0);
+        body["answers"]["contextual_relevance"]["probabilities"] =
+            json!({"0": 1.0, "1": 0.0, "2": 0.0});
+        body["answers"]["spam_campaign_type"]["choice"] = json!("vpn_promotion");
+        body["answers"]["spam_campaign_type"]["probabilities"] = json!({
+            "vpn_promotion": 0.95, "none": 0.05, "work_dm_bait": 0.0,
+            "financial_promotion": 0.0, "adult_promotion": 0.0, "other_promotion": 0.0
+        });
+        let decision: DecisionAssessment = serde_json::from_value(body.clone()).unwrap();
+        assert!(decision.validate().is_ok());
+        assert_eq!(decision.captcha_verdict(), ShadowVerdict::ReviewCandidate);
+        let c = contribution(
+            &decision,
+            &ContactFeatures::default(),
+            &DecisionConfig::default(),
+        );
+        assert!(c.review_candidate);
+        assert_eq!(c.decision_score, 86);
+
+        // relevance-гейт сохраняется: VPN по теме чата в strict не проходит.
+        body["answers"]["contextual_relevance"]["score"] = json!(2.0);
+        body["answers"]["contextual_relevance"]["probabilities"] =
+            json!({"0": 0.0, "1": 0.0, "2": 1.0});
+        let on_topic: DecisionAssessment = serde_json::from_value(body).unwrap();
+        assert_eq!(on_topic.captcha_verdict(), ShadowVerdict::NoSignal);
     }
 
     #[test]
@@ -437,7 +480,7 @@ mod tests {
         body["answers"]["spam_campaign_type"]["choice"] = json!("adult_promotion");
         body["answers"]["spam_campaign_type"]["probabilities"] = json!({
             "adult_promotion": 1.0, "none": 0.0, "work_dm_bait": 0.0,
-            "financial_promotion": 0.0, "other_promotion": 0.0
+            "financial_promotion": 0.0, "vpn_promotion": 0.0, "other_promotion": 0.0
         });
         body["answers"]["spam_example_similarity"]["noul"] = json!(0.99);
         body["answers"]["spam_example_similarity"]["confidence"] = json!(0.99);

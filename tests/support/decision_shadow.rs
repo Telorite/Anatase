@@ -12,6 +12,7 @@ use tg_ai_bot_teloxide::{
             service::observe_message,
         },
         labels::{LabelSource, SpamLabel, record_not_spam, record_spam},
+        sticker_embeddings::cluster_peers,
     },
 };
 const CHAT: i64 = -1_009_912_000;
@@ -159,6 +160,7 @@ pub async fn assert_decision_shadow(pool: &PgPool) {
     assert_post_topic_provenance(pool, &c).await;
     assert_channel_sender_is_not_a_person(pool, &c).await;
     assert_confirmed_spam_examples_are_scoped_and_revocable(pool, &c).await;
+    assert_sticker_embedding_observation(pool).await;
     // Новые таблицы недоступны настоящей MCP роли и не входят в public views.
     let mut tx = pool.begin().await.unwrap();
     query("set local role nedobot_mcp_ro")
@@ -180,6 +182,76 @@ pub async fn assert_decision_shadow(pool: &PgPool) {
         .await
         .unwrap();
     assert_eq!(audits, 0);
+}
+
+/// Sticker-only сообщения eligible-авторов получают shadow-наблюдение
+/// эмбеддинга; анимированные стикеры не наблюдаются, повтор идемпотентен,
+/// а кластер по cosine считает разных авторов за окном наблюдения.
+async fn assert_sticker_embedding_observation(pool: &PgPool) {
+    let mut c = config();
+    c.community.moderation.decision.sticker_embeddings_enabled = true;
+    let sticker_user = USER + 9_000;
+    let animated_user = USER + 9_001;
+    let peer_user = USER + 9_002;
+    for (user, message) in [
+        (sticker_user, 9_001),
+        (animated_user, 9_002),
+        (peer_user, 9_003),
+    ] {
+        query("insert into telegram_chat_users (chat_id,telegram_user_id,first_seen_at,message_count) values ($1,$2,now(),1) on conflict do nothing")
+            .bind(CHAT)
+            .bind(user)
+            .execute(pool)
+            .await
+            .unwrap();
+        let _ = message;
+    }
+    let sticker_json = |animated: bool| {
+        serde_json::json!({"sticker": {
+            "type": "regular", "is_animated": animated, "is_video": false,
+            "file_id": "CAACAgIAAxkBAAEC", "file_unique_id": "AgADAAAA",
+            "set_name": "pack_fixture", "emoji": "🙂", "width": 512, "height": 512,
+        }})
+    };
+    query("insert into telegram_messages (chat_id,message_id,user_id,text,has_sticker,raw_json,created_at) values ($1,$2,$3,'',true,$4,now())")
+        .bind(CHAT).bind(9_001_i32).bind(sticker_user).bind(sticker_json(false))
+        .execute(pool).await.unwrap();
+    query("insert into telegram_messages (chat_id,message_id,user_id,text,has_sticker,raw_json,created_at) values ($1,$2,$3,'',true,$4,now())")
+        .bind(CHAT).bind(9_002_i32).bind(animated_user).bind(sticker_json(true))
+        .execute(pool).await.unwrap();
+    observe_message(pool, &c, CHAT, 9_001).await.unwrap();
+    observe_message(pool, &c, CHAT, 9_001).await.unwrap();
+    observe_message(pool, &c, CHAT, 9_002).await.unwrap();
+    let (observations, animated_observations): (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where telegram_user_id=$2), count(*) filter (where telegram_user_id=$3) from sticker_message_embeddings where chat_id=$1",
+    )
+    .bind(CHAT).bind(sticker_user).bind(animated_user)
+    .fetch_one(pool).await.unwrap();
+    assert_eq!(observations, 1);
+    assert_eq!(animated_observations, 0);
+
+    // Готовый сосед с тем же вектором у другого автора образует кластер;
+    // ортогональный вектор соседей не даёт.
+    let unit = |axis: usize| {
+        let mut values = vec!["0"; 512];
+        values[axis] = "1";
+        format!("[{}]", values.join(","))
+    };
+    query("insert into telegram_messages (chat_id,message_id,user_id,text,has_sticker,raw_json,created_at) values ($1,$2,$3,'',true,$4,now())")
+        .bind(CHAT).bind(9_003_i32).bind(peer_user).bind(sticker_json(false))
+        .execute(pool).await.unwrap();
+    query("insert into sticker_message_embeddings (chat_id,telegram_user_id,message_id,sticker_file_unique_id,sticker_file_id,embedding,embedding_model,status) values ($1,$2,$3,'AgADBBBB','CAAC_peer',$4::vector,$5,'ready')")
+        .bind(CHAT).bind(peer_user).bind(9_003_i32).bind(unit(0)).bind(&c.rag_embedding_model)
+        .execute(pool).await.unwrap();
+    let peers = cluster_peers(pool, &unit(0), &c.rag_embedding_model, sticker_user)
+        .await
+        .unwrap();
+    assert_eq!(peers.distinct_authors, 1);
+    assert!(peers.nearest_cosine > 0.99);
+    let none = cluster_peers(pool, &unit(1), &c.rag_embedding_model, sticker_user)
+        .await
+        .unwrap();
+    assert_eq!(none.distinct_authors, 0);
 }
 
 async fn add_labeled_example(

@@ -89,6 +89,10 @@ pub struct DecisionConfig {
     /// Явное подтверждение условий внешней обработки именно этого инстанса.
     pub external_processing_allowed: bool,
     pub avatar_enabled: bool,
+    /// Shadow-наблюдение эмбеддингов статичных стикеров свежих авторов для
+    /// кластерного анализа рекламных шаблонов. Санкций не разрешает.
+    #[serde(default)]
+    pub sticker_embeddings_enabled: bool,
     pub chat_policy: String,
     /// Явная тема сообщества для off-topic проверки; None не разрешает догадки.
     pub chat_topic: Option<String>,
@@ -121,6 +125,7 @@ impl Default for DecisionConfig {
             captcha_max_message_age_sec: 600,
             external_processing_allowed: false,
             avatar_enabled: false,
+            sticker_embeddings_enabled: false,
             base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
             api_key_env: "GEMINI_API_KEY".into(),
             model: "gemini-decision-2".into(),

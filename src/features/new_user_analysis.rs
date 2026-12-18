@@ -1216,7 +1216,7 @@ mod tests {
         );
         assert_eq!(
             revision_hash,
-            "8e0f519a2d64ad8af10cbc7e1a07c939e4611753a2582abe3e1c2b698d6d2e11"
+            "1cb34ff99141d61b421b6ca7aad1d9c3b08aff5219728f101e6c5b1592e7666f"
         );
         assert_eq!(snapshot["profile"]["username"], "reader_42");
         assert_eq!(
