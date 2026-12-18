@@ -284,6 +284,14 @@ Policy version `decision-score-v7` меняет question hash и score semantics
   Самоирония «это снова реклама» со ссылкой на бота инструкцией
   `quoted_or_discussed_spam` трактуется как собственное продвижение.
 
+Транспорт вызовов — универсальный крейт `decision-rs` (Gemini/OpenAI/
+OpenRouter Jev/TypeSafe/Cloudflare) с отключёнными внутренними ретраями:
+бюджет инстанса считает одну попытку на job, дедлайн задаёт
+`timeout_sec`. Крейт не отдаёт native confidence предикатов, адаптер
+выводит `confidence = max(p, 1-p)` (для Gemini совпадает с native);
+валидация распределений и гейты остаются нашими. Крейт требует
+Rust >= 1.99; CI и release собираются свежим stable.
+
 ## Стикерные эмбеддинги (shadow)
 
 Рекламные кампании шлют стикер-картинку первым сообщением свежего
