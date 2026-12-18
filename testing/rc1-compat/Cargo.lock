@@ -495,6 +495,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "decision-rs"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99d693d929720222d4079588dcd23829de33e95e79dcd30efea2c42be45feb0b"
+dependencies = [
+ "base64 0.23.1",
+ "httpdate",
+ "indexmap 2.14.2",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2381,6 +2401,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3128,6 +3157,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
+ "decision-rs",
  "dotenvy",
  "genai",
  "ipnet",

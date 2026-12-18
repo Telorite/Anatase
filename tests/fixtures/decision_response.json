@@ -5,6 +5,11 @@
       "noul": 0.01,
       "confidence": 0.99
     },
+    "spam_example_similarity": {
+      "type": "noul",
+      "noul": 0.01,
+      "confidence": 0.99
+    },
     "unsolicited_promotion": {
       "type": "noul",
       "noul": 0.01,
@@ -16,6 +21,11 @@
       "confidence": 0.99
     },
     "private_contact_funnel": {
+      "type": "noul",
+      "noul": 0.01,
+      "confidence": 0.99
+    },
+    "vpn_service_promotion": {
       "type": "noul",
       "noul": 0.01,
       "confidence": 0.99
@@ -42,6 +52,7 @@
         "work_dm_bait": 0.0,
         "financial_promotion": 0.0,
         "adult_promotion": 0.0,
+        "vpn_promotion": 0.0,
         "other_promotion": 0.0,
         "none": 1.0
       },

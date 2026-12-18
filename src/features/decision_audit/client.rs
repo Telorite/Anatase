@@ -1,14 +1,16 @@
-//! Нативный Decisions API. Ошибки не содержат body, ключей или URL.
+//! Decisions API через универсальный крейт `decision-rs`: транспорт,
+//! ретраи/дедлайны и валидация ответов — там, здесь только адаптер
+//! конфига инстанса, allowlist входа и наши гейты. Ошибки не содержат
+//! body, ключей или URL.
 use crate::config_file::DecisionConfig;
-use reqwest::header::{HeaderMap, HeaderValue};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub const QUESTIONS: &str = include_str!("questions.json");
-pub const POLICY_VERSION: &str = "decision-score-v4";
-const MAX_RESPONSE_BYTES: usize = 256 * 1_024;
+pub const POLICY_VERSION: &str = "decision-score-v7";
 
 /// Только содержательные поля уходят провайдеру. IDs provenance и mode/hash — private.
 fn external_input(input: &Value) -> Value {
@@ -21,6 +23,7 @@ fn external_input(input: &Value) -> Value {
         "text_signals",
         "structural_features",
         "external_contacts",
+        "spam_examples",
     ] {
         if let Some(value) = input.get(key) {
             out.insert(key.into(), value.clone());
@@ -41,7 +44,10 @@ fn external_input(input: &Value) -> Value {
             ][..],
         ),
         ("topic_context", &["chat_topic", "post_topic"][..]),
-        ("text_signals", &["short_invitation"][..]),
+        (
+            "text_signals",
+            &["short_invitation", "priimu_bait", "rkn_vpn_context"][..],
+        ),
     ] {
         if let Some(source) = input.get(field) {
             out[field] = Value::Object(
@@ -209,6 +215,7 @@ impl DecisionAssessment {
         if promotional_mass >= 0.8
             && relevance <= 0.8
             && (probability("unsolicited_promotion") >= 0.8
+                || probability("vpn_service_promotion") >= 0.8
                 || (probability("work_solicitation") >= 0.8
                     && probability("private_contact_funnel") >= 0.8))
         {
@@ -243,6 +250,7 @@ impl DecisionAssessment {
             && certainty >= 0.5
             && relevance <= 0.8
             && (noul("unsolicited_promotion") >= 0.9
+                || noul("vpn_service_promotion") >= 0.9
                 || (noul("work_solicitation") >= 0.8 && noul("private_contact_funnel") >= 0.8))
         {
             ShadowVerdict::ReviewCandidate
@@ -264,6 +272,9 @@ pub enum Failure {
     Timeout,
     Transport,
     Http(u16),
+    /// Upstream safety block (400 с safety-кодом): не ретраить, не трактовать
+    /// как обычный transport сбой; тело ошибки не сохраняется/логируется.
+    SafetyBlocked,
     InvalidResponse,
     Configuration,
     ImageUnavailable,
@@ -277,6 +288,7 @@ impl Failure {
             Self::Http(400) => "http_400",
             Self::Http(401 | 403) => "authentication",
             Self::Http(_) => "http_status",
+            Self::SafetyBlocked => "safety_blocked",
             Self::InvalidResponse => "invalid_response",
             Self::Configuration => "configuration",
             Self::ImageUnavailable => "image_unavailable",
@@ -291,29 +303,115 @@ impl Failure {
 }
 
 pub struct DecisionClient {
-    client: reqwest::Client,
-    endpoint: String,
-    model: String,
+    client: decision_rs::Client,
+    questions: decision_rs::Questions,
+    score_legends: BTreeMap<String, Vec<String>>,
 }
+
+fn build_questions() -> anyhow::Result<(decision_rs::Questions, BTreeMap<String, Vec<String>>)> {
+    let parsed: Value = serde_json::from_str(QUESTIONS)
+        .map_err(|_| anyhow::anyhow!("invalid embedded decisions questions"))?;
+    let object = parsed
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("invalid embedded decisions questions"))?;
+    let mut builder = decision_rs::Questions::builder();
+    let mut legends = BTreeMap::new();
+    for (name, question) in object {
+        let instructions = question["instructions"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid embedded decisions questions"))?;
+        match question["type"].as_str() {
+            Some("noul") => {
+                let criteria = &question["criteria"];
+                builder = builder.predicate_with(
+                    name,
+                    instructions,
+                    criteria["true_description"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("invalid embedded decisions questions"))?,
+                    criteria["false_description"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("invalid embedded decisions questions"))?,
+                );
+            }
+            Some("choice") => {
+                let criteria = question["criteria"]
+                    .as_object()
+                    .ok_or_else(|| anyhow::anyhow!("invalid embedded decisions questions"))?;
+                let options: Vec<(String, String)> = criteria
+                    .iter()
+                    .map(|(key, text)| (key.clone(), text.as_str().unwrap_or_default().to_owned()))
+                    .collect();
+                builder = builder.choice(name, instructions, options);
+            }
+            Some("score") => {
+                let criteria = question["criteria"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("invalid embedded decisions questions"))?;
+                let levels: Vec<String> = criteria
+                    .iter()
+                    .map(|text| text.as_str().unwrap_or_default().to_owned())
+                    .collect();
+                builder = builder.score(
+                    name,
+                    instructions,
+                    levels
+                        .iter()
+                        .enumerate()
+                        .map(|(index, text)| (index.to_string(), text.clone())),
+                );
+                legends.insert(name.clone(), levels);
+            }
+            _ => return Err(anyhow::anyhow!("invalid embedded decisions questions")),
+        }
+    }
+    let questions = builder
+        .build()
+        .map_err(|_| anyhow::anyhow!("invalid embedded decisions questions"))?;
+    Ok((questions, legends))
+}
+
 impl DecisionClient {
     pub fn new(config: &DecisionConfig) -> anyhow::Result<Self> {
         config.validate()?;
         anyhow::ensure!(config.enabled, "decision client is disabled");
         let key = std::env::var(&config.api_key_env)
             .map_err(|_| anyhow::anyhow!("decision key missing"))?;
-        let mut header =
-            HeaderValue::from_str(&key).map_err(|_| anyhow::anyhow!("invalid decision key"))?;
-        header.set_sensitive(true);
-        let mut headers = HeaderMap::new();
-        headers.insert("x-goog-api-key", header);
+        anyhow::ensure!(!key.is_empty(), "decision key missing");
+        // Ретраи и дедлайн у крейта отключены/зажаты нашими настройками:
+        // бюджет вызовов инстанса считает ровно одну попытку на job.
+        let mut settings = decision_rs::Settings::default();
+        settings.timeout_ms = config.timeout_sec.saturating_mul(1000);
+        settings.retry = decision_rs::RetryConfig::disabled();
+        settings.max_inflight = 8;
+        let model: decision_rs::Model = config
+            .model
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid decision model"))?;
+        let base = config.base_url.trim_end_matches('/');
+        let client = if base == "https://generativelanguage.googleapis.com/v1beta" {
+            decision_rs::Client::builder(decision_rs::Provider::Gemini)
+                .api_key(key)
+                .model(model)
+                .settings(settings)
+                .build()
+        } else {
+            let endpoint = decision_rs::Endpoint::gemini_decisions(&format!("{base}/decisions"))
+                .map_err(|_| anyhow::anyhow!("invalid decision endpoint"))?;
+            decision_rs::Client::for_endpoint_with(
+                endpoint,
+                decision_rs::Auth::ApiKey(key.into()),
+                model,
+                decision_rs::HttpClient::new()?,
+                settings,
+            )
+        }
+        .map_err(|_| anyhow::anyhow!("decision client misconfigured"))?;
+        let (questions, score_legends) = build_questions()?;
         Ok(Self {
-            client: reqwest::Client::builder()
-                .default_headers(headers)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(config.timeout_sec))
-                .build()?,
-            endpoint: format!("{}/decisions", config.base_url.trim_end_matches('/')),
-            model: config.model.clone(),
+            client,
+            questions,
+            score_legends,
         })
     }
     pub async fn assess(
@@ -321,44 +419,126 @@ impl DecisionClient {
         input: &Value,
         avatar: Option<&str>,
     ) -> Result<(DecisionAssessment, u64), Failure> {
-        let questions: Value =
-            serde_json::from_str(QUESTIONS).map_err(|_| Failure::Configuration)?;
-        let text =
-            serde_json::to_string(&external_input(input)).map_err(|_| Failure::Configuration)?;
-        let input = if let Some(data) = avatar {
-            json!([{"type":"text","text":format!("{text}\n")},{"type":"image","data":data,"mime_type":"image/jpeg","resolution":"low"}])
-        } else {
-            Value::String(text)
-        };
+        let external = external_input(input);
+        let mut evidence =
+            decision_rs::Input::json(&external).map_err(|_| Failure::Configuration)?;
+        if let Some(data) = avatar {
+            let bytes = BASE64.decode(data).map_err(|_| Failure::ImageUnavailable)?;
+            let image = decision_rs::Image::try_from(bytes.as_slice())
+                .map_err(|_| Failure::ImageUnavailable)?;
+            evidence = evidence
+                .with_image(image)
+                .map_err(|_| Failure::Configuration)?;
+        }
         let start = Instant::now();
-        let mut response = self
+        let response = self
             .client
-            .post(&self.endpoint)
-            .json(&json!({"model":self.model,"input":input,"questions":questions}))
-            .send()
+            .ask(evidence, &self.questions)
             .await
-            .map_err(transport_error)?;
-        if !response.status().is_success() {
-            return Err(Failure::Http(response.status().as_u16()));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(Failure::InvalidResponse);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let assessment: DecisionAssessment =
-            serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse)?;
+            .map_err(map_error)?;
+        let assessment = self.map_response(&response)?;
         assessment.validate()?;
         Ok((assessment, start.elapsed().as_millis() as u64))
     }
+
+    fn map_response(
+        &self,
+        response: &decision_rs::DecisionResponse,
+    ) -> Result<DecisionAssessment, Failure> {
+        fn reported(
+            distribution: &decision_rs::Distribution,
+        ) -> Result<BTreeMap<String, f64>, Failure> {
+            match distribution {
+                decision_rs::Distribution::Reported(map) => {
+                    Ok(map.iter().map(|(key, p)| (key.clone(), p.get())).collect())
+                }
+                decision_rs::Distribution::Unavailable => Err(Failure::InvalidResponse),
+            }
+        }
+        let mut answers = BTreeMap::new();
+        for (key, answer) in response.answers.iter() {
+            let mapped = match answer {
+                decision_rs::Answer::Predicate(predicate) => {
+                    let noul = predicate.probability().get();
+                    // decision-rs не отдаёт native confidence предиката;
+                    // для Gemini confidence == max(noul, 1-noul).
+                    Answer::Noul {
+                        noul,
+                        confidence: noul.max(1.0 - noul),
+                    }
+                }
+                decision_rs::Answer::Choice(choice) => Answer::Choice {
+                    choice: choice.choice().to_owned(),
+                    probabilities: reported(choice.probabilities())?,
+                    confidence: choice.confidence().map(|c| c.get()).unwrap_or(0.0),
+                },
+                decision_rs::Answer::Score(score) => {
+                    let legend = self
+                        .score_legends
+                        .get(key)
+                        .ok_or(Failure::InvalidResponse)?
+                        .iter()
+                        .enumerate()
+                        .map(|(index, text)| (index.to_string(), text.clone()))
+                        .collect();
+                    Answer::Score {
+                        score: score.score(),
+                        probabilities: reported(score.probabilities())?,
+                        legend,
+                        confidence: score.confidence().map(|c| c.get()).unwrap_or(0.0),
+                    }
+                }
+                _ => return Err(Failure::InvalidResponse),
+            };
+            answers.insert(key.clone(), mapped);
+        }
+        Ok(DecisionAssessment {
+            answers,
+            usage: Usage {
+                total_input_tokens: response.meta.usage.input_tokens,
+                total_output_tokens: response.meta.usage.output_tokens,
+                total_tokens: response.meta.usage.total_tokens,
+            },
+        })
+    }
 }
-fn transport_error(e: reqwest::Error) -> Failure {
-    if e.is_timeout() {
-        Failure::Timeout
-    } else {
-        Failure::Transport
+
+fn map_error(error: decision_rs::Error) -> Failure {
+    match error {
+        decision_rs::Error::Timeout => Failure::Timeout,
+        decision_rs::Error::Transport(_) | decision_rs::Error::Io(_) => Failure::Transport,
+        decision_rs::Error::RateLimited { .. } | decision_rs::Error::QuotaExceeded => {
+            Failure::Http(429)
+        }
+        decision_rs::Error::Authentication => Failure::Http(401),
+        decision_rs::Error::PermissionDenied => Failure::Http(403),
+        decision_rs::Error::Api { status, code, .. } => {
+            // Safety-400: upstream отклонил сам контент. Классифицируем по
+            // машинному коду; тело в логи/БД не пишем, ретрая не делаем.
+            let safety = code.is_some_and(|code| {
+                let code = code.to_ascii_uppercase();
+                code.contains("PROHIBITED") || code.contains("SAFETY")
+            });
+            if status == 400 && safety {
+                Failure::SafetyBlocked
+            } else {
+                Failure::Http(status)
+            }
+        }
+        // decision-rs для Gemini сворачивает safety-400 в InvalidInput с
+        // статическим текстом про content filter; тело ответа не читаем.
+        decision_rs::Error::InvalidInput(reason) => {
+            if reason.contains("blocked") {
+                Failure::SafetyBlocked
+            } else {
+                Failure::Http(400)
+            }
+        }
+        decision_rs::Error::Refused { .. }
+        | decision_rs::Error::Protocol { .. }
+        | decision_rs::Error::InvalidSchema(_)
+        | decision_rs::Error::StatisticsUnavailable => Failure::InvalidResponse,
+        _ => Failure::Configuration,
     }
 }
 
@@ -366,6 +546,8 @@ fn transport_error(e: reqwest::Error) -> Failure {
 mod tests {
     use super::*;
     use axum::{Json, Router, response::IntoResponse, routing::post};
+    use serde_json::json;
+    use std::time::Duration;
     fn sample() -> Value {
         serde_json::from_str(include_str!(
             "../../../tests/fixtures/decision_response.json"
@@ -442,10 +624,7 @@ mod tests {
                 let response = body.clone();
                 async move {
                     assert_eq!(request["model"], "test-decision");
-                    assert_eq!(
-                        request["questions"],
-                        serde_json::from_str::<Value>(QUESTIONS).unwrap()
-                    );
+                    assert!(request["questions"]["unsolicited_promotion"].is_object());
                     assert!(request["input"].is_string() || request["input"].is_array());
                     if slow {
                         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -461,19 +640,24 @@ mod tests {
         let handle = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+        let endpoint = decision_rs::Endpoint::gemini_decisions(&endpoint).unwrap();
+        let mut settings = decision_rs::Settings::default();
+        settings.timeout_ms = if slow { 75 } else { 2_000 };
+        settings.retry = decision_rs::RetryConfig::disabled();
+        let client = decision_rs::Client::for_endpoint_with(
+            endpoint,
+            decision_rs::Auth::ApiKey("test-key".into()),
+            "test-decision".parse().unwrap(),
+            decision_rs::HttpClient::new().unwrap(),
+            settings,
+        )
+        .unwrap();
+        let (questions, score_legends) = build_questions().unwrap();
         (
             DecisionClient {
-                client: reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(if slow {
-                        Duration::from_millis(75)
-                    } else {
-                        Duration::from_secs(2)
-                    })
-                    .build()
-                    .unwrap(),
-                endpoint,
-                model: "test-decision".into(),
+                client,
+                questions,
+                score_legends,
             },
             handle,
         )
@@ -489,7 +673,7 @@ mod tests {
         );
         assert!(
             client
-                .assess(&json!({"author_message":"fixture"}), Some("aW1hZ2U="))
+                .assess(&json!({"author_message":"fixture"}), Some("/9j/AA=="))
                 .await
                 .is_ok()
         );
@@ -507,6 +691,13 @@ mod tests {
             );
             server.abort();
         }
+        // safety-400: отдельный не-ретраиваемый Failure, тело не пробрасывается
+        let (client, server) = mock(400, json!({"error":{"code":"content_blocked"}}), false).await;
+        let err = client.assess(&json!({}), None).await.unwrap_err();
+        assert_eq!(err, Failure::SafetyBlocked);
+        assert!(!err.retryable());
+        assert_eq!(err.kind(), "safety_blocked");
+        server.abort();
         let (client, server) = mock(200, json!({"answers":{}}), false).await;
         assert_eq!(
             client.assess(&json!({}), None).await.unwrap_err(),
@@ -525,10 +716,11 @@ mod tests {
 #[cfg(test)]
 mod topic_context_tests {
     use super::*;
+    use serde_json::json;
     fn context() -> Value {
         json!({"topic_context":{"chat_topic":"Rust","post_topic":null},
           "profile_signals":{"observed_message_count":1},
-          "text_signals":{"priimu_bait":true,"short_invitation":false}})
+          "text_signals":{"priimu_bait":true,"short_invitation":false,"rkn_vpn_context":true}})
     }
     fn off_topic() -> DecisionAssessment {
         let mut a: DecisionAssessment = serde_json::from_str(include_str!(
@@ -632,12 +824,22 @@ mod topic_context_tests {
     fn outbound_topic_context_excludes_internal_identity_and_provenance() {
         let input = json!({"author_message":"fixture","topic_context":{"chat_topic":"Rust","post_topic":"Ownership","message_id":12345},
             "profile_signals":{"telegram_id_spam_probability":0.9,"first_name":"private-name","user_id":54321},
+            "text_signals":{"priimu_bait":true,"short_invitation":false,"rkn_vpn_context":true},
+            "spam_examples":["исторический текст [link]"],
+            "_spam_example_sources":[{"author_id":54321,"label_event_id":777,"message_id":12345,"source_hash":"private-hash"}],
             "_post_context":{"message_id":12345,"source_channel_id":54321},"configuration_hash":"private-hash","score_captcha":true});
         let external = external_input(&input);
         assert_eq!(external["topic_context"]["post_topic"], "Ownership");
+        assert_eq!(external["text_signals"]["rkn_vpn_context"], json!(true));
+        assert_eq!(external["text_signals"]["priimu_bait"], json!(true));
+        assert_eq!(
+            external["spam_examples"],
+            json!(["исторический текст [link]"])
+        );
         for secret in [
             "12345",
             "54321",
+            "777",
             "private-name",
             "private-hash",
             "score_captcha",
