@@ -21,8 +21,8 @@ use crate::{
         policy::WorkerPollPolicy,
         worker::{PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker},
     },
+    limited_writer::LimitedBytesWriter,
     state::AppState,
-    telegram::media::LimitedBytesWriter,
 };
 
 const QR_SCAN_TIMEOUT: Duration = Duration::from_secs(120);

@@ -1,12 +1,6 @@
 //! Bounded file delivery for public-chat media messages.
 
-use std::{
-    env, io,
-    pin::Pin,
-    sync::LazyLock,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::{env, sync::LazyLock, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use rmcp::{
@@ -16,7 +10,9 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use teloxide::{Bot, net::Download, prelude::Requester, types::FileId};
-use tokio::{io::AsyncWrite, sync::Semaphore};
+use tokio::sync::Semaphore;
+
+use crate::limited_writer::LimitedBytesWriter;
 
 use crate::features::chat_read_api::{
     ChatReadApi,
@@ -121,19 +117,19 @@ impl TelegramMediaConfig {
             return Err(DownloadError::TooLarge(file.size as u64));
         }
 
-        let mut writer = BoundedMediaWriter::new(MAX_MEDIA_BYTES as usize);
+        let mut writer = LimitedBytesWriter::new(MAX_MEDIA_BYTES as usize);
         if self
             .bot
             .download_file(&file.path, &mut writer)
             .await
             .is_err()
         {
-            if let Some(size) = writer.exceeded_at {
-                return Err(DownloadError::TooLarge(size as u64));
+            if writer.attempted_bytes() > MAX_MEDIA_BYTES {
+                return Err(DownloadError::TooLarge(writer.attempted_bytes()));
             }
             return Err(DownloadError::Provider);
         }
-        Ok(writer.bytes)
+        Ok(writer.into_inner())
     }
 }
 
@@ -390,49 +386,6 @@ fn normalize_mime_type(value: &str) -> Option<String> {
             })
     };
     (token(kind) && token(subtype) && !subtype.contains('/')).then(|| value.to_ascii_lowercase())
-}
-
-struct BoundedMediaWriter {
-    bytes: Vec<u8>,
-    max_bytes: usize,
-    exceeded_at: Option<usize>,
-}
-
-impl BoundedMediaWriter {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            max_bytes,
-            exceeded_at: None,
-        }
-    }
-}
-
-impl AsyncWrite for BoundedMediaWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let Some(next_size) = self.bytes.len().checked_add(buffer.len()) else {
-            self.exceeded_at = Some(usize::MAX);
-            return Poll::Ready(Err(io::Error::other("media exceeds configured size limit")));
-        };
-        if next_size > self.max_bytes {
-            self.exceeded_at = Some(next_size);
-            return Poll::Ready(Err(io::Error::other("media exceeds configured size limit")));
-        }
-        self.bytes.extend_from_slice(buffer);
-        Poll::Ready(Ok(buffer.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
 }
 
 fn tool_error(message: impl Into<String>) -> CallToolResult {
@@ -783,7 +736,7 @@ mod tests {
                 match listener.accept() {
                     Ok((stream, _)) => break Some(stream),
                     Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock
+                        if error.kind() == std::io::ErrorKind::WouldBlock
                             && std::time::Instant::now() < deadline =>
                     {
                         std::thread::sleep(Duration::from_millis(5));
@@ -865,23 +818,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_media_writer_enforces_the_five_mib_boundary() {
+    async fn limited_writer_enforces_the_five_mib_boundary() {
         assert_eq!(MAX_MEDIA_PAGE_RAW_BYTES, 20 * 1024 * 1024);
-        let mut writer = BoundedMediaWriter::new(MAX_MEDIA_BYTES as usize);
+        let mut writer = LimitedBytesWriter::new(MAX_MEDIA_BYTES as usize);
         let below_limit = vec![0; MAX_MEDIA_BYTES as usize - 1];
         writer.write_all(&below_limit).await.unwrap();
-        assert_eq!(writer.bytes.len(), MAX_MEDIA_BYTES as usize - 1);
+        assert_eq!(writer.bytes().len(), MAX_MEDIA_BYTES as usize - 1);
         writer.write_all(b"x").await.unwrap();
-        assert_eq!(writer.bytes.len(), MAX_MEDIA_BYTES as usize);
+        assert_eq!(writer.bytes().len(), MAX_MEDIA_BYTES as usize);
 
         let error = writer
             .write_all(b"e")
             .await
             .expect_err("the first byte beyond the limit must fail");
 
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert_eq!(writer.bytes.len(), MAX_MEDIA_BYTES as usize);
-        assert_eq!(writer.exceeded_at, Some(MAX_MEDIA_BYTES as usize + 1));
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(writer.bytes().len(), MAX_MEDIA_BYTES as usize);
+        assert_eq!(writer.attempted_bytes(), MAX_MEDIA_BYTES + 1);
     }
 
     #[test]

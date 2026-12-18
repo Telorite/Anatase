@@ -1,12 +1,10 @@
-use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use base64::Engine;
 use teloxide::net::Download;
 use teloxide::prelude::*;
-use tokio::io::AsyncWrite;
+
+use crate::limited_writer::LimitedBytesWriter;
 
 const MAX_PROFILE_AVATAR_BYTES: usize = 10 * 1024 * 1024;
 
@@ -92,61 +90,22 @@ fn safe_static_name(value: &str) -> String {
         .collect::<String>()
 }
 
-struct LimitedBytesWriter {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl LimitedBytesWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::with_capacity(limit.min(1024 * 1024)),
-            limit,
-        }
-    }
-
-    fn into_inner(self) -> Vec<u8> {
-        self.bytes
-    }
-}
-
-impl AsyncWrite for LimitedBytesWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "profile avatar exceeds byte limit",
-            )));
-        }
-        self.bytes.extend_from_slice(buf);
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn bounded_writer_rejects_overflow() {
+    #[tokio::test]
+    async fn bounded_writer_rejects_overflow() {
+        use tokio::io::AsyncWriteExt;
+
         let mut writer = LimitedBytesWriter::new(3);
-        assert!(matches!(
-            Pin::new(&mut writer)
-                .poll_write(&mut Context::from_waker(std::task::Waker::noop()), b"abcd"),
-            Poll::Ready(Err(_))
-        ));
+        let error = writer
+            .write_all(b"abcd")
+            .await
+            .expect_err("the byte beyond the limit must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(writer.bytes(), b"abc");
+        assert_eq!(writer.attempted_bytes(), 5);
     }
 
     #[test]

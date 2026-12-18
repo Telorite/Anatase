@@ -1,15 +1,10 @@
 #[cfg(any(feature = "ask", feature = "auto-comment"))]
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 #[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
-use std::{
-    io,
-    pin::Pin,
-    task::{Context, Poll},
-};
-#[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
 use teloxide::{net::Download, prelude::*, types::FileId};
+
 #[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
-use tokio::io::AsyncWrite;
+use crate::limited_writer::LimitedBytesWriter;
 
 #[cfg(any(feature = "ask", feature = "auto-comment"))]
 use crate::config::Config;
@@ -90,53 +85,6 @@ pub(crate) async fn download_ask_sandbox_document(
     Ok(Some(AskSandboxFile { name, bytes }))
 }
 
-#[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
-pub(crate) struct LimitedBytesWriter {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-#[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
-impl LimitedBytesWriter {
-    pub(crate) fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::with_capacity(limit.min(1024 * 1024)),
-            limit,
-        }
-    }
-
-    pub(crate) fn into_inner(self) -> Vec<u8> {
-        self.bytes
-    }
-}
-
-#[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
-impl AsyncWrite for LimitedBytesWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "image exceeds configured download limit",
-            )));
-        }
-
-        self.bytes.extend_from_slice(buf);
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
 #[cfg(test)]
 #[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
 mod tests {
@@ -149,7 +97,7 @@ mod tests {
         writer.write_all(b"1234").await.unwrap();
         let err = writer.write_all(b"5").await.unwrap_err();
 
-        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
         assert_eq!(writer.into_inner(), b"1234");
     }
 }

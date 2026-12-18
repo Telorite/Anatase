@@ -7,12 +7,7 @@
 //! EmbeddingGemma-моделью и группирует наблюдения по визуальной близости;
 //! кластер разных свежих авторов — сигнал кампании, но в v1 только
 //! наблюдение: санкций слой не разрешает.
-use std::{
-    io,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
@@ -22,7 +17,6 @@ use teloxide::{
     prelude::{Bot, Requester},
     types::FileId,
 };
-use tokio::io::AsyncWrite;
 
 use crate::{
     config::Config,
@@ -34,6 +28,7 @@ use crate::{
         },
         memory::embedding::{embed_profile_image, pgvector_literal},
     },
+    limited_writer::LimitedBytesWriter,
 };
 
 const MAX_STICKER_BYTES: usize = 2 * 1024 * 1024;
@@ -378,44 +373,15 @@ async fn download_sticker_base64(
     if usize::try_from(file.size).unwrap_or(usize::MAX) > MAX_STICKER_BYTES {
         return Err(StickerDownloadFailure::TooLarge);
     }
-    let mut writer = BoundedStickerWriter::default();
+    let mut writer = LimitedBytesWriter::new(MAX_STICKER_BYTES);
     bot.download_file(&file.path, &mut writer)
         .await
         .map_err(|_| StickerDownloadFailure::Failed)?;
-    if writer.bytes.is_empty() {
+    let bytes = writer.into_inner();
+    if bytes.is_empty() {
         return Err(StickerDownloadFailure::Failed);
     }
-    Ok(BASE64.encode(writer.bytes))
-}
-
-#[derive(Default)]
-struct BoundedStickerWriter {
-    bytes: Vec<u8>,
-}
-
-impl AsyncWrite for BoundedStickerWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buffer.len() > MAX_STICKER_BYTES.saturating_sub(self.bytes.len()) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "sticker exceeds configured limit",
-            )));
-        }
-        self.bytes.extend_from_slice(buffer);
-        Poll::Ready(Ok(buffer.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
+    Ok(BASE64.encode(bytes))
 }
 
 pub fn spawn_worker(
