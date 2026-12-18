@@ -6,7 +6,7 @@ use super::{
 use crate::config_file::DecisionConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub const VERSION: &str = "decision-score-v4";
+pub const VERSION: &str = "decision-score-v5";
 const EXAMPLE_SIMILARITY_THRESHOLD: f64 = 0.9;
 const EXAMPLE_CONFIDENCE_THRESHOLD: f64 = 0.8;
 const EXAMPLE_SCORE_BONUS: i32 = 25;
@@ -47,32 +47,29 @@ pub fn contribution_with_context(
     cfg: &DecisionConfig,
     input: &Value,
 ) -> Contribution {
-    let probability = |key: &str| match a.answers.get(key) {
-        Some(Answer::Noul { noul, .. }) => *noul,
-        _ => 0.0,
-    };
-    let confidence = |key: &str| match a.answers.get(key) {
-        Some(Answer::Noul { confidence, .. }) => *confidence,
-        _ => 0.0,
+    let signal = |key: &str| match a.answers.get(key) {
+        Some(Answer::Noul {
+            noul, confidence, ..
+        }) => (*noul, *confidence),
+        _ => (0.0, 0.0),
     };
     let promotion = a.captcha_verdict() == ShadowVerdict::ReviewCandidate;
     let off_topic = a.off_topic_context_candidate(input);
-    // Conservative rubric composition: marginal probabilities не перемножаем.
-    let semantic = if off_topic {
-        probability("offtopic_message")
+    let (semantic, content_confidence) = if off_topic {
+        signal("offtopic_message")
     } else {
-        probability("unsolicited_promotion")
-            .max(probability("vpn_service_promotion"))
-            .max(probability("work_solicitation").min(probability("private_contact_funnel")))
+        let direct = signal("unsolicited_promotion");
+        let vpn = signal("vpn_service_promotion");
+        let work = signal("work_solicitation");
+        let contact = signal("private_contact_funnel");
+        // Both components are required. Use the weaker probability and
+        // confidence rather than multiplying independent marginals.
+        let combined = (work.0.min(contact.0), work.1.min(contact.1));
+        // Preserve the established VPN-over-direct tie break. The
+        // conjunction supplies confidence only when it wins outright.
+        let best = if vpn.0 >= direct.0 { vpn } else { direct };
+        if combined.0 > best.0 { combined } else { best }
     };
-    // Grey-zone при низкой уверенности зависит от того, какой именно
-    // контентный сигнал дал semantic.
-    let content_confidence =
-        if probability("vpn_service_promotion") >= probability("unsolicited_promotion") {
-            confidence("vpn_service_promotion")
-        } else {
-            confidence("unsolicited_promotion")
-        };
     // Трёхканальная маршрутизация (внешняя практика Decisions-модерации):
     // строгий promotion — полный score; серая зона (prob>=0.35, либо prob>=0.2
     // при confidence<0.7) — review-кандидат с половинным весом; Abstain
@@ -94,10 +91,11 @@ pub fn contribution_with_context(
     let has_examples = input["spam_examples"]
         .as_array()
         .is_some_and(|examples| !examples.is_empty());
+    let (example_probability, example_confidence) = signal("spam_example_similarity");
     let spam_example_bonus = if candidate
         && has_examples
-        && probability("spam_example_similarity") >= EXAMPLE_SIMILARITY_THRESHOLD
-        && confidence("spam_example_similarity") >= EXAMPLE_CONFIDENCE_THRESHOLD
+        && example_probability >= EXAMPLE_SIMILARITY_THRESHOLD
+        && example_confidence >= EXAMPLE_CONFIDENCE_THRESHOLD
     {
         EXAMPLE_SCORE_BONUS
     } else {
@@ -206,6 +204,113 @@ mod tests {
         assert!(c.review_candidate);
         assert_eq!(c.review_basis, ReviewBasis::GreyZone);
     }
+    #[test]
+    fn grey_zone_uses_confidence_of_the_winning_content_signal() {
+        let weak = (0.25, 0.6);
+        let strong = (0.25, 0.9);
+        let weaker = (0.22, 0.9);
+        let absent = (0.0, 0.0);
+        let cases = [
+            ("direct wins", [weak, weaker, absent, absent], 0.25, true),
+            ("VPN wins", [weaker, weak, absent, absent], 0.25, true),
+            (
+                "work confidence is lower",
+                [weaker, weaker, weak, (0.3, 0.9)],
+                0.25,
+                true,
+            ),
+            (
+                "contact confidence is lower",
+                [weaker, weaker, (0.3, 0.9), weak],
+                0.25,
+                true,
+            ),
+            (
+                "ignore losing confidence",
+                [(0.22, 0.6), absent, strong, strong],
+                0.25,
+                false,
+            ),
+            (
+                "both components required",
+                [absent, absent, weak, absent],
+                0.0,
+                false,
+            ),
+            (
+                "VPN wins single-signal tie",
+                [weak, strong, absent, absent],
+                0.25,
+                false,
+            ),
+            (
+                "direct wins tie with conjunction",
+                [strong, absent, weak, weak],
+                0.25,
+                false,
+            ),
+            (
+                "inclusive low boundary",
+                [absent, absent, (0.2, 0.6), strong],
+                0.2,
+                true,
+            ),
+            (
+                "confidence boundary",
+                [absent, absent, (0.2, 0.7), strong],
+                0.2,
+                false,
+            ),
+            (
+                "probability overrides confidence",
+                [absent, absent, (0.35, 0.9), (0.4, 0.9)],
+                0.35,
+                true,
+            ),
+        ];
+        for (case, answers, semantic, expected_candidate) in cases {
+            let mut input: Value = serde_json::from_str(include_str!(
+                "../../../tests/fixtures/decision_response.json"
+            ))
+            .unwrap();
+            for (key, (noul, confidence)) in [
+                "unsolicited_promotion",
+                "vpn_service_promotion",
+                "work_solicitation",
+                "private_contact_funnel",
+            ]
+            .into_iter()
+            .zip(answers)
+            {
+                input["answers"][key]["noul"] = json!(noul);
+                input["answers"][key]["confidence"] = json!(confidence);
+            }
+            let assessment: DecisionAssessment = serde_json::from_value(input).unwrap();
+            assert!(assessment.validate().is_ok(), "{case}");
+            assert_eq!(
+                assessment.captcha_verdict(),
+                ShadowVerdict::NoSignal,
+                "{case}"
+            );
+            let result = contribution(
+                &assessment,
+                &ContactFeatures::default(),
+                &DecisionConfig::default(),
+            );
+            assert_eq!(result.semantic_probability, semantic, "{case}");
+            assert_eq!(result.review_candidate, expected_candidate, "{case}");
+            assert_eq!(
+                result.review_basis,
+                if expected_candidate {
+                    ReviewBasis::GreyZone
+                } else {
+                    ReviewBasis::None
+                },
+                "{case}",
+            );
+        }
+    }
+
     #[test]
     fn standalone_priimu_offtopic_qualifies_without_profile_signals() {
         let mut body: Value = serde_json::from_str(include_str!(
