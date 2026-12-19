@@ -307,7 +307,7 @@ pub async fn select(
     let (rows, budget_has_more) = sanitize_rows_within_budget(rows)?;
     let has_more = database_has_more || budget_has_more;
     Ok(Page {
-        next_offset: has_more.then_some(request.offset + rows.len() as i64),
+        next_offset: has_more.then_some(request.offset.saturating_add(rows.len() as i64)),
         rows,
         has_more,
     })
@@ -406,7 +406,10 @@ pub fn validate_select(catalog: &PublicCatalog, request: &SelectRequest) -> anyh
         (1..=MAX_LIMIT).contains(&limit),
         "limit must be between 1 and {MAX_LIMIT}"
     );
-    ensure!(request.offset >= 0, "offset must not be negative");
+    ensure!(
+        (0..MAX_TEXT_OFFSET).contains(&request.offset),
+        "offset must be within the supported page range"
+    );
 
     let mut sql = String::new();
     let mut binds = Vec::new();

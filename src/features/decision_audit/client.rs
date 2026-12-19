@@ -275,6 +275,7 @@ pub enum Failure {
     /// Upstream safety block (400 с safety-кодом): не ретраить, не трактовать
     /// как обычный transport сбой; тело ошибки не сохраняется/логируется.
     SafetyBlocked,
+    QuotaExceeded,
     InvalidResponse,
     Configuration,
     ImageUnavailable,
@@ -289,6 +290,7 @@ impl Failure {
             Self::Http(401 | 403) => "authentication",
             Self::Http(_) => "http_status",
             Self::SafetyBlocked => "safety_blocked",
+            Self::QuotaExceeded => "quota_exceeded",
             Self::InvalidResponse => "invalid_response",
             Self::Configuration => "configuration",
             Self::ImageUnavailable => "image_unavailable",
@@ -384,6 +386,7 @@ impl DecisionClient {
         settings.timeout_ms = config.timeout_sec.saturating_mul(1000);
         settings.retry = decision_rs::RetryConfig::disabled();
         settings.max_inflight = 8;
+        settings.limits.response_bytes = 256 * 1024;
         let model: decision_rs::Model = config
             .model
             .parse()
@@ -470,7 +473,10 @@ impl DecisionClient {
                 decision_rs::Answer::Choice(choice) => Answer::Choice {
                     choice: choice.choice().to_owned(),
                     probabilities: reported(choice.probabilities())?,
-                    confidence: choice.confidence().map(|c| c.get()).unwrap_or(0.0),
+                    confidence: choice
+                        .confidence()
+                        .map(|c| c.get())
+                        .ok_or(Failure::InvalidResponse)?,
                 },
                 decision_rs::Answer::Score(score) => {
                     let legend = self
@@ -485,7 +491,10 @@ impl DecisionClient {
                         score: score.score(),
                         probabilities: reported(score.probabilities())?,
                         legend,
-                        confidence: score.confidence().map(|c| c.get()).unwrap_or(0.0),
+                        confidence: score
+                            .confidence()
+                            .map(|c| c.get())
+                            .ok_or(Failure::InvalidResponse)?,
                     }
                 }
                 _ => return Err(Failure::InvalidResponse),
@@ -507,9 +516,9 @@ fn map_error(error: decision_rs::Error) -> Failure {
     match error {
         decision_rs::Error::Timeout => Failure::Timeout,
         decision_rs::Error::Transport(_) | decision_rs::Error::Io(_) => Failure::Transport,
-        decision_rs::Error::RateLimited { .. } | decision_rs::Error::QuotaExceeded => {
-            Failure::Http(429)
-        }
+        decision_rs::Error::RateLimited { .. } => Failure::Http(429),
+        // Дневная квота не лечится ретраями в пределах job'а; не жжём бюджет.
+        decision_rs::Error::QuotaExceeded => Failure::QuotaExceeded,
         decision_rs::Error::Authentication => Failure::Http(401),
         decision_rs::Error::PermissionDenied => Failure::Http(403),
         decision_rs::Error::Api { status, code, .. } => {

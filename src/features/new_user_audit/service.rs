@@ -662,7 +662,7 @@ async fn load_first_message_score_context(
         // configured explicitly and stays a supporting signal.
         ..Default::default()
     };
-    let behavior = load_behavior_signals(pool, job.chat_id, job.telegram_user_id).await;
+    let behavior = load_behavior_signals(pool, job.chat_id, job.telegram_user_id).await?;
     if let Some(behavior) = behavior {
         reputation_inputs.active_days = behavior.active_days;
         reputation_inputs.received = behavior.received;
@@ -748,15 +748,14 @@ async fn load_behavior_signals(
     pool: &PgPool,
     chat_id: i64,
     user_id: i64,
-) -> Option<BehaviorSignals> {
+) -> anyhow::Result<Option<BehaviorSignals>> {
     let active_days: Option<i64> = sqlx::query_scalar(
         "select count(distinct date_trunc('day', created_at)) from telegram_messages where chat_id = $1 and user_id = $2",
     )
     .bind(chat_id)
     .bind(user_id)
     .fetch_optional(pool)
-    .await
-    .ok()?;
+    .await?;
     let rows: Vec<(String, i64)> = sqlx::query_as(
         r#"
         select je.emoji, count(*)::bigint
@@ -770,12 +769,11 @@ async fn load_behavior_signals(
     .bind(chat_id)
     .bind(user_id)
     .fetch_all(pool)
-    .await
-    .ok()?;
-    Some(BehaviorSignals {
+    .await?;
+    Ok(Some(BehaviorSignals {
         active_days: active_days.unwrap_or(0),
         received: rows,
-    })
+    }))
 }
 
 /// Builds the 12 reputation features in artifact order and scores the head.

@@ -123,7 +123,10 @@ pub fn chat_stats(
     let attraction = &data.attraction;
     let period_start = DateTimeToken::instant_in_unix(
         time,
-        summary.start_at.timestamp(),
+        summary
+            .start_at
+            .timestamp()
+            .clamp(-377705116800, 253402300799),
         DateTimeFormat::DateTime,
     )
     .expect("Postgres timestamptz must fit into a Telegram timestamp")

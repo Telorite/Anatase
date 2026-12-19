@@ -223,10 +223,12 @@ pub async fn claim(pool: &PgPool, config: &Config) -> anyhow::Result<Option<Deci
         .map(|c| c.id)
         .collect();
     let mut tx = pool.begin().await?;
+    let question_version = hash_bytes(super::client::QUESTIONS.as_bytes());
+    let configuration_hash = super::service::configuration_hash(config);
     sqlx::query("update moderation_decision_jobs set status='stale',completed_at=now(),lease_expires_at=null,error_kind='obsolete_version' where instance_id=$1 and status in ('pending','retry_wait','processing') and (not(chat_id=any($2)) or model<>$3 or question_version<>$4 or policy_version<>$5 or input_json->>'configuration_hash' is distinct from $6 or normalization_version<>$7 or created_at<now()-interval '24 hours')")
         .bind(&config.community.instance.id).bind(&chats).bind(&config.community.moderation.decision.model)
-        .bind(hash_bytes(super::client::QUESTIONS.as_bytes())).bind(super::client::POLICY_VERSION)
-        .bind(super::service::configuration_hash(config)).bind(teloxide_antispam::preprocess::PREPROCESSING_VERSION)
+        .bind(&question_version).bind(super::client::POLICY_VERSION)
+        .bind(&configuration_hash).bind(teloxide_antispam::preprocess::PREPROCESSING_VERSION)
         .execute(&mut *tx).await?;
     let job: Option<DecisionJob> = sqlx::query_as(
         r#"
@@ -240,9 +242,9 @@ pub async fn claim(pool: &PgPool, config: &Config) -> anyhow::Result<Option<Deci
     .bind(&config.community.instance.id)
     .bind(chats)
     .bind(&config.community.moderation.decision.model)
-    .bind(hash_bytes(super::client::QUESTIONS.as_bytes()))
+    .bind(&question_version)
     .bind(super::client::POLICY_VERSION)
-    .bind(super::service::configuration_hash(config))
+    .bind(&configuration_hash)
     .bind(teloxide_antispam::preprocess::PREPROCESSING_VERSION)
     .fetch_optional(&mut *tx)
     .await?;

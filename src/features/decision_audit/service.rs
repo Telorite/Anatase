@@ -75,6 +75,7 @@ fn is_priimu_bait(normalized: &str) -> bool {
 
 /// Отдельный токен «приму» после bounded Unicode-нормализации. Это только
 /// локальный hint: санкцию по-прежнему разрешает модель и общий threshold.
+#[cfg(test)]
 fn contains_priimu_bait(text: &str) -> bool {
     normalized_short_text(text).is_some_and(|normalized| is_priimu_bait(&normalized))
 }
@@ -99,6 +100,7 @@ fn short_invitation_normalized(normalized: &str) -> bool {
 
 /// Короткие завуалированные приглашения не доказывают спам.
 /// Это лишь повод запросить Decision с доступными сигналами профиля.
+#[cfg(test)]
 fn short_adult_contact_bait(text: &str) -> bool {
     normalized_short_text(text).is_some_and(|normalized| short_invitation_normalized(&normalized))
 }
@@ -192,8 +194,12 @@ pub async fn observe_message(
     let avatar_observable = config.community.moderation.decision.avatar_enabled
         && source.avatar_file_id.is_some()
         && source.avatar_unique_id.is_some();
-    let short_invitation = short_adult_contact_bait(&source.text);
-    let priimu_bait = contains_priimu_bait(&source.text);
+    // Один normalized_short_text на оба предиката вместо двух prepare_text.
+    let normalized_short = normalized_short_text(&source.text);
+    let short_invitation = normalized_short
+        .as_deref()
+        .is_some_and(short_invitation_normalized);
+    let priimu_bait = normalized_short.as_deref().is_some_and(is_priimu_bait);
     let short_bait_candidate = short_bait_for_decision(
         priimu_bait,
         short_invitation,

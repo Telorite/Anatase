@@ -435,11 +435,11 @@ pub(crate) fn classify(
     // и нормализация не расширяют их authority задним числом.
     let legacy = prepare_text(&normalize_mixed_script_homoglyphs(&bounded)).model_text();
     let features = extract_features(&legacy, config);
-    if let Some(campaign) = config
-        .campaigns
-        .iter()
-        .find(|campaign| !campaign.kind.review_only() && features.satisfies(campaign))
-    {
+    if let Some(campaign) = config.campaigns.iter().find(|campaign| {
+        !campaign.kind.review_only()
+            && features.satisfies(campaign)
+            && !campaign.exclude_any.iter().any(|s| legacy.contains(s))
+    }) {
         return Some(CampaignMatch::from_definition(
             campaign,
             features.score,
@@ -777,6 +777,9 @@ mod tests {
             "у меня iovpn не работает, что делать?",
             "кто юзает iovpn?",
             "iovpn перестал работать, проблема у всех?",
+            "iovpn помогал пару дней, но теперь проблема — всё висит",
+            "iovpn работает у кого-нибудь?",
+            "помогите настроить iovpn, ничего не работает",
             "я поставил чистый минт, накатил впн, зашёл в аккаунты",
             "как вы живёте без впн?",
         ] {

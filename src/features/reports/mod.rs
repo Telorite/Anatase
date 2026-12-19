@@ -473,7 +473,7 @@ async fn mark_delivery_sent(
     delivery: &ReportDelivery,
     message_id: i32,
 ) -> anyhow::Result<()> {
-    sqlx::query(
+    let updated = sqlx::query(
         r#"
         update telegram_report_deliveries
         set status = 'sent', telegram_message_id = $3, lease_expires_at = null,
@@ -486,6 +486,10 @@ async fn mark_delivery_sent(
     .bind(message_id)
     .execute(pool)
     .await?;
+    anyhow::ensure!(
+        updated.rows_affected() == 1,
+        "report delivery lease lost before sent was recorded"
+    );
     Ok(())
 }
 
