@@ -82,27 +82,48 @@ async fn materialize_message_url_evidence(
         .execute(&mut **tx)
         .await?;
 
-    for row in &rows {
+    if !rows.is_empty() {
+        let count = rows.len();
         sqlx::query(
             r#"insert into public.telegram_message_url_evidence
                 (chat_id, message_id, parser_version, item_index, kind, source,
                  target_sha256, host, display_hint, privacy_sensitive, qr_relation)
-               values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+               select $1, $2, $3, u.index, u.kind, u.source,
+                      u.target_sha256, u.host, u.display_hint,
+                      u.privacy_sensitive, u.qr_relation
+               from unnest(
+                   $4::smallint[], $5::text[], $6::text[], $7::text[],
+                   $8::text[], $9::text[], $10::boolean[], $11::text[]
+               ) as u(index, kind, source, target_sha256, host, display_hint,
+                        privacy_sensitive, qr_relation)
                on conflict do nothing"#,
         )
         .bind(message.chat.id.0)
         .bind(message.id.0)
         .bind(URL_EVIDENCE_PARSER_VERSION)
-        .bind(row.index)
-        .bind(row.kind)
-        .bind(row.source)
-        .bind(&row.target_sha256)
-        .bind(&row.host)
-        .bind(&row.display_hint)
-        .bind(row.privacy_sensitive)
-        .bind(row.qr_relation)
+        .bind(rows.iter().map(|row| row.index).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.kind).collect::<Vec<_>>())
+        .bind(rows.iter().map(|row| row.source).collect::<Vec<_>>())
+        .bind(
+            rows.iter()
+                .map(|row| row.target_sha256.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind(rows.iter().map(|row| row.host.clone()).collect::<Vec<_>>())
+        .bind(
+            rows.iter()
+                .map(|row| row.display_hint.clone())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            rows.iter()
+                .map(|row| row.privacy_sensitive)
+                .collect::<Vec<_>>(),
+        )
+        .bind(rows.iter().map(|row| row.qr_relation).collect::<Vec<_>>())
         .execute(&mut **tx)
         .await?;
+        debug_assert_eq!(count, rows.len());
     }
     let qr_hashes: Vec<String> = sqlx::query_scalar(
         "select coalesce(array_agg(target_sha256::text order by item_index), array[]::text[]) from public.telegram_message_url_evidence where chat_id = $1 and message_id = $2 and parser_version = $3 and source = 'qr'",

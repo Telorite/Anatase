@@ -775,10 +775,11 @@ match maybe_transcribe_voice(&bot, &msg, &state).await {
 ASR request:
 
 ```text
-primary: Gemini Files API + Interactions API
+primary: Gemini через speechkit (GeminiTranscribe, Interactions API inline, store=false)
 model = runtime.voice_asr_model
 language_codes = runtime.voice_language as BCP-47
 mode = verbatim
+audio декодируется локально в сэмплы (speechkit decode; Ogg/Opus голосовых — pure-Rust opus-pure), Files API больше не используется
 
 secondary: Groq OpenAI-compatible audio transcriptions
 model = runtime.voice_asr_shadow_model

@@ -212,12 +212,9 @@ pub async fn handle_edited_message(msg: Message, state: AppState) -> ResponseRes
         Ok(_) => {
             #[cfg(feature = "flood")]
             if state.config.flood_shadow_enabled
-                && let Err(error) = crate::features::flood_shadow::observe_chat(
-                    &state.pool,
-                    msg.chat.id.0,
-                    msg.thread_id.as_ref().map(|thread| thread.0.0),
-                )
-                .await
+                && let Err(error) = crate::features::conversation_window::WINDOWS
+                    .observe(&state.pool, &msg)
+                    .await
             {
                 tracing::warn!(
                     chat_id = msg.chat.id.0,

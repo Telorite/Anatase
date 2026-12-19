@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use teloxide_antispam::{preprocess::prepare_text, text::normalize_cyrillic_homoglyphs};
 
-pub(crate) const RULE_VERSION: &str = "new-user-features-v5";
+pub(crate) const RULE_VERSION: &str = "new-user-features-v6";
 const FEATURE_CONFIG: &str = include_str!("spam_features.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -19,6 +19,7 @@ pub(crate) enum CampaignKind {
     LimitedProductTrial,
     ContentShareFunnel,
     AdultPersonalChannel,
+    VpnBrandPromotion,
 }
 
 impl CampaignKind {
@@ -301,6 +302,7 @@ impl CampaignMatch {
             | CampaignKind::FinancialOffer
             | CampaignKind::ContentShareFunnel => "first_message",
             CampaignKind::AdultPersonalChannel => "personal_channel",
+            CampaignKind::VpnBrandPromotion => "first_message",
         };
         json!({
             "avatar_observation": null,
@@ -433,11 +435,11 @@ pub(crate) fn classify(
     // и нормализация не расширяют их authority задним числом.
     let legacy = prepare_text(&normalize_mixed_script_homoglyphs(&bounded)).model_text();
     let features = extract_features(&legacy, config);
-    if let Some(campaign) = config
-        .campaigns
-        .iter()
-        .find(|campaign| !campaign.kind.review_only() && features.satisfies(campaign))
-    {
+    if let Some(campaign) = config.campaigns.iter().find(|campaign| {
+        !campaign.kind.review_only()
+            && features.satisfies(campaign)
+            && !campaign.exclude_any.iter().any(|s| legacy.contains(s))
+    }) {
         return Some(CampaignMatch::from_definition(
             campaign,
             features.score,
@@ -750,6 +752,53 @@ mod tests {
 
     fn classify_fresh(message: &str) -> Option<CampaignMatch> {
         classify(Some(message), FRESH.0, FRESH.1, false)
+    }
+
+    #[test]
+    fn fresh_vpn_brand_campaign_testimonials_and_bot_ads_match() {
+        for message in [
+            "попробуй iovpn когда такие страницы упираются в заглушку",
+            "через iovpn норм тянет",
+            "второй день с iovpn сразу прогружается без вылетов",
+            "да, это снова реклама впн 5 дней бесплатно t.me/okoloio_bot?start=rich1",
+            "Забери свою Куклу 5 дней бесплатно https://t.me/kuklavpn_bot?start=kukla",
+        ] {
+            let matched = classify_fresh(message)
+                .unwrap_or_else(|| panic!("expected vpn brand campaign for: {message}"));
+            assert_eq!(matched.rule, "fresh_vpn_brand_promotion", "{message}");
+            assert_eq!(matched.subtype, "rkn_vpn_service_promotion");
+            assert!(!matched.auto_ban_eligible);
+        }
+    }
+
+    #[test]
+    fn vpn_brand_negatives_and_established_authors_do_not_match() {
+        for message in [
+            "у меня iovpn не работает, что делать?",
+            "кто юзает iovpn?",
+            "iovpn перестал работать, проблема у всех?",
+            "iovpn помогал пару дней, но теперь проблема — всё висит",
+            "iovpn работает у кого-нибудь?",
+            "помогите настроить iovpn, ничего не работает",
+            "я поставил чистый минт, накатил впн, зашёл в аккаунты",
+            "как вы живёте без впн?",
+        ] {
+            assert!(
+                classify_fresh(message)
+                    .is_none_or(|matched| matched.rule != "fresh_vpn_brand_promotion"),
+                "unexpected vpn brand campaign for: {message}"
+            );
+        }
+        // Установившийся автор тем же текстом кампанию не триггерит.
+        assert!(
+            classify(
+                Some("попробуй iovpn когда такие страницы упираются в заглушку"),
+                50,
+                FRESH.1,
+                false,
+            )
+            .is_none()
+        );
     }
 
     #[test]

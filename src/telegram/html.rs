@@ -119,9 +119,15 @@ pub fn is_safe_len(html: &str) -> bool {
     html.chars().count() <= SAFE_TEXT_LIMIT
 }
 
+/// Каноническая обрезка под бюджет: результат никогда не длиннее
+/// `max_chars` (при `max_chars == 0` — пустая строка).
 pub fn truncate_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+    if max_chars == 0 || text.chars().count() <= max_chars {
+        return if max_chars == 0 {
+            String::new()
+        } else {
+            text.to_string()
+        };
     }
 
     text.chars()
@@ -250,9 +256,9 @@ mod tests {
                 if total <= max_chars {
                     prop_assert_eq!(truncated, text);
                 } else if max_chars == 0 {
-                    // Characterization pin: limit 0 yields "…" (1 char),
-                    // a consequence of saturating_sub(1). Do not "fix" here.
-                    prop_assert_eq!(truncated.as_str(), "…");
+                    // Каноническая семантика: результат никогда не длиннее
+                    // бюджета, при нуле — пустая строка.
+                    prop_assert_eq!(truncated.as_str(), "");
                 } else {
                     prop_assert_eq!(truncated.chars().count(), max_chars);
                     prop_assert!(truncated.ends_with('…'));

@@ -173,6 +173,9 @@ pub fn pressure(
 /// Обрезает строку по символам с маркером `…`, как раньше делал /ask.
 /// Вынесено сюда для dogfood без смены поведения.
 pub fn truncate_chars(value: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
     let mut chars = value.chars();
     let head: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {

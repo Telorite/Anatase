@@ -139,31 +139,51 @@ impl SpamReputationStore {
         .into_iter()
         .collect::<HashSet<_>>();
 
-        for (telegram_user_id, is_spammer) in local_decisions {
-            if *is_spammer {
-                sqlx::query(
-                    "insert into spammer_decisions (instance_id, telegram_user_id, is_spammer)
-                     values (?, ?, 1)
-                     on conflict (instance_id, telegram_user_id) do update set
-                         is_spammer = 1,
-                         updated_at = cast(strftime('%s', 'now') as integer)
-                     where spammer_decisions.is_spammer <> 1",
-                )
-                .bind(instance_id)
-                .bind(telegram_user_id)
-                .execute(&mut *tx)
-                .await?;
-            } else if previously_active.contains(telegram_user_id) {
-                sqlx::query(
-                    "update spammer_decisions
-                     set is_spammer = 0, updated_at = cast(strftime('%s', 'now') as integer)
-                     where instance_id = ? and telegram_user_id = ? and is_spammer = 1",
-                )
-                .bind(instance_id)
-                .bind(telegram_user_id)
-                .execute(&mut *tx)
-                .await?;
-            }
+        // Bulk-путь: локальные решения инстанса могут быть десятками тысяч
+        // строк; построчный execute на каждый id забивал SQLite-транзакцию.
+        const CHUNK: usize = 500;
+        let spammer_ids: Vec<i64> = local_decisions
+            .iter()
+            .filter(|(_, is_spammer)| *is_spammer)
+            .map(|(id, _)| *id)
+            .collect();
+        // Multi-row VALUES через QueryBuilder: INSERT ... SELECT ...
+        // ON CONFLICT не парсится используемой версией SQLite.
+        for chunk in spammer_ids.chunks(200) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "insert into spammer_decisions (instance_id, telegram_user_id, is_spammer) ",
+            );
+            query.push_values(chunk.iter(), |mut builder, id| {
+                builder
+                    .push_bind(instance_id)
+                    .push_bind(id)
+                    .push_bind(1_i64);
+            });
+            query.push(
+                " on conflict (instance_id, telegram_user_id) do update set \
+                     is_spammer = 1, \
+                     updated_at = cast(strftime('%s', 'now') as integer) \
+                 where spammer_decisions.is_spammer <> 1",
+            );
+            query.build().execute(&mut *tx).await?;
+        }
+        let deactivations: Vec<i64> = local_decisions
+            .iter()
+            .filter(|(id, is_spammer)| !*is_spammer && previously_active.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for chunk in deactivations.chunks(CHUNK) {
+            let ids = serde_json::to_string(chunk)?;
+            sqlx::query(
+                "update spammer_decisions
+                 set is_spammer = 0, updated_at = cast(strftime('%s', 'now') as integer)
+                 where instance_id = ? and is_spammer = 1
+                   and telegram_user_id in (select value from json_each(?))",
+            )
+            .bind(instance_id)
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())

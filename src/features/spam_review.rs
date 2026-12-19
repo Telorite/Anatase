@@ -2,12 +2,10 @@ use serde_json::Value;
 use sqlx::{PgPool, Row};
 use teloxide::{
     prelude::*,
-    types::{
-        InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, MessageId, ParseMode,
-        ReplyParameters,
-    },
+    types::{InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ParseMode, ReplyParameters},
 };
 
+use crate::telegram::render::disabled_link_preview;
 use crate::{
     config_file::ModerationConfig,
     features::{
@@ -471,16 +469,6 @@ async fn send_review_message(
     }
 }
 
-fn disabled_link_preview() -> LinkPreviewOptions {
-    LinkPreviewOptions {
-        is_disabled: true,
-        url: None,
-        prefer_small_media: false,
-        prefer_large_media: false,
-        show_above_text: false,
-    }
-}
-
 async fn confirm_review_delivery_payload(
     pool: &PgPool,
     review: &SpamReview,
@@ -809,6 +797,15 @@ fn owner_review_spam_subtype(signals: &Value) -> &'static str {
         )
     }) {
         return "foreign_invite_link_spam";
+    }
+    let subtypes = signals
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|signal| signal.get("subtype").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    if subtypes.contains(&"rkn_vpn_service_promotion") {
+        return "rkn_vpn_service_promotion";
     }
     if labels.iter().any(|label| {
         matches!(
