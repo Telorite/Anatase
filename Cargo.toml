@@ -127,6 +127,13 @@ teloxide-url = { git = "https://github.com/Mar2ianen/teloxide-antispam", rev = "
 teloxide-statistics = { git = "https://github.com/Mar2ianen/teloxide-statistics", rev = "7e2a5859849044121b9e693bc1ed36e7440db139", default-features = false, features = ["sentiment", "engagement", "reputation"] }
 genai = { version = "=0.7.3", default-features = false, features = ["rustls-tls"] }
 decision-rs = { version = "=0.8.1", default-features = false, features = ["rustls-tls"] }
+# Gemini ASR through speechkit's Gemini backend (upstream PR pending:
+# https://github.com/speechkit/speechkit/pull/6). Pin by rev until it
+# is released, then move to the crates.io version.
+speechkit = { git = "https://github.com/Mar2ianen/speechkit", rev = "10c8016acf509d95ecd424558b72ee023ce82e78", default-features = false, features = ["gemini", "decode"] }
+# Pure-Rust Opus decoding for Telegram voice notes (Ogg/Opus), which
+# speechkit's symphonia decode does not cover.
+opus-pure = "0.2"
 reqwest = { version = "0.13", features = ["json", "multipart", "query", "socks"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "client", "macros", "schemars", "transport-io", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }

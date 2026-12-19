@@ -1,22 +1,21 @@
-use std::path::Path;
-use std::time::Duration;
+use std::{path::Path, sync::Arc, time::Duration};
 
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
-use serde_json::Value;
+use speechkit::{
+    AudioBuffer, SampleRate, Secret, SpeechError,
+    asr::{AsrEngine, AsrOptions},
+    audio::{DecodeLimits, decode as decode_audio},
+    cloud::{CloudRuntime, GeminiTranscribe, GeminiTranscribeConfig},
+};
 
 use crate::config::Config;
 use crate::features::voice::types::{AsrSegment, AsrTranscript};
 use crate::http;
 
 const GROQ_TRANSCRIPTIONS_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
-const GEMINI_FILES_UPLOAD_URL: &str =
-    "https://generativelanguage.googleapis.com/upload/v1beta/files";
-const GEMINI_INTERACTIONS_URL: &str =
-    "https://generativelanguage.googleapis.com/v1beta/interactions";
 const GEMINI_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(180);
 const GEMINI_TOTAL_ASR_TIMEOUT: Duration = Duration::from_secs(420);
-const GEMINI_FILE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn transcribe_audio_with_shadow(
     config: &Config,
@@ -241,7 +240,7 @@ async fn transcribe_groq_audio(
 async fn transcribe_gemini_audio(
     config: &Config,
     path: &Path,
-    mime_type: &str,
+    _mime_type: &str,
     model: &str,
 ) -> anyhow::Result<AsrTranscript> {
     let api_key = std::env::var("GEMINI_API_KEY")
@@ -250,198 +249,141 @@ async fn transcribe_gemini_audio(
     if api_key.is_empty() {
         anyhow::bail!("GEMINI_API_KEY is empty for shadow ASR");
     }
-
     let bytes = tokio::fs::read(path).await?;
-    // Gemini ASR uses the direct API path. `LLM_PROXY_URL` is reserved for
-    // explicitly proxied LLM routes and must not silently move audio uploads
-    // to an unsupported egress region.
-    let client = crate::http::client_with_proxy(GEMINI_TRANSCRIBE_TIMEOUT, None)?;
-    let upload_url = start_gemini_upload(&client, api_key, bytes.len(), mime_type).await?;
-    let file = finalize_gemini_upload(&client, &upload_url, bytes, mime_type).await?;
-    let interaction = match create_gemini_transcription(
-        &client,
-        api_key,
-        &file,
-        model,
-        &config.voice.language,
-        mime_type,
-    )
-    .await
-    {
-        Ok(interaction) => interaction,
-        Err(error) => {
-            delete_gemini_file(&client, api_key, &file.name).await;
-            return Err(error);
-        }
-    };
-    delete_gemini_file(&client, api_key, &file.name).await;
+    transcribe_gemini_bytes(&config.voice.language, model, api_key, None, bytes).await
+}
 
-    let text = extract_gemini_transcription_text(&interaction)
-        .ok_or_else(|| anyhow::anyhow!("Gemini Transcribe returned no text output"))?;
-    let request_id = interaction
-        .get("id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+/// Transcribes downloaded audio through speechkit's Gemini backend.
+///
+/// The audio is decoded to samples here (speechkit's decoder, plus a
+/// pure-Rust Opus decoder for Telegram voice notes) and handed to the
+/// engine, which resamples to the backend's 16 kHz. The old
+/// three-request Files API upload (start, finalize, delete) and its
+/// best-effort cleanup are gone: one inline, stateless request.
+/// `endpoint` overrides the API root for tests.
+async fn transcribe_gemini_bytes(
+    language: &str,
+    model: &str,
+    api_key: &str,
+    endpoint: Option<&str>,
+    bytes: Vec<u8>,
+) -> anyhow::Result<AsrTranscript> {
+    let language = language.to_string();
+    let model = model.to_string();
+    let api_key = api_key.to_string();
+    let endpoint = endpoint.map(str::to_owned);
+    // The engine blocks on the cloud runtime from its session thread,
+    // so it runs on a blocking thread outside the async runtime.
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        transcribe_gemini_blocking(
+            &bytes,
+            &language,
+            &model,
+            &api_key,
+            endpoint.as_deref(),
+            handle,
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Gemini ASR task failed: {e}"))?
+}
+
+fn transcribe_gemini_blocking(
+    bytes: &[u8],
+    language: &str,
+    model: &str,
+    api_key: &str,
+    endpoint: Option<&str>,
+    handle: tokio::runtime::Handle,
+) -> anyhow::Result<AsrTranscript> {
+    let audio = decode_audio_buffer(bytes)?;
+    let mut config = GeminiTranscribeConfig::new(model, Arc::new(Secret::new(api_key.to_string())))
+        .with_timeout(GEMINI_TRANSCRIBE_TIMEOUT);
+    if let Some(endpoint) = endpoint {
+        config = config.with_endpoint(endpoint);
+    }
+    let backend = GeminiTranscribe::new(config, CloudRuntime::from_handle(handle))
+        .map_err(speechkit_error)?;
+    let engine = AsrEngine::new(backend);
+    let mut opts = AsrOptions::default();
+    if let Some(code) = gemini_language_codes(language).into_iter().next() {
+        opts = opts.with_language(code);
+    }
+    let transcript = engine
+        .transcribe(&audio, opts, GEMINI_TOTAL_ASR_TIMEOUT)
+        .map_err(|failure| speechkit_error(failure.error))?;
+    let text = transcript.text();
+    if text.is_empty() {
+        anyhow::bail!("Gemini Transcribe returned no text output");
+    }
     Ok(AsrTranscript {
         provider: "gemini".to_string(),
         model: model.to_string(),
-        request_id,
+        // speechkit does not expose the interaction id (and with
+        // store=false there is nothing to look it up by either).
+        request_id: None,
         text,
         segments: Vec::new(),
-        raw_json: interaction,
+        raw_json: serde_json::json!({"engine": "speechkit"}),
     })
 }
 
-async fn start_gemini_upload(
-    client: &reqwest::Client,
-    api_key: &str,
-    content_length: usize,
-    mime_type: &str,
-) -> anyhow::Result<String> {
-    let response = client
-        .post(GEMINI_FILES_UPLOAD_URL)
-        .header("x-goog-api-key", api_key)
-        .header("X-Goog-Upload-Protocol", "resumable")
-        .header("X-Goog-Upload-Command", "start")
-        .header(
-            "X-Goog-Upload-Header-Content-Length",
-            content_length.to_string(),
-        )
-        .header("X-Goog-Upload-Header-Content-Type", mime_type)
-        .json(&serde_json::json!({
-            "file": {"display_name": "nedobot-shadow-asr"}
-        }))
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)?;
-    response
-        .headers()
-        .get("x-goog-upload-url")
-        .and_then(|value| value.to_str().ok())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("Gemini Files API returned no upload URL"))
-}
-
-async fn finalize_gemini_upload(
-    client: &reqwest::Client,
-    upload_url: &str,
-    bytes: Vec<u8>,
-    mime_type: &str,
-) -> anyhow::Result<GeminiFile> {
-    let content_length = bytes.len();
-    let response = client
-        .post(upload_url)
-        .header("Content-Length", content_length.to_string())
-        .header("X-Goog-Upload-Offset", "0")
-        .header("X-Goog-Upload-Command", "upload, finalize")
-        .header("Content-Type", mime_type)
-        .body(bytes)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)?
-        .json::<GeminiFileUploadResponse>()
-        .await
-        .map_err(reqwest::Error::without_url)?;
-    Ok(response.file)
-}
-
-async fn create_gemini_transcription(
-    client: &reqwest::Client,
-    api_key: &str,
-    file: &GeminiFile,
-    model: &str,
-    language: &str,
-    mime_type: &str,
-) -> anyhow::Result<Value> {
-    let language_codes = gemini_language_codes(language);
-    let response = client
-        .post(GEMINI_INTERACTIONS_URL)
-        .header("x-goog-api-key", api_key)
-        .json(&serde_json::json!({
-            "model": model,
-            "input": [{
-                "type": "audio",
-                "uri": file.uri,
-                "mime_type": mime_type
-            }],
-            "generation_config": {
-                "transcription_config": {
-                    "language_codes": language_codes,
-                    "mode": {"type": "verbatim"}
-                }
-            }
-        }))
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)?
-        .json::<Value>()
-        .await
-        .map_err(reqwest::Error::without_url)?;
-    Ok(response)
-}
-
-async fn delete_gemini_file(client: &reqwest::Client, api_key: &str, name: &str) {
-    let cleanup = client
-        .delete(format!("{GEMINI_FILES_UPLOAD_URL_BASE}/{name}"))
-        .header("x-goog-api-key", api_key)
-        .timeout(GEMINI_FILE_CLEANUP_TIMEOUT)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status);
-    if let Err(error) = cleanup {
-        let error = error.without_url();
-        tracing::debug!(%error, "failed to delete ASR upload");
+fn speechkit_error(error: SpeechError) -> anyhow::Error {
+    match std::error::Error::source(&error) {
+        Some(source) => anyhow::anyhow!("{error}: {source}"),
+        None => anyhow::anyhow!("{error}"),
     }
 }
 
-const GEMINI_FILES_UPLOAD_URL_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+/// Decodes downloaded audio to mono samples at its native rate: the
+/// speechkit decoder for the formats it covers, and a pure-Rust Opus
+/// decoder for Ogg/Opus voice notes it does not.
+fn decode_audio_buffer(bytes: &[u8]) -> anyhow::Result<AudioBuffer> {
+    match decode_audio(bytes, DecodeLimits::default()) {
+        Ok(audio) => Ok(audio),
+        Err(_error) if is_opus_in_ogg(bytes) => decode_opus_in_ogg(bytes),
+        Err(error) => Err(speechkit_error(error)),
+    }
+}
 
-fn extract_gemini_transcription_text(value: &Value) -> Option<String> {
-    if let Some(text) = value.get("output_text").and_then(Value::as_str) {
-        let text = text.trim();
-        if !text.is_empty() {
-            return Some(text.to_string());
+fn is_opus_in_ogg(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"OggS") && bytes.windows(8).any(|window| window == b"OpusHead")
+}
+
+fn decode_opus_in_ogg(bytes: &[u8]) -> anyhow::Result<AudioBuffer> {
+    use std::io::Cursor;
+
+    let failed =
+        |error: opus_pure::Error| anyhow::anyhow!("cannot decode Opus voice note: {error}");
+    let mut reader = opus_pure::OggOpusReader::new(Cursor::new(bytes)).map_err(failed)?;
+    let head = reader.head().clone();
+    let channels = usize::from(head.channel_count).max(1);
+    let mut decoder = head.decoder(48_000).map_err(failed)?;
+    let mut trim = opus_pure::Trim::new(&head, 48_000, channels).map_err(failed)?;
+    let mut block = vec![0.0_f32; opus_pure::MAX_PACKET_SAMPLES * channels];
+    let mut mono = Vec::new();
+    // The same 20-minute bound as speechkit's DecodeLimits::default().
+    let max_frames = 48_000 * 20 * 60;
+    for packet in reader.packets() {
+        let packet = packet.map_err(failed)?;
+        let decoded = decoder
+            .decode(&packet.data, opus_pure::MAX_PACKET_SAMPLES, &mut block)
+            .map_err(failed)?;
+        let kept = trim.keep(&packet, &block[..decoded * channels]);
+        #[expect(clippy::cast_precision_loss, reason = "channel counts are tiny")]
+        let scale = 1.0 / channels as f32;
+        for frame in kept.chunks_exact(channels) {
+            mono.push(frame.iter().sum::<f32>() * scale);
+        }
+        if mono.len() > max_frames {
+            anyhow::bail!("the audio is longer than the 20 min limit");
         }
     }
-
-    fn collect_text(value: &Value, parts: &mut Vec<String>) {
-        match value {
-            Value::Object(object) => {
-                if object.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(text) = object.get("text").and_then(Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    parts.push(text.trim().to_string());
-                }
-                for nested in object.values() {
-                    collect_text(nested, parts);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    collect_text(item, parts);
-                }
-            }
-            _ => {}
-        }
+    if mono.is_empty() {
+        anyhow::bail!("cannot decode Opus voice note: no audio frames");
     }
-
-    let mut parts = Vec::new();
-    if let Some(steps) = value.get("steps") {
-        collect_text(steps, &mut parts);
-    }
-    if parts.is_empty()
-        && let Some(outputs) = value.get("outputs")
-    {
-        collect_text(outputs, &mut parts);
-    }
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    Ok(AudioBuffer::new(SampleRate::HZ_48000, mono))
 }
 
 fn gemini_language_codes(language: &str) -> Vec<String> {
@@ -478,17 +420,6 @@ fn shadow_audio_mime_type(filename: &str, mime_type: Option<&str>) -> Option<Str
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct GeminiFileUploadResponse {
-    file: GeminiFile,
-}
-
-#[derive(Debug, Deserialize)]
-struct GeminiFile {
-    name: String,
-    uri: String,
-}
-
 #[derive(Debug, Deserialize, serde::Serialize)]
 struct GroqTranscriptionResponse {
     text: String,
@@ -515,39 +446,6 @@ struct GroqRequestMeta {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn gemini_outputs_without_steps_are_supported() {
-        assert_eq!(
-            extract_gemini_transcription_text(
-                &json!({"outputs":[{"type":"text","text":" Привет "}]})
-            ),
-            Some("Привет".into())
-        );
-    }
-
-    #[tokio::test]
-    async fn upload_errors_do_not_disclose_the_session_url() {
-        let app = Router::new().route(
-            "/upload",
-            post(|| async { axum::http::StatusCode::FORBIDDEN }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let url = format!("http://{address}/upload?upload_id=private-session");
-        let Err(error) =
-            finalize_gemini_upload(&reqwest::Client::new(), &url, vec![1], "audio/ogg").await
-        else {
-            panic!("mock upload must fail")
-        };
-        server.abort();
-        let rendered = format!("{error:#}");
-        assert!(!rendered.contains("private-session"));
-        assert!(!rendered.contains("upload_id"));
-        assert!(!rendered.contains("http://"));
-    }
     use std::sync::{Arc, Mutex};
 
     use axum::{Json, Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
@@ -662,21 +560,99 @@ mod tests {
         assert_eq!(transcript.raw_json["x_groq"]["id"], "req_mock_123");
     }
 
-    #[test]
-    fn extracts_text_from_interactions_steps() {
-        let response = serde_json::json!({
+    async fn mock_gemini_interaction(
+        State(captured): State<Arc<Mutex<Option<CapturedRequest>>>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Json<serde_json::Value> {
+        *captured.lock().unwrap() = Some(CapturedRequest {
+            authorization: headers
+                .get("x-goog-api-key")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            content_type: headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            body,
+        });
+        Json(json!({
             "status": "completed",
-            "steps": [{
-                "content": [{"type": "text", "text": "  Первая фраза. "}]
-            }, {
-                "content": [{"type": "text", "text": "Вторая фраза."}]
-            }]
+            "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Привет, мир"}]}],
+        }))
+    }
+
+    #[tokio::test]
+    async fn gemini_asr_goes_through_speechkit_interactions() {
+        let captured = Arc::new(Mutex::new(None::<CapturedRequest>));
+        let app = Router::new()
+            .route("/v1beta/interactions", post(mock_gemini_interaction))
+            .with_state(Arc::clone(&captured));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
         });
 
-        assert_eq!(
-            extract_gemini_transcription_text(&response).as_deref(),
-            Some("Первая фраза.\nВторая фраза.")
+        let tone: Vec<f32> = (0..8_000).map(|i| 0.1 * (i as f32 * 0.17).sin()).collect();
+        let wav =
+            speechkit::audio::encode_wav(&AudioBuffer::new(speechkit::SampleRate::HZ_16000, tone))
+                .unwrap();
+        let endpoint = format!("http://{address}/v1beta");
+
+        let transcript = transcribe_gemini_bytes(
+            "ru",
+            "gemini-3.5-transcribe",
+            "test-gemini-key",
+            Some(&endpoint),
+            wav,
+        )
+        .await
+        .unwrap();
+
+        let request = captured.lock().unwrap().take().unwrap();
+        server.abort();
+
+        assert_eq!(request.authorization.as_deref(), Some("test-gemini-key"));
+        let body = String::from_utf8_lossy(&request.body);
+        assert!(body.contains("\"store\":false"), "{body}");
+        assert!(body.contains("gemini-3.5-transcribe"), "{body}");
+        assert!(body.contains("ru-RU"), "{body}");
+        assert_eq!(transcript.provider, "gemini");
+        assert_eq!(transcript.model, "gemini-3.5-transcribe");
+        assert_eq!(transcript.text, "Привет, мир");
+        assert!(transcript.segments.is_empty());
+        assert!(transcript.request_id.is_none());
+    }
+
+    #[test]
+    fn opus_voice_notes_decode_to_mono_samples() {
+        use opus_pure::{Application, MAX_PACKET_BYTES, OggOpusWriter, OpusEncoder, OpusHead};
+
+        let (rate, frame) = (48_000, 960);
+        let pcm: Vec<f32> = (0..rate / 2)
+            .map(|i| 0.25 * (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin())
+            .collect();
+        let mut encoder = OpusEncoder::new(rate, 1, Application::Audio).unwrap();
+        let head = OpusHead::for_encoder(&encoder, u32::try_from(rate).unwrap());
+        let mut writer = OggOpusWriter::new(Vec::new(), head).unwrap();
+        let mut packet = vec![0_u8; MAX_PACKET_BYTES];
+        for block in pcm.chunks_exact(frame) {
+            let n = encoder.encode(block, frame, &mut packet).unwrap();
+            writer.write_packet(&packet[..n]).unwrap();
+        }
+        let encoded = writer.finish().unwrap();
+
+        let audio = decode_audio_buffer(&encoded).unwrap();
+        assert_eq!(audio.sample_rate, speechkit::SampleRate::HZ_48000);
+        assert!(
+            audio.samples.len() > 20_000,
+            "{} samples",
+            audio.samples.len()
         );
+        let energy: f32 =
+            audio.samples.iter().map(|s| s * s).sum::<f32>() / audio.samples.len() as f32;
+        assert!(energy.sqrt() > 0.05, "rms {energy}");
     }
 
     #[test]
