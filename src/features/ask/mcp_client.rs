@@ -616,13 +616,7 @@ fn truncate_value(
 }
 
 fn truncate_string(value: &str, limit: usize) -> String {
-    let mut chars = value.chars();
-    let result = chars.by_ref().take(limit).collect::<String>();
-    if chars.next().is_some() {
-        format!("{result}…")
-    } else {
-        result
-    }
+    crate::telegram::html::truncate_text(value, limit)
 }
 
 fn content_text(content: &ContentBlock) -> Option<String> {

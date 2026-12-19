@@ -377,12 +377,7 @@ fn format_custom_emoji_occurrences(
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
-    let mut chars = value.chars();
-    let mut output = chars.by_ref().take(limit).collect::<String>();
-    if chars.next().is_some() {
-        output.push('…');
-    }
-    output
+    crate::telegram::html::truncate_text(value, limit)
 }
 
 fn custom_emoji_ids_target(command: &Message) -> &Message {

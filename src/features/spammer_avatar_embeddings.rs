@@ -2,13 +2,8 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use teloxide::{
-    net::Download,
-    prelude::{Bot, Requester},
-    types::FileId,
-};
+use teloxide::prelude::Bot;
 
-use crate::limited_writer::LimitedBytesWriter;
 use crate::{
     config::Config,
     features::{
@@ -347,18 +342,17 @@ async fn mark_failed(
 }
 
 async fn download_avatar_base64(bot: &Bot, file_id: &str) -> Result<String, AvatarDownloadFailure> {
-    let file = bot
-        .get_file(FileId(file_id.to_string()))
+    let bytes = crate::telegram::media::download_file_bounded(bot, file_id, MAX_AVATAR_BYTES)
         .await
-        .map_err(|_| AvatarDownloadFailure::Failed)?;
-    if usize::try_from(file.size).unwrap_or(usize::MAX) > MAX_AVATAR_BYTES {
-        return Err(AvatarDownloadFailure::TooLarge);
-    }
-    let mut writer = LimitedBytesWriter::new(MAX_AVATAR_BYTES);
-    bot.download_file(&file.path, &mut writer)
-        .await
-        .map_err(|_| AvatarDownloadFailure::Failed)?;
-    let bytes = writer.into_inner();
+        .map_err(|error| match error {
+            crate::telegram::media::BoundedDownloadError::TooLarge(_) => {
+                AvatarDownloadFailure::TooLarge
+            }
+            crate::telegram::media::BoundedDownloadError::Failed(_)
+            | crate::telegram::media::BoundedDownloadError::LookupFailed(_) => {
+                AvatarDownloadFailure::Failed
+            }
+        })?;
     if bytes.is_empty() {
         return Err(AvatarDownloadFailure::Failed);
     }

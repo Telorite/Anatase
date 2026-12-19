@@ -1,10 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use teloxide::net::Download;
 use teloxide::prelude::*;
-
-use crate::limited_writer::LimitedBytesWriter;
 
 const MAX_PROFILE_AVATAR_BYTES: usize = 10 * 1024 * 1024;
 
@@ -63,16 +60,16 @@ async fn download_profile_avatar(
     path: &Path,
 ) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(avatars_dir).await?;
-    let file = bot
-        .get_file(teloxide::types::FileId(file_id.to_string()))
-        .await?;
-    if usize::try_from(file.size).unwrap_or(usize::MAX) > MAX_PROFILE_AVATAR_BYTES {
-        anyhow::bail!("profile avatar exceeds byte limit");
-    }
-
-    let mut bytes = LimitedBytesWriter::new(MAX_PROFILE_AVATAR_BYTES);
-    bot.download_file(&file.path, &mut bytes).await?;
-    let bytes = bytes.into_inner();
+    let bytes =
+        crate::telegram::media::download_file_bounded(bot, file_id, MAX_PROFILE_AVATAR_BYTES)
+            .await
+            .map_err(|error| match error {
+                crate::telegram::media::BoundedDownloadError::TooLarge(_) => {
+                    anyhow::anyhow!("profile avatar exceeds byte limit")
+                }
+                crate::telegram::media::BoundedDownloadError::Failed(error)
+                | crate::telegram::media::BoundedDownloadError::LookupFailed(error) => error,
+            })?;
     if bytes.is_empty() {
         anyhow::bail!("downloaded profile avatar is empty");
     }
@@ -93,6 +90,7 @@ fn safe_static_name(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limited_writer::LimitedBytesWriter;
 
     #[tokio::test]
     async fn bounded_writer_rejects_overflow() {

@@ -12,11 +12,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
-use teloxide::{
-    net::Download,
-    prelude::{Bot, Requester},
-    types::FileId,
-};
+use teloxide::prelude::Bot;
 
 use crate::{
     config::Config,
@@ -28,7 +24,6 @@ use crate::{
         },
         memory::embedding::{embed_profile_image, pgvector_literal},
     },
-    limited_writer::LimitedBytesWriter,
 };
 
 const MAX_STICKER_BYTES: usize = 2 * 1024 * 1024;
@@ -366,18 +361,17 @@ async fn download_sticker_base64(
     bot: &Bot,
     file_id: &str,
 ) -> Result<String, StickerDownloadFailure> {
-    let file = bot
-        .get_file(FileId(file_id.to_string()))
+    let bytes = crate::telegram::media::download_file_bounded(bot, file_id, MAX_STICKER_BYTES)
         .await
-        .map_err(|_| StickerDownloadFailure::Failed)?;
-    if usize::try_from(file.size).unwrap_or(usize::MAX) > MAX_STICKER_BYTES {
-        return Err(StickerDownloadFailure::TooLarge);
-    }
-    let mut writer = LimitedBytesWriter::new(MAX_STICKER_BYTES);
-    bot.download_file(&file.path, &mut writer)
-        .await
-        .map_err(|_| StickerDownloadFailure::Failed)?;
-    let bytes = writer.into_inner();
+        .map_err(|error| match error {
+            crate::telegram::media::BoundedDownloadError::TooLarge(_) => {
+                StickerDownloadFailure::TooLarge
+            }
+            crate::telegram::media::BoundedDownloadError::Failed(_)
+            | crate::telegram::media::BoundedDownloadError::LookupFailed(_) => {
+                StickerDownloadFailure::Failed
+            }
+        })?;
     if bytes.is_empty() {
         return Err(StickerDownloadFailure::Failed);
     }

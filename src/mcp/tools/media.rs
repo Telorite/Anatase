@@ -9,10 +9,8 @@ use rmcp::{
     schemars::{self, JsonSchema},
 };
 use serde::{Deserialize, Serialize};
-use teloxide::{Bot, net::Download, prelude::Requester, types::FileId};
+use teloxide::Bot;
 use tokio::sync::Semaphore;
-
-use crate::limited_writer::LimitedBytesWriter;
 
 use crate::features::chat_read_api::{
     ChatReadApi,
@@ -108,28 +106,17 @@ impl TelegramMediaConfig {
     }
 
     async fn download_bounded(&self, file_id: &str) -> Result<Vec<u8>, DownloadError> {
-        let file = self
-            .bot
-            .get_file(FileId(file_id.to_owned()))
+        crate::telegram::media::download_file_bounded(&self.bot, file_id, MAX_MEDIA_BYTES as usize)
             .await
-            .map_err(|_| DownloadError::Provider)?;
-        if file.size as u64 > MAX_MEDIA_BYTES {
-            return Err(DownloadError::TooLarge(file.size as u64));
-        }
-
-        let mut writer = LimitedBytesWriter::new(MAX_MEDIA_BYTES as usize);
-        if self
-            .bot
-            .download_file(&file.path, &mut writer)
-            .await
-            .is_err()
-        {
-            if writer.attempted_bytes() > MAX_MEDIA_BYTES {
-                return Err(DownloadError::TooLarge(writer.attempted_bytes()));
-            }
-            return Err(DownloadError::Provider);
-        }
-        Ok(writer.into_inner())
+            .map_err(|error| match error {
+                crate::telegram::media::BoundedDownloadError::TooLarge(size) => {
+                    DownloadError::TooLarge(size)
+                }
+                crate::telegram::media::BoundedDownloadError::Failed(_)
+                | crate::telegram::media::BoundedDownloadError::LookupFailed(_) => {
+                    DownloadError::Provider
+                }
+            })
     }
 }
 
@@ -395,6 +382,7 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limited_writer::LimitedBytesWriter;
     use std::{
         io::{Read, Write},
         net::TcpListener,

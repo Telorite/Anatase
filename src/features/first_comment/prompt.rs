@@ -336,24 +336,7 @@ fn compact_text(text: &str) -> String {
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-
-    let mut chars = text.chars();
-    let truncated = chars.by_ref().take(max_chars).collect::<String>();
-    if chars.next().is_none() {
-        return truncated;
-    }
-
-    if max_chars == 1 {
-        return "…".to_string();
-    }
-
-    format!(
-        "{}…",
-        truncated.chars().take(max_chars - 1).collect::<String>()
-    )
+    crate::telegram::html::truncate_text(text, max_chars)
 }
 
 fn comment_list(comments: &[String], limit: usize) -> Vec<String> {

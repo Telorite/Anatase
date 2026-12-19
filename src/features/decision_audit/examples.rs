@@ -64,36 +64,6 @@ order by label_at desc,author_id
 limit $6
 "#;
 
-const CURRENT_SQL: &str = r#"
-select left(m.text,$5) as text
-from spam_label_events l
-join telegram_messages m
-  on m.chat_id=l.chat_id and m.user_id=l.telegram_user_id and m.message_id=$3
-where l.id=$2
-  and l.chat_id=$1
-  and l.telegram_user_id=$4
-  and l.label='spam'
-  and l.source in ('owner_manual','owner_review')
-  and m.source_channel_id is null
-  and m.sender_chat_id is null
-  and m.deleted_by_bot_at is null
-  and m.spam_marked_at is not null
-  and m.spam_source='manual_owner_confirmation'
-  and m.created_at<=l.created_at
-  and (m.edited_at is null or m.edited_at<=l.created_at)
-  and nullif(trim(m.text),'') is not null
-  and not exists (
-    select 1 from spam_label_events newer
-    where newer.chat_id=l.chat_id
-      and newer.telegram_user_id=l.telegram_user_id
-      and (newer.created_at,newer.id)>(l.created_at,l.id)
-  )
-  and not exists (
-    select 1 from telegram_user_profiles p
-    where p.telegram_user_id=l.telegram_user_id and p.is_bot
-  )
-"#;
-
 #[derive(Debug, Clone, FromRow)]
 struct CorpusRow {
     author_id: i64,
@@ -107,6 +77,7 @@ struct CorpusRow {
 
 #[derive(Debug, Clone, FromRow)]
 struct CurrentText {
+    label_event_id: i64,
     text: String,
 }
 
@@ -194,31 +165,88 @@ pub async fn sources_are_current(
     else {
         return Ok(false);
     };
-    for (text, source) in texts.iter().zip(sources) {
-        let Some(text) = text.as_str() else {
-            return Ok(false);
-        };
+    for source in &sources {
         if source.author_id == user_id
             || crate::telegram::identity::is_channel_sender_proxy(source.author_id)
         {
             return Ok(false);
         }
-        let current = sqlx::query_as::<_, CurrentText>(CURRENT_SQL)
-            .bind(chat_id)
-            .bind(source.label_event_id)
-            .bind(source.message_id)
-            .bind(source.author_id)
-            .bind(MAX_SOURCE_CHARS)
-            .fetch_optional(&mut *connection)
-            .await?;
-        let Some(current) = current else {
+    }
+    // Один запрос на всех (unnest по тройкам provenance) вместо цикла по
+    // CURRENT_SQL на источник; отсутствие строки = источник отозван.
+    let rows = sqlx::query_as::<_, CurrentText>(
+        r#"
+        select s.label_event_id, left(m.text, $5) as text
+        from unnest($2::bigint[], $3::integer[], $4::bigint[])
+             as s(label_event_id, message_id, author_id)
+        join spam_label_events l
+          on l.id = s.label_event_id
+         and l.chat_id = $1
+         and l.telegram_user_id = s.author_id
+        join telegram_messages m
+          on m.chat_id = l.chat_id
+         and m.user_id = l.telegram_user_id
+         and m.message_id = s.message_id
+        where l.label = 'spam'
+          and l.source in ('owner_manual', 'owner_review')
+          and m.source_channel_id is null
+          and m.sender_chat_id is null
+          and m.deleted_by_bot_at is null
+          and m.spam_marked_at is not null
+          and m.spam_source = 'manual_owner_confirmation'
+          and m.created_at <= l.created_at
+          and (m.edited_at is null or m.edited_at <= l.created_at)
+          and nullif(trim(m.text), '') is not null
+          and not exists (
+              select 1 from spam_label_events newer
+              where newer.chat_id = l.chat_id
+                and newer.telegram_user_id = l.telegram_user_id
+                and (newer.created_at, newer.id) > (l.created_at, l.id)
+          )
+          and not exists (
+              select 1 from telegram_user_profiles p
+              where p.telegram_user_id = l.telegram_user_id and p.is_bot
+          )
+        "#,
+    )
+    .bind(chat_id)
+    .bind(
+        sources
+            .iter()
+            .map(|source| source.label_event_id)
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        sources
+            .iter()
+            .map(|source| source.message_id)
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        sources
+            .iter()
+            .map(|source| source.author_id)
+            .collect::<Vec<_>>(),
+    )
+    .bind(MAX_SOURCE_CHARS)
+    .fetch_all(&mut *connection)
+    .await?;
+    let current_by_event: std::collections::HashMap<i64, String> = rows
+        .into_iter()
+        .map(|row| (row.label_event_id, row.text))
+        .collect();
+    for (text, source) in texts.iter().zip(&sources) {
+        let Some(text) = text.as_str() else {
             return Ok(false);
         };
-        if hash_bytes(current.text.as_bytes()) != source.source_hash {
+        let Some(current_text_raw) = current_by_event.get(&source.label_event_id) else {
+            return Ok(false);
+        };
+        if hash_bytes(current_text_raw.as_bytes()) != source.source_hash {
             return Ok(false);
         }
         let Some(current_text) = crate::features::new_user_analysis::bounded_audit_text_with_limit(
-            Some(&current.text),
+            Some(current_text_raw),
             MAX_EXAMPLE_CHARS,
         ) else {
             return Ok(false);

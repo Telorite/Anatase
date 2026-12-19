@@ -3,6 +3,7 @@ use sqlx::{FromRow, PgPool, types::Json};
 use std::collections::HashSet;
 
 use crate::features::ask::profile::AgentProfile;
+use crate::telegram::html::truncate_text;
 
 const MAX_STORED_TURN_CHARS: usize = 16_000;
 const MAX_STORED_SOURCE_MESSAGE_IDS: usize = 256;
@@ -331,21 +332,6 @@ pub fn bound_turns(
     }
     selected.reverse();
     selected
-}
-
-fn truncate_text(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_owned();
-    }
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut shortened = value
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .collect::<String>();
-    shortened.push('…');
-    shortened
 }
 
 use crate::features::jobs::worker::{WorkerId, WorkerSupervisor, run_interval_worker};
