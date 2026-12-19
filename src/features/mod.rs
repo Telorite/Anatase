@@ -12,6 +12,8 @@ pub mod auto_moderation;
 #[allow(dead_code)]
 pub mod chat_read_api;
 pub mod chat_retrieval;
+#[cfg(feature = "flood")]
+pub mod conversation_window;
 #[cfg(feature = "emoji")]
 pub mod emoji_analysis;
 #[cfg(feature = "emoji")]

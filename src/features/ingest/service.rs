@@ -65,12 +65,9 @@ pub async fn ingest_message(
     let persistence = save_telegram_message(pool, msg, config).await?;
     #[cfg(feature = "flood")]
     if config.flood_shadow_enabled
-        && let Err(error) = crate::features::flood_shadow::observe_chat(
-            pool,
-            msg.chat.id.0,
-            msg.thread_id.as_ref().map(|thread| thread.0.0),
-        )
-        .await
+        && let Err(error) = crate::features::conversation_window::WINDOWS
+            .observe(pool, msg)
+            .await
     {
         tracing::warn!(
             chat_id = msg.chat.id.0,

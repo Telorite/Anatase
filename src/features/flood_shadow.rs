@@ -6,16 +6,11 @@
 
 use chrono::{Duration, Utc};
 use sqlx::{FromRow, PgPool};
-use teloxide::types::{Message, MessageEntityKind};
-use teloxide_antispam::{
-    flood::{
-        ConversationMessage, FloodActor, FloodAssessment, FloodMetricKind, MAX_WINDOW_MESSAGES,
-        analyze_window,
-    },
-    preprocess::{prepare_text, word_sequence},
+use teloxide_antispam::flood::{
+    ConversationMessage, FloodAssessment, FloodMetricKind, MAX_WINDOW_MESSAGES, analyze_window,
 };
 
-use crate::telegram::entities::{custom_emoji_ids, deserialize_stored_message, message_text};
+use crate::telegram::entities::deserialize_stored_message;
 
 const WINDOW: Duration = Duration::minutes(15);
 const WINDOW_MICROS: u64 = 15 * 60 * 1_000_000;
@@ -35,6 +30,34 @@ pub async fn observe_chat(
     chat_id: i64,
     thread_id: Option<i32>,
 ) -> anyhow::Result<FloodAssessment> {
+    let messages = seed_window_messages(pool, chat_id, thread_id).await?;
+    let now = Utc::now();
+    let now_micros = u64::try_from(now.timestamp_micros())
+        .map_err(|_| anyhow::anyhow!("current timestamp predates Unix epoch"))?;
+    let assessment = analyze_window(&messages, now_micros, WINDOW_MICROS, false)?;
+    let metric = |kind| assessment.metric(kind).and_then(|metric| metric.value);
+    tracing::trace!(
+        chat_id,
+        thread_id = thread_id.unwrap_or(0),
+        logical_messages = metric(FloodMetricKind::LogicalMessages),
+        largest_actor_share = metric(FloodMetricKind::LargestActorShare),
+        consecutive_actor_run = metric(FloodMetricKind::ConsecutiveActorRun),
+        exact_duplicate_pairs = metric(FloodMetricKind::ExactDuplicatePairs),
+        maximum_trigram_jaccard = metric(FloodMetricKind::MaximumTrigramJaccard),
+        complete = assessment.complete,
+        "flood shadow observation"
+    );
+    Ok(assessment)
+}
+
+/// Seed окна из канонических строк БД: тот же запрос, что исторически
+/// выполнялся на каждое сообщение. Теперь это разовый холодный старт
+/// инкрементального окна (`conversation_window`), а не горячий путь.
+pub(crate) async fn seed_window_messages(
+    pool: &PgPool,
+    chat_id: i64,
+    thread_id: Option<i32>,
+) -> anyhow::Result<Vec<ConversationMessage>> {
     let now = Utc::now();
     let rows = sqlx::query_as::<_, StoredMessage>(
         r#"
@@ -55,7 +78,6 @@ pub async fn observe_chat(
     .fetch_all(pool)
     .await?;
 
-    let complete = false;
     let mut rows = rows;
     if rows.len() > MAX_WINDOW_MESSAGES {
         rows.truncate(MAX_WINDOW_MESSAGES);
@@ -67,100 +89,20 @@ pub async fn observe_chat(
         let message = deserialize_stored_message(row.raw_json)?;
         let event_at = u64::try_from(message.date.timestamp_micros())
             .map_err(|_| anyhow::anyhow!("stored message timestamp predates Unix epoch"))?;
-        if let Some(projected) = project_message(&message, row.message_id, event_at) {
+        if let Some(projected) = crate::features::conversation_window::project_message(
+            &message,
+            row.message_id,
+            event_at,
+        ) {
             messages.push(projected);
         }
     }
-
-    let now_micros = u64::try_from(now.timestamp_micros())
-        .map_err(|_| anyhow::anyhow!("current timestamp predates Unix epoch"))?;
-    let assessment = analyze_window(&messages, now_micros, WINDOW_MICROS, complete)?;
-    let metric = |kind| assessment.metric(kind).and_then(|metric| metric.value);
-    tracing::trace!(
-        chat_id,
-        thread_id = thread_id.unwrap_or(0),
-        logical_messages = metric(FloodMetricKind::LogicalMessages),
-        largest_actor_share = metric(FloodMetricKind::LargestActorShare),
-        consecutive_actor_run = metric(FloodMetricKind::ConsecutiveActorRun),
-        exact_duplicate_pairs = metric(FloodMetricKind::ExactDuplicatePairs),
-        maximum_trigram_jaccard = metric(FloodMetricKind::MaximumTrigramJaccard),
-        complete = assessment.complete,
-        "flood shadow observation"
-    );
-    Ok(assessment)
-}
-
-fn project_message(
-    message: &Message,
-    message_id: i32,
-    event_at: u64,
-) -> Option<ConversationMessage> {
-    let actor = if let Some(chat) = &message.sender_chat {
-        FloodActor::SenderChat(chat.id.0)
-    } else {
-        let user = message.from.as_ref()?;
-        if user.is_bot {
-            return None;
-        }
-        FloodActor::User(user.id.0 as i64)
-    };
-    let text = message_text(message).unwrap_or_default();
-    let prepared = prepare_text(&text);
-    // Keep source word order here. The flood core independently derives
-    // trigrams; classifier `word_tokens` intentionally includes bigrams.
-    let tokens = word_sequence(&prepared.canonical);
-    let entities = message
-        .entities()
-        .into_iter()
-        .flatten()
-        .chain(message.caption_entities().into_iter().flatten());
-    let mention_count = entities
-        .filter(|entity| {
-            matches!(
-                entity.kind,
-                MessageEntityKind::Mention | MessageEntityKind::TextMention { .. }
-            )
-        })
-        .count()
-        .min(u32::MAX as usize) as u32;
-    let media_items = [
-        message.photo().is_some(),
-        message.video().is_some(),
-        message.document().is_some(),
-        message.audio().is_some(),
-        message.voice().is_some(),
-        message.sticker().is_some(),
-        message.animation().is_some(),
-        message.video_note().is_some(),
-    ]
-    .into_iter()
-    .filter(|present| *present)
-    .count()
-    .min(u32::MAX as usize) as u32;
-
-    Some(ConversationMessage {
-        message_id: i64::from(message_id),
-        event_at,
-        actor,
-        reply_to: message
-            .reply_to_message()
-            .map(|reply| i64::from(reply.id.0)),
-        album_id: message.media_group_id().map(ToString::to_string),
-        tokens,
-        media_items,
-        // The Telegram adapter currently counts custom emoji entities; native
-        // Unicode emoji classification belongs to the shared emoji extraction
-        // work and is not approximated here.
-        emoji_count: custom_emoji_ids(message)
-            .map_or(0, |ids| ids.len().min(u32::MAX as usize) as u32),
-        mention_count,
-        forwarded: message.forward_origin().is_some(),
-    })
+    Ok(messages)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::project_message;
+    use crate::features::conversation_window::project_message;
     use chrono::Utc;
     use sqlx::PgPool;
     use teloxide::types::Message;
