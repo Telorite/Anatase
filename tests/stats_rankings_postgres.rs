@@ -255,13 +255,13 @@ async fn check_independent_word_classes(pool: &PgPool) -> anyhow::Result<()> {
         (4299,3,2,'www.fixture/look'),
         (4299,4,2,'namehttp://inside.invalid/seed'),
         (4299,5,2,'http://external.invalid/seed'),
-        (4300,1,1,'Оля, что ты сделала?!'),
-        (4300,2,1,'оля — что ты сделала'),
-        (4300,3,2,'ОЛЯ что ты сделала'),
-        (4300,4,3,'оля что ты сделалабот'),
-        (4300,5,3,'оля ты что сделала'),
-        (4300,6,3,'оля https://example.invalid что ты сделала'),
-        (4301,1,3,'оля, что ты сделала');
+        (4300,1,1,'Бобёр, где твой дом?!'),
+        (4300,2,1,'бобёр — где твой дом'),
+        (4300,3,2,'БОБЁР где твой дом'),
+        (4300,4,3,'бобёр где твой домбот'),
+        (4300,5,3,'бобёр твой где дом'),
+        (4300,6,3,'бобёр https://example.invalid где твой дом'),
+        (4301,1,3,'бобёр, где твой дом');
     "#,
     )
     .execute(pool)
@@ -283,9 +283,9 @@ async fn check_independent_word_classes(pool: &PgPool) -> anyhow::Result<()> {
     }
     assert!(top_word_users(pool, 4299, "ne", 20).await?.is_empty());
     for typed in [
-        "оля, что ты сделала",
-        "«оля — что ты сделала?»",
-        "оля что ты сделала",
+        "бобёр, где твой дом",
+        "«бобёр — где твой дом?»",
+        "бобёр где твой дом",
     ] {
         let phrase = anatase_commands::parse_top_word_args(typed).expect("valid phrase");
         assert_eq!(
