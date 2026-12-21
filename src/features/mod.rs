@@ -43,6 +43,8 @@ pub mod reports;
 #[cfg(feature = "moderation")]
 pub mod risk_captcha;
 pub mod search;
+#[cfg(feature = "search-turso")]
+pub mod search_turso;
 pub mod service_message_cleanup;
 #[cfg(feature = "spam-sync")]
 pub mod spam_reputation;
