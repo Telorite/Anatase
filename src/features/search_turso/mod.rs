@@ -17,6 +17,7 @@
 //! the handler itself is fully tested here.
 
 use anyhow::{Context, bail};
+pub mod projection;
 use turso::{Builder, Connection, Value, params_from_iter};
 
 use crate::features::chat_read_api::types::{

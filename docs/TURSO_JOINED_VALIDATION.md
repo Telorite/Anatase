@@ -22,3 +22,42 @@ A refuses parity drift/partial failure per its migration/replay test. B is no au
 - B/C together: cargo test --offline --locked --features turso-ops,search-turso --lib features::search_turso; cargo test --offline --locked --features turso-ops,search-turso --test turso_ops_vertical. B smoker can run three separate processes with a new scratch filename: cargo run --offline --locked --features turso-ops,search-turso --bin turso_ops_smoke -- --path=/path/to/new/scratch.db --phase=ingest (then claim-ack and verify).
 - Default PostgreSQL graph: cargo check --offline --locked --workspace --all-targets. Previously verified exact PG runtime integration and rollback evidence apply only when Pg routes and main migrations match the baseline; recheck candidate before release.
 - Keep CARGO_PROFILE_DEV_DEBUG=0, CARGO_BUILD_JOBS=2 and CARGO_TARGET_DIR on non-tmpfs storage for combined tests; set RUST_MIN_STACK=8388608. No smoke requires outbound provider/Telegram traffic.
+
+## Local, production-shaped A → C gate
+
+`scripts/check-turso-shadow-search.sh` (set separate `CARGO_TARGET_DIR` and
+`MIGRATION_TARGET_DIR` absolute paths; requires a locally cached
+`postgres:17.6-alpine` image and the locked Cargo cache). It starts a new
+loopback-only synthetic PostgreSQL container, uses A's actual CLI to capture,
+export, import, audit, replay, and audit the pinned fork's persisted shadow,
+then runs C's normal MCP-shaped search function against a reopened native
+`ru_stem` file. No production config, application/runtime registration or
+network services beyond the disposable loopback PG are involved.
+
+The bridge reads the same Telegram IDs and supported text/profile fields as
+the PostgreSQL model, not the database surrogate ID. It validates expected
+snapshot identity and exact committed capture sequence in a single read
+transaction. The caller must quiesce A and independently pass its audit
+first; identity/sequence alone do not prove a complete import. It caps the
+local generation at 10,000 rows, requires text, supported user identity and
+valid imported types, and refuses unsupported or missing facts rather than
+fabricating authors or showing unmoderated rows. The caller receives a new
+generation path only after validation and successful writes; older paths are
+not touched or promoted. The test checks scope (including the same message
+ID in two chats), reply ID, original text, 64-bit author ID, timestamp,
+author rename, delete/spam/manual+automatic forward suppression, and stale
+or invalid generation refusal without publishing output.
+
+The edit and physical delete are replayed by **A**. **C** rebuilds a fresh
+bounded generation from that persisted result, not a cursor-based index
+replay or live swap. An unsupported sender, missing profile or non-text
+record prevents a generation. The gate does not imply parity for profile
+fallbacks, voice/transcripts, media/entities, richer filter/date boundaries,
+embeddings, or ranking. C has not been installed in the runtime or registered
+as a public MCP tool.
+
+B's tested boundary is the new `OpsStore` interface and
+`turso_ops_smoke`: no callers in production `src/app.rs`, no bridge for
+existing Telegram inbox/poll workers or ambiguous sends/lease ownership in
+production outboxes. PostgreSQL remains the production writer. Keep B behind
+an explicit adapter and test those contracts individually before any swap.
