@@ -15,10 +15,10 @@ serde = { version = "1", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "=3.13.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
-teloxide = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "3f58318c87884e31e98feb1d02a39e65768587cb", default-features = false, features = ["rich-text"] }
+teloxide = { version = "=0.21.0", package = "telorite", default-features = false, features = ["rich-text"] }
 tg_ai_bot_teloxide = { path = "..", default-features = false, features = ["emoji", "mcp-http-fuzz", "moderation", "manual-moderation"] }
 nedobot-qr = { path = "../crates/nedobot-qr" }
-teloxide-url = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "3f58318c87884e31e98feb1d02a39e65768587cb", default-features = false }
+teloxide-url = { version = "=0.1.0", package = "telorite-url", default-features = false }
 
 
 [[bin]]
