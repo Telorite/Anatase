@@ -1179,9 +1179,13 @@ pub async fn resolve_user_id(
     target: Option<&str>,
     reply_user_id: Option<i64>,
 ) -> anyhow::Result<Option<i64>> {
-    let clean = target.map(clean_target_arg).unwrap_or_default();
-    if clean.is_empty() {
+    let Some(target) = target else {
         return Ok(reply_user_id);
+    };
+    let clean = clean_target_arg(target);
+    if clean.is_empty() {
+        // An explicit but malformed target never selects someone else.
+        return Ok(None);
     }
     if let Ok(user_id) = clean.parse::<i64>() {
         return Ok(Some(user_id));

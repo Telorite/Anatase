@@ -44,7 +44,7 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
           (42,8,77,'живая вода'),
           (43,1,2,'живая вода'),
           (42,9,1,'Живая вода2'),
-          (42,10,1,'ΟΣ İSTANBUL notwww.example');
+          (42,10,1,'ΟΣ İSTANBUL notwww.embedded');
         insert into telegram_messages(chat_id,message_id,user_id,text,created_at) values
           (88,1,2,'before','2026-03-09T23:59:59Z'),
           (88,2,3,'at start','2026-03-10T00:00:00Z'),
@@ -90,6 +90,20 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
             .any(|r| ["youtube", "fixture", "example", "https"].contains(&r.0.as_str()))
     );
 
+    use tg_ai_bot_teloxide::features::stats::repo::resolve_user_id;
+    for malformed in ["@", "@@@", "  @  ", ""] {
+        assert_eq!(
+            resolve_user_id(&pool, 42, Some(malformed), Some(2)).await?,
+            None
+        );
+    }
+    assert_eq!(resolve_user_id(&pool, 42, None, Some(2)).await?, Some(2));
+    assert_eq!(
+        resolve_user_id(&pool, 42, Some("33"), Some(2)).await?,
+        Some(33)
+    );
+    assert_eq!(resolve_user_id(&pool, 42, None, None).await?, None);
+
     let start = Utc.with_ymd_and_hms(2026, 3, 10, 0, 0, 0).unwrap();
     let end = Utc.with_ymd_and_hms(2026, 3, 17, 0, 0, 0).unwrap();
     let ranked =
@@ -112,5 +126,146 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
         let w = rolling_ranking_window(&pool, RankingLookback::from_days(days).unwrap()).await?;
         assert_eq!((w.end_at - w.start_at).num_hours(), i64::from(days) * 24);
     }
+    check_independent_word_classes(&pool).await?;
+    Ok(())
+}
+
+#[test]
+fn shared_stats_headings_escape_markup_and_report_matching_units() {
+    use tg_ai_bot_teloxide::features::stats::{
+        render_html, render_rich,
+        strings::StatsStrings,
+        types::{TopWordReportData, TopWordUser, UserPresentation},
+    };
+    let data = TopWordReportData {
+        word: "<script>&«ёж»".into(),
+        users: vec![TopWordUser {
+            user: UserPresentation {
+                user_id: 1,
+                display_name: "a<b>&c".into(),
+                is_bot: false,
+                status: None,
+                is_admin: false,
+                is_present: None,
+            },
+            username: None,
+            occurrences: 13,
+            messages: 5,
+        }],
+    };
+    let heading = "«&lt;script&gt;&amp;«ёж»»";
+    for strings in [StatsStrings::russian(), StatsStrings::english()] {
+        for fragment in [
+            render_html::top_word(&data, &strings),
+            render_rich::top_word(&data, &strings),
+        ] {
+            assert!(fragment.contains(heading), "{fragment}");
+            assert!(fragment.contains("a&lt;b&gt;&amp;c"), "{fragment}");
+            assert!(!fragment.contains("<script>"), "{fragment}");
+            assert!(fragment.contains(strings.word_occurrences), "{fragment}");
+            assert!(
+                fragment.contains(strings.word_hits_in_messages),
+                "{fragment}"
+            );
+            assert!(
+                fragment.contains(">13<") && fragment.contains(">5<"),
+                "{fragment}"
+            );
+        }
+    }
+}
+
+async fn check_independent_word_classes(pool: &PgPool) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        r#"
+      insert into telegram_user_profiles values (901,null,'FixtureBot',null,true);
+      insert into telegram_messages(chat_id,message_id,user_id,text,source_channel_id) values
+        (4242,1,1,E'\t/COMMAND@OtherBot\tЁж — ёж\nЕж; ЁЖ',null),
+        (4242,2,1,'ЁЖ––ёж… ЁЖ',null),
+        (4242,3,1,'Ёжика Ёж 12ёж ёж2 _ёж_',null),
+        (4242,4,2,'Ёж www.example.test/ёж ёж',null),
+        (4242,5,2,'Ёж <tg://resolve?domain=ёж> ёж',null),
+        (4242,6,2,'Ёж <HTTPS://Example.test/ёж> ёж',null),
+        (4242,7,2,'Ёж ☃ ёж',null),
+        (4242,8,2,'Ёж лишний ёж',null),
+        (4242,9,null,'Ёж ёж',null),
+        (4242,10,3,'Ёж ёж',-1234),
+        (4242,11,777000,'Ёж ёж',null),
+        (4242,12,901,'Ёж ёж',null),
+        (4242,13,2,null,null),
+        (4242,14,2,'example.test/watch',null),
+        (4243,1,1,'Ёж ёж',null);
+    "#,
+    )
+    .execute(pool)
+    .await?;
+    use tg_ai_bot_teloxide::features::stats::repo::TopWordUserRow;
+    let compact = |rows: Vec<TopWordUserRow>| {
+        rows.into_iter()
+            .map(|r| (r.user_id, r.occurrences, r.messages))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        compact(top_word_users(pool, 4242, "ёж ёж", 20).await?),
+        [(1, 3, 2), (2, 1, 1)]
+    );
+    assert_eq!(
+        compact(top_word_users(pool, 4242, "ёж ёж", 1).await?),
+        [(1, 3, 2)]
+    );
+    assert!(top_word_users(pool, 4242, "command", 20).await?.is_empty());
+    assert!(top_word_users(pool, 4242, "otherbot", 20).await?.is_empty());
+    assert!(top_word_users(pool, 4242, "www", 20).await?.is_empty());
+    assert!(top_word_users(pool, 4242, "resolve", 20).await?.is_empty());
+    assert_eq!(
+        compact(top_word_users(pool, 4242, "watch", 20).await?),
+        [(2, 1, 1)],
+        "schemaless hosts are still not classified as URLs by the documented lexical rule"
+    );
+    let own = user_top_words(pool, 4242, 2, &["лишний".into()], 50).await?;
+    assert!(
+        !own.iter()
+            .any(|(token, _)| ["лишний", "resolve", "https", "www"].contains(&token.as_str()))
+    );
+    // Distinct scope, full/partial tokens, exact ё vs е and overlapping matches.
+    assert_eq!(
+        compact(top_word_users(pool, 4243, "ёж ёж", 20).await?),
+        [(1, 1, 1)]
+    );
+    assert_eq!(
+        compact(top_word_users(pool, 4242, "еж", 20).await?),
+        [(1, 1, 1)]
+    );
+    // Round-trip the actual public command parser through the repository:
+    // neither source case nor punctuation normalization may create an
+    // impossible needle relative to the same PostgreSQL collation.
+    sqlx::raw_sql(
+        r#"
+      insert into telegram_messages(chat_id,message_id,user_id,text) values
+        (4299,1,1,'ΟΣ İ é ЁЖ'),
+        (4299,2,2,'newww.fixture/look'),
+        (4299,3,2,'www.fixture/look'),
+        (4299,4,2,'namehttp://inside.invalid/seed'),
+        (4299,5,2,'http://external.invalid/seed');
+    "#,
+    )
+    .execute(pool)
+    .await?;
+    for (typed, expected_user) in [
+        ("ΟΣ", 1),
+        ("İ", 1),
+        ("é", 1),
+        ("ЁЖ", 1),
+        ("newww", 2),
+        ("namehttp", 2),
+    ] {
+        let args = anatase_commands::parse_top_word_args(typed).expect("valid command token");
+        assert_eq!(
+            compact(top_word_users(pool, 4299, &args.word, 20).await?),
+            [(expected_user, 1, 1)],
+            "{typed:?}"
+        );
+    }
+    assert!(top_word_users(pool, 4299, "ne", 20).await?.is_empty());
     Ok(())
 }

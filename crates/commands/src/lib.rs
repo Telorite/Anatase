@@ -46,12 +46,21 @@ pub struct TopWordArgs {
     pub render: StatsRender,
 }
 
+const TOP_WORD_QUOTES: [(char, char); 3] = [('"', '"'), ('«', '»'), ('“', '”')];
+
 pub fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
-    let cleaned = strip_output_flags(args);
-    let word = [('"', '"'), ('«', '»'), ('“', '”')]
+    let (cleaned, output) = top_word_input(args);
+    Some(TopWordArgs {
+        word: normalized_top_word(&cleaned)?,
+        render: output.render,
+    })
+}
+
+fn normalized_top_word(cleaned: &str) -> Option<String> {
+    let word = TOP_WORD_QUOTES
         .into_iter()
         .find_map(|(open, close)| cleaned.strip_prefix(open)?.strip_suffix(close))
-        .unwrap_or(&cleaned)
+        .unwrap_or(cleaned)
         .trim();
     if word.is_empty()
         || word.chars().count() > 64
@@ -59,11 +68,44 @@ pub fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
     {
         return None;
     }
-    Some(TopWordArgs {
-        // The same PostgreSQL collation must fold both the needle and haystack.
-        word: word.to_owned(),
-        render: render_from_args(args),
-    })
+    // PostgreSQL folds both sides under the same collation.
+    Some(word.to_owned())
+}
+
+fn top_word_input(raw: &str) -> (String, Output) {
+    let mut parts = Vec::new();
+    let mut output = Output {
+        render: StatsRender::Rich,
+        ephemeral: false,
+    };
+    let mut closing_quote: Option<char> = None;
+    for part in raw.split_whitespace() {
+        if let Some(close) = closing_quote {
+            if part.ends_with(close) {
+                closing_quote = None;
+            }
+        } else {
+            if is_plain_render_flag(part) {
+                output.render = StatsRender::Html;
+                continue;
+            }
+            if is_rich_render_flag(part) {
+                continue;
+            }
+            if is_ephemeral_flag(part) {
+                output.ephemeral = true;
+                continue;
+            }
+            if parts.is_empty() {
+                closing_quote = TOP_WORD_QUOTES.into_iter().find_map(|(open, close)| {
+                    let rest = part.strip_prefix(open)?;
+                    (!rest.ends_with(close)).then_some(close)
+                });
+            }
+        }
+        parts.push(part);
+    }
+    (parts.join(" "), output)
 }
 
 fn is_rich_render_flag(part: &str) -> bool {
@@ -171,12 +213,11 @@ impl std::str::FromStr for PeriodArgs {
 impl std::str::FromStr for WordArgs {
     type Err = std::convert::Infallible;
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let mut output: Output = raw.parse()?;
-        let word = parse_top_word_args(raw).map(|p| {
-            output.render = p.render;
-            p.word
-        });
-        Ok(Self { word, output })
+        let (cleaned, output) = top_word_input(raw);
+        Ok(Self {
+            word: normalized_top_word(&cleaned),
+            output,
+        })
     }
 }
 impl std::str::FromStr for UserStatsArgs {
@@ -309,6 +350,24 @@ mod tests {
             panic!("unexpected user")
         }
     }
+    #[test]
+    fn word_flags_are_only_options_outside_quotes() {
+        for raw in [
+            r#""живые -p слова""#,
+            "«живые --plain слова»",
+            "“живые -e слова”",
+        ] {
+            let args: WordArgs = raw.parse().unwrap();
+            assert!(args.word.is_none());
+            assert_eq!(args.output.render, StatsRender::Rich);
+            assert!(!args.output.ephemeral);
+        }
+        let args: WordArgs = r#"-e "живые слова" -p"#.parse().unwrap();
+        assert_eq!(args.word.as_deref(), Some("живые слова"));
+        assert_eq!(args.output.render, StatsRender::Html);
+        assert!(args.output.ephemeral);
+    }
+
     #[test]
     fn malformed_rank_lookback_uses_usage_without_querying_services() {
         use std::future::Future;
