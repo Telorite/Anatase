@@ -21,17 +21,46 @@ module is behind feature `search-turso` (off by default).
   `turso = "=0.9.0-pre.10"` (see Engine reality).
 - `src/features/mod.rs`: one cfg-gated line.
 
-## Engine reality (verified, not assumed)
+## Engine identity (recorded, pin unchanged)
 
-- turso **0.8.4 does not compile** on this toolchain
-  (FTS directory allocator type error in turso_core).
-- turso **0.9.0-pre.10** (pre-release, exact-pinned)
-  compiles and runs; its FTS5 `CREATE VIRTUAL TABLE`
-  currently fails in this build, so `lexical_mode` is
-  `FallbackScan` (observable pub field; open() warns).
-  The fallback path is the tested lexical implementation;
-  FTS5 code path exists but is **not claimed working**
-  until the engine build supports it.
+Two identities must not be conflated:
+
+| Identity | Source | Status in this worktree |
+|---|---|---|
+| `turso =0.9.0-pre.10` (this build) | crates.io registry, checksum `b2264ef4…` in Cargo.lock; default features incl. `fts` | **used for all results here** |
+| Turso fork `Mar2ianen/turso` `0.9.0-pre.8` @ `8e0e396` (maintainer acceptance identity, via Stream A's ENGINE.md) | git fork, **not** the registry build | **not available in this environment** (no such entry in the local cargo git cache; a local same-version checkout exists at a different HEAD and was not substituted) |
+
+Capability check against published upstream (probed on
+the registry pre.10 build above):
+
+- Upsert with `ON CONFLICT … WHERE` guard + rows-affected:
+  works (pre.10).
+- FTS5: **absent** — `CREATE VIRTUAL TABLE … USING fts5`
+  fails with `no such module: fts5` for default,
+  `unicode61`, and `unicode61 remove_diacritics 2`
+  tokenizer variants alike, despite the `fts` feature
+  being in the default feature set. So no published
+  registry version verified here covers the needed
+  capability set: stable 0.8.4 does not compile its FTS
+  code on this toolchain at all, and 0.9.0-pre.10
+  compiles but ships no FTS5 module. The missing
+  capability is exactly FTS5 (virtual-table creation +
+  `bm25()` ordering); lexical search therefore runs the
+  explicit Rust token-scan fallback (`lexical_mode` is
+  observable), and same-engine fork acceptance remains
+  BLOCKED until the exact fork source is available to
+  this worktree. The pin is **not** changed by this
+  note, and no benchmark/comparison mixes identities:
+  every number in this stream was measured on the
+  registry pre.10 build named above.
+
+PG baseline reference: maintainer-provided exact PG base
+`6cc72bf28b3bd6ef5e8e762346060b1343324e04` is **not
+present** in the local Anatase clones checked
+(`anatase-work`, `NedoBot` — object absent in both), so
+it is referenced here as an external baseline only;
+contracts in this stream were taken from the `1afac607`
+lineage actually present locally.
 - Russian folding: fallback fold maps `ё|Ё → е` +
   lowercase; verified empirically (ёлка doc matches елка
   query). No stemming in fallback (token equality);
