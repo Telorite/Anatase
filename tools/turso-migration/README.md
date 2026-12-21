@@ -75,11 +75,19 @@ Tagged logical values are `null`, `int`, `bool`, `text`, and
 Non-unique indexes, defaults, and sequence-generator runtime semantics
 are not recreated in this slice.
 
+## Engine identity
+
+See `ENGINE.md`. The acceptance engine is the Turso fork
+`0.9.0-pre.8` at revision prefix `8e0e396`; the interim green build in
+this commit used registry `turso 0.8.4` and is not a same-engine fork
+proof. Do not mix engine identities in one build.
+
 ## Commands
 
 Set `DATABASE_URL` (never printed by the tool) or pass `--pg-url`.
 Repeat `--table` for every selected table, including FK-referenced
-tables.
+tables. For the interim registry build recorded in `ENGINE.md`, use
+`RUSTUP_TOOLCHAIN=nightly-2026-04-01` in this environment.
 
 ```sh
 export DATABASE_URL='postgres://USER:PASSWORD@127.0.0.1:5433/DB?sslmode=disable'

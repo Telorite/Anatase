@@ -109,6 +109,10 @@ that must consume or revise this boundary explicitly.
 
 ## Open next steps
 
+- Re-run this slice on the exact acceptance engine (fork
+  `0.9.0-pre.8` revision `8e0e396`) once its source/lock entry is
+  available in the worktree; record that single identity for any
+  benchmark or compatibility claim. See `ENGINE.md`.
 - Streaming snapshot export for large tables.
 - Broader PG type matrix (domains, arrays of composites, ranges,
   geometric types, generated columns) with fail-closed tests.
