@@ -179,7 +179,10 @@ pub async fn run_staging_sidecar(expected_instance: &str) -> anyhow::Result<()> 
         .init();
     let bind = SocketAddr::from(([0, 0, 0, 0], 8787));
     let instance = load_mcp_instance_settings(&required_env("LLM_PROFILES_PATH")?)?;
-    anyhow::ensure!(instance.public_enabled, "MCP HTTP is disabled for this instance");
+    anyhow::ensure!(
+        instance.public_enabled,
+        "MCP HTTP is disabled for this instance"
+    );
     anyhow::ensure!(
         instance.scope.instance_id() == expected_instance,
         "MCP sidecar profile instance does not match the unit instance"
@@ -195,18 +198,24 @@ pub async fn run_staging_sidecar(expected_instance: &str) -> anyhow::Result<()> 
     let app = router(
         server,
         &path,
-        DEFAULT_ALLOWED_HOSTS.iter().map(|name| (*name).to_owned()).collect(),
+        DEFAULT_ALLOWED_HOSTS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
         Vec::new(),
     );
     let listener = tokio::net::TcpListener::bind(bind).await?;
     info!(%bind, %path, "Anatase staging MCP sidecar started");
-    axum::serve(listener, app).with_graceful_shutdown(staging_shutdown()).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(staging_shutdown())
+        .await?;
     Ok(())
 }
 
 async fn staging_shutdown() {
     #[cfg(unix)]
-    if let Ok(mut sigterm) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    if let Ok(mut sigterm) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
         tokio::select! {
             _ = sigterm.recv() => {},

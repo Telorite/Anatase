@@ -458,30 +458,56 @@ pub(crate) async fn assert_chat_tool_bounds(
         ensure!(thread["thread"].as_array().is_some_and(Vec::is_empty));
     }
 
-    for (limit, expected) in [(None, 10), (Some(1), 1), (Some(100), 100), (Some(i64::MAX), 100)] {
-        let mut input = json!({"query": fixtures.search_query, "match_mode": "literal", "user_id": user_id});
+    for (limit, expected) in [
+        (None, 10),
+        (Some(1), 1),
+        (Some(100), 100),
+        (Some(i64::MAX), 100),
+    ] {
+        let mut input =
+            json!({"query": fixtures.search_query, "match_mode": "literal", "user_id": user_id});
         if let Some(limit) = limit {
             input["limit"] = json!(limit);
         }
         let search = call_object(client, "chat.search_messages", input).await?;
-        ensure!(search["messages"].as_array().is_some_and(|rows| rows.len() == expected));
+        ensure!(
+            search["messages"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == expected)
+        );
         ensure!(search["total_count"] == 105 && search["next_offset"] == expected);
         if limit == Some(100) {
-            println!("MCP search serialized JSON, 100 short rows: {} bytes", serde_json::to_vec(&search)?.len());
+            println!(
+                "MCP search serialized JSON, 100 short rows: {} bytes",
+                serde_json::to_vec(&search)?.len()
+            );
         }
     }
     let search_tail = call_object(
         client, "chat.search_messages",
         json!({"query": fixtures.search_query, "match_mode": "literal", "offset": 100, "limit": 100}),
     ).await?;
-    ensure!(search_tail["messages"].as_array().is_some_and(|rows| rows.len() == 5));
+    ensure!(
+        search_tail["messages"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 5)
+    );
     ensure!(search_tail["total_count"] == 105 && search_tail["next_offset"].is_null());
     let unicode = call_object(
-        client, "chat.search_messages",
+        client,
+        "chat.search_messages",
         json!({"query": fixtures.unicode_query, "match_mode": "literal", "limit": 100}),
-    ).await?;
-    ensure!(unicode["messages"].as_array().is_some_and(|rows| rows.len() == 10));
-    println!("MCP search serialized JSON, 10 longer Unicode rows: {} bytes", serde_json::to_vec(&unicode)?.len());
+    )
+    .await?;
+    ensure!(
+        unicode["messages"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 10)
+    );
+    println!(
+        "MCP search serialized JSON, 10 longer Unicode rows: {} bytes",
+        serde_json::to_vec(&unicode)?.len()
+    );
 
     let batch = call_object(
         client,
@@ -500,13 +526,22 @@ pub(crate) async fn assert_chat_tool_bounds(
         "batch search must clamp each query to five rows"
     );
 
-    for (limit, expected) in [(None, 20), (Some(1), 1), (Some(100), 100), (Some(i64::MAX), 100)] {
+    for (limit, expected) in [
+        (None, 20),
+        (Some(1), 1),
+        (Some(100), 100),
+        (Some(i64::MAX), 100),
+    ] {
         let mut input = json!({"user_id": user_id});
         if let Some(limit) = limit {
             input["limit"] = json!(limit);
         }
         let recent = call_object(client, "chat.get_recent_messages", input).await?;
-        ensure!(recent["messages"].as_array().is_some_and(|rows| rows.len() == expected));
+        ensure!(
+            recent["messages"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == expected)
+        );
     }
 
     let context = call_object(
@@ -535,13 +570,22 @@ pub(crate) async fn assert_chat_tool_bounds(
         "reply thread must remain within its 20-row output cap"
     );
 
-    for (limit, expected) in [(None, 20), (Some(1), 1), (Some(100), 100), (Some(i64::MAX), 100)] {
+    for (limit, expected) in [
+        (None, 20),
+        (Some(1), 1),
+        (Some(100), 100),
+        (Some(i64::MAX), 100),
+    ] {
         let mut input = json!({"first_user_id": user_id, "second_user_id": second_user_id});
         if let Some(limit) = limit {
             input["limit"] = json!(limit);
         }
         let interactions = call_object(client, "chat.get_user_interactions", input).await?;
-        ensure!(interactions["interactions"].as_array().is_some_and(|rows| rows.len() == expected));
+        ensure!(
+            interactions["interactions"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == expected)
+        );
     }
 
     let profile = call_object(
