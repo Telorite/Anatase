@@ -8,6 +8,7 @@
 //! remapping is performed.
 
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,6 +223,8 @@ pub struct SnapshotHeader {
     pub source_schema: String,
     pub watermark_change_seq: i64,
     pub wal_lsn: String,
+    #[serde(default)]
+    pub rows_sha256: String,
     pub tables: Vec<TableSchema>,
 }
 
@@ -275,23 +278,153 @@ pub fn compute_snapshot_id(
     Ok(sha256_hex(&[serde_json::to_vec(&material)?.as_slice()]))
 }
 
-/// Normalize PG textual timestamp forms from snapshot `::text` and from
-/// `jsonb` row images to one target text form:
-/// `YYYY-MM-DD HH:MM:SS[.fraction]+HH:MM` (or without offset).
-pub fn normalize_timestamp_text(text: &str) -> String {
-    let mut value = text.trim().replace('T', " ");
-    if let Some(stripped) = value.strip_suffix('Z') {
-        value = format!("{stripped}+00:00");
-    }
-    let bytes = value.as_bytes();
-    if bytes.len() >= 3 {
-        let tail = &value[value.len() - 3..];
-        let sign = tail.as_bytes()[0];
-        if (sign == b'+' || sign == b'-') && tail[1..].bytes().all(|b| b.is_ascii_digit()) {
-            value = format!("{value}:00");
+/// Integrity hash over the actual snapshot rows, in header table order.
+/// `snapshot_id` binds schema+watermark; this binds the row payload so a
+/// tampered snapshot file is detectable on readback.
+pub fn compute_rows_sha256(
+    tables: &[TableSchema],
+    rows_by_table: &BTreeMap<String, Vec<SnapshotRow>>,
+) -> String {
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for table in tables {
+        parts.push(table.name.clone().into_bytes());
+        if let Some(rows) = rows_by_table.get(&table.name) {
+            for row in rows {
+                parts.push(
+                    serde_json::to_string(&row.values)
+                        .unwrap_or_else(|_| "\"<unserializable>\"".into())
+                        .into_bytes(),
+                );
+            }
         }
     }
-    value
+    let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
+    sha256_hex(&refs)
+}
+
+fn with_colon_offset(value: &str) -> Option<String> {
+    if let Some(stripped) = value.strip_suffix('Z') {
+        return Some(format!("{stripped}+00:00"));
+    }
+    let sign_pos = value.rfind(['+', '-'])?;
+    if sign_pos <= 10 {
+        return None;
+    }
+    let offset = &value[sign_pos..];
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if offset.len() == 3 && digits(&offset[1..]) {
+        Some(format!("{value}:00"))
+    } else if offset.len() == 5 && digits(&offset[1..]) {
+        Some(format!(
+            "{}:{}:{}",
+            &value[..sign_pos],
+            &offset[..3],
+            &offset[3..]
+        ))
+    } else if offset.len() == 6 && offset.as_bytes()[3] == b':' {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_timestamptz_to_utc(value: &str) -> Option<String> {
+    let with_offset = with_colon_offset(value)?;
+    let rfc = with_offset.replacen(' ', "T", 1);
+    let parsed = DateTime::parse_from_rfc3339(&rfc).ok()?;
+    Some(format!(
+        "{}+00:00",
+        parsed.with_timezone(&Utc).format("%Y-%m-%d %H:%M:%S%.f")
+    ))
+}
+
+fn parse_time_with_tz_to_utc(value: &str) -> Option<String> {
+    let with_offset = with_colon_offset(value)?;
+    let sign_pos = with_offset.rfind(['+', '-'])?;
+    if sign_pos <= 8 {
+        return None;
+    }
+    let (local_text, offset_text) = with_offset.split_at(sign_pos);
+    let local = NaiveTime::parse_from_str(local_text, "%H:%M:%S%.f").ok()?;
+    let sign: i64 = if offset_text.starts_with('-') { -1 } else { 1 };
+    let mut parts = offset_text[1..].split(':');
+    let hours: i64 = parts.next()?.parse().ok()?;
+    let minutes: i64 = parts.next().map(|m| m.parse::<i64>()).transpose().ok()??;
+    let offset_seconds = sign * (hours * 3600 + minutes * 60);
+    let utc = local - Duration::seconds(offset_seconds);
+    Some(format!("{}+00:00", utc.format("%H:%M:%S%.f")))
+}
+
+/// Normalize PG textual timestamp forms from snapshot `::text` (exporter
+/// session, UTC) and from `jsonb` row images (writer session, arbitrary
+/// TZ) to one canonical UTC target text form:
+/// `YYYY-MM-DD HH:MM:SS[.fraction]+00:00` for timestamptz, naive text
+/// for timestamp without tz, and UTC time for time-with-tz. Converting
+/// the instant (not just separators) is required for snapshot/replay
+/// parity when the writer session TZ differs from UTC.
+pub fn normalize_timestamp_text(text: &str) -> String {
+    let raw = text.trim();
+    let replaced = raw.replace('T', " ");
+    let bytes = replaced.as_bytes();
+    let is_datetime =
+        replaced.len() > 10 && bytes.get(4) == Some(&b'-') && bytes.get(7) == Some(&b'-');
+    if is_datetime {
+        if let Some(converted) = parse_timestamptz_to_utc(&replaced) {
+            return converted;
+        }
+        if let Ok(naive) = NaiveDateTime::parse_from_str(&replaced, "%Y-%m-%d %H:%M:%S%.f") {
+            return naive.format("%Y-%m-%d %H:%M:%S%.f").to_string();
+        }
+        if let Some(with_offset) = with_colon_offset(&replaced) {
+            return with_offset;
+        }
+        return replaced;
+    }
+    if let Some(converted) = parse_time_with_tz_to_utc(&replaced) {
+        return converted;
+    }
+    replaced
+}
+
+/// Recursively sort JSON object keys so `json` vs `jsonb` key-order
+/// differences between snapshot and change-log paths cannot diverge.
+pub fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<String, serde_json::Value> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), canonicalize_json_value(v)))
+                .collect();
+            serde_json::Value::Object(sorted.into_iter().collect())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Normalize a JSON/array column value for target TEXT storage: sort
+/// object keys, and convert timestamptz/timestamp array elements to the
+/// same canonical forms as scalar columns.
+pub fn normalize_json_for_column(
+    col: &ColumnSchema,
+    value: &serde_json::Value,
+) -> serde_json::Value {
+    let mut normalized = canonicalize_json_value(value);
+    if col.is_array() {
+        if let serde_json::Value::Array(items) = &mut normalized {
+            let convert = matches!(col.udt_name.as_str(), "_timestamptz" | "_timestamp");
+            if convert {
+                for item in items.iter_mut() {
+                    if let serde_json::Value::String(s) = item {
+                        *item = serde_json::Value::String(normalize_timestamp_text(s));
+                    }
+                }
+            }
+        }
+    }
+    normalized
 }
 
 pub fn normalize_float_text(text: &str) -> String {
@@ -373,6 +506,19 @@ mod tests {
         assert_eq!(
             normalize_timestamp_text("2026-01-02T03:04:05Z"),
             "2026-01-02 03:04:05+00:00"
+        );
+        // Writer-session TZ must convert to the same UTC instant.
+        assert_eq!(
+            normalize_timestamp_text("2026-01-01T19:00:00-05:00"),
+            "2026-01-02 00:00:00+00:00"
+        );
+        assert_eq!(
+            normalize_timestamp_text("2026-01-02 05:30:00+05:30"),
+            "2026-01-02 00:00:00+00:00"
+        );
+        assert_eq!(
+            normalize_timestamp_text("2026-01-02T03:04:05"),
+            "2026-01-02 03:04:05"
         );
     }
 }

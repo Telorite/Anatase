@@ -28,8 +28,9 @@ The code in this commit was compiled and tested against:
   (`source = "registry+https://github.com/rust-lang/crates.io-index"`,
   checksum `b2132e5db79a10266c0f9d76ca89433c4b417848c7a0935ae50c613f68118c85`
   in `Cargo.lock`)
-- direct dependency features: crate defaults for 0.8.4
-  (`mimalloc`, `fts`) because the manifest used `turso = "=0.8.4"`.
+- direct dependency features: `default-features = false` (no direct
+  `fts`/`mimalloc` edge; the first interim commit used crate defaults,
+  then the feature-minimized build was verified separately below).
 - toolchain used for the green run: `nightly-2026-04-01`. The default
   stable toolchain in this environment failed inside `turso_core`
   0.8.4 (allocator `DynVec` API), so toolchain is part of the recorded
@@ -50,12 +51,12 @@ Capabilities actually used by Stream A:
 - `PRAGMA foreign_keys` and `PRAGMA foreign_key_check`.
 
 No FTS, vector search, sync/network, TLS, or SIMD capability is used
-by the migration importer/replayer/audit. By code inspection, the
-minimal published feature set to try next is therefore
-`turso 0.8.4` with `default-features = false` at this tool's direct
-dependency (removing `fts`/`mimalloc` from the direct edge); that
-feature-minimized build is **not yet claimed** until the unit +
-local PG/Turso integration tests are rerun under it. The fork's
+by the migration importer/replayer/audit. The minimal published
+feature set verified for this slice is therefore `turso 0.8.4` with
+`default-features = false` at this tool's direct dependency
+(removing `fts`/`mimalloc` from the direct edge): the unit tests and
+the disposable local PG/Turso integration test pass under that
+feature set on `nightly-2026-04-01`. The fork's
 `0.9.0-pre.8` binding defaults are broader (`mimalloc`, `fts`,
 `simd`, `tls-aws-lc`), but Stream A does not need those capabilities
 for snapshot import/replay.

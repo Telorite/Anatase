@@ -46,9 +46,15 @@ Operational prerequisites for any real use (outside this local slice):
   it back;
 - every writer to selected tables must pass through the triggers (no
   disabled triggers, `session_replication_role=replica` bypass, direct
-  change-log edits/truncation, or unobserved DDL);
-- selected tables need primary keys; generated columns are unsupported;
-  FK-referenced tables must be included in the selection;
+  change-log edits/truncation, `TRUNCATE` on selected tables, or
+  unobserved DDL). Capture verification is strict: it requires enabled
+  AFTER INSERT/UPDATE/DELETE row triggers on the capture function with
+  exactly the discovered PK arguments;
+- selected tables need primary keys and lowercase
+  `[a-z_][a-z0-9_]*` identifiers; generated columns are unsupported;
+  FK-referenced tables must be included in the selection. Keep the
+  same `--batch-size` when resuming an interrupted import (recorded
+  batch checksums bind the batch grouping);
 - accept brief writer delay at trigger points while the snapshot lock
   is held (released right after the watermark is fixed), plus
   change-log growth/retention monitoring;
@@ -109,8 +115,11 @@ cargo run --offline -- import --snapshot /tmp/snapshot.jsonl --turso-path /tmp/a
 cargo run --offline -- replay --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db --batch-size 100
 # Local fault injection hook: --fail-after-changes N
 
-# Parity audit of Turso against the snapshot file.
+# Parity audit of Turso against the snapshot file (before replay).
 cargo run --offline -- audit --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db
+
+# After replay, audit Turso against a fresh PG snapshot at head.
+cargo run --offline -- audit-live --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db
 ```
 
 ## Local integration proof

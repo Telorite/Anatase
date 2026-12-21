@@ -19,9 +19,10 @@
 //! or aborted before the snapshot is taken.
 
 use crate::model::{
-    normalize_float_text, normalize_timestamp_text, quote_identifier, validate_identifier,
-    ColumnSchema, ForeignKey, LogicalValue, SnapshotData, SnapshotHeader, SnapshotRow, TableSchema,
-    TargetKind, CAPTURE_LOCK_KEY, SNAPSHOT_FORMAT,
+    compute_rows_sha256, normalize_float_text, normalize_json_for_column, normalize_timestamp_text,
+    quote_identifier, validate_identifier, ColumnSchema, ForeignKey, LogicalValue, SnapshotData,
+    SnapshotHeader, SnapshotRow, TableSchema, TargetKind, CAPTURE_LOCK_KEY, CAPTURE_SCHEMA,
+    SNAPSHOT_FORMAT,
 };
 use anyhow::{bail, Context, Result};
 use sqlx::postgres::PgConnection;
@@ -268,11 +269,20 @@ pub async fn capture_missing_tables(
     tables: &[String],
 ) -> Result<Vec<String>> {
     validate_identifier(schema, "schema")?;
+    // Expected PK args come from catalog discovery, not from the caller.
+    let discovered = discover_schema(conn, schema, tables).await?;
+    let expected_pk: BTreeMap<String, Vec<String>> = discovered
+        .iter()
+        .map(|t| (t.name.clone(), t.primary_key.clone()))
+        .collect();
+
     let rows = sqlx::query(
-        "SELECT c.relname \
+        "SELECT c.relname, t.tgenabled::text, t.tgtype::int, \
+                p.pronamespace::regnamespace::text, p.proname, encode(t.tgargs, 'hex') \
          FROM pg_trigger t \
          JOIN pg_class c ON c.oid = t.tgrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_proc p ON p.oid = t.tgfoid \
          WHERE NOT t.tgisinternal \
            AND t.tgname = 'turso_migration_capture' \
            AND n.nspname = $1 \
@@ -283,13 +293,38 @@ pub async fn capture_missing_tables(
     .fetch_all(&mut *conn)
     .await
     .context("check migration capture triggers")?;
-    let found: BTreeSet<String> = rows
-        .iter()
-        .map(|r| r.try_get::<String, _>(0))
-        .collect::<std::result::Result<_, _>>()?;
+
+    let mut valid: BTreeSet<String> = BTreeSet::new();
+    for row in rows {
+        let table: String = row.try_get(0)?;
+        let enabled: String = row.try_get(1)?;
+        let tgtype: i32 = row.try_get(2)?;
+        let func_schema: String = row.try_get(3)?;
+        let func_name: String = row.try_get(4)?;
+        let args_hex: String = row.try_get(5)?;
+        // tgtype 29 = ROW(1) | INSERT(4) | DELETE(8) | UPDATE(16), i.e.
+        // AFTER row triggers for exactly the captured events. BEFORE (2)
+        // and INSTEAD OF (64) bits must be absent; tgtype equality covers it.
+        let args_bytes = crate::model::hex_decode(&args_hex)?;
+        let args: Vec<String> = args_bytes
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8(part.to_vec()))
+            .collect::<std::result::Result<_, _>>()
+            .context("decode capture trigger arguments")?;
+        let expected = expected_pk.get(&table).cloned().unwrap_or_default();
+        if enabled == "O"
+            && tgtype == 29
+            && func_schema == CAPTURE_SCHEMA
+            && func_name == "capture_change"
+            && args == expected
+        {
+            valid.insert(table);
+        }
+    }
     Ok(tables
         .iter()
-        .filter(|t| !found.contains(*t))
+        .filter(|t| !valid.contains(*t))
         .cloned()
         .collect())
 }
@@ -350,6 +385,13 @@ $$;
 pub async fn install_capture(url: &str, schema: &str, tables: &[String]) -> Result<usize> {
     let mut conn = connect_pg(url).await?;
     let discovered = discover_schema(&mut conn, schema, tables).await?;
+    // Install atomically: triggers become visible only at COMMIT, so a
+    // concurrent writer cannot observe a half-installed capture set.
+    // (On error the connection drops and PostgreSQL rolls back.)
+    sqlx::query("BEGIN")
+        .execute(&mut conn)
+        .await
+        .context("begin capture install transaction")?;
     sqlx::query("CREATE SCHEMA IF NOT EXISTS turso_migration_capture")
         .execute(&mut conn)
         .await
@@ -397,12 +439,12 @@ pub async fn install_capture(url: &str, schema: &str, tables: &[String]) -> Resu
         .execute(&mut conn)
         .await
         .context("replace migration capture trigger")?;
-        let pk_args = table
-            .primary_key
-            .iter()
-            .map(|c| format!("'{c}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let mut pk_parts: Vec<String> = Vec::with_capacity(table.primary_key.len());
+        for c in &table.primary_key {
+            validate_identifier(c, "primary-key column")?;
+            pk_parts.push(format!("'{c}'"));
+        }
+        let pk_args = pk_parts.join(", ");
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER turso_migration_capture \
              AFTER INSERT OR UPDATE OR DELETE ON {qualified} \
@@ -412,6 +454,10 @@ pub async fn install_capture(url: &str, schema: &str, tables: &[String]) -> Resu
         .await
         .with_context(|| format!("install capture trigger on {}", table.name))?;
     }
+    sqlx::query("COMMIT")
+        .execute(&mut conn)
+        .await
+        .context("commit capture install transaction")?;
     Ok(discovered.len())
 }
 
@@ -439,7 +485,9 @@ fn logical_from_snapshot_text(col: &ColumnSchema, text: Option<String>) -> Resul
             if col.is_json() || col.is_array() {
                 let value: serde_json::Value = serde_json::from_str(&text)
                     .with_context(|| format!("column {} JSON value is invalid", col.name))?;
-                Ok(LogicalValue::Text(serde_json::to_string(&value)?))
+                Ok(LogicalValue::Text(serde_json::to_string(
+                    &normalize_json_for_column(col, &value),
+                )?))
             } else if col.is_timestamp_like() {
                 Ok(LogicalValue::Text(normalize_timestamp_text(&text)))
             } else if col.is_float() {
@@ -486,7 +534,9 @@ pub fn logical_from_json_value(
         }
         TargetKind::Text => {
             if col.is_json() || col.is_array() {
-                Ok(LogicalValue::Text(serde_json::to_string(value)?))
+                Ok(LogicalValue::Text(serde_json::to_string(
+                    &normalize_json_for_column(col, value),
+                )?))
             } else if col.is_timestamp_like() {
                 match value {
                     serde_json::Value::String(s) => {
@@ -605,6 +655,29 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
         }
     };
 
+    // Re-verify strictly (enabled/function/args) after acquiring the lock
+    // and before establishing the RR snapshot.
+    match capture_missing_tables(&mut snap_conn, schema, tables).await {
+        Ok(missing) if missing.is_empty() => {}
+        Ok(missing) => {
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(CAPTURE_LOCK_KEY)
+                .execute(&mut lock_conn)
+                .await;
+            bail!(
+                "migration capture triggers are missing or invalid for: {}; run install-capture first",
+                missing.join(", ")
+            );
+        }
+        Err(e) => {
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(CAPTURE_LOCK_KEY)
+                .execute(&mut lock_conn)
+                .await;
+            return Err(e);
+        }
+    }
+
     let export_result = async {
         sqlx::query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut snap_conn)
@@ -666,6 +739,7 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
 
         let snapshot_id =
             crate::model::compute_snapshot_id(schema, watermark, &wal_lsn, &discovered)?;
+        let rows_sha256 = compute_rows_sha256(&discovered, &rows_by_table);
         Ok(SnapshotData {
             header: SnapshotHeader {
                 format: SNAPSHOT_FORMAT.to_string(),
@@ -673,6 +747,7 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
                 source_schema: schema.to_string(),
                 watermark_change_seq: watermark,
                 wal_lsn,
+                rows_sha256,
                 tables: discovered,
             },
             rows_by_table,

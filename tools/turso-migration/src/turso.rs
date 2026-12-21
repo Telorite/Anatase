@@ -9,7 +9,7 @@ use crate::model::{
     hex_decode, quote_identifier, sha256_hex, ColumnSchema, ForeignKey, LogicalValue, SnapshotData,
     SnapshotHeader, TableSchema, TargetKind,
 };
-use crate::pg::{fetch_changes, row_from_json_object, RawChange};
+use crate::pg::{export_snapshot, fetch_changes, row_from_json_object, RawChange};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -284,7 +284,8 @@ async fn init_for_snapshot(target: &Target, header: &SnapshotHeader) -> Result<(
             );
         }
     }
-    target.conn.execute_batch(&target_ddl(header)?).await?;
+    // Claim the snapshot in meta before creating target tables, so a
+    // crash cannot leave an unclaimed mixed-schema database behind.
     if meta_get(&target.conn, "snapshot_id").await?.is_none() {
         meta_set(&target.conn, "snapshot_id", &header.snapshot_id).await?;
         meta_set(
@@ -306,6 +307,7 @@ async fn init_for_snapshot(target: &Target, header: &SnapshotHeader) -> Result<(
         )
         .await?;
     }
+    target.conn.execute_batch(&target_ddl(header)?).await?;
     Ok(())
 }
 
@@ -468,8 +470,22 @@ pub async fn import_snapshot(
             .get(table_name)
             .cloned()
             .unwrap_or_default();
-        for chunk in rows.chunks(opts.batch_size.max(1)) {
-            batches.push((table_name.clone(), chunk.to_vec()));
+        // Self-referential tables are imported as one transaction:
+        // splitting them by batch_size could commit a child row whose
+        // manager row is in a later batch and fail the deferred FK
+        // check even though the snapshot as a whole is consistent.
+        let self_referencing = snapshot
+            .table(table_name)
+            .map(|t| t.foreign_keys.iter().any(|fk| fk.ref_table == *table_name))
+            .unwrap_or(false);
+        if self_referencing {
+            if !rows.is_empty() {
+                batches.push((table_name.clone(), rows));
+            }
+        } else {
+            for chunk in rows.chunks(opts.batch_size.max(1)) {
+                batches.push((table_name.clone(), chunk.to_vec()));
+            }
         }
     }
 
@@ -490,21 +506,28 @@ pub async fn import_snapshot(
         let mut existing = target
             .conn
             .query(
-                "SELECT row_count, checksum FROM _turso_migration_batches \
+                "SELECT table_name, row_count, checksum FROM _turso_migration_batches \
              WHERE snapshot_id = ?1 AND batch_no = ?2",
                 (snapshot.header.snapshot_id.as_str(), batch_no as i64),
             )
             .await?;
         if let Some(row) = existing.next().await? {
-            let recorded_count = match row.get_value(0)? {
+            let recorded_table = match row.get_value(0)? {
+                Value::Text(s) => s,
+                other => bail!("recorded batch table_name has unexpected value {other:?}"),
+            };
+            let recorded_count = match row.get_value(1)? {
                 Value::Integer(v) => v,
                 other => bail!("recorded batch row_count has unexpected value {other:?}"),
             };
-            let recorded_checksum = match row.get_value(1)? {
+            let recorded_checksum = match row.get_value(2)? {
                 Value::Text(s) => s,
                 other => bail!("recorded batch checksum has unexpected value {other:?}"),
             };
-            if recorded_count != rows.len() as i64 || recorded_checksum != checksum {
+            if recorded_table != *table_name
+                || recorded_count != rows.len() as i64
+                || recorded_checksum != checksum
+            {
                 bail!(
                     "recorded batch {batch_no} does not match snapshot table {table_name}; refusing resume"
                 );
@@ -621,6 +644,53 @@ async fn apply_change(
     }
 }
 
+/// Count FK violations visible inside the current transaction.
+/// `PRAGMA foreign_key_check` is not used here: on this engine it does
+/// not report deferred violations from the in-flight transaction, so
+/// replay would commit a group that the deferred check then rejects.
+/// Explicit anti-joins over the snapshot schema see uncommitted rows.
+async fn fk_violation_count(conn: &Connection, snapshot: &SnapshotData) -> Result<usize> {
+    let mut total = 0usize;
+    for table in &snapshot.header.tables {
+        for fk in &table.foreign_keys {
+            let join_cond = fk
+                .columns
+                .iter()
+                .zip(&fk.ref_columns)
+                .map(|(c, rc)| {
+                    Ok(format!(
+                        "p.{} = c.{}",
+                        quote_identifier(rc)?,
+                        quote_identifier(c)?
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join(" AND ");
+            let not_null = fk
+                .columns
+                .iter()
+                .map(|c| Ok(format!("c.{} IS NOT NULL", quote_identifier(c)?)))
+                .collect::<Result<Vec<_>>>()?
+                .join(" AND ");
+            let first_ref = quote_identifier(&fk.ref_columns[0])?;
+            let sql = format!(
+                "SELECT count(*) FROM {} c LEFT JOIN {} p ON {join_cond} \
+                 WHERE {not_null} AND p.{first_ref} IS NULL",
+                quote_identifier(&table.name)?,
+                quote_identifier(&fk.ref_table)?
+            );
+            let mut rows = conn.query(&sql, ()).await?;
+            if let Some(row) = rows.next().await? {
+                match row.get_value(0)? {
+                    Value::Integer(v) if v >= 0 => total += v as usize,
+                    other => bail!("FK violation count has unexpected value {other:?}"),
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
 pub async fn replay_changes(
     pg_url: &str,
     snapshot: &SnapshotData,
@@ -649,52 +719,91 @@ pub async fn replay_changes(
         .map(|t| t.name.clone())
         .collect();
 
-    loop {
-        let changes = fetch_changes(
-            pg_url,
-            &snapshot.header.source_schema,
-            &table_names,
-            last,
-            opts.batch_size.min(i64::MAX as usize) as i64,
-        )
-        .await?;
-        if changes.is_empty() {
-            break;
-        }
+    // Commit groups adapt to FK consistency instead of blindly splitting
+    // every batch_size changes: a parent PK update and its cascaded child
+    // updates must land in one Turso transaction, otherwise the deferred
+    // FK check at commit wedges replay on the same group forever. The
+    // group grows until foreign_key_check is clean (or PG head is
+    // reached, which must be consistent for a committed PG state).
+    'commit_groups: loop {
         let tx = target
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
-        for change in &changes {
-            let pk_json = apply_change(&tx, snapshot, change).await?;
-            let checksum = sha256_hex(&[
-                change.seq.to_string().as_bytes(),
-                change.table.as_bytes(),
-                change.operation.as_bytes(),
-                pk_json.as_bytes(),
-            ]);
-            tx.execute(
-                "INSERT INTO _turso_migration_applied_changes (change_seq, table_name, operation, pk_json, checksum) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(change_seq) DO NOTHING",
-                (
-                    change.seq,
-                    change.table.as_str(),
-                    change.operation.as_str(),
-                    pk_json.as_str(),
-                    checksum.as_str(),
-                ),
+        let mut applied_in_tx = 0usize;
+        let committed: bool = loop {
+            let changes = fetch_changes(
+                pg_url,
+                &snapshot.header.source_schema,
+                &table_names,
+                last,
+                opts.batch_size.min(i64::MAX as usize) as i64,
             )
             .await?;
-            meta_set(&tx, "last_change_seq", &change.seq.to_string()).await?;
-            last = change.seq;
-            applied_total += 1;
-        }
-        tx.commit().await?;
-
-        if let Some(limit) = opts.fail_after_changes {
-            if applied_total >= limit {
-                bail!("injected interruption after {applied_total} applied changes");
+            if changes.is_empty() {
+                if applied_in_tx == 0 {
+                    let _ = tx.rollback().await;
+                    break 'commit_groups;
+                }
+                if fk_violation_count(&tx, snapshot).await? == 0 {
+                    tx.commit().await?;
+                    break true;
+                }
+                let seq = last;
+                let _ = tx.rollback().await;
+                bail!(
+                    "foreign-key violations remain after applying captured changes through seq {seq}; replay group rolled back"
+                );
+            }
+            for change in &changes {
+                let pk_json = apply_change(&tx, snapshot, change).await?;
+                let old_json = change
+                    .old_row
+                    .as_ref()
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                let new_json = change
+                    .new_row
+                    .as_ref()
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                let seq_text = change.seq.to_string();
+                let checksum = sha256_hex(&[
+                    seq_text.as_bytes(),
+                    change.table.as_bytes(),
+                    change.operation.as_bytes(),
+                    pk_json.as_bytes(),
+                    old_json.as_bytes(),
+                    new_json.as_bytes(),
+                ]);
+                tx.execute(
+                    "INSERT INTO _turso_migration_applied_changes (change_seq, table_name, operation, pk_json, checksum) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(change_seq) DO NOTHING",
+                    (
+                        change.seq,
+                        change.table.as_str(),
+                        change.operation.as_str(),
+                        pk_json.as_str(),
+                        checksum.as_str(),
+                    ),
+                )
+                .await?;
+                meta_set(&tx, "last_change_seq", &change.seq.to_string()).await?;
+                last = change.seq;
+                applied_in_tx += 1;
+                applied_total += 1;
+            }
+            if applied_in_tx >= opts.batch_size && fk_violation_count(&tx, snapshot).await? == 0 {
+                tx.commit().await?;
+                break true;
+            }
+        };
+        if committed {
+            if let Some(limit) = opts.fail_after_changes {
+                if applied_total >= limit {
+                    bail!("injected interruption after {applied_total} applied changes");
+                }
             }
         }
     }
@@ -720,6 +829,8 @@ pub struct TableAudit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditReport {
     pub ok: bool,
+    pub mode: String,
+    pub meta_matches: bool,
     pub snapshot_id: String,
     pub watermark: i64,
     pub tables: Vec<TableAudit>,
@@ -816,10 +927,25 @@ async fn tombstone_audit(target: &Target, snapshot: &SnapshotData) -> Result<(bo
     Ok((ok, tombstones.len()))
 }
 
-pub async fn audit_snapshot_data(snapshot: &SnapshotData, turso_path: &str) -> Result<AuditReport> {
+/// Compare Turso rows against `snapshot` without mutating the target
+/// schema. In snapshot mode the Turso meta snapshot_id must equal the
+/// snapshot's id and import batch records must cover its rows. In live
+/// mode (post-replay) `expected_meta_snapshot=None` means "any
+/// initialized migration database" and batch records are not required;
+/// the comparison snapshot is a fresh PG export at head.
+async fn audit_inner(
+    snapshot: &SnapshotData,
+    turso_path: &str,
+    mode: &str,
+    expected_meta_snapshot: Option<&str>,
+    check_batches: bool,
+) -> Result<AuditReport> {
     let target = open_target(turso_path, false).await?;
-    // Verify this Turso file belongs to the snapshot before comparing.
-    init_for_snapshot(&target, &snapshot.header).await?;
+    let meta_snapshot = meta_get(&target.conn, "snapshot_id").await?;
+    let meta_matches = match expected_meta_snapshot {
+        Some(expected) => meta_snapshot.as_deref() == Some(expected),
+        None => meta_snapshot.is_some(),
+    };
 
     // Target table set (excluding migration-owned tables).
     let mut master = target
@@ -931,7 +1057,8 @@ pub async fn audit_snapshot_data(snapshot: &SnapshotData, turso_path: &str) -> R
         }
     }
 
-    let batches_ok = batch_rows_match(&target, snapshot).await?;
+    let batches_ok =
+        !check_batches || (meta_matches && batch_rows_match(&target, snapshot).await?);
     let (tombstones_ok, tombstone_count) = tombstone_audit(&target, snapshot).await?;
     let rows_ok = table_audits.iter().all(|a| {
         a.snapshot_rows == a.turso_rows
@@ -942,7 +1069,14 @@ pub async fn audit_snapshot_data(snapshot: &SnapshotData, turso_path: &str) -> R
     });
 
     Ok(AuditReport {
-        ok: table_set_ok && rows_ok && fk_violations.is_empty() && batches_ok && tombstones_ok,
+        ok: meta_matches
+            && table_set_ok
+            && rows_ok
+            && fk_violations.is_empty()
+            && batches_ok
+            && tombstones_ok,
+        mode: mode.to_string(),
+        meta_matches,
         snapshot_id: snapshot.header.snapshot_id.clone(),
         watermark: snapshot.header.watermark_change_seq,
         tables: table_audits,
@@ -951,4 +1085,34 @@ pub async fn audit_snapshot_data(snapshot: &SnapshotData, turso_path: &str) -> R
         tombstones_absent: tombstones_ok,
         tombstone_count,
     })
+}
+
+pub async fn audit_snapshot_data(snapshot: &SnapshotData, turso_path: &str) -> Result<AuditReport> {
+    audit_inner(
+        snapshot,
+        turso_path,
+        "snapshot",
+        Some(snapshot.header.snapshot_id.as_str()),
+        true,
+    )
+    .await
+}
+
+/// Audit Turso against a fresh PG snapshot at head. Use after replay;
+/// `base_snapshot` supplies the schema/table selection (its watermark
+/// is not the comparison point). Requires capture to still be installed
+/// so the fresh export can take its watermark.
+pub async fn audit_live(
+    pg_url: &str,
+    base_snapshot: &SnapshotData,
+    turso_path: &str,
+) -> Result<AuditReport> {
+    let table_names: Vec<String> = base_snapshot
+        .header
+        .tables
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    let live = export_snapshot(pg_url, &base_snapshot.header.source_schema, &table_names).await?;
+    audit_inner(&live, turso_path, "live", None, false).await
 }

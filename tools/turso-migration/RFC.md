@@ -92,7 +92,9 @@ until a versioned schema revision replaces it.
 2. Capture installation is a schema change on the source: schedule it,
    monitor change-log growth, and define retention/removal/rollback.
 3. No bypass of triggers for selected tables (disabled triggers,
-   replica role, manual log edits) during the capture window.
+   replica role, manual log edits, `TRUNCATE`) during the capture
+   window. Verification requires enabled AFTER row triggers on the
+   capture function with exactly the discovered PK arguments.
 4. Primary keys required; generated columns and FK cycles unsupported
    in this slice; include FK-referenced tables in the selection.
 5. Writers may briefly wait on the capture advisory lock; measure that

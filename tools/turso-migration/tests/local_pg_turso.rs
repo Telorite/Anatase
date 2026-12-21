@@ -7,19 +7,22 @@
 //! It never uses production credentials or data.
 
 use anatase_turso_migration::{
-    audit_snapshot_data, export_snapshot, import_snapshot, install_capture, replay_changes,
-    ImportOptions, ReplayOptions,
+    audit_live, audit_snapshot_data, export_snapshot, import_snapshot, install_capture,
+    replay_changes, ImportOptions, ReplayOptions,
 };
 use sqlx::postgres::PgConnection;
 use sqlx::{Connection, Row};
 use std::collections::BTreeMap;
 use turso::Value;
 
-const TABLES: [&str; 4] = [
+const TABLES: [&str; 7] = [
     "telegram_chats",
     "telegram_users",
     "telegram_messages",
     "telegram_chat_users",
+    "pk_parent",
+    "pk_child",
+    "employees",
 ];
 
 fn pg_url() -> String {
@@ -47,7 +50,7 @@ async fn setup(conn: &mut PgConnection) {
     .await;
     exec(
         conn,
-        "DROP TABLE IF EXISTS telegram_chat_users, telegram_messages, telegram_users, telegram_chats CASCADE",
+        "DROP TABLE IF EXISTS pk_child, pk_parent, employees, telegram_chat_users, telegram_messages, telegram_users, telegram_chats CASCADE",
     ).await;
     exec(
         conn,
@@ -85,6 +88,20 @@ async fn setup(conn: &mut PgConnection) {
             message_count bigint NOT NULL DEFAULT 0,
             PRIMARY KEY (chat_id, telegram_user_id)
         );
+        CREATE TABLE pk_parent (
+            id bigint PRIMARY KEY,
+            name text
+        );
+        CREATE TABLE pk_child (
+            id bigint PRIMARY KEY,
+            parent_id bigint NOT NULL REFERENCES pk_parent(id) ON UPDATE CASCADE,
+            label text
+        );
+        CREATE TABLE employees (
+            id bigint PRIMARY KEY,
+            manager_id bigint REFERENCES employees(id),
+            name text
+        );
         "#,
     )
     .await;
@@ -105,6 +122,9 @@ async fn setup(conn: &mut PgConnection) {
             (10, 222, 1),
             (10, 111, 1),
             (20, 111, 0);
+        INSERT INTO employees (id, manager_id, name) VALUES
+            (1, 2, 'worker'),
+            (2, NULL, 'boss');
         "#,
     ).await;
 }
@@ -201,6 +221,35 @@ async fn snapshot_import_replay_resume_and_parity_on_local_pg_and_turso() {
         &mut conn,
         "INSERT INTO telegram_messages (id, chat_id, message_id, user_id, text) VALUES (1003, 10, 3, 2, 'after-snapshot')",
     ).await;
+    // PK change with ON UPDATE CASCADE: parent and child updates are
+    // separate captured changes and must commit together in Turso.
+    exec(
+        &mut conn,
+        "INSERT INTO pk_parent (id, name) VALUES (1, 'p')",
+    )
+    .await;
+    exec(
+        &mut conn,
+        "INSERT INTO pk_child (id, parent_id, label) VALUES (10, 1, 'c')",
+    )
+    .await;
+    exec(&mut conn, "UPDATE pk_parent SET id = 2 WHERE id = 1").await;
+    // Plain PK move for a childless row.
+    exec(
+        &mut conn,
+        "INSERT INTO telegram_users (id, telegram_user_id, username) VALUES (3, 333, 'pkchange')",
+    )
+    .await;
+    exec(&mut conn, "UPDATE telegram_users SET id = 33 WHERE id = 3").await;
+    // Writer-session TZ differs from the exporter session (UTC): the
+    // timestamptz/jsonb replay path must canonicalize to the same UTC
+    // instant and sorted JSON keys as a fresh snapshot.
+    let mut tz_conn = PgConnection::connect(&url).await.unwrap();
+    exec(&mut tz_conn, "SET TIME ZONE 'America/New_York'").await;
+    exec(
+        &mut tz_conn,
+        "UPDATE telegram_users SET payload = '{\"b\":1,\"a\":2}'::jsonb, created_at = timestamptz '2026-01-02 00:00:00+00' WHERE id = 2",
+    ).await;
 
     let path = turso_path();
 
@@ -287,13 +336,24 @@ async fn snapshot_import_replay_resume_and_parity_on_local_pg_and_turso() {
     .unwrap();
     assert_eq!(replay_again.changes_applied, 0, "replay must be idempotent");
 
+    // Post-replay parity is checked against PG at head, not the snapshot.
+    let live_audit = audit_live(&url, &snapshot, &path).await.unwrap();
+    assert!(
+        live_audit.ok,
+        "live audit must pass after replay: {live_audit:?}"
+    );
+
     // Independent literal oracle over Turso after replay.
     let turso_users =
         turso_query_text_int_pairs(&path, "SELECT id, username FROM telegram_users ORDER BY id")
             .await;
     assert_eq!(
         turso_users,
-        BTreeMap::from([(1, "alice".to_string()), (2, "robert".to_string())])
+        BTreeMap::from([
+            (1, "alice".to_string()),
+            (2, "robert".to_string()),
+            (33, "pkchange".to_string())
+        ])
     );
     let turso_messages =
         turso_query_text_int_pairs(&path, "SELECT id, text FROM telegram_messages ORDER BY id")
@@ -320,7 +380,28 @@ async fn snapshot_import_replay_resume_and_parity_on_local_pg_and_turso() {
         .unwrap()
         .try_get(0)
         .unwrap();
-    assert_eq!(pg_user_count, 2);
+    let turso_employees =
+        turso_query_text_int_pairs(&path, "SELECT id, name FROM employees ORDER BY id").await;
+    assert_eq!(
+        turso_employees,
+        BTreeMap::from([(1, "worker".to_string()), (2, "boss".to_string())])
+    );
+    let turso_pk_child = turso_query_text_int_pairs(
+        &path,
+        "SELECT id, CAST(parent_id AS TEXT) FROM pk_child ORDER BY id",
+    )
+    .await;
+    assert_eq!(turso_pk_child, BTreeMap::from([(10, "2".to_string())]));
+    let turso_user2_meta = turso_query_text_int_pairs(
+        &path,
+        "SELECT id, payload || '|' || created_at FROM telegram_users WHERE id = 2",
+    )
+    .await;
+    assert_eq!(
+        turso_user2_meta,
+        BTreeMap::from([(2, "{\"a\":2,\"b\":1}|2026-01-02 00:00:00+00:00".to_string())])
+    );
+    assert_eq!(pg_user_count, 3);
     assert_eq!(pg_message_count, 3);
 
     let db = turso::Builder::new_local(&path).build().await.unwrap();
@@ -355,6 +436,12 @@ async fn snapshot_import_replay_resume_and_parity_on_local_pg_and_turso() {
             && pk.contains("\"chat_id\":{\"k\":\"int\",\"v\":20}")
             && pk.contains("\"telegram_user_id\":{\"k\":\"int\",\"v\":111}")
     }));
+    assert!(
+        tombstones
+            .iter()
+            .any(|(t, pk)| t == "telegram_users" && pk.contains("\"id\":{\"k\":\"int\",\"v\":3}")),
+        "PK move must tombstone the old id: {tombstones:?}"
+    );
 
     let _ = std::fs::remove_file(&path);
 }

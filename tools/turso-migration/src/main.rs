@@ -1,5 +1,5 @@
 use anatase_turso_migration::{
-    audit_snapshot_data, build_plan, export_snapshot, import_snapshot, install_capture,
+    audit_live, audit_snapshot_data, build_plan, export_snapshot, import_snapshot, install_capture,
     read_snapshot_file, render_plan, replay_changes, write_snapshot_file, ImportOptions,
     ReplayOptions,
 };
@@ -59,6 +59,7 @@ fn print_usage() {
          \x20 anatase-turso-migration import --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-batches N]\n\
          \x20 anatase-turso-migration replay --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-changes N]\n\
          \x20 anatase-turso-migration audit --snapshot snapshot.jsonl --turso-path local.db\n\
+         \x20 anatase-turso-migration audit-live --snapshot snapshot.jsonl --turso-path local.db\n\
          PostgreSQL URL comes from --pg-url or DATABASE_URL and is never printed."
     );
 }
@@ -182,12 +183,18 @@ async fn main() -> Result<()> {
                 report.from_seq, report.to_seq, report.changes_applied
             );
         }
-        "audit" => {
+        "audit" | "audit-live" => {
             let snapshot = read_snapshot_file(required(&args, "snapshot")?)?;
-            let report = audit_snapshot_data(&snapshot, required(&args, "turso-path")?).await?;
+            let report = if args.command == "audit-live" {
+                audit_live(&pg_url(&args)?, &snapshot, required(&args, "turso-path")?).await?
+            } else {
+                audit_snapshot_data(&snapshot, required(&args, "turso-path")?).await?
+            };
             println!(
-                "audit ok={} snapshot={} watermark={} fk_violations={} batches_rows_match={} tombstones_absent={} tombstone_count={}",
+                "audit ok={} mode={} meta_matches={} snapshot={} watermark={} fk_violations={} batches_rows_match={} tombstones_absent={} tombstone_count={}",
                 report.ok,
+                report.mode,
+                report.meta_matches,
                 report.snapshot_id,
                 report.watermark,
                 report.fk_violations.len(),

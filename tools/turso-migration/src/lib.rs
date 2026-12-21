@@ -17,8 +17,8 @@ pub use model::{
 };
 pub use pg::{export_snapshot, fetch_changes, install_capture};
 pub use turso::{
-    audit_snapshot_data, import_snapshot, replay_changes, AuditReport, ImportOptions, ImportReport,
-    ReplayOptions, ReplayReport, TableAudit,
+    audit_live, audit_snapshot_data, import_snapshot, replay_changes, AuditReport, ImportOptions,
+    ImportReport, ReplayOptions, ReplayReport, TableAudit,
 };
 
 use anyhow::{bail, Context, Result};
@@ -91,6 +91,15 @@ pub fn read_snapshot_file(path: &str) -> Result<SnapshotData> {
             .entry(row.table.clone())
             .or_default()
             .push(row);
+    }
+    if !header.rows_sha256.is_empty() {
+        let recomputed_rows = model::compute_rows_sha256(&header.tables, &rows_by_table);
+        if recomputed_rows != header.rows_sha256 {
+            bail!(
+                "snapshot row payload checksum mismatch: stored {}, recomputed {recomputed_rows}",
+                header.rows_sha256
+            );
+        }
     }
     Ok(SnapshotData {
         header,
