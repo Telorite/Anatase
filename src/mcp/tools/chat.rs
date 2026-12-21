@@ -86,6 +86,7 @@ pub struct SearchMessagesInput {
     pub has_live_photo: Option<bool>,
     pub match_mode: Option<MatchMode>,
     pub sort: Option<Sort>,
+    /// Single search page size. Defaults to 10, clamped to 1..=100.
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     #[serde(default)]
@@ -177,6 +178,7 @@ pub struct RecentMessagesInput {
     pub has_video_note: Option<bool>,
     pub has_live_photo: Option<bool>,
     pub sort: Option<Sort>,
+    /// Defaults to 20, clamped to 1..=100.
     pub limit: Option<i64>,
     #[serde(default)]
     pub include_forwards: bool,
@@ -211,6 +213,7 @@ pub struct MessageContextInput {
 pub struct UserInteractionsInput {
     pub first_user_id: i64,
     pub second_user_id: i64,
+    /// Defaults to 20, clamped to 1..=100 interaction rows; an interaction may also include the replied-to message.
     pub limit: Option<i64>,
 }
 
@@ -845,12 +848,17 @@ mod tests {
 
     #[test]
     fn recent_and_interaction_limits_are_bounded_before_dispatch() {
+        assert_eq!(recent_limit(None), 20);
+        assert_eq!(interaction_limit(1, 2, None).unwrap(), 20);
         for (input, expected) in [
             (i64::MIN, 1),
             (0, 1),
             (1, 1),
-            (MAX_RESULT_LIMIT, MAX_RESULT_LIMIT),
-            (i64::MAX, MAX_RESULT_LIMIT),
+            (50, 50),
+            (99, 99),
+            (100, 100),
+            (101, 100),
+            (i64::MAX, 100),
         ] {
             let recent =
                 serde_json::from_value::<RecentMessagesInput>(serde_json::json!({"limit": input}))
@@ -1011,15 +1019,16 @@ mod tests {
 
     #[test]
     fn search_page_limit_clamps_at_each_boundary() {
-        assert_eq!(search_limit(None), DEFAULT_SEARCH_LIMIT);
+        assert_eq!(search_limit(None), 10);
         for (input, expected) in [
             (i64::MIN, 1),
             (0, 1),
             (1, 1),
-            (MAX_RESULT_LIMIT - 1, MAX_RESULT_LIMIT - 1),
-            (MAX_RESULT_LIMIT, MAX_RESULT_LIMIT),
-            (MAX_RESULT_LIMIT + 1, MAX_RESULT_LIMIT),
-            (i64::MAX, MAX_RESULT_LIMIT),
+            (50, 50),
+            (99, 99),
+            (100, 100),
+            (101, 100),
+            (i64::MAX, 100),
         ] {
             assert_eq!(search_limit(Some(input)), expected);
         }

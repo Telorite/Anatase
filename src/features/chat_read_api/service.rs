@@ -14,7 +14,7 @@ use crate::features::memory::embedding::{
 #[cfg(test)]
 use anatase_engine_api::MAX_QUERY_CHARS;
 use anatase_engine_api::first_chars;
-pub(crate) const MAX_RESULT_LIMIT: i64 = 50;
+pub(crate) const MAX_RESULT_LIMIT: i64 = 100;
 pub(crate) const MAX_SEARCH_OFFSET: i64 = 10_000;
 const MAX_CONTEXT_MESSAGES: i64 = 5;
 

@@ -178,6 +178,8 @@ pub(crate) struct ChatToolBoundsFixtures {
     pub(crate) message_ids: Vec<i32>,
     pub(crate) lookup_user_ids: Vec<i64>,
     pub(crate) lookup_query: String,
+    pub(crate) search_query: String,
+    pub(crate) unicode_query: String,
 }
 
 pub(crate) async fn seed_voice_status_fixtures(
@@ -327,11 +329,22 @@ pub(crate) async fn seed_chat_tool_bounds(
     query("delete from telegram_messages where chat_id = $1 and text in ('bounds recent fixture', 'bounds thread fixture', 'bounds interaction fixture', 'bounds resolver fixture')")
         .bind(chat_id).execute(&pool).await?;
     let mut message_ids = Vec::new();
-    for _ in 0..60 {
+    for _ in 0..105 {
         let message_id = unique_message_id();
         query("insert into telegram_messages (chat_id, message_id, user_id, text) values ($1, $2, $3, 'bounds recent fixture')")
             .bind(chat_id).bind(message_id).bind(user_id).execute(&pool).await?;
         message_ids.push(message_id);
+    }
+    let search_query = format!("bounds-page-{}", uuid::Uuid::new_v4());
+    let unicode_query = format!("bounds-unicode-{}", uuid::Uuid::new_v4());
+    let unicode_text = format!("{unicode_query} {}", "Проверка 🧪 & \"\" ".repeat(128));
+    for (count, text) in [(105, search_query.as_str()), (10, unicode_text.as_str())] {
+        for _ in 0..count {
+            let message_id = unique_message_id();
+            query("insert into telegram_messages (chat_id, message_id, user_id, text) values ($1, $2, $3, $4)")
+                .bind(chat_id).bind(message_id).bind(user_id).bind(text).execute(&pool).await?;
+            message_ids.push(message_id);
+        }
     }
     let mut thread_parents = Vec::new();
     for _ in 0..5 {
@@ -349,7 +362,7 @@ pub(crate) async fn seed_chat_tool_bounds(
             message_ids.push(message_id);
         }
     }
-    for _ in 0..55 {
+    for _ in 0..105 {
         let message_id = unique_message_id();
         query("insert into telegram_messages (chat_id, message_id, user_id, text, reply_to_user_id) values ($1, $2, $3, 'bounds interaction fixture', $4)")
             .bind(chat_id).bind(message_id).bind(user_id).bind(second_user_id).execute(&pool).await?;
@@ -375,6 +388,8 @@ pub(crate) async fn seed_chat_tool_bounds(
         message_ids,
         lookup_user_ids,
         lookup_query,
+        search_query,
+        unicode_query,
     })
 }
 
