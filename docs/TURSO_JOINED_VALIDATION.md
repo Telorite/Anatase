@@ -134,3 +134,23 @@ archives from the normal Telegram polling and PG archive workers with the
 shadow boot check enabled. Negative controls cover repeated source inodes,
 swapped instance generations, a stale pin, a wrong scope, a missing sibling,
 and stopping an incorrectly configured bot before the first Telegram call.
+
+## Optional offline Gemma2 generation
+
+The normal `turso_shadow_prepare` manifest remains lexical-only. For the
+independent vector acceptance lane use the explicit
+`projection::build_gemma2_shadow_generation(..., expected_model)` entry
+point with an audited A shadow that includes
+`telegram_message_embeddings_gemma2`. The output is physically limited
+to the requested chat and records `offline_gemma2_model`. A ready model
+mismatch or invalid vector refuses the generation; a missing or pending
+vector stays lexical-only. The ordinary runtime boot manifest does not
+activate or serve this generation, and no data leaves the local fixture.
+
+`scripts/check-turso-gemma2-projection.sh` (same cache variables and same
+PG17.6/pgvector image as the three-instance rehearsal) verifies the real
+PostgreSQL pgvector → A CLI → Turso C projection. It checks all 512 f32 bits
+including signed zero, present/pending semantics, model and scope rejection,
+and native exact cosine distance. This does not migrate native PostgreSQL
+ANN indexes, provide ANN in Turso, prove search-ranking parity, or switch
+the application's database or query routing.

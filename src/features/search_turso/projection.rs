@@ -2,6 +2,9 @@
 //! No application routing or automatic promotion. The caller must stop A's
 //! writes and complete A's parity audit before invoking this local probe.
 
+#[path = "gemma_vector.rs"]
+mod gemma_vector;
+
 use super::{IndexDoc, TursoSearchReadModel};
 use anyhow::{Context, bail, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -125,6 +128,50 @@ pub async fn build_shadow_generation(
     audited_snapshot_id: &str,
     audited_capture_seq: i64,
 ) -> anyhow::Result<ShadowGeneration> {
+    build_generation(
+        shadow,
+        output_parent,
+        scope_chat_id,
+        audited_snapshot_id,
+        audited_capture_seq,
+        None,
+    )
+    .await
+}
+
+/// Opt-in projection of ready 512D embeddings for one exact model.
+/// Not-ready or missing embeddings remain lexical-only.
+pub async fn build_gemma2_shadow_generation(
+    shadow: &str,
+    output_parent: &Path,
+    scope_chat_id: i64,
+    audited_snapshot_id: &str,
+    audited_capture_seq: i64,
+    expected_model: &str,
+) -> anyhow::Result<ShadowGeneration> {
+    ensure!(
+        !expected_model.trim().is_empty(),
+        "expected Gemma2 model is required"
+    );
+    build_generation(
+        shadow,
+        output_parent,
+        scope_chat_id,
+        audited_snapshot_id,
+        audited_capture_seq,
+        Some(expected_model),
+    )
+    .await
+}
+
+async fn build_generation(
+    shadow: &str,
+    output_parent: &Path,
+    scope_chat_id: i64,
+    audited_snapshot_id: &str,
+    audited_capture_seq: i64,
+    expected_model: Option<&str>,
+) -> anyhow::Result<ShadowGeneration> {
     ensure!(scope_chat_id != 0, "zero scope");
     ensure!(audited_capture_seq >= 0, "negative capture sequence");
     ensure!(!audited_snapshot_id.is_empty(), "empty snapshot identity");
@@ -143,20 +190,33 @@ pub async fn build_shadow_generation(
         snapshot_id == audited_snapshot_id && capture_seq == audited_capture_seq,
         "A shadow differs from the audited snapshot id or capture sequence"
     );
-    let mut rows = conn
-        .query(
-            "SELECT m.chat_id, m.message_id, m.user_id, m.text, m.created_at,
+    let (columns, join, filter) = if expected_model.is_some() {
+        (
+            ", e.status, e.embedding, e.embedding_model",
+            "LEFT JOIN telegram_message_embeddings_gemma2 e
+               ON e.chat_id=m.chat_id AND e.message_id=m.message_id AND e.status='ready'",
+            "WHERE m.chat_id=?2",
+        )
+    } else {
+        ("", "", "")
+    };
+    let sql = format!(
+        "SELECT m.chat_id, m.message_id, m.user_id, m.text, m.created_at,
            m.reply_to_message_id, m.deleted_by_bot_at, m.spam_marked_at, m.is_forwarded,
            m.sender_chat_id, p.telegram_user_id, p.first_name, p.last_name, p.username,
-           m.is_automatic_forward
+           m.is_automatic_forward {columns}
          FROM telegram_messages m LEFT JOIN telegram_user_profiles p
            ON p.telegram_user_id = m.user_id
-         ORDER BY m.chat_id, m.message_id
-         LIMIT ?1",
-            ((ROW_LIMIT + 1) as i64,),
-        )
-        .await
-        .context("missing expected Telegram message/profile columns")?;
+         {join} {filter}
+         ORDER BY m.chat_id, m.message_id LIMIT ?1"
+    );
+    let limit = (ROW_LIMIT + 1) as i64;
+    let mut rows = if expected_model.is_some() {
+        conn.query(&sql, (limit, scope_chat_id)).await
+    } else {
+        conn.query(&sql, (limit,)).await
+    }
+    .context("missing expected Telegram message/profile/vector columns")?;
     let mut docs = Vec::new();
     let mut previous_key = None;
     while let Some(row) = rows.next().await? {
@@ -164,8 +224,20 @@ pub async fn build_shadow_generation(
             docs.len() < ROW_LIMIT,
             "offline projection exceeds {ROW_LIMIT} rows"
         );
-        let doc =
+        let mut doc =
             convert(&row, capture_seq).context("invalid or unsupported Telegram message facts")?;
+        if let Some(model) = expected_model
+            && row.get::<Option<String>>(15)?.is_some()
+        {
+            let text = row
+                .get::<Option<String>>(16)?
+                .context("ready Gemma2 without vector")?;
+            let row_model = row
+                .get::<Option<String>>(17)?
+                .context("ready Gemma2 without model")?;
+            doc.embedding = gemma_vector::project_gemma2(&text, &row_model, model)
+                .map_err(anyhow::Error::msg)?;
+        }
         let key = (doc.chat_id, doc.message_id);
         ensure!(previous_key != Some(key), "duplicate Telegram message key");
         previous_key = Some(key);
@@ -196,6 +268,15 @@ pub async fn build_shadow_generation(
         model
             .conn
             .execute("INSERT INTO meta(key, value) VALUES(?1, ?2)", (key, value))
+            .await?;
+    }
+    if let Some(embedding_model) = expected_model {
+        model
+            .conn
+            .execute(
+                "INSERT INTO meta(key,value) VALUES ('offline_gemma2_model',?1)",
+                (embedding_model,),
+            )
             .await?;
     }
     drop(model);
