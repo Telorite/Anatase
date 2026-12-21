@@ -5,6 +5,9 @@ on:
     branches: [main, dev, "agent/**", "codex/**", "migration/teloxide-0.18"]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -239,6 +242,17 @@ jobs:
           cargo run --locked --bin migrate
           DATABASE_URL="$TEST_DATABASE_URL_B" cargo run --locked --bin migrate
 
+      - name: Run isolated PostgreSQL stats rankings fixture
+        timeout-minutes: 10
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          ANATASE_TEST_STATS_PG_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/anatase_stats_probe
+        run: |
+          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE anatase_stats_probe'
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --test stats_rankings_postgres -- --ignored --test-threads=1
+
       - name: Run URL evidence PostgreSQL integration test
         env:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
@@ -391,7 +405,21 @@ jobs:
 
   embedded-turso:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.2-pg16-bookworm
+        env:
+          POSTGRES_DB: postgres
+          POSTGRES_USER: tg_ai_bot_dev
+          POSTGRES_PASSWORD: tg_ai_bot_dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tg_ai_bot_dev -d postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -404,6 +432,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
+      - name: Verify the exact fork identity across all Turso graphs
+        working-directory: .
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path tools/turso-migration/Cargo.toml
+          cargo fetch --locked --manifest-path testing/turso/Cargo.toml
+          bash scripts/check-turso-lanes-engine.sh
       - run: bash check-engine.sh
       - run: cargo test --locked --all-targets
       - run: cargo check --locked --features lab --example vectors
+
+      - name: Exercise the application Turso ops vertical
+        working-directory: .
+        run: |
+          python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,search-turso --test turso_ops_vertical
+
+      - name: Build the locked A snapshot and replay CLI
+        working-directory: .
+        run: cargo build --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration"
+
+      - name: Exercise A to C lexical and vector projections
+        working-directory: .
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+          RUST_MIN_STACK: "8388608"
+          ANATASE_TEST_SHADOW_PG_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/anatase_shadow_probe
+        run: |
+          export ANATASE_TEST_MIGRATION_BIN="$RUNNER_TEMP/anatase-turso-migration/debug/anatase-turso-migration"
+          admin=(psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1)
+          "${admin[@]}" -c 'CREATE DATABASE anatase_shadow_probe'
+          python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,search-turso --test turso_shadow_search -- --ignored --test-threads=1
+          # Each suite requires this exact database name and an empty schema.
+          "${admin[@]}" -c 'DROP DATABASE anatase_shadow_probe WITH (FORCE)' \
+            -c 'CREATE DATABASE anatase_shadow_probe'
+          python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,search-turso --test turso_gemma2_projection -- --ignored --test-threads=1
