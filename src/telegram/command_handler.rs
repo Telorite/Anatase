@@ -4,8 +4,8 @@ use std::future::Future;
 use teloxide::drafter::{DeliveryCertainty, DraftConfig, DraftFinishError, Drafter};
 #[cfg(feature = "ask")]
 use teloxide::types::{
-    InputFile, InputRichBlock, InputRichBlockParagraph, InputRichBlockSectionHeading,
-    InputRichBlockThinking, InputRichMessage, ReplyParameters, RichText,
+    InputFile, InputRichBlock, InputRichBlockSectionHeading, InputRichBlockThinking,
+    InputRichMessage, ReplyParameters, RichText,
 };
 use teloxide::{prelude::*, utils::command::BotCommands};
 #[cfg(feature = "ask")]
@@ -284,8 +284,8 @@ fn hidden_help_commands(
 ) -> Vec<&'static str> {
     let mut hidden = Vec::new();
 
-    // Never advertise pure diagnostics.
-    hidden.extend(["/db", "/emoji_ids"]);
+    // Keep diagnostics and the redundant alias callable without listing them in /help.
+    hidden.extend(["/db", "/emoji_ids", "/userstatus"]);
     if !stats_available(config, chat_id, is_private) {
         hidden.extend([
             "/stats_day",
@@ -1344,7 +1344,7 @@ fn ask_progress_message(progress: AskProgress) -> &'static str {
         AskProgress::SearchingChat => "🔎 Ищу и сверяю сообщения в истории чата…",
         AskProgress::CheckingExternalSources => "🌐 Проверяю внешние источники…",
         AskProgress::CheckingNotes => "📝 Проверяю сохранённые заметки…",
-        AskProgress::Computing => "🧮 Считаю в изолированной песочнице…",
+        AskProgress::Computing => "🧮 Считаю…",
         AskProgress::FormingAnswer => "✍️ Формирую ответ…",
     }
 }
@@ -1378,11 +1378,6 @@ fn ask_progress_preview(
         InputRichBlock::Thinking(InputRichBlockThinking {
             text: message.into(),
         }),
-        InputRichBlock::Paragraph(InputRichBlockParagraph {
-            text: "Исследование продолжается; финальный ответ появится в этом draft."
-                .to_owned()
-                .into(),
-        }),
     ])
 }
 
@@ -1404,17 +1399,11 @@ fn requester_identity(user: &teloxide::types::User) -> String {
 #[cfg(feature = "ask")]
 fn ask_failure_message(kind: AskFailureKind) -> &'static str {
     match kind {
-        AskFailureKind::Timeout => {
-            "Помощник не уложился в таймаут. Попробуй сузить вопрос или повторить позже."
-        }
-        AskFailureKind::ToolError => {
-            "Сейчас недоступен поиск по истории чата. Попробуй повторить запрос позже."
-        }
-        AskFailureKind::InvalidAction => {
-            "Модель не смогла завершить агентный ответ. Запрос можно повторить без изменений."
-        }
+        AskFailureKind::Timeout => "Не успел ответить. Попробуй сузить вопрос.",
+        AskFailureKind::ToolError => "Поиск по истории пока недоступен. Попробуй позже.",
+        AskFailureKind::InvalidAction => "Не получилось ответить. Попробуй ещё раз.",
         AskFailureKind::InvalidOutput | AskFailureKind::GenerationError => {
-            "Не смог подготовить ответ из-за временной ошибки модели или инструмента. Попробуй ещё раз чуть позже."
+            "Не получилось ответить. Попробуй чуть позже."
         }
     }
 }
@@ -1704,6 +1693,15 @@ mod tests {
                 "{unexpected} must be hidden from a stats-only chat help"
             );
         }
+    }
+
+    #[test]
+    fn help_omits_duplicate_alias_but_keeps_primary_command() {
+        let config = stats_only_config();
+        let tokens = help_command_tokens(&config, -1002, false);
+        assert!(tokens.iter().any(|token| token == "/userstats"));
+        assert!(!tokens.iter().any(|token| token == "/userstatus"));
+        assert!(Command::parse("/userstatus 42", "bot").is_ok());
     }
 
     #[test]

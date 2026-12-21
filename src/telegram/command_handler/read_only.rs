@@ -82,7 +82,7 @@ async fn dispatch_utility(
                         std::io::Error::other("database check failed").into(),
                     )
                 })?;
-            send_command_html(bot, msg, state, "PostgreSQL: OK").await?;
+            send_command_html(bot, msg, state, "База отвечает.").await?;
         }
         Command::Memory => {
             send_memory_notes(bot, msg.chat.id, &state.pool, command_audience(msg, state)).await?;

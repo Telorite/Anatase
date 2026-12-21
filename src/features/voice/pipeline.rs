@@ -68,42 +68,27 @@ pub async fn transcribe_reply(
     state: &AppState,
 ) -> anyhow::Result<VoiceEnqueueOutcome> {
     if !state.config.voice.enabled {
-        send_voice_command_message(
-            bot,
-            command_message,
-            "Расшифровка голосовых сейчас отключена.",
-        )
-        .await?;
+        send_voice_command_message(bot, command_message, "Расшифровка отключена.").await?;
         return Ok(VoiceEnqueueOutcome::NotTriggered);
     }
     if !voice_chat_is_supported(command_message, state) {
-        send_voice_command_message(
-            bot,
-            command_message,
-            "Эта команда доступна только в личном чате или основном чате.",
-        )
-        .await?;
+        send_voice_command_message(bot, command_message, "В этом чате расшифровка недоступна.")
+            .await?;
         return Ok(VoiceEnqueueOutcome::NotTriggered);
     }
 
-    let Some(reply) = command_message.reply_to_message() else {
+    let Some(reply) = command_message
+        .reply_to_message()
+        .filter(|reply| VoiceMedia::from_message(reply).is_some())
+    else {
         send_voice_command_message(
             bot,
             command_message,
-            "Ответьте командой /transcribe на voice, audio или кружок.",
+            "Ответь командой /transcribe на голосовое, аудиофайл или кружок.",
         )
         .await?;
         return Ok(VoiceEnqueueOutcome::NotTriggered);
     };
-    if VoiceMedia::from_message(reply).is_none() {
-        send_voice_command_message(
-            bot,
-            command_message,
-            "Нужен reply на voice, audio или кружок.",
-        )
-        .await?;
-        return Ok(VoiceEnqueueOutcome::NotTriggered);
-    }
 
     transcribe_media_message(reply, state).await
 }

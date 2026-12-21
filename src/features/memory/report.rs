@@ -1,7 +1,7 @@
 use sqlx::PgPool;
 use teloxide::prelude::*;
 
-use crate::telegram::html::{Html, bold, code, lines, paragraphs};
+use crate::telegram::html::{Html, bold, lines, paragraphs};
 use crate::telegram::service_messages::{self, MessageAudience};
 
 pub async fn send_memory_notes(
@@ -13,9 +13,9 @@ pub async fn send_memory_notes(
     let Some(audience) = audience else {
         return Ok(());
     };
-    let notes = sqlx::query_as::<_, (i32, Option<String>, Vec<String>, String)>(
+    let notes = sqlx::query_as::<_, (i32, Option<String>)>(
         r#"
-        select source_message_id, summary, entities, status
+        select source_message_id, summary
         from post_history_entries
         order by created_at desc
         limit 5
@@ -29,19 +29,16 @@ pub async fn send_memory_notes(
     })?;
 
     if notes.is_empty() {
-        service_messages::send_html(bot, chat_id, "Память пока пустая.", audience).await?;
+        service_messages::send_html(bot, chat_id, "Пока нет заметок о постах.", audience).await?;
         return Ok(());
     }
 
-    let text = paragraphs(notes.into_iter().map(
-        |(source_message_id, summary, entities, status)| {
-            lines([
-                bold(format!("Пост {source_message_id}")),
-                Html::text(summary.unwrap_or_else(|| "Без RAG-карточки".to_string())),
-                code(format!("{} · {}", status, entities.join(", "))),
-            ])
-        },
-    ))
+    let text = paragraphs(notes.into_iter().map(|(source_message_id, summary)| {
+        lines([
+            bold(format!("Пост {source_message_id}")),
+            Html::text(summary.unwrap_or_else(|| "Нет краткого описания".to_string())),
+        ])
+    }))
     .into_string();
 
     service_messages::send_html(bot, chat_id, text, audience).await?;
