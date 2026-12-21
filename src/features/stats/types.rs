@@ -14,7 +14,7 @@ pub struct UserActivity {
     pub reactions_received: i64,
 }
 
-pub use anatase_engine_api::StatsPeriod;
+pub use anatase_engine_api::{RankingLookback, StatsPeriod};
 
 pub use anatase_commands::StatsRender;
 
@@ -162,7 +162,7 @@ pub struct BotCommentStats {
 
 #[derive(Clone)]
 pub struct TopMessagesReportData {
-    pub lookback: Option<StatsPeriod>,
+    pub lookback: Option<RankingLookback>,
     pub users: Vec<TopMessageUser>,
 }
 

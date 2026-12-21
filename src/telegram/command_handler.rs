@@ -1576,22 +1576,33 @@ mod tests {
 
     #[test]
     fn topmsg_accepts_one_positional_lookback_and_retains_output_flags() {
-        use crate::features::stats::types::StatsPeriod::{Day, Month, Week};
+        use crate::features::stats::types::RankingLookback;
         for (text, lookback, invalid) in [
             ("/topmsg", None, false),
-            ("/topmsg 1d", Some(Day), false),
-            ("/topmsg@bot 7d", Some(Week), false),
-            ("/topmsg 1m", Some(Month), false),
-            ("/topmsg 30d", Some(Month), false),
+            ("/topmsg 1d", Some(1), false),
+            ("/topmsg@bot 7d", Some(7), false),
+            ("/topmsg 1m", Some(30), false),
+            ("/topmsg 30d", Some(30), false),
             ("/topmsg 7d 1m", None, true),
             ("/topmsg unknown", None, true),
+            ("/topmsg 2D", Some(2), false),
+            ("/topmsg 3w", Some(21), false),
+            ("/topmsg 2m", Some(60), false),
+            ("/topmsg 65535d", Some(65535), false),
+            ("/topmsg 65536d", None, true),
+            ("/topmsg 65535m", None, true),
+            ("/topmsg 0d", None, true),
+            ("/topmsg -1d", None, true),
+            ("/topmsg +2w", None, true),
+            ("/topmsg 1.5d", None, true),
+            ("/topmsg 3h", None, true),
         ] {
             assert!(matches!(Command::parse(text, "bot"), Ok(Command::TopMsg(a))
-                if a.lookback == lookback && a.invalid == invalid));
+                if a.lookback.map(RankingLookback::days) == lookback && a.invalid == invalid));
         }
         assert!(
             matches!(Command::parse("/topmsg 7d -p -e", "bot"), Ok(Command::TopMsg(a))
-            if a.lookback == Some(Week) && a.output.render == StatsRender::Html && a.output.ephemeral)
+            if a.lookback.map(RankingLookback::days) == Some(7) && a.output.render == StatsRender::Html && a.output.ephemeral)
         );
     }
 

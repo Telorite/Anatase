@@ -5,7 +5,7 @@ use tg_ai_bot_teloxide::features::stats::{
         rolling_ranking_window, top_message_users, top_message_users_in_window, top_word_users,
         user_top_words,
     },
-    types::{ReportWindow, StatsPeriod},
+    types::{RankingLookback, ReportWindow},
 };
 
 #[tokio::test]
@@ -101,13 +101,9 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
             .collect::<Vec<_>>(),
         [(2, 3), (3, 2)]
     );
-    for (period, hours) in [
-        (StatsPeriod::Day, 24),
-        (StatsPeriod::Week, 168),
-        (StatsPeriod::Month, 720),
-    ] {
-        let w = rolling_ranking_window(&pool, period).await?;
-        assert_eq!((w.end_at - w.start_at).num_hours(), hours);
+    for days in [1_u16, 2, 7, 21, 30, 60, u16::MAX] {
+        let w = rolling_ranking_window(&pool, RankingLookback::from_days(days).unwrap()).await?;
+        assert_eq!((w.end_at - w.start_at).num_hours(), i64::from(days) * 24);
     }
     Ok(())
 }

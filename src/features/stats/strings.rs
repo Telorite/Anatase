@@ -14,7 +14,8 @@ pub struct StatsStrings {
     // Report frames.
     pub report_title: &'static str,
     pub period_since: &'static str,
-    pub rolling_rank_periods: [&'static str; 3],
+    pub rolling_last: &'static str,
+    pub rolling_day_unit: &'static str,
     pub all_time: &'static str,
     pub latest_snapshot: &'static str,
     pub ranked_scope: &'static str,
@@ -167,7 +168,8 @@ impl StatsStrings {
             period_month: "месяц",
             report_title: "Статистика за",
             period_since: "Период с",
-            rolling_rank_periods: ["Последние 24 часа", "Последние 7 дней", "Последние 30 дней"],
+            rolling_last: "Последние",
+            rolling_day_unit: "дн.",
             all_time: "Сохранённая история",
             latest_snapshot: "Реакции — последние сохранённые снимки сообщений",
             ranked_scope: "Голосовые входят в медиа; ссылки считаются по сообщениям",
@@ -304,12 +306,19 @@ impl StatsStrings {
     }
     /// Period name for report titles. Kept here (not on the enum) so a
     /// future locale replaces wording without touching data types.
-    pub fn ranking_period(&self, period: Option<StatsPeriod>) -> &'static str {
+    pub fn ranking_period(
+        &self,
+        period: Option<super::types::RankingLookback>,
+    ) -> std::borrow::Cow<'static, str> {
         match period {
-            None => self.all_time,
-            Some(StatsPeriod::Day) => self.rolling_rank_periods[0],
-            Some(StatsPeriod::Week) => self.rolling_rank_periods[1],
-            Some(StatsPeriod::Month) => self.rolling_rank_periods[2],
+            None => self.all_time.into(),
+            Some(lookback) => format!(
+                "{} {} {}",
+                self.rolling_last,
+                lookback.days(),
+                self.rolling_day_unit
+            )
+            .into(),
         }
     }
 
@@ -338,7 +347,8 @@ impl StatsStrings {
             period_month: "month",
             report_title: "Stats for",
             period_since: "Period since",
-            rolling_rank_periods: ["Last 24 hours", "Last 7 days", "Last 30 days"],
+            rolling_last: "Last",
+            rolling_day_unit: "d",
             all_time: "Saved history",
             latest_snapshot: "Reactions — latest saved snapshots per message",
             ranked_scope: "Voice is included in media; links count messages, not URLs",

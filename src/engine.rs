@@ -222,6 +222,23 @@ pub(crate) struct UserStatsService<'a> {
     pub trace_id: u64,
 }
 
+// A username is resolved by the scoped alias lookup in the report.  Until
+// then never hydrate the sender/reply author in place of that explicit target.
+fn user_stats_refresh_target(target: Option<&str>, fallback: Option<i64>) -> Option<i64> {
+    match target {
+        None => fallback,
+        Some(explicit) => explicit.trim().trim_start_matches('@').parse().ok(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_stats_username_does_not_refresh_unrelated_fallback() {
+    assert_eq!(user_stats_refresh_target(None, Some(11)), Some(11));
+    assert_eq!(user_stats_refresh_target(Some("33"), Some(22)), Some(33));
+    assert_eq!(user_stats_refresh_target(Some("@explicit"), Some(22)), None);
+}
+
 impl anatase_engine_api::UserStatistics for UserStatsService<'_> {
     type Report = (
         i64,
@@ -232,9 +249,7 @@ impl anatase_engine_api::UserStatistics for UserStatsService<'_> {
         let pool = self.engine.pool;
         let (bot, reply_user_id, trace_id) = (self.bot, self.reply_user_id, self.trace_id);
         let profile_refresh_started = Instant::now();
-        let refresh_user_id = target
-            .and_then(|id| id.parse::<i64>().ok())
-            .or(reply_user_id);
+        let refresh_user_id = user_stats_refresh_target(target, reply_user_id);
         if let Some(user_id) = refresh_user_id {
             service::refresh_user_profile(bot, pool, stats_scope_chat_id, user_id, trace_id).await;
         }

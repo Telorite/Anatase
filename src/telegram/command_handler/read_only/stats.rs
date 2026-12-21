@@ -8,13 +8,8 @@ use anatase_commands::{Report, StatsCommand as Request};
 
 use super::CommandContext;
 
-pub(super) async fn dispatch(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    msg: &Message,
-    state: &AppState,
-    command: Command,
-) -> ResponseResult<()> {
-    let request = match command {
+fn request_from_command(command: Command) -> Request {
+    match command {
         Command::UserStats(a) | Command::UserStatus(a) => Request::User(a),
         Command::Me(a) => Request::Me(a),
         Command::Status(a) => Request::Status(a),
@@ -26,7 +21,16 @@ pub(super) async fn dispatch(
         Command::TopReact(a) => Request::Reactions(a),
         Command::TopWord(a) => Request::Word(a),
         _ => unreachable!("only statistics commands"),
-    };
+    }
+}
+
+pub(super) async fn dispatch(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+    command: Command,
+) -> ResponseResult<()> {
+    let request = request_from_command(command);
     let output = request.output();
     let context = CommandContext::new(bot, msg, state, output.ephemeral);
     let Some(audience) = context.audience.0 else {
@@ -42,8 +46,7 @@ pub(super) async fn dispatch(
     };
     let strings = StatsStrings::for_locale(&state.config.stats_locale);
     let render = output.render;
-    const TOP_USAGE: &str =
-        "Использование: /topmsg [1d|7d|30d]. 1m = 30 дней, без аргумента — весь архив.";
+    const TOP_USAGE: &str = "Использование: /topmsg 2d, 3w или 2m. d — дни, w — недели, m — по 30 дней. Без аргумента — весь архив.";
     const USAGE: &str =
         "Использование: /topword слово или фраза. Ищет целые слова без учёта регистра.";
     match request.handle(&engine, &rankings, &users).await {
@@ -128,6 +131,41 @@ fn resolve_user_stats_target(
 mod tests {
     use super::resolve_user_stats_target;
     use crate::features::stats::types::StatsRender;
+
+    #[test]
+    fn telegram_reply_targets_me_sender_and_userstats_reply_author() {
+        use super::super::{Actor, ReadOnlyRoute, route_kind};
+        use crate::telegram::commands::Command;
+        use teloxide::types::Message;
+        use teloxide::utils::command::BotCommands;
+
+        let chat = serde_json::json!({"id":-100111,"type":"supergroup","title":"fixture"});
+        for (text, explicit, target) in [
+            ("/me", None, Some(11)),
+            ("/me@fixturebot -p", None, Some(11)),
+            ("/userstats", None, Some(22)),
+            ("/userstatus", None, Some(22)),
+            ("/me @explicit", Some("@explicit"), Some(11)),
+            ("/userstats 33", Some("33"), Some(22)),
+        ] {
+            let msg: Message = serde_json::from_value(serde_json::json!({
+                "message_id":10,"date":1700000000,"chat":chat,"text":text,
+                "from":{"id":11,"is_bot":false,"first_name":"sender"},
+                "reply_to_message":{"message_id":9,"date":1699999999,"chat":chat,
+                    "from":{"id":22,"is_bot":false,"first_name":"reply"},"text":"fixture"}
+            }))
+            .unwrap();
+            let command = Command::parse(msg.text().unwrap(), "fixturebot").unwrap();
+            assert_eq!(route_kind(&command), Some(ReadOnlyRoute::Statistics));
+            let request = super::request_from_command(command);
+            let actor = Actor::from_message(&msg);
+            assert_eq!(request.target(), explicit);
+            assert_eq!(
+                request.fallback(actor.reply_user_id, actor.sender_user_id),
+                target
+            );
+        }
+    }
 
     #[test]
     fn me_without_target_ignores_reply_author() {

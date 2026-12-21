@@ -7,7 +7,7 @@
 //! use anatase_engine_api::{Statistics,StatsPeriod};
 //! fn other_chat(engine: &impl Statistics) { engine.report(StatsPeriod::Day, 123); }
 //! ```
-use anatase_engine_api::{Failure, Statistics, StatsPeriod};
+use anatase_engine_api::{Failure, RankingLookback, Statistics, StatsPeriod};
 
 use anatase_engine_api::{Ranking, Rankings, UserStatistics};
 
@@ -110,7 +110,7 @@ pub struct PeriodArgs {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopArgs {
-    pub lookback: Option<StatsPeriod>,
+    pub lookback: Option<RankingLookback>,
     pub output: Output,
     pub invalid: bool,
 }
@@ -119,18 +119,28 @@ impl std::str::FromStr for TopArgs {
     type Err = std::convert::Infallible;
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let cleaned = strip_output_flags(raw);
-        let lookback = match cleaned.to_ascii_lowercase().as_str() {
-            "1d" => Some(StatsPeriod::Day),
-            "7d" => Some(StatsPeriod::Week),
-            "30d" | "1m" => Some(StatsPeriod::Month),
-            _ => None,
-        };
+        let lookback = parse_ranking_lookback(&cleaned);
         Ok(Self {
             output: raw.parse()?,
             lookback,
             invalid: !cleaned.is_empty() && lookback.is_none(),
         })
     }
+}
+
+fn parse_ranking_lookback(raw: &str) -> Option<RankingLookback> {
+    let (&unit, digits) = raw.as_bytes().split_last()?;
+    let scale = match unit.to_ascii_lowercase() {
+        b'd' => 1,
+        b'w' => 7,
+        b'm' => 30,
+        _ => return None,
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let value = std::str::from_utf8(digits).ok()?.parse::<u16>().ok()?;
+    RankingLookback::from_days(value.checked_mul(scale)?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

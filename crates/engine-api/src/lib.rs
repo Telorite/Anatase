@@ -9,6 +9,20 @@ pub enum StatsPeriod {
     Month,
 }
 
+/// Positive rolling whole days, distinct from an editorial statistics period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RankingLookback(std::num::NonZeroU16);
+
+impl RankingLookback {
+    pub fn from_days(days: u16) -> Option<Self> {
+        std::num::NonZeroU16::new(days).map(Self)
+    }
+
+    pub const fn days(self) -> u16 {
+        self.0.get()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Denied,
@@ -71,7 +85,7 @@ pub fn first_chars(text: &str, limit: usize) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ranking<'a> {
     TopMessages,
-    TopMessagesSince(StatsPeriod),
+    TopMessagesSince(RankingLookback),
     BottomMessages,
     Reactions,
     Word(&'a str),

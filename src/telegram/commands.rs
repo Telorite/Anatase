@@ -186,7 +186,7 @@ pub enum Command {
     Status(PeriodArgs),
     #[command(
         rename = "topmsg",
-        description = "топ по сообщениям; /topmsg [1d|7d|30d] (1m = 30 дней)"
+        description = "топ по сообщениям; /topmsg [2d|3w|2m], 1m = 30 дней"
     )]
     TopMsg(TopArgs),
     #[command(

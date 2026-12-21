@@ -1,7 +1,8 @@
 use sqlx::PgPool;
 
 use crate::features::stats::types::{
-    ChatStatsSummary, ReportWindow, StatsPeriod, UserActivity, UserModerationSummary,
+    ChatStatsSummary, RankingLookback, ReportWindow, StatsPeriod, UserActivity,
+    UserModerationSummary,
 };
 
 /// Telegram's built-in service account. It is excluded from human activity rankings.
@@ -282,14 +283,17 @@ pub async fn report_window(pool: &PgPool, period: StatsPeriod) -> anyhow::Result
 
 pub async fn rolling_ranking_window(
     pool: &PgPool,
-    period: StatsPeriod,
+    lookback: RankingLookback,
 ) -> anyhow::Result<ReportWindow> {
-    let start = match period {
-        StatsPeriod::Day => "now() - interval '24 hours'",
-        StatsPeriod::Week => "now() - interval '168 hours'",
-        StatsPeriod::Month => "now() - interval '720 hours'",
-    };
-    resolve_window(pool, start).await
+    let (end_at, chat_day_index): (chrono::DateTime<chrono::Utc>, i64) = sqlx::query_as(
+        "select now(), (date_trunc('day',now() at time zone 'Europe/Moscow' - interval '5 hours')::date - date '1970-01-01')::bigint",
+    )
+    .fetch_one(pool)
+    .await?;
+    let start_at = end_at
+        .checked_sub_days(chrono::Days::new(u64::from(lookback.days())))
+        .ok_or_else(|| anyhow::anyhow!("ranking lookback outside representable timestamps"))?;
+    Ok(ReportWindow::new(start_at, end_at, chat_day_index))
 }
 
 async fn resolve_window(pool: &PgPool, start_sql: &str) -> anyhow::Result<ReportWindow> {

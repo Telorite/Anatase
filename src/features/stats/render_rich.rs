@@ -661,10 +661,10 @@ mod tests {
     #[test]
     fn ranking_shows_exact_rolling_period_without_claiming_all_archive() {
         let mut data = ranked_fixture();
-        data.lookback = Some(crate::features::stats::types::StatsPeriod::Month);
+        data.lookback = crate::features::stats::types::RankingLookback::from_days(60);
         let strings = StatsStrings::russian();
         let report = top_messages(&data, &strings);
-        assert!(report.contains("Последние 30 дней"));
+        assert!(report.contains("Последние 60 дн."));
         assert!(!report.contains(strings.all_time));
     }
 

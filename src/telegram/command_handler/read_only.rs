@@ -109,6 +109,15 @@ struct Actor {
     sender_user_id: Option<i64>,
 }
 
+impl Actor {
+    fn from_message(message: &Message) -> Self {
+        Self {
+            reply_user_id: super::reply_user_id(message),
+            sender_user_id: super::sender_user_id(message),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Audience(Option<MessageAudience>);
 
@@ -129,10 +138,7 @@ impl<'a> CommandContext<'a> {
         Self {
             bot,
             state,
-            actor: Actor {
-                reply_user_id: super::reply_user_id(message),
-                sender_user_id: super::sender_user_id(message),
-            },
+            actor: Actor::from_message(message),
             audience: Audience(super::command_audience_with_ephemeral_override(
                 message, state, ephemeral,
             )),

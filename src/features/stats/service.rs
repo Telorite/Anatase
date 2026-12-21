@@ -129,7 +129,7 @@ pub async fn top_messages_since_report_data(
     pool: &PgPool,
     chat_id: i64,
     limit: i64,
-    period: crate::features::stats::types::StatsPeriod,
+    period: crate::features::stats::types::RankingLookback,
 ) -> anyhow::Result<TopMessagesReportData> {
     let window = repo::rolling_ranking_window(pool, period).await?;
     let users = repo::top_message_users_in_window(pool, chat_id, limit, window)
