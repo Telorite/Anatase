@@ -1,0 +1,27 @@
+[Unit]
+Description=Anatase private staging MCP (%i, rootless Podman)
+
+[Container]
+# Use the immutable ID of the same approved OCI archive as the staging bot.
+Image=sha256:REPLACE_WITH_IMAGE_ID
+Pull=never
+ContainerName=anatase-mcp-%i
+UserNS=keep-id
+User=%U
+Group=%G
+# Pre-create this dedicated per-instance network using podman network create --internal.
+# Never use host networking with this container listener.
+Network=anatase-mcp-%i
+EnvironmentFile=%h/.config/anatase/%i/mcp.env
+Volume=%h/.config/anatase/%i/mcp-config:/run/anatase/config:ro,Z
+Entrypoint=/usr/local/bin/nedonews_mcp_http
+Exec=--staging-sidecar %i
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev,size=16m
+NoNewPrivileges=true
+DropCapability=all
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45

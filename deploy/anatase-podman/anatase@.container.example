@@ -16,8 +16,10 @@ ReadOnly=true
 Tmpfs=/tmp:rw,nosuid,nodev,size=64m
 NoNewPrivileges=true
 DropCapability=all
+# Leave room for the 120s bounded worker drain before Podman sends SIGKILL.
+StopTimeout=135
 
 [Service]
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=45
+TimeoutStopSec=155

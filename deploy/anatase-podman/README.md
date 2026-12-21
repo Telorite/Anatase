@@ -52,7 +52,37 @@ host-based **Ask Python sandbox** is not supported by this container profile
 (it needs dedicated host process/user setup); do not mount a host Podman
 socket, add privileged mode, or silently turn it off in an existing
 production profile. **YouTube subtitles** need a separately reviewed
-`yt-dlp` runtime; it is not installed here. MCP helper binaries are bundled,
-but its non-polling sidecar, public port/ACL and child configuration require
-separate reviewed wiring. Keep these profiles on the native deployment
-until their equivalent container paths pass staging.
+`yt-dlp` runtime; it is not installed here. MCP helper binaries are bundled. Do not switch public MCP or the native
+Ask-child setup based on the private staging check below.
+
+## Private MCP sidecar staging only
+
+Use the bundled `nedonews_mcp_http` from the same pinned OCI image. This is a
+separate user unit, not a second poller or migrator. It runs the existing
+RMCP read model with no Telegram, YouTube, or embedding provider configured.
+The existing manifest and PostgreSQL scope validation still apply. The mode
+also requires the exact unit/profile instance, expected database, and a real
+restricted `nedobot_mcp_ro` login. It does not create roles, change grants or
+provision scopes. `[public_mcp].enabled = true` in the staging profile opts into
+the existing HTTP tool contract; the host exposure still comes from Podman.
+
+1. Pre-create one dedicated rootless network per staging instance:
+   `podman network create --internal anatase-mcp-<instance>`. Make its already
+   provisioned staging PostgreSQL reachable on only that instance network.
+   Do not use host networking or mount the Podman socket.
+2. Place the instance profile and reviewed manifest in
+   `~/.config/anatase/<instance>/mcp-config/`; use a separate mode-0600
+   `~/.config/anatase/<instance>/mcp.env` with that database's restricted
+   credentials. Do not copy the bot's token or writer/migration DSN.
+3. Render the image ID in `anatase-mcp@.container.example`. Only if host
+   access is needed, add the accompanying instance-specific Quadlet drop-in
+   with a unique loopback port. The listener binds port 8787 inside the
+   container; any peer intentionally attached to its network can reach it.
+   Do not place a reverse proxy in front or expose a non-loopback host port.
+   This mode is **not** per-user authentication; anyone on that host with
+   loopback access can call the allowlisted tools.
+4. On approved staging, inspect `systemctl --user cat anatase-mcp@<instance>`
+   after daemon-reload. Start only that instance; check `podman port` reports
+   only `127.0.0.1`, then initialize/list and run a scoped read. Stop it and
+   verify the port disappears. For a profile, database, role, or manifest
+   mismatch, startup must stop before opening an HTTP listener.

@@ -1,0 +1,4 @@
+[Container]
+# Copy to anatase-mcp@<instance>.container.d/10-loopback.conf and select a
+# unique host port per instance. Never publish without the 127.0.0.1 prefix.
+PublishPort=127.0.0.1:18787:8787
