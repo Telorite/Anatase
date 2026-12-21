@@ -321,7 +321,11 @@ pub async fn run() -> anyhow::Result<()> {
             .sqlite_path
             .as_deref()
             .expect("enabled spam reputation config was validated");
-        let store = SpamReputationStore::connect(path).await?;
+        let store = SpamReputationStore::connect_with_permissions(
+            path,
+            config.community.spam_reputation.sqlite_file_permissions,
+        )
+        .await?;
         let chat_ids = features::spam_reputation::reputation_chat_ids(&config);
         match store
             .synchronize_instance(&pool, &config.community.instance.id, &chat_ids)

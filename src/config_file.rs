@@ -394,6 +394,16 @@ fn default_captcha_ttl_sec() -> i64 {
     600
 }
 
+/// Filesystem ownership policy for the shared reputation SQLite.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SqliteFilePermissions {
+    #[default]
+    Private,
+    /// The operator pre-creates the database and controls its Unix group/ACL.
+    OperatorManaged,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpamReputationConfig {
@@ -401,6 +411,8 @@ pub struct SpamReputationConfig {
     pub enabled: bool,
     #[serde(default)]
     pub sqlite_path: Option<String>,
+    #[serde(default)]
+    pub sqlite_file_permissions: SqliteFilePermissions,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

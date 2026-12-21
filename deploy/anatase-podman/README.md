@@ -86,3 +86,19 @@ the existing HTTP tool contract; the host exposure still comes from Podman.
    only `127.0.0.1`, then initialize/list and run a scoped read. Stop it and
    verify the port disappears. For a profile, database, role, or manifest
    mismatch, startup must stop before opening an HTTP listener.
+
+### Sharing a pre-provisioned spam-reputation database
+
+The default is `sqlite_file_permissions = "private"` (the application sets mode
+`0600`). Separate rootless instances sharing one SQLite database can explicitly
+set `sqlite_file_permissions = "operator_managed"` in `[spam_reputation]` on
+Unix. Pre-create the database and parent directory, and grant only the intended
+service identities access to the database, directory, and recreated SQLite
+sidecars using a dedicated group or named ACLs. The app rejects symlinks and
+access for others; it does not change the supplied ACL or create a missing DB.
+Configure the directory's default ACL as well, and use one underlying directory
+mount for all instances so SQLite locks, WAL, and SHM stay shared.
+
+All applications that open this database must use the shared policy. An older
+binary that resets the file to mode `0600` can revoke access for the other
+instances on restart, even if they already started successfully.
