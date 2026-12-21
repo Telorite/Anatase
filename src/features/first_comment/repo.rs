@@ -2,10 +2,10 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use teloxide::RequestError;
 
-use crate::features::first_comment::render::ChatLinkTarget;
+use crate::features::first_comment::render::{ChatLinkTarget, strip_links_safe};
 use crate::features::jobs::claim::CasResult;
 use crate::llm::types::LlmTransportError;
-use crate::text::{normalize_ai_markers, strip_links};
+use crate::text::normalize_ai_markers;
 
 const POST_COMMENT_PROCESSING_LEASE_SECONDS: i64 = 10 * 60;
 const POST_COMMENT_DELIVERY_LEASE_SECONDS: i64 = 60;
@@ -898,7 +898,7 @@ pub async fn load_chat_link_targets(
 }
 
 fn normalize_comment_text(text: &str) -> String {
-    normalize_ai_markers(&strip_links(text))
+    normalize_ai_markers(&strip_links_safe(text))
 }
 
 #[cfg(test)]

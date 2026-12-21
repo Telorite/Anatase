@@ -1,3 +1,10 @@
+#[cfg(test)]
+use anatase_commands::StatsRender;
+pub use anatase_commands::{Output, PeriodArgs, UserStatsArgs, WordArgs};
+#[cfg(test)]
+pub(crate) use anatase_commands::{
+    parse_top_word_args, parse_user_stats_args, status_period_from_args,
+};
 use teloxide::utils::command::BotCommands;
 
 #[cfg(test)]
@@ -20,7 +27,7 @@ mod top_word_tests {
     fn topword_command_parses_the_word_and_render_flag() {
         assert!(matches!(
             Command::parse("/topword амудятел -p", "nedobot"),
-            Ok(Command::TopWord(args)) if args == "амудятел -p"
+            Ok(Command::TopWord(args)) if args.word.as_deref()==Some("амудятел") && args.output.render==crate::features::stats::types::StatsRender::Html
         ));
     }
 
@@ -167,51 +174,51 @@ pub enum Command {
     )]
     ChannelOps(String),
     #[command(description = "статистика за текущий день с 05:00 МСК; [-r|-p] [-e]")]
-    StatsDay(String),
+    StatsDay(Output),
     #[command(description = "статистика за текущую неделю с понедельника 05:00 МСК; [-r|-p] [-e]")]
-    StatsWeek(String),
+    StatsWeek(Output),
     #[command(description = "статистика за текущий месяц с 1 числа 05:00 МСК; [-r|-p] [-e]")]
-    StatsMonth(String),
+    StatsMonth(Output),
     #[command(
         rename = "status",
         description = "статистика: /status day|week|month [-r|-p] [-e]"
     )]
-    Status(String),
+    Status(PeriodArgs),
     #[command(
         rename = "topmsg",
         description = "топ 20 пользователей по сообщениям; [-r|-p] [-e]"
     )]
-    TopMsg(String),
+    TopMsg(Output),
     #[command(
         rename = "topword",
         description = "топ 20 пользователей по употреблению слова; /topword <слово> [-r|-p] [-e]"
     )]
-    TopWord(String),
+    TopWord(WordArgs),
     #[command(
         rename = "topreact",
         description = "топ 20 сообщений по реакциям со ссылками; [-r|-p] [-e]"
     )]
-    TopReact(String),
+    TopReact(Output),
     #[command(
         rename = "bottommsg",
         description = "20 самых молчаливых пользователей; [-r|-p] [-e]"
     )]
-    BottomMsg(String),
+    BottomMsg(Output),
     #[command(
         rename = "userstats",
         description = "статистика пользователя: /userstats <id|username> [-r|-p] [-e], или reply на сообщение"
     )]
-    UserStats(String),
+    UserStats(UserStatsArgs),
     #[command(
         rename = "userstatus",
         description = "alias /userstats: /userstatus <id|username> [-r|-p] [-e], или reply"
     )]
-    UserStatus(String),
+    UserStatus(UserStatsArgs),
     #[command(
         rename = "me",
         description = "своя статистика: /me [-r|-p] [-e]; явная цель /me <id|username> — как /userstats"
     )]
-    Me(String),
+    Me(UserStatsArgs),
 }
 
 #[cfg(all(test, feature = "moderation"))]
@@ -357,5 +364,21 @@ mod command_inventory_tests {
     #[test]
     fn format_test_command_is_not_registered_without_auto_comment_feature() {
         assert!(Command::parse("/format_test synthetic", "nedobot").is_err());
+    }
+}
+
+#[test]
+fn addressed_alias_and_flags_keep_the_same_target() {
+    for name in ["userstats", "userstatus", "me"] {
+        let input = format!("/{name}@NedoBot -r -e @name --plain");
+        let (Command::UserStats(a) | Command::UserStatus(a) | Command::Me(a)) =
+            Command::parse(&input, "nedobot").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(a.target.as_deref(), Some("@name"));
+        assert!(a.ephemeral);
+        assert_eq!(a.render, StatsRender::Html);
+        assert!(Command::parse(&input, "someone_else").is_err());
     }
 }

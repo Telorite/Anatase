@@ -15,12 +15,11 @@ const ROUTES: &[&str] = &[
     "voice_cleanup",
     "search_extract",
     "new_user_audit",
-    "ask",
 ];
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     ensure_no_arguments()?;
 
     let config = Config::from_env()?;
@@ -37,8 +36,16 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    for route in ROUTES {
-        let is_new_user_audit = *route == "new_user_audit";
+    // Probe the route the runtime actually uses for /ask, which may be
+    // a custom agent profile route rather than the literal "ask".
+    let mut routes: Vec<String> = ROUTES.iter().map(|route| route.to_string()).collect();
+    let ask_route = config.ask_agent_route().to_string();
+    if !routes.contains(&ask_route) {
+        routes.push(ask_route);
+    }
+    for route in &routes {
+        let route = route.as_str();
+        let is_new_user_audit = route == "new_user_audit";
         let image_base64 = match (
             is_new_user_audit,
             std::env::var("LLM_PROFILE_SMOKE_IMAGE_PATH"),

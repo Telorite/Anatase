@@ -7,7 +7,7 @@
 use chrono::{Duration, Utc};
 use sqlx::{FromRow, PgPool};
 use teloxide_antispam::flood::{
-    ConversationMessage, FloodAssessment, FloodMetricKind, MAX_WINDOW_MESSAGES, analyze_window,
+    ConversationMessage, FloodAssessment, FloodMetricKind, MAX_TOTAL_TOKENS, MAX_WINDOW_MESSAGES, analyze_window,
 };
 
 use crate::telegram::entities::deserialize_stored_message;
@@ -86,17 +86,51 @@ pub(crate) async fn seed_window_messages(
 
     let mut messages = Vec::with_capacity(rows.len());
     for row in rows {
-        let message = deserialize_stored_message(row.raw_json)?;
-        let event_at = u64::try_from(message.date.timestamp_micros())
-            .map_err(|_| anyhow::anyhow!("stored message timestamp predates Unix epoch"))?;
-        if let Some(projected) = crate::features::conversation_window::project_message(
-            &message,
-            row.message_id,
-            event_at,
-        ) {
+        // One unparseable stored row must not blind the whole window on
+        // every subsequent message until it ages out; skip it (the
+        // window is already marked incomplete).
+        let message = match deserialize_stored_message(row.raw_json) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(
+                    chat_id,
+                    message_id = row.message_id,
+                    %error,
+                    "flood shadow: skipping undeserializable stored message"
+                );
+                continue;
+            }
+        };
+        let Ok(event_at) = u64::try_from(message.date.timestamp_micros()) else {
+            tracing::warn!(
+                chat_id,
+                message_id = row.message_id,
+                "flood shadow: skipping message with pre-epoch timestamp"
+            );
+            continue;
+        };
+        if let Some(projected) = crate::features::conversation_window::project_message(&message, row.message_id, event_at) {
             messages.push(projected);
         }
     }
+    // analyze_window rejects the whole window above MAX_TOTAL_TOKENS;
+    // enforce the budget here (newest messages keep their tokens) so one
+    // long-post window does not blind the shadow until it ages out.
+    let mut remaining = MAX_TOTAL_TOKENS;
+    let mut kept_reversed: Vec<ConversationMessage> = Vec::with_capacity(messages.len());
+    for mut message in messages.into_iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        if message.tokens.len() > remaining {
+            message.tokens.truncate(remaining);
+        }
+        remaining -= message.tokens.len();
+        kept_reversed.push(message);
+    }
+    kept_reversed.reverse();
+    let messages = kept_reversed;
+
     Ok(messages)
 }
 

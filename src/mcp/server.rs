@@ -217,7 +217,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.count_messages",
-        description = "Точно считает matching-сообщения публичного чата по тем же фильтрам, что и chat.search_messages. Используй для вопросов 'сколько сообщений', 'в скольких сообщениях' и явного количества написанных сообщений. Поле query можно опустить для structural count. Для точных типов используй has_photo, has_video, has_document, has_audio, has_voice, has_sticker, has_animation, has_video_note или has_live_photo; has_media означает любой file-bearing тип из этого списка. reply_to_message_id выбирает ответы на конкретное сообщение, has_reply фильтрует, является ли само сообщение reply; он не означает, что на сообщение кто-то ответил. include_forwards добавляет все пересылки к обычным сообщениям, is_forwarded фильтрует любую пересылку, а is_automatic_forward — только автоматическую пересылку. В результатах is_forwarded=true означает, что автор строки не обязательно является автором исходного текста; forwarded_from показывает источник, если он известен. Не используй как число событий, уникальных авторов или вхождений внутри сообщения."
+        description = "Точно считает matching-сообщения публичного чата по тем же фильтрам, что и chat.search_messages, но по лексическому совпадению: total_count гибридного поиска может дополнительно включать семантических кандидатов (relevance >= 0.6) и потому быть больше этого счётчика. Используй для вопросов 'сколько сообщений', 'в скольких сообщениях' и явного количества написанных сообщений. Поле query можно опустить для structural count. Для точных типов используй has_photo, has_video, has_document, has_audio, has_voice, has_sticker, has_animation, has_video_note или has_live_photo; has_media означает любой file-bearing тип из этого списка. reply_to_message_id выбирает ответы на конкретное сообщение, has_reply фильтрует, является ли само сообщение reply; он не означает, что на сообщение кто-то ответил. include_forwards добавляет все пересылки к обычным сообщениям, is_forwarded фильтрует любую пересылку, а is_automatic_forward — только автоматическую пересылку. В результатах is_forwarded=true означает, что автор строки не обязательно является автором исходного текста; forwarded_from показывает источник, если он известен. Не используй как число событий, уникальных авторов или вхождений внутри сообщения."
     )]
     async fn count_messages(
         &self,
@@ -273,7 +273,7 @@ impl ChatMcpServer {
 
     #[tool(
         name = "chat.get_message",
-        description = "Возвращает сообщение по его ID. Для RichMessage добавляет безопасную typed-проекцию дерева блоков; передавайте rich_message_offset и rich_message_limit для постраничного чтения (по умолчанию первые 20 блоков)."
+        description = "Возвращает сообщение по его ID. Для опросов message.poll содержит снимок, время и ограничения видимости. Текущие счётчики открытого опроса неизвестны. Для RichMessage добавляет безопасную typed-проекцию дерева блоков; передавайте rich_message_offset и rich_message_limit для постраничного чтения (по умолчанию первые 20 блоков)."
     )]
     async fn get_message(
         &self,
@@ -586,7 +586,7 @@ mod tests {
 
         let scenario = tokio::time::timeout(Duration::from_secs(300), async {
             sqlx::query(
-                "insert into telegram_messages (chat_id, message_id, has_photo, raw_json) values ($1, $2, true, jsonb_build_object('photo', jsonb_build_array(jsonb_build_object('file_id', $3, 'file_size', 5))))",
+                "insert into telegram_messages (chat_id, message_id, user_id, has_photo, raw_json) values ($1, $2, 424242, true, jsonb_build_object('photo', jsonb_build_array(jsonb_build_object('file_id', $3, 'file_size', 5))))",
             )
             .bind(public_chat)
             .bind(visible_id)

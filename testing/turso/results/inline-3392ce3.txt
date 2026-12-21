@@ -1,0 +1,25 @@
+rows=2260000 batch=4096 spool_s=0.482 VmHWM:	   23652 kB
+imported=131072 VmHWM:	   51364 kB
+imported=262144 VmHWM:	   60244 kB
+imported=393216 VmHWM:	   68776 kB
+imported=524288 VmHWM:	   81884 kB
+imported=655360 VmHWM:	   82808 kB
+imported=786432 VmHWM:	   87864 kB
+imported=917504 VmHWM:	   87864 kB
+imported=1048576 VmHWM:	   87864 kB
+imported=1179648 VmHWM:	   87864 kB
+imported=1310720 VmHWM:	   87864 kB
+imported=1441792 VmHWM:	   94972 kB
+imported=1572864 VmHWM:	  101828 kB
+imported=1703936 VmHWM:	  107568 kB
+imported=1835008 VmHWM:	  108888 kB
+imported=1966080 VmHWM:	  110552 kB
+imported=2097152 VmHWM:	  319668 kB
+imported=2228224 VmHWM:	  319668 kB
+load_s=11632.215776 insert_s=11575.855632 commit_s=48.752950 reconcile_s=7.607194 wal_sample_max_bytes=118738432 VmHWM:	  319668 kB
+total_import_s=11632.714429077 rows_per_s=194.3 VmHWM:	  319668 kB
+literal first_us=766658
+literal warm_n=30 p50_us=726863 p95_us=987650 p99_us=1176479 total_qps=1.4
+fts first_us=1053524
+fts warm_n=30 p50_us=111641 p95_us=167650 p99_us=174514 total_qps=7.0
+VmHWM:	  319668 kB files_bytes=472798928

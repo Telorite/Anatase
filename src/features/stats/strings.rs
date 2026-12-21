@@ -189,7 +189,7 @@ impl StatsStrings {
             sentiment_mood: "Настроение добавленных реакций",
             sentiment_unknown: "неизвестно",
             sentiment_positive: "позитив среди 👍/👎",
-            attraction: "Завлечение после коммента",
+            attraction: "Активность после комментария",
             window_5m: "5м",
             window_30m: "30м",
             window_24h: "24ч",
@@ -263,7 +263,7 @@ impl StatsStrings {
             col_link: "Ссылка",
             col_text: "Текст",
             details_summary: "Сводка периода",
-            details_attraction: "Завлечение после комментария",
+            details_attraction: "Активность после комментария",
             details_top_users: "Топ пользователей",
             details_bot_comments: "Комментарии бота",
             details_main: "Основное",
@@ -295,7 +295,7 @@ impl StatsStrings {
             avg_word: "сред",
             max_word: "макс",
             returns: "Возвраты",
-            engagement: "Активные за период / участников сейчас",
+            engagement: "Авторы за период · участников сейчас",
         }
     }
     /// Period name for report titles. Kept here (not on the enum) so a
@@ -349,7 +349,7 @@ impl StatsStrings {
             sentiment_mood: "Sentiment of added reactions",
             sentiment_unknown: "unknown",
             sentiment_positive: "positive among 👍/👎",
-            attraction: "Pull after comment",
+            attraction: "Activity after comment",
             window_5m: "5m",
             window_30m: "30m",
             window_24h: "24h",
@@ -424,7 +424,7 @@ impl StatsStrings {
             col_link: "Link",
             col_text: "Text",
             details_summary: "Period summary",
-            details_attraction: "Pull after comment",
+            details_attraction: "Activity after comment",
             details_top_users: "Top users",
             details_bot_comments: "Bot comments",
             details_main: "Profile",
@@ -455,7 +455,7 @@ impl StatsStrings {
             avg_word: "avg",
             max_word: "max",
             returns: "Returns",
-            engagement: "Active this period / members now",
+            engagement: "Authors this period · members now",
         }
     }
 }

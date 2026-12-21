@@ -18,7 +18,10 @@ use teloxide::{
 use crate::{
     config::Config,
     db::telegram::refresh_known_member_snapshots,
-    db::{build_pool, migrate},
+    db::{
+        StartupMigrationMode, build_pool, check_expected_database, migrate, startup_migration_mode,
+        verify_migration_journals,
+    },
     features::{self, jobs::worker::WorkerSupervisor},
     llm::genai_transport::GenAiTransport,
     state::AppState,
@@ -35,15 +38,23 @@ use crate::features::user_profiles::enrichment::spawn_profile_refresh_workers;
 #[cfg(feature = "ask")]
 use crate::state;
 
-fn load_environment() -> anyhow::Result<()> {
-    let explicit_env_file = std::env::var("ENV_FILE").ok();
-    let env_file = explicit_env_file.as_deref().unwrap_or(".env");
-    if explicit_env_file.is_some() {
-        dotenvy::from_filename(env_file)
-            .map_err(|error| anyhow::anyhow!("failed to load {env_file}: {error}"))?;
+/// Load the dotenv file honouring an explicit `ENV_FILE`. Operator
+/// binaries must use this too: plain `dotenvy::dotenv()` silently
+/// ignores `ENV_FILE` and can pick up a different `.env` (wrong
+/// database!) than the main process was started with.
+pub fn load_env_file() -> anyhow::Result<()> {
+    if let Some(path) = std::env::var_os("ENV_FILE") {
+        let path = std::path::Path::new(&path);
+        dotenvy::from_path(path)
+            .map_err(|_| anyhow::anyhow!("failed to load dotenv file {}", path.display()))?;
     } else {
         dotenvy::dotenv().ok();
     }
+    Ok(())
+}
+
+fn load_environment() -> anyhow::Result<()> {
+    load_env_file()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -155,12 +166,7 @@ async fn register_workers(
     if state.config.new_user_audit_enabled
         || review_delivery_enabled(&state.config.community.moderation)
     {
-        features::spam_review::spawn_delivery_worker(
-            workers,
-            bot.inner().clone(),
-            state.pool.clone(),
-            Arc::clone(&state.config),
-        );
+        features::spam_review::spawn_delivery_worker(workers, bot.inner().clone(), state.clone());
     }
     #[cfg(feature = "moderation")]
     if state
@@ -196,6 +202,9 @@ pub async fn run() -> anyhow::Result<()> {
 
     let config = Config::from_env()?;
     config.validate_runtime_secrets()?;
+    // Parse the migration startup mode next to the other startup-critical
+    // validation, before any Telegram preflight side effects.
+    let migration_mode = startup_migration_mode()?;
     #[cfg(feature = "ask")]
     if config.ask_python_sandbox_enabled {
         features::ask::python_sandbox::AskPythonSandbox::validate_runtime(&config).await?;
@@ -219,8 +228,6 @@ pub async fn run() -> anyhow::Result<()> {
         telegram::preflight::PrivacyPolicy::from_env()?,
     )
     .await?;
-    #[cfg(not(feature = "ask"))]
-    let _ = me;
     #[cfg(feature = "ask")]
     let bot_identity = if config.community.ask.gateway.mention_enabled
         || config.community.ask.gateway.reply_to_bot_enabled
@@ -243,8 +250,19 @@ pub async fn run() -> anyhow::Result<()> {
     } else {
         None
     };
+    let verified_id = AppState::verified_bot_id(me.id.0)?;
     let pool = build_pool().await?;
-    migrate(&pool).await?;
+    check_expected_database(&pool).await?;
+    match migration_mode {
+        StartupMigrationMode::Migrate => migrate(&pool).await?,
+        StartupMigrationMode::Verify => {
+            // Release mode: schema is verified read-only; applying
+            // migrations or GRANTs is a separate operator procedure
+            // (`migrate` binary) run before startup.
+            verify_migration_journals(&pool).await?;
+            tracing::info!("startup schema verification passed (verify mode)");
+        }
+    }
     let health = Arc::new(features::health::HealthRegistry::new());
     features::health::HealthRegistry::install_global(Arc::clone(&health));
     let mut workers = WorkerSupervisor::new();
@@ -294,8 +312,17 @@ pub async fn run() -> anyhow::Result<()> {
         None
     };
 
-    let state = AppState::new(pool, config).with_health(health);
-    let (state, profile_refresh_queue) = register_workers(
+    let mut state = AppState::new(pool, config).with_health(health);
+    state.command_usernames = me
+        .username_opt()
+        .into_iter()
+        .chain(me.active_usernames.iter().flatten().map(String::as_str))
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    state.archive_bot_id = Some(verified_id);
+    crate::db::polls::spawn(&mut workers, state.pool.clone(), state.config.clone());
+    let (mut state, profile_refresh_queue) = register_workers(
         &mut workers,
         &bot,
         state,
@@ -306,9 +333,56 @@ pub async fn run() -> anyhow::Result<()> {
     )
     .await?;
 
+    state.health_archive = Some(telegram::archive::HealthArchive::spawn(
+        &mut workers,
+        state.pool.clone(),
+        Arc::clone(&state.config),
+    ));
+
+    // Durable ingress: replay updates recorded before a crash or DB
+    // outage whose handlers never finished, before polling resumes.
+    let replayed = telegram::updates::replay_pending_inbox(
+        bot.clone(),
+        state.clone(),
+        profile_refresh_queue.clone(),
+        #[cfg(feature = "ask")]
+        me.clone(),
+    )
+    .await?;
+    if replayed > 0 {
+        tracing::info!(replayed, "replayed pending inbox updates at startup");
+    }
+
+    // Periodic inbox retention for long-running processes (startup
+    // replay prunes once; this keeps done/dead rows bounded after).
+    {
+        use crate::features::jobs::policy::WorkerPollPolicy;
+        use crate::features::jobs::worker::{PollOutcome, WorkerId, WorkerSpec, run_poll_worker};
+        let prune_pool = state.pool.clone();
+        workers.spawn(WorkerId::UpdateInboxPrune, move |shutdown| async move {
+            run_poll_worker(
+                WorkerSpec::new(WorkerId::UpdateInboxPrune, WorkerPollPolicy::new(3600, 60)),
+                shutdown,
+                || {
+                    let prune_pool = prune_pool.clone();
+                    async move {
+                        match crate::db::inbox::prune_done(&prune_pool, 7).await {
+                            Ok(0) => PollOutcome::Idle,
+                            Ok(_) => PollOutcome::Processed,
+                            Err(_) => PollOutcome::Failed("inbox_prune_failed"),
+                        }
+                    }
+                },
+            )
+            .await;
+        });
+    }
+
     let handler = telegram::router::build(telegram::router::Routes {
         command: dptree::filter_map(telegram::router::parse_bot_command).endpoint(handle_command),
         message: dptree::endpoint(telegram::updates::handle_message),
+        poll: Update::filter_poll().endpoint(telegram::updates::handle_poll_update),
+        poll_answer: Update::filter_poll_answer().endpoint(telegram::updates::handle_poll_update),
         reaction: Update::filter_message_reaction_updated()
             .endpoint(telegram::updates::handle_message_reaction),
         reaction_count: Update::filter_message_reaction_count_updated()
@@ -327,6 +401,42 @@ pub async fn run() -> anyhow::Result<()> {
         .dependencies(dptree::deps![state, profile_refresh_queue])
         .enable_ctrlc_handler()
         .build();
+
+    // teloxide's ctrlc handler covers SIGINT only; systemd stops
+    // services with SIGTERM, which would otherwise kill the process
+    // without draining workers or finishing in-flight updates.
+    // Route SIGTERM into the same dispatcher shutdown path.
+    #[cfg(unix)]
+    {
+        let shutdown_token = dispatcher.shutdown_token();
+        tokio::spawn(async move {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut terminate) => {
+                    // Loop like teloxide's own ctrlc handler: a signal
+                    // arriving before dispatch starts (Idle) is logged
+                    // and listening continues, so a later SIGTERM once
+                    // dispatching still shuts down cleanly.
+                    while terminate.recv().await.is_some() {
+                        tracing::info!("SIGTERM received, shutting down the dispatcher...");
+                        match shutdown_token.shutdown() {
+                            Ok(done) => {
+                                done.await;
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::warn!(
+                                    "SIGTERM received before dispatching started; will keep listening"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "could not install SIGTERM handler");
+                }
+            }
+        });
+    }
 
     workers.supervise_until(dispatcher.dispatch()).await?;
 

@@ -1543,23 +1543,39 @@ async fn set_message_sent(
     ephemeral_message_id: Option<i32>,
     ttl_seconds: i64,
 ) -> anyhow::Result<()> {
-    // Fence по setup_attempts: устаревший воркер, потерявший lease,
-    // не должен записывать свою доставку поверх актуального claim'а.
-    let updated = sqlx::query(
-        "update telegram_risk_captcha_challenges set status = 'pending', message_id = coalesce(message_id, $2), ephemeral_message_id = coalesce(ephemeral_message_id, $3), expires_at = coalesce(expires_at, now() + ($4 * interval '1 second')), setup_lease_expires_at = null, setup_error_kind = null, updated_at = now() where id = $1 and status in ('preparing', 'setting_up', 'pending') and setup_attempts = $5",
-    )
-    .bind(challenge.id)
-    .bind(message_id)
-    .bind(ephemeral_message_id)
-    .bind(ttl_seconds)
-    .bind(challenge.setup_attempts)
-    .execute(pool)
-    .await?;
-    anyhow::ensure!(
-        updated.rows_affected() == 1,
-        "risk captcha setup lease lost before delivery was recorded"
-    );
-    Ok(())
+    // The ephemeral card is already delivered at this point. A transient
+    // DB error here must be retried locally first: propagating it sends
+    // the user a duplicate card on setup retry (Telegram has no
+    // idempotency key) while coalesce() keeps the first message id.
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let result = sqlx::query(
+            "update telegram_risk_captcha_challenges set status = 'pending', message_id = coalesce(message_id, $2), ephemeral_message_id = coalesce(ephemeral_message_id, $3), expires_at = coalesce(expires_at, now() + ($4 * interval '1 second')), setup_lease_expires_at = null, setup_error_kind = null, updated_at = now() where id = $1 and status in ('preparing', 'setting_up', 'pending') and setup_attempts = $5",
+        )
+        .bind(challenge.id)
+        .bind(message_id)
+        .bind(ephemeral_message_id)
+        .bind(ttl_seconds)
+        .bind(challenge.setup_attempts)
+        .execute(pool)
+        .await;
+        match result {
+            Ok(updated) => {
+                anyhow::ensure!(
+                    updated.rows_affected() == 1,
+                    "captcha challenge left the sendable state before its message was recorded"
+                );
+                return Ok(());
+            }
+            Err(error) if attempt < 3 => {
+                let diagnosed = anyhow::Error::new(error);
+                crate::engine::diagnose("risk_captcha_record_sent", &diagnosed);
+                tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1))).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 async fn mark_restriction_applied_in_tx(

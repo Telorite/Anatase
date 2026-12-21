@@ -63,13 +63,13 @@ pub struct ProfileRefreshQueue {
 }
 
 #[derive(Clone, Copy)]
-struct ProfileRefreshJob {
+pub(crate) struct ProfileRefreshJob {
     chat_id: i64,
     user_id: i64,
 }
 
 impl ProfileRefreshQueue {
-    fn new(
+    pub(crate) fn new(
         capacity: usize,
     ) -> (
         Self,
@@ -869,6 +869,107 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((intents, baselines), (total as i64, total as i64));
+    }
+
+    #[tokio::test]
+    #[ignore = "run against the disposable local test database"]
+    async fn intent_insert_failure_rolls_back_the_message_atomically() {
+        // Failure injection: a trigger makes the durable intent
+        // insert fail inside the ingest transaction. The message row
+        // must NOT survive either - message and intent commit together
+        // or not at all. After removing the trigger the same ingest
+        // succeeds with both rows present.
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let mut config = crate::config::test_config();
+        let fixture = uuid::Uuid::new_v4().as_u128() as u32;
+        let chat_id = -1_009_000_000_000 - i64::from(fixture);
+        let user_id = 8_100_000_000_000 + i64::from(fixture);
+        config.community.instance.id = format!("atomic_fixture_{fixture}");
+        config.community.chats.get_mut("main").unwrap().id = chat_id;
+        config.chat_registry = crate::community::ChatRegistry::new(&config.community).unwrap();
+        config.new_user_audit_enabled = true;
+
+        let msg: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 9101,
+            "date": chrono::Utc::now().timestamp(),
+            "chat": {"id": chat_id, "type": "supergroup", "title": "Atomic fixture"},
+            "from": {"id": user_id, "is_bot": false, "first_name": "Fixture"},
+            "text": "atomicity probe"
+        }))
+        .unwrap();
+
+        sqlx::query(
+            "create or replace function public.e2e_intent_boom() returns trigger \
+             language plpgsql as $$ begin raise exception 'intent boom'; end $$",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "drop trigger if exists e2e_intent_boom on public.telegram_profile_refresh_intents",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "create trigger e2e_intent_boom before insert on public.telegram_profile_refresh_intents \
+             for each row execute function public.e2e_intent_boom()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let failed = crate::features::ingest::ingest_message(&pool, &msg, &config).await;
+        assert!(failed.is_err(), "intent failure must fail the ingest");
+        let messages: i64 = sqlx::query_scalar(
+            "select count(*) from telegram_messages where chat_id = $1 and message_id = 9101",
+        )
+        .bind(chat_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(messages, 0, "message must roll back with its intent");
+
+        sqlx::query(
+            "drop trigger if exists e2e_intent_boom on public.telegram_profile_refresh_intents",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("drop function if exists public.e2e_intent_boom()")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert!(
+            crate::features::ingest::ingest_message(&pool, &msg, &config)
+                .await
+                .unwrap()
+                .was_persisted()
+        );
+        let (messages, intents): (i64, i64) = sqlx::query_as(
+            "select (select count(*) from telegram_messages where chat_id = $1 and message_id = 9101), \
+                    (select count(*) from telegram_profile_refresh_intents where chat_id = $1 and telegram_user_id = $2)",
+        )
+        .bind(chat_id)
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((messages, intents), (1, 1));
+
+        sqlx::query("delete from public.telegram_profile_refresh_intents where chat_id = $1")
+            .bind(chat_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from telegram_messages where chat_id = $1")
+            .bind(chat_id)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

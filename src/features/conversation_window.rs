@@ -203,7 +203,21 @@ pub fn project_message(
     let prepared = prepare_text(&text);
     // Keep source word order here. The flood core independently derives
     // trigrams; classifier `word_tokens` intentionally includes bigrams.
-    let tokens = word_sequence(&prepared.canonical);
+    let tokens = word_sequence(&prepared.canonical)
+        .into_iter()
+        .take(teloxide_antispam::flood::MAX_TOKENS_PER_MESSAGE)
+        .map(|mut token| {
+            let max = teloxide_antispam::flood::MAX_TOKEN_BYTES;
+            if token.len() > max {
+                let mut end = max;
+                while !token.is_char_boundary(end) {
+                    end -= 1;
+                }
+                token.truncate(end);
+            }
+            token
+        })
+        .collect();
     let entities = message
         .entities()
         .into_iter()

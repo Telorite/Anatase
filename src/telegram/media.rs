@@ -27,7 +27,7 @@ pub(crate) async fn download_largest_photo_base64(
     download_photo_base64(bot, image_file_id, config).await
 }
 
-#[cfg(feature = "auto-comment")]
+#[cfg(any(feature = "auto-comment", feature = "ask"))]
 pub(crate) async fn download_photo_base64(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     image_file_id: Option<&str>,

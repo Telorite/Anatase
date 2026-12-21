@@ -36,12 +36,21 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
 
+      - name: Verify command isolation and API misuse examples
+        timeout-minutes: 3
+        run: |
+          python3 scripts/check_engine.py
+          python3 scripts/check_delivery.py
+          python3 scripts/check_presentation.py
+          cargo test --locked -p anatase-commands --all-features
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Check release installer isolation and concurrency
         run: |
           python3 tests/release_install.py
+          python3 tests/require_ci_checks.py
           python3 tests/reviewed_spam_training.py
           python3 tests/test_cargo_test_checked.py
 
@@ -166,6 +175,9 @@ jobs:
       - name: Check no-default feature set
         run: cargo check --no-default-features --workspace --all-targets --locked
 
+      - name: Check Ask with public MCP without auto-comment
+        run: cargo check --locked --no-default-features --features ask,public-mcp
+
       - name: Check opt-in flood shadow build
         run: cargo check --no-default-features --features flood --all-targets --locked
 
@@ -262,9 +274,11 @@ jobs:
         run: |
           python3 scripts/run_cargo_test_checked.py cargo test --locked --features flood --lib features::flood_shadow::tests::observer_reads_only_the_requested_chat_and_topic -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --test postgres_migrations -- --ignored
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::telegram::confirmed_archive_tests::confirmed_url_failure_rolls_back_and_edits_reconcile_once -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --test adversarial_harness post_comment_sql_matches_reference_lease_and_delivery_trace -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --test adversarial_harness generated_post_comment_claims_reject_stale_and_duplicate_delivery -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::saturated_and_closed_queue_preserves_ingested_audit_intents -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::intent_insert_failure_rolls_back_the_message_atomically -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::two_chats_share_profile_fetch_but_keep_both_audits -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::user_profiles::enrichment::tests::fast_audit_ack_fences_revisions_and_reclaims -- --ignored --exact
           python3 scripts/run_cargo_test_checked.py cargo test --locked --lib features::qr_url::tests::qr_worker_persists_fresh_alias_relation_and_rejects_superseded_media -- --ignored --exact
@@ -276,6 +290,14 @@ jobs:
           TEST_PRIVATE_HISTORY_DATABASE_URL_A: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_corpus_a
           TEST_PRIVATE_HISTORY_DATABASE_URL_B: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_corpus_b
         run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test private_url_history two_synthetic_databases_extract_only_their_scoped_messages_and_qr_hashes -- --ignored --exact
+
+      - name: Check confirmed delivery under database backpressure
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          RUST_MIN_STACK: "8388608"
+        run: |
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib telegram::archive::tests:: -- --ignored --test-threads=1
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib telegram::callbacks::tests::decided_card_retries_delete_and_tombstones_only_after_confirmation -- --ignored --exact
 
       - name: Run RMCP PostgreSQL integration test
         env:
@@ -320,12 +342,34 @@ jobs:
           TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
         run: python3 scripts/run_cargo_test_checked.py cargo test --locked --test manual_moderation -- --ignored
 
+      - name: Run migration lock, journal preflight and inbox lifecycle tests
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          RUST_MIN_STACK: "8388608"
+        run: |
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::tests::migration_lock_wait_is_bounded -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::tests::journal_check_detects_drift_on_scratch_database -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib db::inbox::tests::inbox_claim_done_replay_and_prune_lifecycle -- --ignored --exact
+          python3 scripts/run_cargo_test_checked.py cargo test --locked --lib telegram::updates::tests::replay_pending_inbox_processes_seeded_message_exactly_once -- --ignored --exact
+
+      - name: Run mock Bot API E2E gate with numeric thresholds
+        env:
+          TEST_DATABASE_URL: postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/tg_ai_bot_test
+          RUST_MIN_STACK: "8388608"
+        run: |
+          python3 scripts/e2e_mock_gate.py --selftest
+          cargo build --locked --bin tg_ai_bot_teloxide --bin migrate --bin provision_mcp_instance_scope --bin generate_mcp_db_manifest --bin chat_db_mcp
+          E2E_BOT_BINARY="$PWD/target/debug/tg_ai_bot_teloxide" \
+          E2E_MIGRATE_BINARY="$PWD/target/debug/migrate" \
+          E2E_PSQL=psql \
+          python3 scripts/e2e_mock_gate.py
+
   # Keep the existing required "rust" check name; a skipped or cancelled
   # lane must not be reported as a successful aggregate.
   rust:
     name: rust
     runs-on: ubuntu-latest
-    needs: [unit, fuzz, features, postgres]
+    needs: [unit, fuzz, features, postgres, embedded-turso]
     if: ${{ always() }}
     steps:
       - name: Require every parallel CI job to succeed
@@ -334,11 +378,32 @@ jobs:
           FUZZ_RESULT: ${{ needs.fuzz.result }}
           FEATURES_RESULT: ${{ needs.features.result }}
           POSTGRES_RESULT: ${{ needs.postgres.result }}
+          TURSO_RESULT: ${{ needs.embedded-turso.result }}
         run: |
           set -euo pipefail
-          printf 'unit=%s fuzz=%s features=%s postgres=%s\n' \
-            "$UNIT_RESULT" "$FUZZ_RESULT" "$FEATURES_RESULT" "$POSTGRES_RESULT"
+          printf 'unit=%s fuzz=%s features=%s postgres=%s turso=%s\n' \
+            "$UNIT_RESULT" "$FUZZ_RESULT" "$FEATURES_RESULT" "$POSTGRES_RESULT" "$TURSO_RESULT"
           test "$UNIT_RESULT" = success
           test "$FUZZ_RESULT" = success
           test "$FEATURES_RESULT" = success
           test "$POSTGRES_RESULT" = success
+          test "$TURSO_RESULT" = success
+
+  embedded-turso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    defaults:
+      run:
+        working-directory: testing/turso
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - run: bash check-engine.sh
+      - run: cargo test --locked --all-targets
+      - run: cargo check --locked --features lab --example vectors

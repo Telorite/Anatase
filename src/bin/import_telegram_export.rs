@@ -18,6 +18,7 @@ struct Args {
     batch_size: usize,
     dry_run: bool,
     reaction_gaps_only: bool,
+    allow_chat_mismatch: bool,
     snapshot_at: Option<DateTime<Utc>>,
     user_aliases: Vec<UserAlias>,
 }
@@ -113,7 +114,7 @@ struct ImportStats {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
 
     let args = parse_args()?;
     let (root, snapshot_hash): (ExportRoot, Option<String>) = if args.reaction_gaps_only {
@@ -168,6 +169,14 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    // A typo'd --chat-id would import the whole export into a foreign
+    // chat of the same database. Require an explicit acknowledgement
+    // for intentional mismatches (e.g. superseded supergroup ids).
+    anyhow::ensure!(
+        chat_id == export_chat_id_to_bot_id(root.id) || args.allow_chat_mismatch,
+        "--chat-id {chat_id} does not match export root id {} (pass --allow-chat-mismatch only when intentionally importing into a different chat)",
+        root.id
+    );
     let bot_user_id = bot_user_id_from_env();
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL is required")?;
 
@@ -215,6 +224,7 @@ fn parse_args() -> anyhow::Result<Args> {
     let mut batch_size = 1000usize;
     let mut dry_run = false;
     let mut reaction_gaps_only = false;
+    let mut allow_chat_mismatch = false;
     let mut snapshot_at = None;
     let mut user_aliases = Vec::new();
 
@@ -222,6 +232,7 @@ fn parse_args() -> anyhow::Result<Args> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
+            "--allow-chat-mismatch" => allow_chat_mismatch = true,
             "--reaction-gaps-only" => reaction_gaps_only = true,
             "--snapshot-at" => {
                 let value = args
@@ -250,7 +261,7 @@ fn parse_args() -> anyhow::Result<Args> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: import_telegram_export <result.json> [--chat-id -100...] [--batch-size 1000] [--user-alias username:id] [--dry-run] [--reaction-gaps-only --snapshot-at RFC3339]"
+                    "Usage: import_telegram_export <result.json> [--chat-id -100...] [--batch-size 1000] [--user-alias username:id] [--dry-run] [--allow-chat-mismatch] [--reaction-gaps-only --snapshot-at RFC3339]"
                 );
                 std::process::exit(0);
             }
@@ -280,6 +291,7 @@ fn parse_args() -> anyhow::Result<Args> {
         batch_size,
         dry_run,
         reaction_gaps_only,
+        allow_chat_mismatch,
         snapshot_at,
         user_aliases,
     })
@@ -772,7 +784,12 @@ async fn rebuild_chat_users(pool: &PgPool, chat_id: i64) -> anyhow::Result<()> {
             reply_to_channel_post_count = excluded.reply_to_channel_post_count,
             reply_to_bot_count = excluded.reply_to_bot_count,
             member_status = coalesce(excluded.member_status, telegram_chat_users.member_status),
-            is_admin = excluded.is_admin,
+            is_admin = case
+                when excluded.member_status is null and excluded.is_present is null
+                     and excluded.member_observed_at is null
+                then telegram_chat_users.is_admin
+                else excluded.is_admin
+            end,
             is_present = coalesce(excluded.is_present, telegram_chat_users.is_present),
             member_observed_at = coalesce(excluded.member_observed_at, telegram_chat_users.member_observed_at),
             updated_at = now()

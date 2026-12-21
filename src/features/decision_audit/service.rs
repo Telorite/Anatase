@@ -142,7 +142,7 @@ pub async fn observe_message(
           coalesce(m.raw_json->'entities',m.raw_json->'caption_entities','[]'::jsonb) as entities,
           extract(epoch from (now()-u.first_seen_at))::bigint as age_seconds,
           coalesce(l.id,0) as label_id,coalesce(l.label='not_spam',false) as normal_veto,
-          (coalesce(p.is_bot,false) or coalesce(s.is_admin,false)) as trusted,
+          (coalesce(p.is_bot,false) or (coalesce(s.is_admin,false) and coalesce(s.is_present,false) and s.observed_at >= now() - interval '30 days')) as trusted,
           m.raw_json->'sticker' as sticker_obj,
           parent.text as parent_text,
           p.first_name,

@@ -186,7 +186,10 @@ impl SnapshotLoader {
             coalesce(lje.via_chat_folder_invite_link, false) as via_chat_folder_invite_link
         from telegram_chat_users cu
         left join telegram_user_profiles p on p.telegram_user_id = cu.telegram_user_id
+        -- Stale member snapshots (bot missed leave/demote events) must not
+        -- masquerade as current membership/admin state in risk scoring.
         left join telegram_chat_member_snapshots s on s.chat_id = cu.chat_id and s.telegram_user_id = cu.telegram_user_id
+          and s.observed_at >= now() - interval '30 days'
         left join msg_stats ms on true
         left join first_msg fm on true
         left join telegram_messages reply_parent
@@ -288,6 +291,19 @@ impl SnapshotLoader {
                 || max_reuse_count > 1
                 || max_pairwise_similarity.is_some_and(|similarity| similarity >= 0.86);
 
+            // Personal-channel data refreshed long ago (or never) is not
+            // evidence about the current channel: consumers do not gate
+            // on refreshed_at themselves.
+            let personal_channel_stale = row
+                .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(
+                    "personal_channel_refreshed_at",
+                )
+                .ok()
+                .flatten()
+                .is_none_or(|refreshed| {
+                    refreshed < chrono::Utc::now() - chrono::Duration::days(30)
+                });
+
             let features = NewUserFeatures {
                 chat_id: row.get("chat_id"),
                 telegram_user_id: row.get("telegram_user_id"),
@@ -354,20 +370,52 @@ impl SnapshotLoader {
                 profile_photo_height: row.get("profile_photo_height"),
                 emoji_status_custom_emoji_id: row.get("emoji_status_custom_emoji_id"),
                 profile_accent_color_id: row.get("profile_accent_color_id"),
-                personal_channel_chat_id: row.get("personal_channel_chat_id"),
-                personal_channel_title: row.get("personal_channel_title"),
+                personal_channel_chat_id: if personal_channel_stale {
+                    None
+                } else {
+                    row.get("personal_channel_chat_id")
+                },
+                personal_channel_title: if personal_channel_stale {
+                    None
+                } else {
+                    row.get("personal_channel_title")
+                },
                 personal_channel_title_reuse_count: row.get("personal_channel_title_reuse_count"),
                 personal_channel_title_reuse_spammer_count: row
                     .get("personal_channel_title_reuse_spammer_count"),
                 identity_snapshot_count: row.get("identity_snapshot_count"),
                 identity_display_name_count: row.get("identity_display_name_count"),
                 identity_username_count: row.get("identity_username_count"),
-                personal_channel_username: row.get("personal_channel_username"),
-                personal_channel_message_count: row.get("personal_channel_message_count"),
-                personal_channel_last_message_id: row.get("personal_channel_last_message_id"),
-                personal_channel_last_message_at: row.get("personal_channel_last_message_at"),
-                personal_channel_last_text: row.get("personal_channel_last_text"),
-                personal_channel_has_adult_links: row.get("personal_channel_has_adult_links"),
+                personal_channel_username: if personal_channel_stale {
+                    None
+                } else {
+                    row.get("personal_channel_username")
+                },
+                personal_channel_message_count: if personal_channel_stale {
+                    None
+                } else {
+                    row.get("personal_channel_message_count")
+                },
+                personal_channel_last_message_id: if personal_channel_stale {
+                    None
+                } else {
+                    row.get("personal_channel_last_message_id")
+                },
+                personal_channel_last_message_at: if personal_channel_stale {
+                    None
+                } else {
+                    row.get("personal_channel_last_message_at")
+                },
+                personal_channel_last_text: if personal_channel_stale {
+                    None
+                } else {
+                    row.get("personal_channel_last_text")
+                },
+                personal_channel_has_adult_links: if personal_channel_stale {
+                    false
+                } else {
+                    row.get("personal_channel_has_adult_links")
+                },
                 personal_channel_refreshed_at: row.get("personal_channel_refreshed_at"),
                 personal_channel_fetch_error: row.get("personal_channel_fetch_error"),
                 member_status: row.get("member_status"),

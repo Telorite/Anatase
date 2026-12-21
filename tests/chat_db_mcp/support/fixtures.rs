@@ -703,14 +703,18 @@ pub(crate) fn unique_message_id() -> i32 {
 }
 
 pub(crate) fn unique_public_fixture_message_id() -> i32 {
-    let bytes = uuid::Uuid::new_v4();
-    let offset = u32::from_be_bytes([
-        0,
-        bytes.as_bytes()[0],
-        bytes.as_bytes()[1],
-        bytes.as_bytes()[2],
-    ]);
-    2_000_000_000 + (offset % 100_000_000) as i32
+    use std::sync::{
+        LazyLock,
+        atomic::{AtomicU32, Ordering},
+    };
+    // Randomize the starting point across processes. Within the test binary
+    // allocate without replacement, including densely populated fixtures.
+    const RANGE: u32 = 100_000_000;
+    static START: LazyLock<u32> = LazyLock::new(|| uuid::Uuid::new_v4().as_u128() as u32 % RANGE);
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let offset = NEXT.fetch_add(1, Ordering::Relaxed);
+    assert!(offset < RANGE, "fixture ID space exhausted");
+    2_000_000_000 + ((u64::from(*START) + u64::from(offset) * 10007) % u64::from(RANGE)) as i32
 }
 
 pub(crate) async fn restore_example_scope(database: &str) -> Result<()> {

@@ -232,10 +232,10 @@ async fn disposable_reaction_and_member_updates_reach_handlers_postgres_and_mcp(
                     "new_reaction": [{"type":"custom_emoji","custom_emoji_id":"fixture-custom-emoji"}]
                 }
             }))?;
-            let UpdateKind::MessageReaction(reaction) = reaction_update.kind else {
+            let UpdateKind::MessageReaction(reaction) = reaction_update.kind.clone() else {
                 bail!("reaction Bot API Update must decode to MessageReaction");
             };
-            updates::handle_message_reaction(reaction, state.clone()).await?;
+            updates::handle_message_reaction(reaction_update, reaction, state.clone()).await?;
 
             let reaction_count_update: Update = serde_json::from_value(json!({
                 "update_id": unique_message_id(),
@@ -249,10 +249,10 @@ async fn disposable_reaction_and_member_updates_reach_handlers_postgres_and_mcp(
                     ]
                 }
             }))?;
-            let UpdateKind::MessageReactionCount(reaction_count) = reaction_count_update.kind else {
+            let UpdateKind::MessageReactionCount(reaction_count) = reaction_count_update.kind.clone() else {
                 bail!("reaction-count Bot API Update must decode to MessageReactionCount");
             };
-            updates::handle_message_reaction_count(reaction_count, state.clone()).await?;
+            updates::handle_message_reaction_count(reaction_count_update, reaction_count, state.clone()).await?;
 
             let member_update: Update = serde_json::from_value(json!({
                 "update_id": unique_message_id(),
@@ -264,10 +264,10 @@ async fn disposable_reaction_and_member_updates_reach_handlers_postgres_and_mcp(
                     "new_chat_member": {"status":"member","user":{"id":member_user_id,"is_bot":false,"first_name":"Member fixture"}}
                 }
             }))?;
-            let UpdateKind::ChatMember(member) = member_update.kind else {
+            let UpdateKind::ChatMember(member) = member_update.kind.clone() else {
                 bail!("membership Bot API Update must decode to ChatMember");
             };
-            updates::handle_chat_member(bot, member, state).await?;
+            updates::handle_chat_member(bot, member, state, member_update).await?;
 
             let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_chat_db_mcp"));
             command

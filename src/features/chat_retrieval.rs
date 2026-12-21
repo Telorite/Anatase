@@ -52,11 +52,10 @@ pub async fn expand_shadow_contexts(
         .fetch_one(pool)
         .await?;
         let (kind, messages) = if belongs_to_thread {
-            (
-                "reply_thread",
+            let (messages, _truncated) =
                 crate::features::chat_search::reply_thread(pool, chat_id, candidate.message_id)
-                    .await?,
-            )
+                    .await?;
+            ("reply_thread", messages)
         } else {
             (
                 "neighbor_context",
@@ -94,12 +93,30 @@ pub async fn run_shadow_retrieval(
         .iter()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    for embedding in embed_chat_queries_batch(config, &semantic_queries).await? {
-        let embedding = pgvector_literal_for_dimensions(&embedding, CHAT_EMBEDDING_DIMENSIONS)?;
-        merge_candidates(
-            &mut candidates,
-            load_semantic_candidates(pool, chat_id, &embedding, config).await?,
-        );
+    // Embedding failure must not abort the lexical/exact paths, which
+    // need only SQL. Degrade to lexical-only for this run.
+    match embed_chat_queries_batch(config, &semantic_queries).await {
+        Ok(embeddings) => {
+            for embedding in embeddings {
+                match pgvector_literal_for_dimensions(&embedding, CHAT_EMBEDDING_DIMENSIONS) {
+                    Ok(literal) => merge_candidates(
+                        &mut candidates,
+                        load_semantic_candidates(pool, chat_id, &literal, config).await?,
+                    ),
+                    Err(err) => {
+                        crate::engine::diagnose("chat_retrieval_embedding_literal", &err);
+                        continue;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            crate::engine::diagnose("chat_retrieval_embedding", &err);
+            tracing::warn!(
+                chat_id,
+                "chat retrieval embedding failed; continuing with lexical candidates"
+            );
+        }
     }
     for query in &plan.chat_semantic_queries {
         merge_candidates(
@@ -237,7 +254,7 @@ async fn load_candidates(
           and m.deleted_by_bot_at is null and m.spam_marked_at is null and m.is_automatic_forward = false
           and m.user_id is not null and coalesce(p.is_bot, false) = false
           and (($5 = 'semantic' and e.embedding is not null) or ($5 = 'lexical' and (to_tsvector('russian', m.text) @@ websearch_to_tsquery('russian', $2) or to_tsvector('simple', m.text) @@ websearch_to_tsquery('simple', $2))) or ($5 = 'exact' and m.text ~* $2))
-        order by case when $5 = 'semantic' then e.embedding <=> $2::vector end, m.created_at desc
+        order by case when $5 = 'semantic' then e.embedding <=> $2::vector end, lexical_score desc, m.created_at desc
         limit $4
     "#).bind(chat_id).bind(query).bind(config.chat_retrieval_window_days.clamp(1, 90)).bind(SHADOW_CANDIDATE_LIMIT).bind(kind).bind(exact_score).fetch_all(pool).await?;
     Ok(rows
@@ -277,11 +294,19 @@ pub fn literal_variants(term: &str) -> Vec<String> {
         normalized.clone(),
     ];
     variants.push(transliterate_latin(&normalized));
-    variants
+    // Cyrillic terms often make several variants identical; dedup before
+    // they multiply into identical SQL queries per term.
+    let mut deduped: Vec<String> = Vec::new();
+    for value in variants
         .into_iter()
         .map(|value| regex_escape(&value))
         .filter(|value| !value.is_empty())
-        .collect()
+    {
+        if !deduped.contains(&value) {
+            deduped.push(value);
+        }
+    }
+    deduped
 }
 
 fn regex_escape(value: &str) -> String {

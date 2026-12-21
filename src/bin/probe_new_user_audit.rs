@@ -14,7 +14,7 @@ use tg_ai_bot_teloxide::{
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     ensure!(
         args.len() == 2 && args[0] == "--provider",

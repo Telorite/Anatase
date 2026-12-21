@@ -11,7 +11,7 @@ use tg_ai_bot_teloxide::{
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let profile_path =
         env::var("LLM_PROFILES_PATH").unwrap_or_else(|_| "config/llm_profiles.toml.example".into());
     if profile_path.trim().is_empty() {

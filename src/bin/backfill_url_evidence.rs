@@ -2,7 +2,7 @@ use tg_ai_bot_teloxide::db::{build_pool, url_evidence::backfill_url_evidence};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let mut args = std::env::args().skip(1);
     let chat_id = args
         .next()

@@ -1,0 +1,24 @@
+rows=2260000 batch=4096 spool_s=0.364 VmHWM:	   23316 kB
+imported=131072 VmHWM:	   50892 kB
+imported=262144 VmHWM:	   59824 kB
+imported=393216 VmHWM:	   67768 kB
+imported=524288 VmHWM:	   77712 kB
+imported=655360 VmHWM:	   77712 kB
+imported=786432 VmHWM:	   77712 kB
+imported=917504 VmHWM:	   81180 kB
+imported=1048576 VmHWM:	   86536 kB
+imported=1179648 VmHWM:	   96356 kB
+imported=1310720 VmHWM:	  104748 kB
+imported=1441792 VmHWM:	  112340 kB
+imported=1572864 VmHWM:	  118808 kB
+imported=1703936 VmHWM:	  128484 kB
+imported=1835008 VmHWM:	  135612 kB
+imported=1966080 VmHWM:	  147468 kB
+imported=2097152 VmHWM:	  361252 kB
+imported=2228224 VmHWM:	  361252 kB
+total_import_s=8922.09375909 rows_per_s=253.3 VmHWM:	  361252 kB
+literal first_us=560686
+literal warm_n=30 p50_us=494639 p95_us=517612 p99_us=531473 total_qps=2.0
+fts first_us=39028
+fts warm_n=30 p50_us=36930 p95_us=37970 p99_us=39141 total_qps=26.9
+VmHWM:	  361252 kB files_bytes=476993512

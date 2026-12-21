@@ -55,7 +55,50 @@ fn audience_for_command(
     })
 }
 
+/// A group send addressed to one receiver via ephemeral parameters is
+/// only proven private when Telegram confirms it with
+/// `ephemeral_message_id` on the returned message (the same contract
+/// captcha delivery already requires). Without that confirmation the
+/// result must be treated as undelivered: callers must not retry it
+/// as a public message, and `delivery_outcome_is_unknown` keeps
+/// durable senders from re-sending blindly.
+fn ensure_ephemeral_delivered(
+    sent: Message,
+    audience: MessageAudience,
+    chat_id: ChatId,
+) -> ResponseResult<Message> {
+    if matches!(audience, MessageAudience::Ephemeral { .. })
+        && chat_id.0 < 0
+        && sent.ephemeral_message_id.is_none()
+    {
+        tracing::warn!(
+            chat_id = chat_id.0,
+            message_id = sent.id.0,
+            "group ephemeral send was not confirmed ephemeral by Telegram; treating as undelivered"
+        );
+        return Err(RequestError::Io(
+            std::io::Error::other("ephemeral delivery not confirmed").into(),
+        ));
+    }
+    Ok(sent)
+}
+
 pub async fn send_html(
+    bot: &DefaultParseMode<Bot>,
+    chat_id: ChatId,
+    text: impl Into<String>,
+    audience: MessageAudience,
+) -> ResponseResult<Message> {
+    let sent = crate::telegram::archive::deliver(
+        chat_id,
+        audience,
+        html_transport(bot, chat_id, text, audience),
+    )
+    .await?;
+    ensure_ephemeral_delivered(sent, audience, chat_id)
+}
+
+async fn html_transport(
     bot: &DefaultParseMode<Bot>,
     chat_id: ChatId,
     text: impl Into<String>,
@@ -103,6 +146,19 @@ pub async fn send_html(
     }
 }
 
+#[cfg(feature = "voice")]
+pub(crate) async fn send_preview(
+    bot: &DefaultParseMode<Bot>,
+    chat_id: ChatId,
+    id: MessageId,
+    text: &str,
+) -> ResponseResult<Message> {
+    bot.send_message(text)
+        .chat_id(chat_id)
+        .reply_parameters(ReplyParameters::new(id).allow_sending_without_reply())
+        .await
+}
+
 pub async fn send_html_reply(
     bot: &DefaultParseMode<Bot>,
     chat_id: ChatId,
@@ -110,72 +166,76 @@ pub async fn send_html_reply(
     text: impl Into<String>,
     audience: MessageAudience,
 ) -> ResponseResult<Message> {
-    let original_text = text.into();
-    let text = match normalize_send_text(original_text.clone()) {
-        Ok(text) => text,
-        Err(error) => {
-            return send_plain_fallback(
-                bot,
-                chat_id,
-                Some(reply_to_message_id),
-                &original_text,
-                audience,
-                error,
-            )
-            .await;
-        }
-    };
-    let result = match audience {
-        MessageAudience::Public => {
-            bot.send_message(text)
-                .chat_id(chat_id)
-                .reply_parameters(
-                    teloxide::types::ReplyParameters::new(reply_to_message_id)
-                        .allow_sending_without_reply(),
+    let sent = crate::telegram::archive::deliver(chat_id, audience, async {
+        let original_text = text.into();
+        let text = match normalize_send_text(original_text.clone()) {
+            Ok(text) => text,
+            Err(error) => {
+                return send_plain_fallback(
+                    bot,
+                    chat_id,
+                    Some(reply_to_message_id),
+                    &original_text,
+                    audience,
+                    error,
                 )
-                .link_preview_options(disabled_link_preview())
-                .await
-        }
-        // Ephemeral replies cannot target an ordinary message. They remain private to the
-        // command author, while the original command stays visible in the group.
-        MessageAudience::Ephemeral {
-            receiver_user_id,
-            message_thread_id,
-        } if chat_id.0 < 0 => {
-            with_ephemeral_parameters(
-                bot.send_message(text).chat_id(chat_id),
+                .await;
+            }
+        };
+        let result = match audience {
+            MessageAudience::Public => {
+                bot.send_message(text)
+                    .chat_id(chat_id)
+                    .reply_parameters(
+                        teloxide::types::ReplyParameters::new(reply_to_message_id)
+                            .allow_sending_without_reply(),
+                    )
+                    .link_preview_options(disabled_link_preview())
+                    .await
+            }
+            // Ephemeral replies cannot target an ordinary message. They remain private to the
+            // command author, while the original command stays visible in the group.
+            MessageAudience::Ephemeral {
                 receiver_user_id,
                 message_thread_id,
-            )
-            .link_preview_options(disabled_link_preview())
-            .await
-        }
-        MessageAudience::Ephemeral { .. } => {
-            bot.send_message(text)
-                .chat_id(chat_id)
-                .reply_parameters(
-                    teloxide::types::ReplyParameters::new(reply_to_message_id)
-                        .allow_sending_without_reply(),
+            } if chat_id.0 < 0 => {
+                with_ephemeral_parameters(
+                    bot.send_message(text).chat_id(chat_id),
+                    receiver_user_id,
+                    message_thread_id,
                 )
                 .link_preview_options(disabled_link_preview())
                 .await
+            }
+            MessageAudience::Ephemeral { .. } => {
+                bot.send_message(text)
+                    .chat_id(chat_id)
+                    .reply_parameters(
+                        teloxide::types::ReplyParameters::new(reply_to_message_id)
+                            .allow_sending_without_reply(),
+                    )
+                    .link_preview_options(disabled_link_preview())
+                    .await
+            }
+        };
+        match result {
+            Ok(sent) => Ok(sent),
+            Err(error) if should_fallback_after_payload_rejection(&error) => {
+                send_plain_fallback(
+                    bot,
+                    chat_id,
+                    Some(reply_to_message_id),
+                    &original_text,
+                    audience,
+                    error,
+                )
+                .await
+            }
+            Err(error) => Err(error),
         }
-    };
-    match result {
-        Ok(sent) => Ok(sent),
-        Err(error) if should_fallback_after_payload_rejection(&error) => {
-            send_plain_fallback(
-                bot,
-                chat_id,
-                Some(reply_to_message_id),
-                &original_text,
-                audience,
-                error,
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    }
+    })
+    .await?;
+    ensure_ephemeral_delivered(sent, audience, chat_id)
 }
 
 /// Send trusted prebuilt entities without applying the bot's default HTML parse
@@ -188,38 +248,42 @@ pub async fn send_entities(
     entities: Vec<MessageEntity>,
     audience: MessageAudience,
 ) -> ResponseResult<Message> {
-    let request = bot
-        .inner()
-        .send_message(text.to_owned())
-        .chat_id(command.chat.id)
-        .entities(entities)
-        .link_preview_options(disabled_link_preview());
-    match audience {
-        MessageAudience::Public => {
-            let request = match command.thread_id {
-                Some(thread_id) => request.message_thread_id(thread_id),
-                None => request,
-            };
-            request
-                .reply_parameters(ReplyParameters::new(command.id))
-                .await
+    let sent = crate::telegram::archive::deliver(command.chat.id, audience, async {
+        let request = bot
+            .inner()
+            .send_message(text.to_owned())
+            .chat_id(command.chat.id)
+            .entities(entities)
+            .link_preview_options(disabled_link_preview());
+        match audience {
+            MessageAudience::Public => {
+                let request = match command.thread_id {
+                    Some(thread_id) => request.message_thread_id(thread_id),
+                    None => request,
+                };
+                request
+                    .reply_parameters(ReplyParameters::new(command.id))
+                    .await
+            }
+            MessageAudience::Ephemeral {
+                receiver_user_id,
+                message_thread_id,
+            } if command.chat.id.0 < 0 => {
+                with_ephemeral_parameters(request, receiver_user_id, message_thread_id).await
+            }
+            MessageAudience::Ephemeral { .. } => {
+                let request = match command.thread_id {
+                    Some(thread_id) => request.message_thread_id(thread_id),
+                    None => request,
+                };
+                request
+                    .reply_parameters(ReplyParameters::new(command.id))
+                    .await
+            }
         }
-        MessageAudience::Ephemeral {
-            receiver_user_id,
-            message_thread_id,
-        } if command.chat.id.0 < 0 => {
-            with_ephemeral_parameters(request, receiver_user_id, message_thread_id).await
-        }
-        MessageAudience::Ephemeral { .. } => {
-            let request = match command.thread_id {
-                Some(thread_id) => request.message_thread_id(thread_id),
-                None => request,
-            };
-            request
-                .reply_parameters(ReplyParameters::new(command.id))
-                .await
-        }
-    }
+    })
+    .await?;
+    ensure_ephemeral_delivered(sent, audience, command.chat.id)
 }
 
 async fn send_plain_fallback(
@@ -337,35 +401,43 @@ pub async fn send_rich_html(
     html: impl Into<String>,
     audience: MessageAudience,
 ) -> ResponseResult<Message> {
-    let html = normalize_rich_text(html)?;
-    let message = InputRichMessage::html(html.clone());
-    let result = match audience {
-        MessageAudience::Public => bot.send_rich_message(message).chat_id(chat_id).await,
-        MessageAudience::Ephemeral {
-            receiver_user_id,
-            message_thread_id,
-        } if chat_id.0 < 0 => {
-            let request = bot
-                .send_rich_message(message)
-                .chat_id(chat_id)
-                .ephemeral_message_parameters(EphemeralMessageParameters::new(receiver_user_id));
-            let request = match message_thread_id {
-                Some(thread_id) => request.message_thread_id(thread_id),
-                None => request,
-            };
-            request.await
-        }
-        MessageAudience::Ephemeral { .. } => bot.send_rich_message(message).chat_id(chat_id).await,
-    };
+    let sent = crate::telegram::archive::deliver(chat_id, audience, async {
+        let html = normalize_rich_text(html)?;
+        let message = InputRichMessage::html(html.clone());
+        let result = match audience {
+            MessageAudience::Public => bot.send_rich_message(message).chat_id(chat_id).await,
+            MessageAudience::Ephemeral {
+                receiver_user_id,
+                message_thread_id,
+            } if chat_id.0 < 0 => {
+                let request = bot
+                    .send_rich_message(message)
+                    .chat_id(chat_id)
+                    .ephemeral_message_parameters(EphemeralMessageParameters::new(
+                        receiver_user_id,
+                    ));
+                let request = match message_thread_id {
+                    Some(thread_id) => request.message_thread_id(thread_id),
+                    None => request,
+                };
+                request.await
+            }
+            MessageAudience::Ephemeral { .. } => {
+                bot.send_rich_message(message).chat_id(chat_id).await
+            }
+        };
 
-    match result {
-        Ok(sent) => Ok(sent),
-        Err(error) if should_fallback_after_payload_rejection(&error) => {
-            tracing::warn!(%error, chat_id = chat_id.0, "Telegram rejected rich message; retrying with HTML fallback");
-            send_html(bot, chat_id, html, audience).await
+        match result {
+            Ok(sent) => Ok(sent),
+            Err(error) if should_fallback_after_payload_rejection(&error) => {
+                tracing::warn!(chat_id = chat_id.0, "Rich rejected, trying HTML");
+                html_transport(bot, chat_id, html, audience).await
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
-    }
+    })
+    .await?;
+    ensure_ephemeral_delivered(sent, audience, chat_id)
 }
 
 /// A rich-send retry is safe only when Telegram (or local request validation)
@@ -638,7 +710,8 @@ mod tests {
                         "message_id": 5,
                         "date": 1,
                         "chat": {"id": -1001, "type": "supergroup", "title": "Test"},
-                        "text": "Hello & <world>"
+                        "text": "Hello & <world>",
+                        "ephemeral_message_id": 9
                     }
                 })
                 .to_string();
@@ -664,6 +737,64 @@ mod tests {
 
         server.join().expect("mock server thread");
         assert_eq!(sent.id, MessageId(5));
+    }
+
+    #[tokio::test]
+    async fn ephemeral_send_without_ephemeral_confirmation_is_rejected_without_second_send() {
+        // Negative control for the private-delivery contract: Telegram
+        // accepted the send but did not confirm it ephemeral (no
+        // ephemeral_message_id). The result must be undelivered and
+        // no public retry/fallback send may happen.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock Telegram API");
+        let address = listener.local_addr().expect("mock API address");
+        listener
+            .set_nonblocking(true)
+            .expect("enable nonblocking call counter");
+        let server = thread::spawn(move || {
+            let mut calls = 0;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        calls += 1;
+                        let _request_body = read_request_body(&stream);
+                        let body = serde_json::json!({
+                            "ok": true,
+                            "result": {
+                                "message_id": 5,
+                                "date": 1,
+                                "chat": {"id": -1001, "type": "supergroup", "title": "Test"},
+                                "text": "secret"
+                            }
+                        })
+                        .to_string();
+                        write_json_response(&mut stream, "200 OK", &body);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("mock listener failed: {error}"),
+                }
+            }
+            calls
+        });
+        let bot = Bot::new("123456:TEST_TOKEN")
+            .set_api_url(format!("http://{address}/").parse().expect("mock URL"))
+            .parse_mode(ParseMode::Html);
+
+        let error = super::send_html(
+            &bot,
+            ChatId(-1001),
+            "secret",
+            MessageAudience::Ephemeral {
+                receiver_user_id: UserId(42),
+                message_thread_id: None,
+            },
+        )
+        .await
+        .expect_err("unconfirmed ephemeral delivery must be rejected");
+        assert!(delivery_outcome_is_unknown(&error));
+        assert_eq!(server.join().expect("fake server must finish"), 1);
     }
 
     #[tokio::test]

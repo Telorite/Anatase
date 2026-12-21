@@ -322,10 +322,7 @@ pub(super) fn redact_urls(text: &str) -> String {
             let normalized = token
                 .trim_start_matches(['(', '[', '{', '<', '"', '\''])
                 .to_ascii_lowercase();
-            if ["http://", "https://", "t.me/", "telegram.me/"]
-                .iter()
-                .any(|prefix| normalized.contains(prefix))
-            {
+            if token_needs_redaction(&normalized) {
                 "[link]"
             } else {
                 token
@@ -333,4 +330,43 @@ pub(super) fn redact_urls(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+// Audit text leaves the bot (LLM input, decision-provider payload, stored
+// snapshots), so redaction is deliberately wider than "looks like a URL":
+// any scheme, e-mail shapes, bare hosts and host/path tokens (invite
+// links are commonly pasted without a scheme).
+fn token_needs_redaction(normalized: &str) -> bool {
+    let core =
+        normalized.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'']);
+    if core.is_empty() {
+        return false;
+    }
+    if core.contains("://")
+        || ["t.me/", "telegram.me/", "telegram.dog/"]
+            .iter()
+            .any(|prefix| core.contains(prefix))
+    {
+        return true;
+    }
+    if let Some((_, host)) = core.rsplit_once('@')
+        && host.contains('.')
+    {
+        return true;
+    }
+    if let Some((host, _path)) = core.split_once('/')
+        && host.contains('.')
+    {
+        return true;
+    }
+    // Bare host token: dotted suffix with an alphabetic TLD-like ending.
+    if let Some((left, right)) = core.rsplit_once('.')
+        && !left.is_empty()
+        && (2..=24).contains(&right.len())
+        && right.chars().all(|c| c.is_ascii_alphabetic())
+        && left.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    false
 }

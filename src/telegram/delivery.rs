@@ -184,14 +184,16 @@ impl TelegramSendPort for BotTelegramSendPort<'_> {
         filename: String,
         body: String,
     ) -> DeliveryEffect<Message> {
-        let result = self
-            .bot
-            .send_document(InputFile::memory(body.into_bytes()).file_name(filename))
-            .chat_id(chat_id)
-            .reply_parameters(
-                ReplyParameters::new(reply_to_message_id).allow_sending_without_reply(),
-            )
-            .await;
+        let result = crate::telegram::archive::public(chat_id, async {
+            self.bot
+                .send_document(InputFile::memory(body.into_bytes()).file_name(filename))
+                .chat_id(chat_id)
+                .reply_parameters(
+                    ReplyParameters::new(reply_to_message_id).allow_sending_without_reply(),
+                )
+                .await
+        })
+        .await;
         classify_request_result(result)
     }
 }

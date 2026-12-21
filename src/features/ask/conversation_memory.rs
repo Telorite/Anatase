@@ -52,7 +52,9 @@ pub async fn load_recent(
     if !profile.memory.enabled {
         return Ok(Vec::new());
     }
-    let _ = purge_expired(pool).await?;
+    // No purge on the read path: selection filters expires_at > now()
+    // and spawn_memory_expiry_worker owns cleanup. A purge failure here
+    // must not fail the whole /ask before generation starts.
     let rows = sqlx::query_as::<_, ConversationTurnRow>(
         r#"
         select command_message_id, reply_to_message_id, user_text, assistant_text,

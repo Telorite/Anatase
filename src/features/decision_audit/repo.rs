@@ -299,7 +299,7 @@ pub(crate) async fn current_in_tx(
           and m.sender_chat_id is null and m.created_at>now()-interval '24 hours'
           and u.message_count between 1 and $5
           and u.first_seen_at between now()-make_interval(secs=>$6::double precision) and now()
-          and not exists(select 1 from telegram_chat_member_snapshots s where s.chat_id=m.chat_id and s.telegram_user_id=m.user_id and s.is_admin)
+          and not exists(select 1 from telegram_chat_member_snapshots s where s.chat_id=m.chat_id and s.telegram_user_id=m.user_id and s.is_admin and s.is_present and s.observed_at >= now() - interval '30 days')
           and not exists(select 1 from telegram_user_profiles p where p.telegram_user_id=m.user_id and p.is_bot)
           and ($4::text is null or exists(select 1 from telegram_user_profiles p where p.telegram_user_id=m.user_id and p.profile_photo_file_unique_id=$4))
         for share of m"#)

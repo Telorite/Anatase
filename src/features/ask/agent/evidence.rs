@@ -326,7 +326,10 @@ pub(super) fn collect_url_field_evidence(
         .and_then(|object| object.get(field))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|url| !url.is_empty())
+        // Bindings parse every collected URL with Url::parse before
+        // rendering; one malformed URL must not sink an otherwise valid
+        // answer, so only parseable URLs enter the evidence pool.
+        .filter(|url| !url.is_empty() && url::Url::parse(url).is_ok())
         && !evidence.source_urls.iter().any(|known| known == url)
     {
         evidence.source_urls.push(url.to_owned());
