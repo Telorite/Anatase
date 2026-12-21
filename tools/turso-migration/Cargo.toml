@@ -1,0 +1,18 @@
+[package]
+name = "anatase-turso-migration"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Local-only PostgreSQL snapshot/change-log import tool for Anatase-to-Turso migration experiments. PostgreSQL remains the only writer."
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "chrono"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+turso = "=0.8.4"
+
+[workspace]
