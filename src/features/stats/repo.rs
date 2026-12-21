@@ -596,9 +596,15 @@ pub async fn bottom_message_users(
 const STATS_WORD_URL: &str = "'(?<![[:alnum:]_.@-])(https?://|tg://|www[.])[^[:space:]<>]+'";
 const STATS_COMMAND_PREFIX: &str = "'^[[:space:]]*/[a-z0-9_]+(@[a-z0-9_]+)?([[:space:]]+|$)'";
 
+// A search command must not create matches for its own query, even when it
+// has already been archived. Other command arguments keep their old lexical
+// behavior, and the archive itself is unchanged.
+const STATS_WORD_SEARCH_COMMAND: &str = "'^[[:space:]]*/topword(@[a-z0-9_]+)?([[:space:]]+|$)'";
+
 fn stats_word_sql(sql: &str) -> String {
     sql.replace("{word_url}", STATS_WORD_URL)
         .replace("{command_prefix}", STATS_COMMAND_PREFIX)
+        .replace("{word_search_command}", STATS_WORD_SEARCH_COMMAND)
 }
 
 pub async fn top_word_users(
@@ -615,6 +621,7 @@ pub async fn top_word_users(
             from telegram_messages m
             left join telegram_user_profiles p on p.telegram_user_id = m.user_id
             where m.chat_id = $1 and {human_message_filter}
+              and lower(coalesce(m.text, '')) !~ {word_search_command}
               and lower(coalesce(m.text, '')) like '%' || split_part(lower($3), ' ', 1) || '%'
         ), matches_per_message as (
             select m.user_id, m.message_id, count(*)::bigint as occurrences
@@ -1156,6 +1163,7 @@ pub async fn user_top_words(
         ) as segments(segment)
         cross join lateral regexp_split_to_table(segments.segment, '[^[:alnum:]а-яё]+') as word
         where m.chat_id = $1 and m.user_id = $2 and {human_message_filter}
+          and lower(coalesce(m.text, '')) !~ {word_search_command}
           and char_length(word) >= 3 and word !~ '^[0-9]+$'
           and not (word = any($3::text[]))
         group by word order by usage_count desc, word asc limit $4

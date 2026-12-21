@@ -127,6 +127,7 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
         assert_eq!((w.end_at - w.start_at).num_hours(), i64::from(days) * 24);
     }
     check_independent_word_classes(&pool).await?;
+    check_word_search_commands_do_not_count_themselves(&pool).await?;
     Ok(())
 }
 
@@ -294,5 +295,48 @@ async fn check_independent_word_classes(pool: &PgPool) -> anyhow::Result<()> {
             "{typed:?}"
         );
     }
+    Ok(())
+}
+
+async fn check_word_search_commands_do_not_count_themselves(pool: &PgPool) -> anyhow::Result<()> {
+    sqlx::raw_sql(
+        r#"
+        insert into telegram_messages(chat_id,message_id,user_id,text) values
+          (4310,1,1,'/topword «лунный кратер»'),
+          (4310,2,1,E'\t/TOPWORD@FixtureBot\nлунный, кратер'),
+          (4310,3,1,'Лунный кратер!'),
+          (4310,4,2,'/topwording лунный кратер'),
+          (4310,5,2,'сравним /topword лунный кратер'),
+          (4310,6,2,'/other лунный кратер'),
+          (4311,1,1,'/topword@FixtureBot лунный кратер');
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    assert!(
+        top_word_users(pool, 4311, "лунный кратер", 20)
+            .await?
+            .is_empty()
+    );
+    let rows = top_word_users(pool, 4310, "лунный кратер", 20).await?;
+    assert_eq!(
+        rows.into_iter()
+            .map(|r| (r.user_id, r.occurrences, r.messages))
+            .collect::<Vec<_>>(),
+        [(2, 3, 3), (1, 1, 1)]
+    );
+    let words = user_top_words(pool, 4310, 1, &[], 20).await?;
+    assert!(words.iter().any(|(word, n)| word == "лунный" && *n == 1));
+    assert!(user_top_words(pool, 4311, 1, &[], 20).await?.is_empty());
+    let archived: i64 =
+        sqlx::query_scalar("select count(*) from telegram_messages where chat_id = $1")
+            .bind(4311_i64)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(
+        archived, 1,
+        "word reports must not delete commands from the archive"
+    );
     Ok(())
 }
