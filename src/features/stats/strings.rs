@@ -170,7 +170,7 @@ fn russian_top_word_counts(occurrences: i64, messages: i64) -> String {
         format!("{messages} {unit}")
     } else {
         let times = form(occurrences, ["раз", "раза", "раз"]);
-        let unit = if messages == 1 {
+        let unit = if messages % 10 == 1 && messages % 100 != 11 {
             "сообщении"
         } else {
             "сообщениях"
@@ -570,8 +570,13 @@ mod top_word_tests {
         }
         assert_eq!(ru.format_top_word_counts(2, 1), "2 раза в 1 сообщении");
         assert_eq!(ru.format_top_word_counts(12, 4), "12 раз в 4 сообщениях");
-        assert_eq!(ru.format_top_word_counts(22, 21), "22 раза в 21 сообщениях");
+        assert_eq!(ru.format_top_word_counts(22, 21), "22 раза в 21 сообщении");
 
+        assert_eq!(ru.format_top_word_counts(12, 11), "12 раз в 11 сообщениях");
+        assert_eq!(
+            ru.format_top_word_counts(112, 111),
+            "112 раз в 111 сообщениях"
+        );
         let en = StatsStrings::english();
         assert_eq!(en.format_top_word_counts(1, 1), "1 message");
         assert_eq!(en.format_top_word_counts(5, 5), "5 messages");

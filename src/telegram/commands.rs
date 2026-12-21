@@ -114,7 +114,7 @@ pub enum Command {
     #[command(description = "последние заметки о постах")]
     Memory,
     #[cfg(feature = "voice")]
-    #[command(description = "ответь на голосовое, аудиофайл или кружок")]
+    #[command(description = "расшифровать голосовое, аудиофайл или кружок (ответом)")]
     Transcribe,
     #[cfg(feature = "ask")]
     #[command(description = "задать вопрос по истории чата")]
