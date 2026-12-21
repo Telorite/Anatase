@@ -38,6 +38,8 @@ pub struct IndexDoc {
     pub source_seq: i64,
     pub embedding: Vec<f32>,
     pub deleted: bool,
+    pub spam_marked: bool,
+    pub forwarded: bool,
 }
 
 impl IndexDoc {
@@ -48,8 +50,7 @@ impl IndexDoc {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LexicalMode {
-    Fts5,
-    FallbackScan,
+    NativeRuStem,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -60,9 +61,8 @@ pub struct IndexProgress {
 }
 
 /// Fold text for token comparisons: lowercase + ё→е.
-/// (FTS5 unicode61 remove_diacritics does the same at
-/// index time when available; the fallback path and the
-/// literal filter use this Rust-side fold.)
+/// Used by literal mode and native indexing. The pinned
+/// Turso ru_stem tokenizer supplies Russian Snowball stemming.
 pub fn fold_text(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -159,13 +159,14 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 ];
 
-const FTS_SCHEMA: &str = "CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(logical_key UNINDEXED, text, tokenize='unicode61 remove_diacritics 2')";
+const FTS_SCHEMA: &str = "CREATE INDEX IF NOT EXISTS docs_ru_fts ON docs USING fts(folded_text) WITH (tokenizer = 'ru_stem')";
 
 impl TursoSearchReadModel {
     /// Open (creating if needed) the local Turso file and
     /// scope this model to one discussion chat.
     pub async fn open(path: &str, scope_chat_id: i64) -> anyhow::Result<Self> {
         let db = Builder::new_local(path)
+            .experimental_index_method(true)
             .build()
             .await
             .context("turso open failed")?;
@@ -175,23 +176,15 @@ impl TursoSearchReadModel {
                 .await
                 .context("turso schema failed")?;
         }
-        // FTS5 support depends on the engine build; fall back
-        // to a Rust-side token scan when it is unavailable
-        // instead of failing the whole read-model.
         if scope_chat_id == 0 {
             bail!("scope_chat_id must be non-zero");
         }
-        let lexical_mode = match conn.execute(FTS_SCHEMA, ()).await {
-            Ok(_) => LexicalMode::Fts5,
-            Err(err) => {
-                // Explicit, observable fallback: callers can read
-                // `lexical_mode`; MCP/page consumers cannot (the
-                // shared page DTO has no mode field) — documented
-                // boundary, warned here at open time.
-                tracing::warn!(error = %err, "turso FTS5 unavailable; lexical fallback scan in use");
-                LexicalMode::FallbackScan
-            }
-        };
+        // Fail closed on missing engine/index support. A silently different
+        // tokenizer would invalidate retrieval comparisons and restart parity.
+        conn.execute(FTS_SCHEMA, ())
+            .await
+            .context("native ru_stem index failed")?;
+        let lexical_mode = LexicalMode::NativeRuStem;
         Ok(Self {
             conn,
             scope_chat_id,
@@ -235,8 +228,8 @@ impl TursoSearchReadModel {
         for doc in &docs[..take] {
             let key = doc.logical_key();
             let blob = embedding_blob(&doc.embedding);
-            let deleted = i64::from(doc.deleted);
-            let affected = self
+            let deleted = i64::from(doc.deleted || doc.spam_marked || doc.forwarded);
+            self
                 .conn
                 .execute(
                     "INSERT INTO docs(logical_key, chat_id, message_id, user_id, author_name, text, \
@@ -247,9 +240,9 @@ impl TursoSearchReadModel {
                      folded_text=excluded.folded_text, created_at=excluded.created_at, \
                      reply_to=excluded.reply_to, source_seq=excluded.source_seq, \
                      embedding=excluded.embedding, deleted=excluded.deleted \
-                     WHERE excluded.source_seq >= docs.source_seq",
+                     WHERE excluded.source_seq > docs.source_seq",
                     params_from_iter(vec![
-                        Value::Text(key.clone()),
+                        Value::Text(key),
                         Value::Integer(doc.chat_id),
                         Value::Integer(i64::from(doc.message_id)),
                         doc.user_id.map_or(Value::Null, Value::Integer),
@@ -259,36 +252,13 @@ impl TursoSearchReadModel {
                         Value::Text(doc.created_at.clone()),
                         doc.reply_to_message_id.map_or(Value::Null, |v| Value::Integer(i64::from(v))),
                         Value::Integer(doc.source_seq),
-                        Value::Blob(blob.clone()),
+                        Value::Blob(blob),
                         Value::Integer(deleted),
                     ]),
                 )
                 .await
                 .context("turso upsert failed")?;
-            // Seq-guarded upsert: affected==0 means a stale write
-            // was ignored; the FTS index must stay in sync with
-            // the guarded docs row, so only sync when applied.
-            if self.lexical_mode == LexicalMode::Fts5 && affected > 0 {
-                self.conn
-                    .execute(
-                        "DELETE FROM docs_fts WHERE logical_key = ?1",
-                        params_from_iter(vec![Value::Text(key.clone())]),
-                    )
-                    .await
-                    .context("turso fts delete failed")?;
-                if !doc.deleted {
-                    self.conn
-                        .execute(
-                            "INSERT INTO docs_fts(logical_key, text) VALUES (?1, ?2)",
-                            params_from_iter(vec![
-                                Value::Text(key.clone()),
-                                Value::Text(doc.text.clone()),
-                            ]),
-                        )
-                        .await
-                        .context("turso fts insert failed")?;
-                }
-            }
+            // Turso maintains the FTS index in the same committed table write.
             watermark = watermark.max(doc.source_seq);
         }
         self.conn
@@ -309,84 +279,37 @@ impl TursoSearchReadModel {
 
     async fn lexical_ranked(
         &self,
-        query: &str,
         tokens: &[String],
         match_mode: &MessageMatch,
     ) -> anyhow::Result<Vec<(String, f64)>> {
-        let mut out: Vec<(String, f64)> = Vec::new();
-        match self.lexical_mode {
-            LexicalMode::Fts5 => {
-                let joiner = if *match_mode == MessageMatch::FullText {
-                    " AND "
-                } else {
-                    " OR "
-                };
-                let expr = tokens
-                    .iter()
-                    .map(|t| format!("\"{t}\""))
-                    .collect::<Vec<_>>()
-                    .join(joiner);
-                let mut rows = self
-                    .conn
-                    .query(
-                        "SELECT f.logical_key, bm25(docs_fts) FROM docs_fts f \
-                         JOIN docs d ON d.logical_key = f.logical_key \
-                         WHERE docs_fts MATCH ?1 AND d.chat_id = ?2 AND d.deleted = 0 \
-                         ORDER BY bm25(docs_fts) ASC, f.logical_key ASC LIMIT 1000",
-                        params_from_iter(vec![
-                            Value::Text(expr),
-                            Value::Integer(self.scope_chat_id),
-                        ]),
-                    )
-                    .await
-                    .context("turso fts query failed")?;
-                while let Some(row) = rows.next().await.context("turso rows failed")? {
-                    let key = match row.get_value(0)? {
-                        Value::Text(v) => v,
-                        _ => continue,
-                    };
-                    let score = match row.get_value(1)? {
-                        Value::Real(v) => v,
-                        _ => 0.0,
-                    };
-                    out.push((key, score));
-                }
-                let _ = query;
-            }
-            LexicalMode::FallbackScan => {
-                let mut rows = self
-                    .conn
-                    .query(
-                        "SELECT logical_key, folded_text FROM docs WHERE chat_id = ?1 AND deleted = 0 LIMIT 10000",
-                        params_from_iter(vec![Value::Integer(self.scope_chat_id)]),
-                    )
-                    .await
-                    .context("turso scan failed")?;
-                while let Some(row) = rows.next().await.context("turso rows failed")? {
-                    let key = match row.get_value(0)? {
-                        Value::Text(v) => v,
-                        _ => continue,
-                    };
-                    let folded = match row.get_value(1)? {
-                        Value::Text(v) => v,
-                        _ => continue,
-                    };
-                    let doc_tokens: std::collections::HashSet<&str> =
-                        folded.split(|c: char| !c.is_alphanumeric()).collect();
-                    let matched = tokens
-                        .iter()
-                        .filter(|t| doc_tokens.contains(t.as_str()))
-                        .count();
-                    if matched > 0 {
-                        out.push((key, matched as f64));
-                    }
-                }
-                out.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(&b.0))
-                });
-            }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let joiner = if matches!(match_mode, MessageMatch::FullText | MessageMatch::WholeWord) {
+            " AND "
+        } else {
+            " OR "
+        };
+        let expr = tokens
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(joiner);
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT logical_key, fts_score(folded_text, ?1) AS score FROM docs
+             WHERE fts_match(folded_text, ?1) AND chat_id = ?2 AND deleted = 0
+             ORDER BY score DESC, logical_key ASC LIMIT 1000",
+                params_from_iter(vec![Value::Text(expr), Value::Integer(self.scope_chat_id)]),
+            )
+            .await
+            .context("native ru_stem query failed")?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.context("turso rows failed")? {
+            let key = row.get::<String>(0)?;
+            let score = row.get::<f64>(1)?;
+            out.push((key, score));
         }
         Ok(out)
     }
@@ -395,7 +318,7 @@ impl TursoSearchReadModel {
         let mut rows = self
             .conn
             .query(
-                "SELECT logical_key, embedding FROM docs WHERE chat_id = ?1 AND deleted = 0 LIMIT 10000",
+                "SELECT logical_key, embedding FROM docs WHERE chat_id = ?1 AND deleted = 0 ORDER BY message_id DESC, logical_key ASC LIMIT 10000",
                 params_from_iter(vec![Value::Integer(self.scope_chat_id)]),
             )
             .await
@@ -451,6 +374,7 @@ impl TursoSearchReadModel {
                 request.is_automatic_forward.is_some(),
             ),
             ("is_forwarded", request.is_forwarded.is_some()),
+            ("include_forwards", request.include_forwards),
             ("has_links", request.has_links.is_some()),
             ("has_media", request.has_media.is_some()),
             ("has_photo", request.has_photo.is_some()),
@@ -469,10 +393,7 @@ impl TursoSearchReadModel {
         let tokens = tokens_of(&request.query);
         let lexical = match request.match_mode {
             MessageMatch::Literal => Vec::new(),
-            _ => {
-                self.lexical_ranked(&request.query, &tokens, &request.match_mode)
-                    .await?
-            }
+            _ => self.lexical_ranked(&tokens, &request.match_mode).await?,
         };
         let mut ranked: Vec<(String, f64)> = match request.match_mode {
             MessageMatch::FullText | MessageMatch::AnyTerms | MessageMatch::WholeWord => lexical,
@@ -490,7 +411,7 @@ impl TursoSearchReadModel {
             .conn
             .query(
                 "SELECT logical_key, message_id, user_id, author_name, text, created_at, reply_to \
-                 FROM docs WHERE chat_id = ?1 AND deleted = 0 LIMIT 10000",
+                 FROM docs WHERE chat_id = ?1 AND deleted = 0 ORDER BY message_id DESC, logical_key ASC LIMIT 10000",
                 params_from_iter(vec![Value::Integer(self.scope_chat_id)]),
             )
             .await
@@ -520,6 +441,7 @@ impl TursoSearchReadModel {
                 rich_message: None,
                 media: ChatMediaFlags::default(),
                 transcription: None,
+                poll: None,
                 reply_to_message_id: get_int(6).map(|v| v as i32),
                 created_at: get_text(5),
                 relevance: 0,
@@ -682,6 +604,8 @@ mod tests {
             source_seq: seq,
             embedding: emb,
             deleted: false,
+            spam_marked: false,
+            forwarded: false,
         }
     }
 
@@ -718,8 +642,6 @@ mod tests {
     }
 
     async fn model() -> TursoSearchReadModel {
-        let path = "file:memdb1?mode=memory&cache=shared";
-        let _ = path;
         TursoSearchReadModel::open(":memory:", -1001)
             .await
             .expect("open turso memory")
@@ -756,8 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn yo_folding_lexical_matches_both_spellings() {
-        // Empirical tokenizer check on the real engine:
-        // remove_diacritics folds ё->е (or fallback scan does).
+        // Pinned native tokenizer, not SQLite FTS5 or fallback scan.
         let m = model().await;
         m.index_batch(&corpus(), 100).await.unwrap();
         let page = m
@@ -772,6 +693,85 @@ mod tests {
         );
         assert!(ids.contains(&2), "{ids:?}");
         assert!(!ids.contains(&7), "cross-chat leak: {ids:?}");
+    }
+
+    #[tokio::test]
+    async fn native_ru_stem_returns_inflections_after_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("stem.db");
+        let p = db_path.to_str().unwrap();
+        let m = TursoSearchReadModel::open(p, -1001).await.unwrap();
+        assert_eq!(m.lexical_mode, LexicalMode::NativeRuStem);
+        m.index_batch(
+            &[
+                doc(-1001, 1, "Отчёт про ёлку", 1, vec![]),
+                doc(-1001, 2, "Отчёт про море", 2, vec![]),
+            ],
+            2,
+        )
+        .await
+        .unwrap();
+        drop(m);
+        let reopened = TursoSearchReadModel::open(p, -1001).await.unwrap();
+        let native = reopened
+            .search_messages(&request("ёлка", MessageMatch::FullText), None)
+            .await
+            .unwrap();
+        let literal = reopened
+            .search_messages(&request("ёлка", MessageMatch::Literal), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            native
+                .messages
+                .iter()
+                .map(|m| m.message_id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(literal.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scope_deletion_and_spam_apply_before_native_candidate_cap() {
+        let m = model().await;
+        // Test the query boundary independently of IndexDoc adapter. Each
+        // ineligible bucket alone can exhaust the lexical 1000-row cap.
+        m.conn.execute(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<1010)
+             INSERT INTO docs(logical_key,chat_id,message_id,author_name,text,folded_text,created_at,source_seq,deleted)
+             SELECT '!other-' || i,-2002,2000+i,'synthetic','метка','метка','2026-01-01',1,0 FROM seq
+             UNION ALL
+             SELECT '!blocked-' || i,-1001,4000+i,'synthetic','метка','метка','2026-01-01',1,1 FROM seq",
+            (),
+        ).await.unwrap();
+        let mut spam = doc(-1001, 6, "метка", 1, vec![1.0, 0.0]);
+        spam.spam_marked = true;
+        let mut deleted = doc(-1001, 7, "метка", 1, vec![1.0, 0.0]);
+        deleted.deleted = true;
+        m.index_batch(
+            &[spam, deleted, doc(-1001, 8, "метка", 2, vec![1.0, 0.0])],
+            3,
+        )
+        .await
+        .unwrap();
+        for mode in [
+            MessageMatch::FullText,
+            MessageMatch::Hybrid,
+            MessageMatch::Literal,
+        ] {
+            let page = m
+                .search_messages(&request("метка", mode), Some(&[1.0, 0.0]))
+                .await
+                .unwrap();
+            assert_eq!(
+                page.messages
+                    .iter()
+                    .map(|m| m.message_id)
+                    .collect::<Vec<_>>(),
+                vec![8]
+            );
+        }
     }
 
     #[tokio::test]

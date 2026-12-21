@@ -32,6 +32,9 @@ manual-moderation = ["dep:teloxide-moderation"]
 emoji = ["dep:emojis", "dep:icu_properties", "dep:icu_segmenter"]
 emoji-legacy-differential = ["emoji", "dep:unicode-segmentation"]
 flood = ["teloxide-antispam/flood"]
+# Embedded experiments only; the bot still uses PostgreSQL.
+turso-ops = ["dep:turso"]
+search-turso = ["dep:turso", "turso/fts"]
 
 [[bin]]
 name = "chat_db_mcp"
@@ -42,6 +45,11 @@ required-features = ["public-mcp"]
 name = "nedonews_mcp_http"
 path = "src/bin/nedonews_mcp_http.rs"
 required-features = ["public-mcp"]
+
+[[bin]]
+name = "turso_ops_smoke"
+path = "src/bin/turso_ops_smoke.rs"
+required-features = ["turso-ops"]
 
 [[bin]]
 name = "voice_smoke"
@@ -113,6 +121,7 @@ name = "bench_emoji_analyzer"
 required-features = ["emoji"]
 
 [dependencies]
+turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false, optional = true }
 anatase-engine-api = { path = "crates/engine-api" }
 anatase-commands = { path = "crates/commands" }
 agent-runtime = { path = "crates/agent-runtime" }

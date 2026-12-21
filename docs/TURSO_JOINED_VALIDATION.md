@@ -1,0 +1,24 @@
+# Joined Turso experiment (not a deployment or backend switch)
+
+Baseline: local PostgreSQL release preview ae3e3be700fc06e0a3386754597e26315d5a962e. Historical stream handoffs refer to the engines their authors could run. For this integration the only accepted engine identity is Mar2ianen/turso 0.9.0-pre.8 at 8e0e39645899bf6ab90de758d280c651f2b07e80. Run scripts/check-turso-lanes-engine.sh after dependencies are cached: one engine per root combined, migration-tool, and existing embedded-lab graphs. The lab's compatibility shim re-exports this engine; it does not introduce another Turso core. The default Anatase runtime dependency graph does not include Turso; its app routes are still PostgreSQL.
+
+Original branch histories represented by the imported commits:
+- A, tool and tests: 1afac607..46d5fb19f5a781c796f7b3017b2ae832b1afe46c.
+- B, opt-in operations store and smoke CLI: 1852fa5e..6491ecb980b39b64f80a31d22ba069c1c40d037a.
+- C, opt-in search read model and MCP-shaped boundary: 1afac607..fdd4f4746a841b95d8d47a6d179dcc3d4d36b7dd.
+
+## What joins, and what does not
+
+The three lanes share the exact engine, not a production database or automatic wiring. A projects a selected PG snapshot and committed trigger changes into a Turso shadow. B exercises one atomic operational vertical in a separate Turso file (inbox + outbox + audit, fenced claim/ack, WAL/BEGIN IMMEDIATE, no MVCC claim). C reads and indexes a separate projection from explicitly passed IndexDoc inputs. An exporter→IndexDoc projection and a runtime adapter feeding B are separate integration steps; no staging/production writers, routing, provider calls, or MCP API registration change.
+
+C uses Turso native FTS with ru_stem and fails opening when the pin cannot create it. This is not SQLite FTS5, not a silent fallback scanner, and not a reproduction of PostgreSQL rank weights. Scope and tombstones (deleted/spam-marked/default-forwarded) are SQL predicates before the local candidate caps; index input is synthetic. Literal and vector scan/materialization remain bounded. FTS limits/results and RRF differ from PG; no production retrieval parity claims for attached voice transcripts, forward inclusion, broad media/date/reply filter matrix, cursor/replies pagination, stale captures, or large-volume ranking. No actual user dataset is used.
+
+A refuses parity drift/partial failure per its migration/replay test. B is no authorization to resend an ambiguous Telegram action. C is no authorization to expose a public MCP tool or widen existing scope. Full runtime cutover remains blocked until there is an integrated production-shaped A→B/C pipeline, same-snapshot PostgreSQL/Turso quality gates, reviewed reconciliation/rollback and explicit deployment approval.
+
+## Reproduce locally (without real credentials)
+
+- All three graphs: scripts/check-turso-lanes-engine.sh.
+- A: cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml, then run its ignored local_pg_turso integration against a newly created disposable PG16 container bound only to 127.0.0.1. Supply only ANATASE_TURSO_A_TEST_DATABASE_URL for that disposable fixture. Never point the capture/install/export commands at existing or production databases.
+- B/C together: cargo test --offline --locked --features turso-ops,search-turso --lib features::search_turso; cargo test --offline --locked --features turso-ops,search-turso --test turso_ops_vertical. B smoker can run three separate processes with a new scratch filename: cargo run --offline --locked --features turso-ops,search-turso --bin turso_ops_smoke -- --path=/path/to/new/scratch.db --phase=ingest (then claim-ack and verify).
+- Default PostgreSQL graph: cargo check --offline --locked --workspace --all-targets. Previously verified exact PG runtime integration and rollback evidence apply only when Pg routes and main migrations match the baseline; recheck candidate before release.
+- Keep CARGO_PROFILE_DEV_DEBUG=0, CARGO_BUILD_JOBS=2 and CARGO_TARGET_DIR on non-tmpfs storage for combined tests; set RUST_MIN_STACK=8388608. No smoke requires outbound provider/Telegram traffic.

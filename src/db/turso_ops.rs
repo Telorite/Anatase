@@ -251,6 +251,23 @@ impl TursoOpsStore {
 
     async fn init_schema(&self) -> OpsResult<()> {
         let conn = self.connect()?;
+        let mut rows = conn
+            .query("PRAGMA journal_mode = WAL", ())
+            .await
+            .map_err(backend_err)?;
+        let mode = rows
+            .next()
+            .await
+            .map_err(backend_err)?
+            .ok_or_else(|| backend_err("Turso did not report journal mode"))?
+            .get::<String>(0)
+            .map_err(backend_err)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(backend_err(
+                "Turso operational prototype requires WAL journal mode",
+            ));
+        }
+        drop(rows);
         for ddl in [
             "CREATE TABLE IF NOT EXISTS ops_inbox (
                  event_key TEXT PRIMARY KEY,

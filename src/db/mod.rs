@@ -5,6 +5,8 @@ pub mod inbox;
 pub mod membership;
 pub mod polls;
 pub mod telegram;
+#[cfg(feature = "turso-ops")]
+pub mod turso_ops;
 pub mod url_evidence;
 pub mod username_aliases;
 
