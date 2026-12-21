@@ -1,0 +1,27 @@
+# The release's CI build and canonical inventory remain the only binary source.
+ARG RUNTIME_IMAGE=docker.io/library/ubuntu:24.04
+FROM ${RUNTIME_IMAGE} AS verify
+WORKDIR /bundle
+COPY dist/ ./
+RUN bash ./release_bundle.sh verify . && \
+    mkdir /executables && \
+    bash ./install_release_binaries.sh --list-binaries | while IFS= read -r name; do \
+      install -m 0755 "./$name" /executables/; \
+    done && test -x /executables/tg_ai_bot_teloxide && test -x /executables/migrate
+
+FROM ${RUNTIME_IMAGE}
+ARG SOURCE_COMMIT
+LABEL org.opencontainers.image.title="Anatase" \
+      org.opencontainers.image.source="https://github.com/Telorite/Anatase" \
+      org.opencontainers.image.revision="${SOURCE_COMMIT}"
+RUN if [ ! -s /etc/ssl/certs/ca-certificates.crt ] || [ ! -f /usr/share/zoneinfo/UTC ]; then \
+      apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata && \
+      rm -rf /var/lib/apt/lists/*; \
+    fi
+COPY --from=verify /executables/ /usr/local/bin/
+COPY start-anatase /usr/local/libexec/anatase/start
+ENV LLM_PROFILES_PATH=/run/anatase/config/llm_profiles.toml \
+    RUST_MIN_STACK=8388608
+WORKDIR /var/lib/anatase
+USER 65532:65532
+ENTRYPOINT ["/usr/local/libexec/anatase/start"]

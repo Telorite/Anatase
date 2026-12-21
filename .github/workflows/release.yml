@@ -10,6 +10,10 @@ on:
         description: "Git ref to build (production requires an annotated deploy-YYYY-MM-DD-scope tag)"
         default: "main"
         required: true
+      package_oci:
+        description: "Produce a rootless Podman OCI artifact without publishing or deploying"
+        type: boolean
+        default: false
       deploy:
         description: "Copy binaries to vps-153 and restart services"
         type: boolean
@@ -41,8 +45,13 @@ jobs:
         id: source
         env:
           DEPLOY_REQUESTED: ${{ inputs.deploy }}
+          PACKAGE_OCI_REQUESTED: ${{ inputs.package_oci }}
           SOURCE_REF: ${{ inputs.ref }}
         run: |
+          if [[ "$DEPLOY_REQUESTED" = true && "$PACKAGE_OCI_REQUESTED" = true ]]; then
+            echo "OCI packaging is build-only and cannot accompany a deployment" >&2
+            exit 1
+          fi
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           migration_version=$(find migrations -maxdepth 1 -type f -name '*.sql' -printf '%f\n' \
             | sed -E 's/^([0-9]+)_.*/\1/' | sort -n | tail -1)
@@ -113,6 +122,21 @@ jobs:
         with:
           name: nedobot-release-${{ steps.source.outputs.commit }}
           path: dist/
+          retention-days: 30
+
+      - name: Build and verify OCI archive from the same release bundle
+        if: ${{ inputs.package_oci && !inputs.deploy }}
+        run: |
+          if ! command -v podman >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+          bash deploy/anatase-podman/package.sh dist oci-dist "$(git rev-parse HEAD)"
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.package_oci && !inputs.deploy }}
+        with:
+          name: anatase-oci-${{ steps.source.outputs.commit }}
+          path: oci-dist/
           retention-days: 30
 
   deploy:

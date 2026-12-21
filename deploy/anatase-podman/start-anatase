@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+# Require explicit identity pins; never let an env file turn automatic
+# migrations back on. Keep input values out of the error messages.
+case ${ANATASE_EXPECTED_DATABASE_NAME:-} in
+    ""|*[!a-zA-Z0-9_-]*)
+        echo "ANATASE_EXPECTED_DATABASE_NAME is required (database identifier)" >&2
+        exit 1 ;;
+esac
+case ${ANATASE_EXPECTED_BOT_ID:-} in
+    ""|*[!0-9]*)
+        echo "ANATASE_EXPECTED_BOT_ID is required (positive Telegram bot ID)" >&2
+        exit 1 ;;
+esac
+if ! [ "$ANATASE_EXPECTED_BOT_ID" -gt 0 ] 2>/dev/null; then
+    echo "ANATASE_EXPECTED_BOT_ID is required (positive Telegram bot ID)" >&2
+    exit 1
+fi
+export ANATASE_STARTUP_MIGRATION_MODE=verify
+exec /usr/local/bin/tg_ai_bot_teloxide "$@"
