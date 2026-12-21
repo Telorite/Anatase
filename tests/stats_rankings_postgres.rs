@@ -154,23 +154,31 @@ fn shared_stats_headings_escape_markup_and_report_matching_units() {
         }],
     };
     let heading = "«&lt;script&gt;&amp;«ёж»»";
-    for strings in [StatsStrings::russian(), StatsStrings::english()] {
-        for fragment in [
-            render_html::top_word(&data, &strings),
-            render_rich::top_word(&data, &strings),
-        ] {
+    for (strings, multiple, single) in [
+        (
+            StatsStrings::russian(),
+            "13 раз в 5 сообщениях",
+            "5 сообщений",
+        ),
+        (
+            StatsStrings::english(),
+            "13 times in 5 messages",
+            "5 messages",
+        ),
+    ] {
+        for render in [render_html::top_word, render_rich::top_word] {
+            let fragment = render(&data, &strings);
             assert!(fragment.contains(heading), "{fragment}");
             assert!(fragment.contains("a&lt;b&gt;&amp;c"), "{fragment}");
             assert!(!fragment.contains("<script>"), "{fragment}");
-            assert!(fragment.contains(strings.word_occurrences), "{fragment}");
-            assert!(
-                fragment.contains(strings.word_hits_in_messages),
-                "{fragment}"
-            );
-            assert!(
-                fragment.contains(">13<") && fragment.contains(">5<"),
-                "{fragment}"
-            );
+            assert!(!fragment.contains("<table"), "{fragment}");
+            assert!(fragment.contains(&format!(" · {multiple}")), "{fragment}");
+
+            let mut once_per_message = data.clone();
+            once_per_message.users[0].occurrences = 5;
+            let fragment = render(&once_per_message, &strings);
+            assert!(fragment.contains(&format!(" · {single}")), "{fragment}");
+            assert!(!fragment.contains(" раз в ") && !fragment.contains(" times in "));
         }
     }
 }
