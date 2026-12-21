@@ -175,7 +175,22 @@ async fn materialize_stored_assessment(
     ) {
         first_message_context.reputation_probability = Some(probability);
         first_message_context.reputation_model_version = Some(version);
-        first_message_context.reputation_calibration = Some(calibration);
+        // Boundary conversion: the antispam context carries the
+        // git teloxide-statistics Calibration type, while the
+        // configured reputation model now resolves to the
+        // registry telorite-statistics type. Fields are
+        // identical; copy them 1:1 through the existing value
+        // (or its Default) without naming the old type.
+        let mut converted_calibration = first_message_context
+            .reputation_calibration
+            .take()
+            .unwrap_or_default();
+        converted_calibration.version = calibration.version;
+        converted_calibration.supporting_threshold = calibration.supporting_threshold;
+        converted_calibration.strong_threshold = calibration.strong_threshold;
+        converted_calibration.supporting_score = calibration.supporting_score;
+        converted_calibration.strong_score = calibration.strong_score;
+        first_message_context.reputation_calibration = Some(converted_calibration);
     }
     let mut components = score_assessment(
         baseline_score,
