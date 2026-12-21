@@ -18,7 +18,6 @@ pub struct StatsStrings {
     pub rolling_day_unit: &'static str,
     pub all_time: &'static str,
     pub latest_snapshot: &'static str,
-    pub ranked_scope: &'static str,
     pub no_data: &'static str,
     pub not_available: &'static str,
     // Summary rows.
@@ -53,8 +52,7 @@ pub struct StatsStrings {
     pub top_writers: &'static str,
     pub quiet_ones: &'static str,
     pub top_word_usage: &'static str,
-    pub word_hits_in_messages: &'static str,
-    pub word_occurrences: &'static str,
+    top_word_counts: fn(i64, i64) -> String,
     pub top_reacted_messages: &'static str,
     pub messages_unit_short: &'static str,
     pub replies_unit_short: &'static str,
@@ -135,9 +133,6 @@ pub struct StatsStrings {
     pub reactions_pair: &'static str,
     pub comments_pair: &'static str,
     pub media_voice_pair: &'static str,
-    pub footer_tables: &'static str,
-    pub footer_clickable: &'static str,
-    pub footer_compact: &'static str,
     pub window_col: &'static str,
     pub average_col: &'static str,
     pub minutes_5: &'static str,
@@ -160,7 +155,45 @@ pub struct StatsStrings {
 
 use crate::features::stats::types::StatsPeriod;
 
+// Counts come from the storage query unchanged. Only the displayed wording is localized.
+fn russian_top_word_counts(occurrences: i64, messages: i64) -> String {
+    fn form(count: i64, forms: [&str; 3]) -> &str {
+        forms[match (count % 10, count % 100) {
+            (1, rest) if rest != 11 => 0,
+            (2..=4, rest) if !(12..=14).contains(&rest) => 1,
+            _ => 2,
+        }]
+    }
+
+    if occurrences == messages {
+        let unit = form(messages, ["сообщение", "сообщения", "сообщений"]);
+        format!("{messages} {unit}")
+    } else {
+        let times = form(occurrences, ["раз", "раза", "раз"]);
+        let unit = if messages == 1 {
+            "сообщении"
+        } else {
+            "сообщениях"
+        };
+        format!("{occurrences} {times} в {messages} {unit}")
+    }
+}
+
+fn english_top_word_counts(occurrences: i64, messages: i64) -> String {
+    let unit = if messages == 1 { "message" } else { "messages" };
+    if occurrences == messages {
+        format!("{messages} {unit}")
+    } else {
+        let times = if occurrences == 1 { "time" } else { "times" };
+        format!("{occurrences} {times} in {messages} {unit}")
+    }
+}
+
 impl StatsStrings {
+    pub(super) fn format_top_word_counts(&self, occurrences: i64, messages: i64) -> String {
+        (self.top_word_counts)(occurrences, messages)
+    }
+
     pub fn russian() -> Self {
         Self {
             period_day: "день",
@@ -171,8 +204,7 @@ impl StatsStrings {
             rolling_last: "Последние",
             rolling_day_unit: "дн.",
             all_time: "Сохранённая история",
-            latest_snapshot: "Реакции — последние сохранённые снимки сообщений",
-            ranked_scope: "Голосовые входят в медиа; ссылки считаются по сообщениям",
+            latest_snapshot: "По последним сохранённым данным",
             no_data: "Нет данных.",
             not_available: "—",
             messages: "Сообщения",
@@ -203,9 +235,8 @@ impl StatsStrings {
             top_users: "Топ пользователей",
             top_writers: "Топ пишущих",
             quiet_ones: "Тихони чата",
-            top_word_usage: "Топ употреблений слова",
-            word_hits_in_messages: "Сообщений с совпадением",
-            word_occurrences: "совпадений",
+            top_word_usage: "Кто писал",
+            top_word_counts: russian_top_word_counts,
             top_reacted_messages: "Топ сообщений по реакциям",
             messages_unit_short: "соо",
             replies_unit_short: "ответов",
@@ -257,9 +288,9 @@ impl StatsStrings {
             days_ago: "дн. назад",
             col_number: "#",
             col_who: "Кто",
-            col_messages_short: "Соо",
-            col_reactions: "Сумма по последним снимкам",
-            col_media_voice: "Медиа-сообщения / voice из них",
+            col_messages_short: "Сообщения",
+            col_reactions: "Реакции",
+            col_media_voice: "Медиа / из них голосовые",
             col_links: "Сообщений со ссылками",
             col_post: "Пост",
             col_window_30m: "30м",
@@ -281,9 +312,6 @@ impl StatsStrings {
             reactions_pair: "добавил (события)",
             comments_pair: "сообщения в ветках постов / прямые ответы боту",
             media_voice_pair: "медиа (вкл. голосовые) / голосовые из них",
-            footer_tables: "Rich-версия построена из общей модели данных: таблицы, секции и кликабельные профили.",
-            footer_clickable: "Имена кликабельны, основная таблица короткая; расширенные метрики спрятаны ниже.",
-            footer_compact: "Автор и сообщение кликабельны; тексты спрятаны, чтобы топ не превращался в простыню.",
             window_col: "Окно",
             average_col: "Среднее",
             minutes_5: "5 минут",
@@ -350,8 +378,7 @@ impl StatsStrings {
             rolling_last: "Last",
             rolling_day_unit: "d",
             all_time: "Saved history",
-            latest_snapshot: "Reactions — latest saved snapshots per message",
-            ranked_scope: "Voice is included in media; links count messages, not URLs",
+            latest_snapshot: "Based on the latest saved data",
             no_data: "No data.",
             not_available: "—",
             messages: "Messages",
@@ -382,9 +409,8 @@ impl StatsStrings {
             top_users: "Top users",
             top_writers: "Top writers",
             quiet_ones: "Quiet ones",
-            top_word_usage: "Top users by word usage",
-            word_hits_in_messages: "Messages with matches",
-            word_occurrences: "matches",
+            top_word_usage: "Who wrote",
+            top_word_counts: english_top_word_counts,
             top_reacted_messages: "Top reacted messages",
             messages_unit_short: "msgs",
             replies_unit_short: "replies",
@@ -437,9 +463,9 @@ impl StatsStrings {
             row_reply: "reply",
             col_number: "#",
             col_who: "Who",
-            col_messages_short: "Msgs",
-            col_reactions: "Sum of latest snapshots",
-            col_media_voice: "Media messages / voice within it",
+            col_messages_short: "Messages",
+            col_reactions: "Reactions",
+            col_media_voice: "Media / voice messages",
             col_links: "Messages with links",
             col_post: "Post",
             col_window_30m: "30m",
@@ -461,9 +487,6 @@ impl StatsStrings {
             reactions_pair: "added (events)",
             comments_pair: "post-thread messages / direct replies to bot",
             media_voice_pair: "media (incl. voice) / voice within it",
-            footer_tables: "Rich version built from the shared data model: tables, sections, clickable profiles.",
-            footer_clickable: "Names are clickable, the main table is short; extended metrics are below.",
-            footer_compact: "Author and message are clickable; texts are hidden to keep the top compact.",
             window_col: "Window",
             average_col: "Average",
             minutes_5: "5 minutes",
@@ -524,5 +547,34 @@ mod tests {
         assert!(html.contains("Top writers"));
         assert!(html.contains("Messages: <b>5</b>"));
         assert!(!html.contains("Топ"));
+    }
+}
+
+#[cfg(test)]
+mod top_word_tests {
+    use super::*;
+
+    #[test]
+    fn top_word_counts_use_natural_plural_forms() {
+        let ru = StatsStrings::russian();
+        for (n, expected) in [
+            (1, "1 сообщение"),
+            (2, "2 сообщения"),
+            (5, "5 сообщений"),
+            (11, "11 сообщений"),
+            (14, "14 сообщений"),
+            (21, "21 сообщение"),
+            (24, "24 сообщения"),
+        ] {
+            assert_eq!(ru.format_top_word_counts(n, n), expected);
+        }
+        assert_eq!(ru.format_top_word_counts(2, 1), "2 раза в 1 сообщении");
+        assert_eq!(ru.format_top_word_counts(12, 4), "12 раз в 4 сообщениях");
+        assert_eq!(ru.format_top_word_counts(22, 21), "22 раза в 21 сообщениях");
+
+        let en = StatsStrings::english();
+        assert_eq!(en.format_top_word_counts(1, 1), "1 message");
+        assert_eq!(en.format_top_word_counts(5, 5), "5 messages");
+        assert_eq!(en.format_top_word_counts(5, 1), "5 times in 1 message");
     }
 }

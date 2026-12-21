@@ -273,7 +273,6 @@ pub fn chat_stats(
             strings.details_bot_comments
         ));
     }
-    out.push_str(&format!("<hr/><footer>{}</footer>", strings.footer_tables));
     out
 }
 
@@ -286,38 +285,34 @@ pub fn bottom_messages(data: &TopMessagesReportData, strings: &StatsStrings) -> 
 }
 
 pub fn top_word(data: &TopWordReportData, strings: &StatsStrings) -> String {
-    let heading = format!("<h1>«{}»</h1>", escape_html(&data.word));
+    let heading = format!(
+        "<h1>{} «{}»</h1>",
+        strings.top_word_usage,
+        escape_html(&data.word)
+    );
     if data.users.is_empty() {
         return format!("{heading}<p>{}</p>", strings.no_data);
     }
     let rows = data
         .users
         .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            vec![
-                (index + 1).to_string(),
+        .map(|row| {
+            format!(
+                "{} · {}",
                 user_link(&row.username, row.user.user_id, &row.user.display_name),
-                format!(
-                    "{} {}; {}: {}",
-                    bold_num(row.occurrences),
-                    strings.word_occurrences,
-                    strings.word_hits_in_messages,
-                    bold_num(row.messages)
-                ),
-            ]
+                strings.format_top_word_counts(row.occurrences, row.messages)
+            )
         })
-        .collect::<Vec<_>>();
-    format!("{heading}{}", table_no_header(&rows))
+        .collect::<Vec<_>>()
+        .join("<br>");
+    format!("{heading}<p>{rows}</p>")
 }
 
 fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsStrings) -> String {
     if data.users.is_empty() {
         return format!(
-            "<h1>{title}</h1><p>{}; {}; {}</p><p>{}</p>",
+            "<h1>{title}</h1><p>{}</p><p>{}</p>",
             strings.ranking_period(data.lookback),
-            strings.latest_snapshot,
-            strings.ranked_scope,
             strings.no_data
         );
     }
@@ -343,10 +338,8 @@ fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsString
         })
         .collect::<Vec<_>>();
     format!(
-        "<h1>{title}</h1><p>{}; {}; {}</p>{}<details><summary>{}</summary>{}</details><hr/><footer>{}</footer>",
+        "<h1>{title}</h1><p>{}</p>{}<details><summary>{}</summary>{}</details>",
         strings.ranking_period(data.lookback),
-        strings.latest_snapshot,
-        strings.ranked_scope,
         table(
             &[
                 strings.col_number,
@@ -366,7 +359,6 @@ fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsString
             ],
             &details
         ),
-        strings.footer_clickable,
     )
 }
 
@@ -414,7 +406,7 @@ pub fn top_reacted(
         })
         .collect::<Vec<_>>();
     format!(
-        "<h1>{}</h1><p>{}</p>{}<details><summary>{}</summary>{}</details><hr/><footer>{}</footer>",
+        "<h1>{}</h1><p>{}</p>{}<details><summary>{}</summary>{}</details>",
         strings.top_reactions_short,
         strings.latest_snapshot,
         table(
@@ -431,7 +423,6 @@ pub fn top_reacted(
             &[strings.col_number, strings.col_link, strings.col_text],
             &previews
         ),
-        strings.footer_compact,
     )
 }
 
@@ -676,32 +667,66 @@ mod tests {
     }
 
     #[test]
-    fn rich_top_word_shows_escaped_query_and_both_units() {
-        let data = TopWordReportData {
+    fn rankings_keep_period_metrics_and_details_without_meta_copy() {
+        for render in [top_messages, bottom_messages] {
+            let report = render(&ranked_fixture(), &StatsStrings::russian());
+            assert!(report.contains("<p>Сохранённая история</p>"));
+            assert!(report.contains("<th>Сообщения</th>"));
+            assert!(report.contains("<th>Реакции</th>"));
+            assert!(report.contains("<details>"));
+            assert!(!report.contains("снимк"));
+            assert!(!report.contains("кликабель"));
+            assert!(!report.contains("<footer>"));
+        }
+    }
+
+    #[test]
+    fn rich_top_word_uses_unranked_lines_and_only_shows_distinct_counts() {
+        let mut data = TopWordReportData {
             word: "<слово>".to_string(),
             users: vec![TopWordUser {
                 user: UserPresentation {
                     user_id: 7,
-                    display_name: "Участник".to_string(),
+                    display_name: "А & Б".to_string(),
                     is_bot: false,
                     status: None,
                     is_admin: false,
                     is_present: None,
                 },
                 username: None,
-                occurrences: 12,
-                messages: 1,
+                occurrences: 5,
+                messages: 2,
             }],
         };
 
-        let report = top_word(&data, &StatsStrings::russian());
-        assert!(report.contains("«&lt;слово&gt;»"));
-        assert!(report.contains("Сообщений с совпадением"));
-        assert!(report.contains("<strong>12</strong>"));
-        assert!(report.contains("совпадений"));
-        assert!(report.contains("<h1>«&lt;слово&gt;»</h1>"));
-        assert!(!report.contains("<th>"));
+        let mut single = data.users[0].clone();
+        single.user.display_name = "Другой".to_string();
+        single.occurrences = 1;
+        single.messages = 1;
+        data.users.push(single);
+
+        let strings = StatsStrings::russian();
+        let report = top_word(&data, &strings);
+        assert!(report.contains("Кто писал «&lt;слово&gt;»"));
+        assert!(report.contains("А &amp; Б"));
+        assert!(report.contains(" · 5 раз в 2 сообщениях"));
+        assert!(report.contains(" · 1 сообщение"));
+        assert!(!report.contains(" · 1 раз"));
+        assert!(!report.contains("<table"));
+        assert!(!report.contains("1. "));
+        assert!(!report.contains("совпаден"));
         assert!(!report.contains("За всё время"));
+
+        let plain = crate::telegram::service_messages::html_to_plain_text(&report);
+        assert_eq!(
+            plain,
+            "Кто писал «<слово>»\nА & Б · 5 раз в 2 сообщениях\nДругой · 1 сообщение"
+        );
+
+        data.users.clear();
+        let empty = top_word(&data, &strings);
+        assert!(empty.contains(strings.no_data));
+        assert!(!empty.contains(" · "));
     }
 
     #[test]
