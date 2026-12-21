@@ -495,8 +495,8 @@ async fn save_message(
     .bind(projection.has_animation)
     .bind(projection.has_links)
     .bind(projection.is_forwarded)
-    .bind(outgoing.then_some(msg.date))
-    .bind(msg.edit_date().copied())
+    .bind(outgoing.then(|| crate::telegram::entities::timestamp_to_chrono(msg.date)))
+    .bind(msg.edit_date().copied().map(crate::telegram::entities::timestamp_to_chrono))
     .fetch_optional(&mut *tx)
     .await?;
     let Some((inserted,)) = updated else {
@@ -547,7 +547,7 @@ async fn save_message(
     }
     tx.commit().await?;
 
-    if !teloxide::types::extract_from_message(msg).is_empty() {
+    if !crate::telegram::url_targets::extract_message_evidence(msg).is_empty() {
         super::url_evidence::replace_message_url_evidence(pool, msg).await?;
     }
     if config.community.moderation.qr_evidence_enabled
@@ -650,7 +650,11 @@ async fn store_revision_effects(
             .chat_by_id(chat_id)
             .is_some_and(|chat| chat.config.moderation);
     let mut clear_qr = false;
-    if let Some(edited_at) = msg.edit_date() {
+    if let Some(edited_at) = msg
+        .edit_date()
+        .copied()
+        .map(crate::telegram::entities::timestamp_to_chrono)
+    {
         let old_qr_id = old
             .and_then(|row| {
                 crate::telegram::entities::deserialize_stored_message(row.raw_json.clone()).ok()
@@ -693,7 +697,7 @@ async fn store_revision_effects(
                 .bind(chat_id).bind(message_id).execute(&mut **tx).await?;
         }
     }
-    if old.is_some() || !teloxide::types::extract_from_message(msg).is_empty() {
+    if old.is_some() || !crate::telegram::url_targets::extract_message_evidence(msg).is_empty() {
         super::url_evidence::replace_message_url_evidence_in_transaction(
             tx,
             msg,
@@ -898,7 +902,7 @@ async fn upsert_chat_user_activity(
     )
     .bind(msg.chat.id.0)
     .bind(user_id)
-    .bind(msg.date)
+    .bind(crate::telegram::entities::timestamp_to_chrono(msg.date))
     .bind(msg.id.0)
     .bind(reply_to_message_id)
     .bind(message_has_links(msg))
@@ -1334,7 +1338,7 @@ pub async fn save_message_reaction(
     .bind(old_reactions)
     .bind(new_reactions)
     .bind(raw_json)
-    .bind(reaction.date)
+    .bind(crate::telegram::entities::timestamp_to_chrono(reaction.date))
     .execute(pool)
     .await?;
 
@@ -1371,7 +1375,9 @@ pub async fn save_message_reaction_count(
     .bind(reactions)
     .bind(total_count)
     .bind(raw_json)
-    .bind(reaction_count.date)
+    .bind(crate::telegram::entities::timestamp_to_chrono(
+        reaction_count.date,
+    ))
     .execute(pool)
     .await?;
 
@@ -1427,7 +1433,7 @@ pub async fn save_chat_member_event(
     )
     .bind(member.via_chat_folder_invite_link)
     .bind(raw_json.clone())
-    .bind(member.date)
+    .bind(crate::telegram::entities::timestamp_to_chrono(member.date))
     .execute(&mut *tx)
     .await?;
 
@@ -1440,7 +1446,7 @@ pub async fn save_chat_member_event(
             is_admin,
             is_present,
             raw_json,
-            observed_at: member.date,
+            observed_at: crate::telegram::entities::timestamp_to_chrono(member.date),
         },
     )
     .await?;
@@ -1457,7 +1463,7 @@ pub async fn save_chat_member_event(
                 .as_ref()
                 .map(|link| link.invite_link.as_str()),
             via_chat_folder_invite_link: member.via_chat_folder_invite_link,
-            event_at: member.date,
+            event_at: crate::telegram::entities::timestamp_to_chrono(member.date),
         },
     )
     .await?;
@@ -1469,7 +1475,7 @@ pub async fn save_chat_member_event(
             &mut *tx,
             member.chat.id.0,
             member.new_chat_member.user.id.0 as i64,
-            member.date,
+            crate::telegram::entities::timestamp_to_chrono(member.date),
         )
         .await?;
     }

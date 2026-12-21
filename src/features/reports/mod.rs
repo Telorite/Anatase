@@ -75,7 +75,7 @@ pub fn target_from_reply(msg: &Message, reason: &str) -> Option<ReportTarget> {
         target_text: crate::telegram::entities::message_text(target).map(|text| text.into_owned()),
         target_media: media_kind(target),
         target_reply_to_message_id: target.reply_to_message().map(|message| message.id.0),
-        target_created_at: target.date,
+        target_created_at: crate::telegram::entities::timestamp_to_chrono(target.date),
         reporter_snapshot: user_snapshot(reporter),
         target_snapshot: user_snapshot(target_user),
     })

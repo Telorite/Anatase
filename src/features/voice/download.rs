@@ -102,7 +102,8 @@ pub async fn download_media_file(
             &mut dst,
             usize::try_from(max_size_bytes).unwrap_or(usize::MAX),
         );
-        bot.download_file(&file.path, &mut bounded).await?;
+        bot.download_file(file.download_path()?, &mut bounded)
+            .await?;
         bounded.written_bytes() as u64
     };
     dst.flush().await?;

@@ -680,7 +680,7 @@ fn is_bot_candidate(username: &str) -> bool {
 fn relation_targets(raw_json: Value, text: Option<&str>) -> Vec<Found> {
     crate::telegram::entities::deserialize_stored_message(raw_json)
         .ok()
-        .map(|message| teloxide::types::extract_from_message(&message))
+        .map(|message| crate::telegram::url_targets::extract_message_evidence(&message))
         .unwrap_or_else(|| text.map(find_urls).unwrap_or_default())
 }
 
@@ -839,6 +839,8 @@ mod tests {
                     peer: TelegramPeer::ChatId(-1002),
                     message_id: 1,
                     topic_id: None,
+                    thread_id: None,
+                    comment_id: None,
                 },
                 &context
             ),
@@ -850,6 +852,8 @@ mod tests {
                     peer: TelegramPeer::ChatId(-1003),
                     message_id: 1,
                     topic_id: None,
+                    thread_id: None,
+                    comment_id: None,
                 },
                 &context
             ),

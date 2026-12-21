@@ -268,7 +268,8 @@ fn build_personal_channel_data(messages: Vec<Message>, raw_json: Value) -> Perso
         username: first.and_then(|message| message.chat.username().map(str::to_owned)),
         message_count: i32::try_from(messages.len()).unwrap_or(i32::MAX),
         last_message_id: first.map(|message| message.id.0),
-        last_message_at: first.map(|message| message.date),
+        last_message_at: first
+            .map(|message| crate::telegram::entities::timestamp_to_chrono(message.date)),
         last_text,
         has_adult_links,
         raw_json,

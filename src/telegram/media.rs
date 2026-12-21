@@ -115,11 +115,14 @@ where
     )
     .await
     .map_err(|error| BoundedDownloadError::LookupFailed(error.into()))?;
-    if usize::try_from(file.size).unwrap_or(usize::MAX) > limit {
-        return Err(BoundedDownloadError::TooLarge(file.size as u64));
+    if let Some(size) = oversized_declared_size(file.size, limit) {
+        return Err(BoundedDownloadError::TooLarge(size));
     }
+    let download_path = file
+        .download_path()
+        .map_err(|error| BoundedDownloadError::LookupFailed(anyhow::Error::new(error)))?;
     let mut writer = LimitedBytesWriter::new(limit);
-    <B as teloxide::net::Download>::download_file(bot, &file.path, &mut writer)
+    <B as teloxide::net::Download>::download_file(bot, download_path, &mut writer)
         .await
         .map_err(|error| {
             if writer.attempted_bytes() > limit as u64 {
@@ -131,11 +134,26 @@ where
     Ok(writer.into_inner())
 }
 
+fn oversized_declared_size(size: Option<u64>, limit: usize) -> Option<u64> {
+    size.filter(|size| u128::from(*size) > limit as u128)
+}
+
 #[cfg(test)]
 #[cfg(any(feature = "ask", feature = "auto-comment", feature = "moderation"))]
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn bounded_download_preserves_unknown_zero_and_64_bit_metadata() {
+        assert_eq!(oversized_declared_size(None, 0), None);
+        assert_eq!(oversized_declared_size(Some(0), 0), None);
+        assert_eq!(oversized_declared_size(Some(12), 12), None);
+        assert_eq!(oversized_declared_size(Some(13), 12), Some(13));
+        let big = u64::from(u32::MAX) + 1;
+        assert_eq!(oversized_declared_size(Some(big), 12), Some(big));
+        assert_eq!(oversized_declared_size(Some(u64::MAX), 12), Some(u64::MAX));
+    }
 
     #[tokio::test]
     async fn limited_bytes_writer_rejects_overflow() {

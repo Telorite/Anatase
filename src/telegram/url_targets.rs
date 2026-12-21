@@ -5,6 +5,9 @@ use teloxide_url::{Found, Kind};
 
 pub(crate) fn extract_message_evidence(message: &Message) -> Vec<Found> {
     teloxide::types::extract_from_message(message)
+        .into_iter()
+        .filter(|item| item.kind != Kind::Email)
+        .collect()
 }
 
 pub(crate) fn extract_message_targets(message: &Message) -> Vec<Found> {

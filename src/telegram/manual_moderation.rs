@@ -1622,7 +1622,7 @@ async fn restore_action(
 
 fn safe_telegram_until_date(
     expires_at: chrono::DateTime<Utc>,
-) -> Result<chrono::DateTime<Utc>, teloxide::RequestError> {
+) -> Result<teloxide::types::Timestamp, teloxide::RequestError> {
     const MIN_REMAINING: ChronoDuration = ChronoDuration::seconds(45);
     if expires_at.signed_duration_since(Utc::now()) < MIN_REMAINING {
         return Err(teloxide::RequestError::Io(
@@ -1632,7 +1632,8 @@ fn safe_telegram_until_date(
             .into(),
         ));
     }
-    Ok(expires_at)
+    teloxide::types::Timestamp::from_second(expires_at.timestamp())
+        .map_err(|error| teloxide::RequestError::Io(std::io::Error::other(error).into()))
 }
 
 async fn default_chat_permissions(

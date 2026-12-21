@@ -104,8 +104,13 @@ pub async fn observe_member(
 
 pub async fn observe_service_message(pool: &PgPool, message: &Message) -> anyhow::Result<()> {
     for user in membership_users(message) {
-        record_confirmed_membership(pool, message.chat.id.0, user.id.0 as i64, message.date)
-            .await?;
+        record_confirmed_membership(
+            pool,
+            message.chat.id.0,
+            user.id.0 as i64,
+            crate::telegram::entities::timestamp_to_chrono(message.date),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -119,7 +124,7 @@ pub(crate) async fn observe_service_message_on(
             &mut *connection,
             message.chat.id.0,
             user.id.0 as i64,
-            message.date,
+            crate::telegram::entities::timestamp_to_chrono(message.date),
         )
         .await?;
     }

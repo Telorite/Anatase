@@ -7,7 +7,8 @@
 use chrono::{Duration, Utc};
 use sqlx::{FromRow, PgPool};
 use teloxide_antispam::flood::{
-    ConversationMessage, FloodAssessment, FloodMetricKind, MAX_TOTAL_TOKENS, MAX_WINDOW_MESSAGES, analyze_window,
+    ConversationMessage, FloodAssessment, FloodMetricKind, MAX_TOTAL_TOKENS, MAX_WINDOW_MESSAGES,
+    analyze_window,
 };
 
 use crate::telegram::entities::deserialize_stored_message;
@@ -101,7 +102,9 @@ pub(crate) async fn seed_window_messages(
                 continue;
             }
         };
-        let Ok(event_at) = u64::try_from(message.date.timestamp_micros()) else {
+        let Ok(event_at) = u64::try_from(
+            crate::telegram::entities::timestamp_to_chrono(message.date).timestamp_micros(),
+        ) else {
             tracing::warn!(
                 chat_id,
                 message_id = row.message_id,
@@ -109,7 +112,11 @@ pub(crate) async fn seed_window_messages(
             );
             continue;
         };
-        if let Some(projected) = crate::features::conversation_window::project_message(&message, row.message_id, event_at) {
+        if let Some(projected) = crate::features::conversation_window::project_message(
+            &message,
+            row.message_id,
+            event_at,
+        ) {
             messages.push(projected);
         }
     }

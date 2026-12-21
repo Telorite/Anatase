@@ -23,7 +23,10 @@ async fn materialize_message_url_evidence(
     let mut qr_relations = std::collections::HashMap::<String, &'static str>::new();
     if let Some(qr_urls) = qr_urls {
         for qr_url in qr_urls.iter().take(MAX_QR_URLS_PER_MESSAGE) {
-            for mut url in teloxide_url::find_urls(&qr_url.target) {
+            for mut url in teloxide_url::find_urls(&qr_url.target)
+                .into_iter()
+                .filter(|item| item.kind != teloxide_url::Kind::Email)
+            {
                 if found
                     .iter()
                     .filter(|item| item.source == Source::Qr)

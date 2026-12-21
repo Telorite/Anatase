@@ -50,6 +50,7 @@ pub(super) fn encode(
         Kind::Hashtag => "hashtag",
         Kind::Cashtag => "cashtag",
         Kind::BotCommand => "bot_command",
+        Kind::Email => anyhow::bail!("email is outside the URL evidence schema"),
     };
     let source = source_name(found.source);
     let parsed = (found.kind == Kind::Url)

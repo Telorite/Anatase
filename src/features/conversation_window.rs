@@ -129,8 +129,10 @@ impl ConversationWindows {
         pool: &PgPool,
         message: &Message,
     ) -> anyhow::Result<Option<WindowSnapshot>> {
-        let event_at = u64::try_from(message.date.timestamp_micros())
-            .map_err(|_| anyhow::anyhow!("message timestamp predates Unix epoch"))?;
+        let event_at = u64::try_from(
+            crate::telegram::entities::timestamp_to_chrono(message.date).timestamp_micros(),
+        )
+        .map_err(|_| anyhow::anyhow!("message timestamp predates Unix epoch"))?;
         let Some(projected) = project_message(message, message.id.0, event_at) else {
             return Ok(None);
         };

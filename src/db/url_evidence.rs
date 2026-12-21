@@ -448,7 +448,7 @@ pub async fn backfill_url_evidence(
             summary.unreadable += 1;
             continue;
         };
-        let count = teloxide::types::extract_from_message(&message).len();
+        let count = crate::telegram::url_targets::extract_message_evidence(&message).len();
         summary.references += count;
         if apply {
             replace_message_url_evidence(pool, &message).await?;
@@ -528,7 +528,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let found = teloxide::types::extract_from_message(&message);
+        let found = crate::telegram::url_targets::extract_message_evidence(&message);
         let row = encode(&found[0], 0, None).unwrap();
         assert_eq!(row.source, "telegram_entity");
         assert_eq!(row.kind, "url");
