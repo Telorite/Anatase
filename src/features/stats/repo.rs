@@ -593,7 +593,7 @@ pub async fn bottom_message_users(
 // Deliberately lexical, not a URL parser. Explicit protocols and www links
 // are removed conservatively through the next whitespace. Keep URL-separated
 // text in separate spans so a phrase cannot match across a removed link.
-const STATS_WORD_URL: &str = "'(https?://|tg://|www[.])[^[:space:]<>]+'";
+const STATS_WORD_URL: &str = "'(?<![[:alnum:]_.@-])(https?://|tg://|www[.])[^[:space:]<>]+'";
 const STATS_COMMAND_PREFIX: &str = "'^[[:space:]]*/[a-z0-9_]+(@[a-z0-9_]+)?([[:space:]]+|$)'";
 
 fn stats_word_sql(sql: &str) -> String {

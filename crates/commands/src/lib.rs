@@ -60,7 +60,8 @@ pub fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
         return None;
     }
     Some(TopWordArgs {
-        word: word.to_lowercase(),
+        // The same PostgreSQL collation must fold both the needle and haystack.
+        word: word.to_owned(),
         render: render_from_args(args),
     })
 }

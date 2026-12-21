@@ -1438,12 +1438,6 @@ pub async fn handle_reply_user_stats_command(
     Ok(true)
 }
 
-fn reply_user_id(msg: &Message) -> Option<i64> {
-    msg.reply_to_message()
-        .and_then(|reply| reply.from.as_ref())
-        .map(|user| user.id.0 as i64)
-}
-
 fn sender_user_id(msg: &Message) -> Option<i64> {
     msg.from.as_ref().map(|user| user.id.0 as i64)
 }
@@ -1536,7 +1530,7 @@ mod tests {
         assert_eq!(parsed.render, StatsRender::Html);
 
         let parsed = parse_top_word_args("SpaceBunny --rich").expect("valid word");
-        assert_eq!(parsed.word, "spacebunny");
+        assert_eq!(parsed.word, "SpaceBunny");
         assert_eq!(parsed.render, StatsRender::Rich);
     }
 
@@ -1545,7 +1539,11 @@ mod tests {
         assert!(parse_top_word_args("").is_none());
         assert_eq!(
             parse_top_word_args(" ДВА  слова -r").unwrap().word,
-            "два слова"
+            "ДВА слова"
+        );
+        assert_eq!(
+            parse_top_word_args("ΟΣ İSTANBUL").unwrap().word,
+            "ΟΣ İSTANBUL"
         );
         assert!(parse_top_word_args("слово!").is_none());
         assert!(parse_top_word_args(&"а".repeat(65)).is_none());
@@ -1616,7 +1614,7 @@ mod tests {
         ] {
             assert!(
                 matches!(Command::parse(text, "bot"), Ok(Command::TopWord(a))
-                if a.word.as_deref() == Some("живая вода") && a.output.render == StatsRender::Rich)
+                if a.word.as_deref() == Some("ЖИВАЯ вода") && a.output.render == StatsRender::Rich)
             );
         }
         assert!(

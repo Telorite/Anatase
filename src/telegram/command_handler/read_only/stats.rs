@@ -24,6 +24,10 @@ fn request_from_command(command: Command) -> Request {
     }
 }
 
+fn needs_unavailable_self(request: &Request, actor: super::Actor) -> bool {
+    matches!(request, Request::Me(args) if args.target.is_none()) && actor.sender_user_id.is_none()
+}
+
 pub(super) async fn dispatch(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     msg: &Message,
@@ -33,6 +37,9 @@ pub(super) async fn dispatch(
     let request = request_from_command(command);
     let output = request.output();
     let context = CommandContext::new(bot, msg, state, output.ephemeral);
+    if needs_unavailable_self(&request, context.actor) {
+        return Ok(());
+    }
     let Some(audience) = context.audience.0 else {
         return Ok(());
     };
@@ -163,6 +170,63 @@ mod tests {
             assert_eq!(
                 request.fallback(actor.reply_user_id, actor.sender_user_id),
                 target
+            );
+        }
+    }
+
+    #[test]
+    fn stats_actor_does_not_identify_compatibility_sender_on_behalf_of_chat() {
+        use super::super::{Actor, ReadOnlyRoute, route_kind};
+        use crate::telegram::commands::Command;
+        use teloxide::{types::Message, utils::command::BotCommands};
+
+        let chat = serde_json::json!({"id":-100111,"type":"supergroup","title":"fixture"});
+        let person = serde_json::json!({"id":11,"is_bot":false,"first_name":"sender"});
+        let compatibility = serde_json::json!({"id":1087968824,"is_bot":true,"first_name":"Group","username":"GroupAnonymousBot"});
+        for (text, sender_on_behalf, sender_absent, reply_on_behalf, expected) in [
+            ("/me", true, false, false, None),
+            ("/me@fixturebot -p", true, true, false, None),
+            ("/me -p", false, true, false, None),
+            ("/me 33 -e", true, false, false, None),
+            ("/userstats", false, false, true, Some(11)),
+            ("/userstatus@fixturebot", true, false, true, None),
+        ] {
+            let mut reply = serde_json::json!({
+                "message_id":9, "date":1699999999, "chat":chat, "text":"fixture",
+                "from":if reply_on_behalf { compatibility.clone() } else { person.clone() },
+            });
+            if reply_on_behalf {
+                reply["sender_chat"] = chat.clone();
+            }
+            let mut message = serde_json::json!({
+                "message_id":10, "date":1700000000, "chat":chat, "text":text, "reply_to_message":reply,
+            });
+            if !sender_absent {
+                message["from"] = if sender_on_behalf {
+                    compatibility.clone()
+                } else {
+                    person.clone()
+                };
+            }
+            if sender_on_behalf {
+                message["sender_chat"] = chat.clone();
+            }
+            let message: Message = serde_json::from_value(message).unwrap();
+            let command = Command::parse(message.text().unwrap(), "fixturebot").unwrap();
+            assert_eq!(route_kind(&command), Some(ReadOnlyRoute::Statistics));
+            let request = super::request_from_command(command);
+            let actor = Actor::from_message(&message);
+            assert_eq!(
+                request.fallback(actor.reply_user_id, actor.sender_user_id),
+                expected,
+                "{text}"
+            );
+            assert_eq!(request.target(), (text == "/me 33 -e").then_some("33"));
+            let skip = matches!(text, "/me" | "/me@fixturebot -p" | "/me -p");
+            assert_eq!(
+                super::needs_unavailable_self(&request, actor),
+                skip,
+                "{text}"
             );
         }
     }

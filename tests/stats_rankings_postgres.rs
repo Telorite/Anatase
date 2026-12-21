@@ -43,7 +43,8 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
           (42,7,1,'watch'),
           (42,8,77,'живая вода'),
           (43,1,2,'живая вода'),
-          (42,9,1,'Живая вода2');
+          (42,9,1,'Живая вода2'),
+          (42,10,1,'ΟΣ İSTANBUL notwww.example');
         insert into telegram_messages(chat_id,message_id,user_id,text,created_at) values
           (88,1,2,'before','2026-03-09T23:59:59Z'),
           (88,2,3,'at start','2026-03-10T00:00:00Z'),
@@ -72,6 +73,12 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
         compact(top_word_users(&pool, 42, "watch", 20).await?),
         [(1, 1, 1)]
     );
+    for original in ["ΟΣ", "İSTANBUL", "notwww"] {
+        assert_eq!(
+            compact(top_word_users(&pool, 42, original, 20).await?),
+            [(1, 1, 1)]
+        );
+    }
     let personal = user_top_words(&pool, 42, 1, &[], 20).await?;
     assert_eq!(
         personal.iter().find(|r| r.0 == "watch").map(|r| r.1),

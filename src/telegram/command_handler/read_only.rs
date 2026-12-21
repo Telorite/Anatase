@@ -112,8 +112,17 @@ struct Actor {
 impl Actor {
     fn from_message(message: &Message) -> Self {
         Self {
-            reply_user_id: super::reply_user_id(message),
-            sender_user_id: super::sender_user_id(message),
+            // On-behalf-of-chat messages can also contain a compatibility
+            // `from` user; it is not the author. Limit this rule to stats.
+            reply_user_id: message
+                .reply_to_message()
+                .filter(|reply| reply.sender_chat.is_none())
+                .and_then(super::sender_user_id),
+            sender_user_id: if message.sender_chat.is_none() {
+                super::sender_user_id(message)
+            } else {
+                None
+            },
         }
     }
 }
