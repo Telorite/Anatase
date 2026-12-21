@@ -162,6 +162,7 @@ pub struct BotCommentStats {
 
 #[derive(Clone)]
 pub struct TopMessagesReportData {
+    pub lookback: Option<StatsPeriod>,
     pub users: Vec<TopMessageUser>,
 }
 
@@ -176,6 +177,7 @@ pub struct TopWordUser {
     pub user: UserPresentation,
     pub username: Option<String>,
     pub occurrences: i64,
+    pub messages: i64,
 }
 
 #[derive(Clone)]

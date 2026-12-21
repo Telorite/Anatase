@@ -119,7 +119,28 @@ pub async fn top_messages_report_data(
         .into_iter()
         .map(top_message_user)
         .collect();
-    Ok(TopMessagesReportData { users })
+    Ok(TopMessagesReportData {
+        users,
+        lookback: None,
+    })
+}
+
+pub async fn top_messages_since_report_data(
+    pool: &PgPool,
+    chat_id: i64,
+    limit: i64,
+    period: crate::features::stats::types::StatsPeriod,
+) -> anyhow::Result<TopMessagesReportData> {
+    let window = repo::rolling_ranking_window(pool, period).await?;
+    let users = repo::top_message_users_in_window(pool, chat_id, limit, window)
+        .await?
+        .into_iter()
+        .map(top_message_user)
+        .collect();
+    Ok(TopMessagesReportData {
+        users,
+        lookback: Some(period),
+    })
 }
 
 pub async fn bottom_messages_report_data(
@@ -132,7 +153,10 @@ pub async fn bottom_messages_report_data(
         .into_iter()
         .map(top_message_user)
         .collect();
-    Ok(TopMessagesReportData { users })
+    Ok(TopMessagesReportData {
+        users,
+        lookback: None,
+    })
 }
 
 pub async fn top_word_report_data(
@@ -160,6 +184,7 @@ pub async fn top_word_report_data(
             },
             username: row.username,
             occurrences: row.occurrences,
+            messages: row.messages,
         })
         .collect();
     Ok(TopWordReportData {

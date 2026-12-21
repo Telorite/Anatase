@@ -71,6 +71,7 @@ pub fn first_chars(text: &str, limit: usize) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ranking<'a> {
     TopMessages,
+    TopMessagesSince(StatsPeriod),
     BottomMessages,
     Reactions,
     Word(&'a str),

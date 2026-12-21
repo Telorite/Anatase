@@ -284,20 +284,20 @@ pub fn bottom_messages(data: &TopMessagesReportData, strings: &StatsStrings) -> 
 }
 
 pub fn top_word(data: &TopWordReportData, strings: &StatsStrings) -> String {
+    let mut report = format!("<b>«{}»</b>", escape_html(&data.word));
     if data.users.is_empty() {
-        return strings.no_data.to_string();
+        report.push_str(&format!("\n{}", strings.no_data));
+        return report;
     }
-    let mut report = String::new();
     for (index, row) in data.users.iter().enumerate() {
-        if index > 0 {
-            report.push_str("\n\n");
-        }
         report.push_str(&format!(
-            "{}. {}: <b>{}</b> {}",
+            "\n{}. {}: <b>{}</b> {}; {}: <b>{}</b>",
             index + 1,
             row.user.linked_with_known_badges(),
             row.occurrences,
             strings.word_occurrences,
+            strings.word_hits_in_messages,
+            row.messages,
         ));
     }
     report
@@ -306,7 +306,9 @@ pub fn top_word(data: &TopWordReportData, strings: &StatsStrings) -> String {
 fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsStrings) -> String {
     let mut report = format!(
         "<b>{title}</b>\n{}; {}; {}.\n",
-        strings.all_time, strings.latest_snapshot, strings.ranked_scope
+        strings.ranking_period(data.lookback),
+        strings.latest_snapshot,
+        strings.ranked_scope
     );
     if data.users.is_empty() {
         report.push_str("\nНет данных.");
@@ -636,6 +638,7 @@ mod tests {
 
     fn ranked_fixture() -> TopMessagesReportData {
         TopMessagesReportData {
+            lookback: None,
             users: vec![TopMessageUser {
                 user: UserPresentation {
                     user_id: 7,
@@ -703,6 +706,16 @@ mod tests {
     }
 
     #[test]
+    fn ranking_shows_exact_rolling_period_without_claiming_all_archive() {
+        let mut data = ranked_fixture();
+        data.lookback = Some(crate::features::stats::types::StatsPeriod::Month);
+        let strings = StatsStrings::russian();
+        let report = top_messages(&data, &strings);
+        assert!(report.contains("Последние 30 дней"));
+        assert!(!report.contains(strings.all_time));
+    }
+
+    #[test]
     fn bottom_ranking_uses_quiet_title() {
         let report = bottom_messages(&ranked_fixture(), &StatsStrings::russian());
         assert!(report.contains("Тихони чата"));
@@ -715,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn top_word_omits_headings_and_shows_occurrences() {
+    fn top_word_shows_escaped_query_and_both_units() {
         let data = TopWordReportData {
             word: "<слово>".to_string(),
             users: vec![TopWordUser {
@@ -729,11 +742,14 @@ mod tests {
                 },
                 username: None,
                 occurrences: 12,
+                messages: 1,
             }],
         };
 
         let report = top_word(&data, &StatsStrings::russian());
-        assert!(report.contains("<b>12</b> вхождений"));
+        assert!(report.contains("«&lt;слово&gt;»"));
+        assert!(report.contains("Сообщений с совпадением"));
+        assert!(report.contains("<b>12</b> совпадений"));
         assert!(!report.contains("Топ употреблений слова"));
         assert!(!report.contains("За всё время"));
     }

@@ -1536,14 +1536,17 @@ mod tests {
         assert_eq!(parsed.render, StatsRender::Html);
 
         let parsed = parse_top_word_args("SpaceBunny --rich").expect("valid word");
-        assert_eq!(parsed.word, "SpaceBunny");
+        assert_eq!(parsed.word, "spacebunny");
         assert_eq!(parsed.render, StatsRender::Rich);
     }
 
     #[test]
-    fn rejects_missing_multiword_and_non_word_topword_arguments() {
+    fn parses_topword_phrases_and_rejects_bad_tokens() {
         assert!(parse_top_word_args("").is_none());
-        assert!(parse_top_word_args("два слова").is_none());
+        assert_eq!(
+            parse_top_word_args(" ДВА  слова -r").unwrap().word,
+            "два слова"
+        );
         assert!(parse_top_word_args("слово!").is_none());
         assert!(parse_top_word_args(&"а".repeat(65)).is_none());
     }
@@ -1566,7 +1569,49 @@ mod tests {
         assert!(
             matches!(Command::parse("/userstats 445144708 -r","bot"),Ok(Command::UserStats(a)) if a.target.as_deref()==Some("445144708") && a.render==StatsRender::Rich)
         );
-        assert!(matches!(Command::parse("/topmsg","bot"),Ok(Command::TopMsg(a)) if !a.ephemeral));
+        assert!(
+            matches!(Command::parse("/topmsg","bot"),Ok(Command::TopMsg(a)) if !a.output.ephemeral && a.lookback.is_none())
+        );
+    }
+
+    #[test]
+    fn topmsg_accepts_one_positional_lookback_and_retains_output_flags() {
+        use crate::features::stats::types::StatsPeriod::{Day, Month, Week};
+        for (text, lookback, invalid) in [
+            ("/topmsg", None, false),
+            ("/topmsg 1d", Some(Day), false),
+            ("/topmsg@bot 7d", Some(Week), false),
+            ("/topmsg 1m", Some(Month), false),
+            ("/topmsg 30d", Some(Month), false),
+            ("/topmsg 7d 1m", None, true),
+            ("/topmsg unknown", None, true),
+        ] {
+            assert!(matches!(Command::parse(text, "bot"), Ok(Command::TopMsg(a))
+                if a.lookback == lookback && a.invalid == invalid));
+        }
+        assert!(
+            matches!(Command::parse("/topmsg 7d -p -e", "bot"), Ok(Command::TopMsg(a))
+            if a.lookback == Some(Week) && a.output.render == StatsRender::Html && a.output.ephemeral)
+        );
+    }
+
+    #[test]
+    fn topword_accepts_quoted_or_bare_phrases_from_full_command_without_switches() {
+        for text in [
+            "/topword@bot ЖИВАЯ  вода",
+            r#"/topword "ЖИВАЯ  вода""#,
+            "/topword «ЖИВАЯ  вода»",
+            "/topword “ЖИВАЯ  вода”",
+        ] {
+            assert!(
+                matches!(Command::parse(text, "bot"), Ok(Command::TopWord(a))
+                if a.word.as_deref() == Some("живая вода") && a.output.render == StatsRender::Rich)
+            );
+        }
+        assert!(
+            matches!(Command::parse(r#"/topword "живая вода"#, "bot"), Ok(Command::TopWord(a))
+            if a.word.is_none())
+        );
     }
 
     #[test]

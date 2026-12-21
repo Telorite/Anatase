@@ -194,6 +194,11 @@ impl Rankings for RankingService<'_> {
                         .map(RankingReport::Bottom)
                 }
             }
+            Ranking::TopMessagesSince(period) => {
+                service::top_messages_since_report_data(pool, id, STATS_TOP_LIMIT, period)
+                    .await
+                    .map(RankingReport::Top)
+            }
             Ranking::Reactions => {
                 service::refresh_top_reacted_users(self.1, pool, id).await;
                 service::top_reacted_report_data(pool, id, STATS_TOP_LIMIT)

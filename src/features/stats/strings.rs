@@ -14,6 +14,7 @@ pub struct StatsStrings {
     // Report frames.
     pub report_title: &'static str,
     pub period_since: &'static str,
+    pub rolling_rank_periods: [&'static str; 3],
     pub all_time: &'static str,
     pub latest_snapshot: &'static str,
     pub ranked_scope: &'static str,
@@ -51,6 +52,7 @@ pub struct StatsStrings {
     pub top_writers: &'static str,
     pub quiet_ones: &'static str,
     pub top_word_usage: &'static str,
+    pub word_hits_in_messages: &'static str,
     pub word_occurrences: &'static str,
     pub top_reacted_messages: &'static str,
     pub messages_unit_short: &'static str,
@@ -165,6 +167,7 @@ impl StatsStrings {
             period_month: "месяц",
             report_title: "Статистика за",
             period_since: "Период с",
+            rolling_rank_periods: ["Последние 24 часа", "Последние 7 дней", "Последние 30 дней"],
             all_time: "Сохранённая история",
             latest_snapshot: "Реакции — последние сохранённые снимки сообщений",
             ranked_scope: "Голосовые входят в медиа; ссылки считаются по сообщениям",
@@ -199,7 +202,8 @@ impl StatsStrings {
             top_writers: "Топ пишущих",
             quiet_ones: "Тихони чата",
             top_word_usage: "Топ употреблений слова",
-            word_occurrences: "вхождений",
+            word_hits_in_messages: "Сообщений с совпадением",
+            word_occurrences: "совпадений",
             top_reacted_messages: "Топ сообщений по реакциям",
             messages_unit_short: "соо",
             replies_unit_short: "ответов",
@@ -213,7 +217,7 @@ impl StatsStrings {
             user_target_hint_short: "Не понял, кого смотреть. Передай id, username или reply на сообщение.",
             status_updated: "Статус обновлён",
             no_timestamp: "нет данных",
-            first_message: "Первое сообщение",
+            first_message: "Первое сообщение в архиве",
             last_message: "Последнее сообщение",
             comments: "Сообщения в ветках постов",
             voices: "голосовые",
@@ -300,6 +304,15 @@ impl StatsStrings {
     }
     /// Period name for report titles. Kept here (not on the enum) so a
     /// future locale replaces wording without touching data types.
+    pub fn ranking_period(&self, period: Option<StatsPeriod>) -> &'static str {
+        match period {
+            None => self.all_time,
+            Some(StatsPeriod::Day) => self.rolling_rank_periods[0],
+            Some(StatsPeriod::Week) => self.rolling_rank_periods[1],
+            Some(StatsPeriod::Month) => self.rolling_rank_periods[2],
+        }
+    }
+
     pub fn period_title(&self, period: StatsPeriod) -> &'static str {
         match period {
             StatsPeriod::Day => self.period_day,
@@ -325,6 +338,7 @@ impl StatsStrings {
             period_month: "month",
             report_title: "Stats for",
             period_since: "Period since",
+            rolling_rank_periods: ["Last 24 hours", "Last 7 days", "Last 30 days"],
             all_time: "Saved history",
             latest_snapshot: "Reactions — latest saved snapshots per message",
             ranked_scope: "Voice is included in media; links count messages, not URLs",
@@ -359,7 +373,8 @@ impl StatsStrings {
             top_writers: "Top writers",
             quiet_ones: "Quiet ones",
             top_word_usage: "Top users by word usage",
-            word_occurrences: "occurrences",
+            word_hits_in_messages: "Messages with matches",
+            word_occurrences: "matches",
             top_reacted_messages: "Top reacted messages",
             messages_unit_short: "msgs",
             replies_unit_short: "replies",
@@ -373,7 +388,7 @@ impl StatsStrings {
             user_target_hint_short: "Unclear whose stats to show. Pass an id, username, or a message reply.",
             status_updated: "Status updated",
             no_timestamp: "no data",
-            first_message: "First message",
+            first_message: "First archived message",
             last_message: "Last message",
             comments: "Messages in post threads",
             voices: "voices",

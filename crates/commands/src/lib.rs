@@ -47,18 +47,20 @@ pub struct TopWordArgs {
 }
 
 pub fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
-    let word = strip_output_flags(args);
-    let mut parts = word.split_whitespace();
-    let word = parts.next()?;
-    if parts.next().is_some()
+    let cleaned = strip_output_flags(args);
+    let word = [('"', '"'), ('«', '»'), ('“', '”')]
+        .into_iter()
+        .find_map(|(open, close)| cleaned.strip_prefix(open)?.strip_suffix(close))
+        .unwrap_or(&cleaned)
+        .trim();
+    if word.is_empty()
         || word.chars().count() > 64
-        || !word.chars().all(char::is_alphanumeric)
+        || !word.chars().all(|c| c == ' ' || c.is_alphanumeric())
     {
         return None;
     }
-
     Some(TopWordArgs {
-        word: word.to_string(),
+        word: word.to_lowercase(),
         render: render_from_args(args),
     })
 }
@@ -107,6 +109,31 @@ pub struct PeriodArgs {
     pub output: Output,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopArgs {
+    pub lookback: Option<StatsPeriod>,
+    pub output: Output,
+    pub invalid: bool,
+}
+
+impl std::str::FromStr for TopArgs {
+    type Err = std::convert::Infallible;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let cleaned = strip_output_flags(raw);
+        let lookback = match cleaned.to_ascii_lowercase().as_str() {
+            "1d" => Some(StatsPeriod::Day),
+            "7d" => Some(StatsPeriod::Week),
+            "30d" | "1m" => Some(StatsPeriod::Month),
+            _ => None,
+        };
+        Ok(Self {
+            output: raw.parse()?,
+            lookback,
+            invalid: !cleaned.is_empty() && lookback.is_none(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WordArgs {
     pub word: Option<String>,
     pub output: Output,
@@ -153,7 +180,7 @@ pub enum StatsCommand {
     Week(Output),
     Month(Output),
     Status(PeriodArgs),
-    Top(Output),
+    Top(TopArgs),
     Bottom(Output),
     Reactions(Output),
     Word(WordArgs),
@@ -165,6 +192,7 @@ pub enum Report<C, R, U> {
     Ranked(R),
     User(U),
     WordUsage,
+    TopUsage,
 }
 
 impl StatsCommand {
@@ -176,10 +204,10 @@ impl StatsCommand {
             },
             Self::Status(a) => a.output.clone(),
             Self::Word(a) => a.output.clone(),
+            Self::Top(a) => a.output.clone(),
             Self::Day(o)
             | Self::Week(o)
             | Self::Month(o)
-            | Self::Top(o)
             | Self::Bottom(o)
             | Self::Reactions(o) => o.clone(),
         }
@@ -216,7 +244,10 @@ impl StatsCommand {
             }
             ranking => {
                 let query = match ranking {
-                    Self::Top(_) => Ranking::TopMessages,
+                    Self::Top(a) if a.invalid => return Ok(Report::TopUsage),
+                    Self::Top(a) => a
+                        .lookback
+                        .map_or(Ranking::TopMessages, Ranking::TopMessagesSince),
                     Self::Bottom(_) => Ranking::BottomMessages,
                     Self::Reactions(_) => Ranking::Reactions,
                     Self::Word(a) => match a.word.as_deref() {
@@ -267,6 +298,18 @@ mod tests {
             panic!("unexpected user")
         }
     }
+    #[test]
+    fn malformed_rank_lookback_uses_usage_without_querying_services() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let command = StatsCommand::Top("7d 1m".parse().unwrap());
+        assert!(matches!(
+            std::pin::pin!(command.handle(&Fake, &Fake, &Fake)).poll(&mut cx),
+            Poll::Ready(Ok(Report::TopUsage))
+        ));
+    }
+
     #[test]
     fn forwards_period_and_denial() {
         use std::future::Future;

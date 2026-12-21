@@ -1,6 +1,6 @@
 #[cfg(test)]
 use anatase_commands::StatsRender;
-pub use anatase_commands::{Output, PeriodArgs, UserStatsArgs, WordArgs};
+pub use anatase_commands::{Output, PeriodArgs, TopArgs, UserStatsArgs, WordArgs};
 #[cfg(test)]
 pub(crate) use anatase_commands::{
     parse_top_word_args, parse_user_stats_args, status_period_from_args,
@@ -186,12 +186,12 @@ pub enum Command {
     Status(PeriodArgs),
     #[command(
         rename = "topmsg",
-        description = "топ 20 пользователей по сообщениям; [-r|-p] [-e]"
+        description = "топ по сообщениям; /topmsg [1d|7d|30d] (1m = 30 дней)"
     )]
-    TopMsg(Output),
+    TopMsg(TopArgs),
     #[command(
         rename = "topword",
-        description = "топ 20 пользователей по употреблению слова; /topword <слово> [-r|-p] [-e]"
+        description = "топ по слову или фразе; /topword слово или фраза"
     )]
     TopWord(WordArgs),
     #[command(

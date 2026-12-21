@@ -42,7 +42,10 @@ pub(super) async fn dispatch(
     };
     let strings = StatsStrings::for_locale(&state.config.stats_locale);
     let render = output.render;
-    const USAGE: &str = "Использование: /topword <слово> [-r|-p] [-e]. Ищет отдельные вхождения без учета регистра.";
+    const TOP_USAGE: &str =
+        "Использование: /topmsg [1d|7d|30d]. 1m = 30 дней, без аргумента — весь архив.";
+    const USAGE: &str =
+        "Использование: /topword слово или фраза. Ищет целые слова без учёта регистра.";
     match request.handle(&engine, &rankings, &users).await {
         Err(anatase_engine_api::Failure::Denied) => Ok(()),
         Err(anatase_engine_api::Failure::Unavailable) => Err(teloxide::RequestError::Io(
@@ -79,15 +82,21 @@ pub(super) async fn dispatch(
             )
             .await
         }
-        Ok(Report::WordUsage) => crate::telegram::service_messages::send_html_reply(
-            bot,
-            msg.chat.id,
-            msg.id,
-            USAGE,
-            audience,
-        )
-        .await
-        .map(|_| ()),
+        Ok(usage @ (Report::WordUsage | Report::TopUsage)) => {
+            crate::telegram::service_messages::send_html_reply(
+                bot,
+                msg.chat.id,
+                msg.id,
+                if matches!(usage, Report::TopUsage) {
+                    TOP_USAGE
+                } else {
+                    USAGE
+                },
+                audience,
+            )
+            .await
+            .map(|_| ())
+        }
     }
 }
 

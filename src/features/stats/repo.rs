@@ -138,6 +138,7 @@ pub struct TopWordUserRow {
     pub is_admin: bool,
     pub is_present: bool,
     pub occurrences: i64,
+    pub messages: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -276,6 +277,22 @@ pub async fn user_moderation_summary(
 // пользовательские значения остаются bind-параметрами (проверка SQLx 0.9).
 /// Resolves the editorial period once so all report queries use identical bounds.
 pub async fn report_window(pool: &PgPool, period: StatsPeriod) -> anyhow::Result<ReportWindow> {
+    resolve_window(pool, period_start_sql(period)).await
+}
+
+pub async fn rolling_ranking_window(
+    pool: &PgPool,
+    period: StatsPeriod,
+) -> anyhow::Result<ReportWindow> {
+    let start = match period {
+        StatsPeriod::Day => "now() - interval '24 hours'",
+        StatsPeriod::Week => "now() - interval '168 hours'",
+        StatsPeriod::Month => "now() - interval '720 hours'",
+    };
+    resolve_window(pool, start).await
+}
+
+async fn resolve_window(pool: &PgPool, start_sql: &str) -> anyhow::Result<ReportWindow> {
     #[derive(sqlx::FromRow)]
     struct ReportWindowRow {
         start_at: chrono::DateTime<chrono::Utc>,
@@ -286,7 +303,7 @@ pub async fn report_window(pool: &PgPool, period: StatsPeriod) -> anyhow::Result
     let sql = format!(
         "select {} as start_at, now() as end_at, \
          (date_trunc('day', now() at time zone 'Europe/Moscow' - interval '5 hours')::date - date '1970-01-01')::bigint as chat_day_index",
-        period_start_sql(period)
+        start_sql
     );
     let row: ReportWindowRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .fetch_one(pool)
@@ -558,7 +575,7 @@ pub async fn top_message_users(
     discussion_chat_id: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<TopMessage>> {
-    ranked_message_users(pool, discussion_chat_id, limit, false).await
+    ranked_message_users(pool, discussion_chat_id, limit, false, None).await
 }
 
 pub async fn bottom_message_users(
@@ -566,7 +583,18 @@ pub async fn bottom_message_users(
     discussion_chat_id: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<TopMessage>> {
-    ranked_message_users(pool, discussion_chat_id, limit, true).await
+    ranked_message_users(pool, discussion_chat_id, limit, true, None).await
+}
+
+// Deliberately lexical, not a URL parser. Explicit protocols and www links
+// are removed conservatively through the next whitespace. Keep URL-separated
+// text in separate spans so a phrase cannot match across a removed link.
+const STATS_WORD_URL: &str = "'(https?://|tg://|www[.])[^[:space:]<>]+'";
+const STATS_COMMAND_PREFIX: &str = "'^[[:space:]]*/[a-z0-9_]+(@[a-z0-9_]+)?([[:space:]]+|$)'";
+
+fn stats_word_sql(sql: &str) -> String {
+    sql.replace("{word_url}", STATS_WORD_URL)
+        .replace("{command_prefix}", STATS_COMMAND_PREFIX)
 }
 
 pub async fn top_word_users(
@@ -576,26 +604,37 @@ pub async fn top_word_users(
     limit: i64,
 ) -> anyhow::Result<Vec<TopWordUserRow>> {
     let sql = r#"
-        with eligible_messages as (
-            select m.user_id, m.text
+        with needle as (
+            select string_to_array(lower($3), ' ') as tokens
+        ), eligible_messages as (
+            select m.user_id, m.message_id, m.text
             from telegram_messages m
             left join telegram_user_profiles p on p.telegram_user_id = m.user_id
             where m.chat_id = $1 and {human_message_filter}
-              and lower(coalesce(m.text, '')) like '%' || lower($3) || '%'
-        ), word_counts as (
-            select m.user_id, count(*)::bigint as occurrences
+              and lower(coalesce(m.text, '')) like '%' || split_part(lower($3), ' ', 1) || '%'
+        ), matches_per_message as (
+            select m.user_id, m.message_id, count(*)::bigint as occurrences
             from eligible_messages m
+            cross join needle n
             cross join lateral regexp_split_to_table(
-                lower(coalesce(m.text, '')), '[^[:alnum:]а-яё]+'
-            ) as tokens(token)
-            where tokens.token = lower($3)
-            group by m.user_id
+                regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''),
+                {word_url}
+            ) as segments(segment)
+            cross join lateral (
+                select regexp_split_to_array(segment, '[^[:alnum:]а-яё]+') as tokens
+            ) as haystack
+            cross join lateral generate_subscripts(haystack.tokens, 1) as positions(i)
+            where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens
+            group by m.user_id, m.message_id
+        ), word_counts as (
+            select user_id, sum(occurrences)::bigint as occurrences, count(*)::bigint as messages
+            from matches_per_message group by user_id
         )
         select counts.user_id, p.username,
                coalesce(nullif(case when p.first_name = 'пользователь' then '' else p.first_name end, ''), raw_name.display_name, 'скрытый пользователь') as first_name,
                p.last_name, coalesce(p.is_bot, false) as is_bot, coalesce(s.status, 'unknown') as status,
                coalesce(s.is_admin, false) as is_admin, coalesce(s.is_present, false) as is_present,
-               counts.occurrences
+               counts.occurrences, counts.messages
         from word_counts counts
         left join telegram_user_profiles p on p.telegram_user_id = counts.user_id
         left join telegram_chat_member_snapshots s on s.chat_id = $1 and s.telegram_user_id = counts.user_id
@@ -609,7 +648,7 @@ pub async fn top_word_users(
         order by counts.occurrences desc, counts.user_id asc
         limit $4
         "#;
-    let sql = with_human_message_filter(sql, "$2");
+    let sql = with_human_message_filter(&stats_word_sql(sql), "$2");
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
@@ -621,12 +660,27 @@ pub async fn top_word_users(
         .map_err(Into::into)
 }
 
+pub async fn top_message_users_in_window(
+    pool: &PgPool,
+    discussion_chat_id: i64,
+    limit: i64,
+    window: ReportWindow,
+) -> anyhow::Result<Vec<TopMessage>> {
+    ranked_message_users(pool, discussion_chat_id, limit, false, Some(window)).await
+}
+
 async fn ranked_message_users(
     pool: &PgPool,
     discussion_chat_id: i64,
     limit: i64,
     ascending: bool,
+    window: Option<ReportWindow>,
 ) -> anyhow::Result<Vec<TopMessage>> {
+    let time_filter = if window.is_some() {
+        "and m.created_at >= $4 and m.created_at < $5"
+    } else {
+        ""
+    };
     let order = if ascending {
         "messages asc, reactions_received asc, m.user_id asc"
     } else {
@@ -653,7 +707,7 @@ async fn ranked_message_users(
               and coalesce(nullif(tm.raw_json #>> '{{from,first_name}}', ''), nullif(tm.raw_json ->> 'from', '')) is not null
             order by tm.created_at desc limit 1
         ) raw_name on true
-        where m.chat_id = $1 and {{human_message_filter}}
+        where m.chat_id = $1 and {{human_message_filter}} {time_filter}
         group by m.user_id, p.username, p.first_name, p.last_name, p.is_bot, s.status, s.is_admin, s.is_present, raw_name.display_name
         order by {order}
         limit $3
@@ -661,13 +715,16 @@ async fn ranked_message_users(
     );
     let sql = with_human_message_filter(&sql, "$2");
 
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
         .bind(TELEGRAM_SERVICE_USER_ID)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .map_err(Into::into)
+        .bind(limit);
+    let query = if let Some(window) = window {
+        query.bind(window.start_at).bind(window.end_at)
+    } else {
+        query
+    };
+    query.fetch_all(pool).await.map_err(Into::into)
 }
 
 /// Daily active users for a chat window: `(chat_day, users)` ordered by day.
@@ -1090,13 +1147,16 @@ pub async fn user_top_words(
         select word, count(*)::bigint as usage_count
         from telegram_messages m
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
-        cross join lateral regexp_split_to_table(lower(coalesce(m.text, '')), '[^[:alnum:]а-яё]+') as word
+        cross join lateral regexp_split_to_table(
+            regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''), {word_url}
+        ) as segments(segment)
+        cross join lateral regexp_split_to_table(segments.segment, '[^[:alnum:]а-яё]+') as word
         where m.chat_id = $1 and m.user_id = $2 and {human_message_filter}
           and char_length(word) >= 3 and word !~ '^[0-9]+$'
           and not (word = any($3::text[]))
         group by word order by usage_count desc, word asc limit $4
         "#;
-    let sql = with_human_message_filter(sql, "$5");
+    let sql = with_human_message_filter(&stats_word_sql(sql), "$5");
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
