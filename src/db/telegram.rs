@@ -547,7 +547,7 @@ async fn save_message(
     }
     tx.commit().await?;
 
-    if !teloxide_url::adapter::extract_from_message(msg).is_empty() {
+    if !teloxide::types::extract_from_message(msg).is_empty() {
         super::url_evidence::replace_message_url_evidence(pool, msg).await?;
     }
     if config.community.moderation.qr_evidence_enabled
@@ -693,7 +693,7 @@ async fn store_revision_effects(
                 .bind(chat_id).bind(message_id).execute(&mut **tx).await?;
         }
     }
-    if old.is_some() || !teloxide_url::adapter::extract_from_message(msg).is_empty() {
+    if old.is_some() || !teloxide::types::extract_from_message(msg).is_empty() {
         super::url_evidence::replace_message_url_evidence_in_transaction(
             tx,
             msg,

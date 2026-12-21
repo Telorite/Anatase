@@ -680,7 +680,7 @@ fn is_bot_candidate(username: &str) -> bool {
 fn relation_targets(raw_json: Value, text: Option<&str>) -> Vec<Found> {
     crate::telegram::entities::deserialize_stored_message(raw_json)
         .ok()
-        .map(|message| teloxide_url::adapter::extract_from_message(&message))
+        .map(|message| teloxide::types::extract_from_message(&message))
         .unwrap_or_else(|| text.map(find_urls).unwrap_or_default())
 }
 

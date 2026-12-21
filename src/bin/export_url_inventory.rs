@@ -280,7 +280,7 @@ async fn export(pool: &PgPool, chat_id: i64, output: &str, show_paths: bool) -> 
                         continue;
                     }
                 };
-            for found in teloxide_url::adapter::extract_from_message(&message) {
+            for found in teloxide::types::extract_from_message(&message) {
                 let kind = match found.kind {
                     Kind::Url => "url",
                     Kind::Mention => "telegram_username",

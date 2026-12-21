@@ -435,15 +435,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
-name = "colored"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
-dependencies = [
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "combine"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -768,16 +759,6 @@ name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
-
-[[package]]
-name = "dptree"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db96968fcf52fe063a98c75df1d1f2b1fba304e7ae29b72fdc81c1165b7e2fd0"
-dependencies = [
- "colored",
- "futures",
-]
 
 [[package]]
 name = "dunce"
@@ -2048,7 +2029,7 @@ dependencies = [
  "image",
  "proptest",
  "quircs",
- "teloxide-url",
+ "telorite-url",
 ]
 
 [[package]]
@@ -3886,21 +3867,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20f34339676cdcab560c9a82300c4c2581f68b9369aedf0fae86f2ff9565ff3e"
 
 [[package]]
-name = "teloxide"
-version = "0.21.0-rc.2"
-source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=3f58318c87884e31e98feb1d02a39e65768587cb#3f58318c87884e31e98feb1d02a39e65768587cb"
+name = "telorite"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b1fc314ad799c2b2c708ecb39c071f6e94a941f7dd8016a9ba718d63434d347"
 dependencies = [
- "dptree",
  "either",
  "futures",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "log",
  "pin-project",
  "serde",
  "serde_json",
- "teloxide-core",
- "teloxide-macros",
- "teloxide-storage",
+ "telorite-core",
+ "telorite-dptree",
+ "telorite-macros",
+ "telorite-renderer",
+ "telorite-storage",
+ "telorite-url",
  "thiserror",
  "tokio",
  "tokio-stream",
@@ -3908,9 +3892,107 @@ dependencies = [
 ]
 
 [[package]]
+name = "telorite-core"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41e1639b66006884de8efc017a6dbe9e5687ed75cb6ecfc6b55cc9181e411acf"
+dependencies = [
+ "bitflags",
+ "bytes",
+ "derive_more",
+ "either",
+ "futures",
+ "jiff 1.1.1",
+ "log",
+ "mime",
+ "once_cell",
+ "pin-project",
+ "rc-box",
+ "reqwest",
+ "rgb",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "stacker",
+ "take_mut",
+ "takecell",
+ "telorite-url",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "telorite-dptree"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ff7d9952e4710756ca5c09d718105e5de5bac68e12b099d1b83a406d532a4fd"
+
+[[package]]
+name = "telorite-macros"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e504fad0f860e53f4ed4e98e6a35d055e48f1fc9938f7ee96e903ab205782534"
+dependencies = [
+ "heck",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "telorite-renderer"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5367bbb9c6315f8f7283bfbd4f9a366a319bd5ee5634616d0fb2b71a4d2bf7a"
+dependencies = [
+ "telorite-core",
+ "telorite-url",
+]
+
+[[package]]
+name = "telorite-statistics"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "585ddb7170da23ed6cb46af106df2dd9d04ec0f5f3d4207fd4aca907ed4aa027"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "telorite-url",
+]
+
+[[package]]
+name = "telorite-storage"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a79486d1679e6d60e7a2b9fbe903508d315edf7ee3c740d3fb5efd4460b48ff3"
+dependencies = [
+ "futures",
+ "log",
+ "serde",
+ "serde_json",
+ "telorite-core",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "telorite-url"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aa87dce7edaeb716bf16547d5be9177c17a46f55433cb17fd38ffd026dcac8c"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "teloxide-antispam"
 version = "0.3.3"
-source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=3f58318c87884e31e98feb1d02a39e65768587cb#3f58318c87884e31e98feb1d02a39e65768587cb"
+source = "git+https://github.com/Mar2ianen/teloxide-antispam?rev=ebbbe5d#ebbbe5df1697975011c78ad6077a63d5016649f0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3927,49 +4009,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "teloxide-core"
-version = "0.17.0-rc.3"
-source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=3f58318c87884e31e98feb1d02a39e65768587cb#3f58318c87884e31e98feb1d02a39e65768587cb"
-dependencies = [
- "bitflags",
- "bytes",
- "chrono",
- "derive_more",
- "either",
- "futures",
- "log",
- "mime",
- "once_cell",
- "pin-project",
- "rc-box",
- "reqwest",
- "rgb",
- "serde",
- "serde_json",
- "serde_with",
- "stacker",
- "take_mut",
- "takecell",
- "thiserror",
- "tokio",
- "tokio-util",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "teloxide-macros"
-version = "0.11.2-rc.1"
-source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=3f58318c87884e31e98feb1d02a39e65768587cb#3f58318c87884e31e98feb1d02a39e65768587cb"
-dependencies = [
- "heck",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "teloxide-moderation"
 version = "0.1.0"
 source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=04e326a6f21cc0d08bffcbcabb41377c8ee4f4a6#04e326a6f21cc0d08bffcbcabb41377c8ee4f4a6"
@@ -3983,7 +4022,7 @@ dependencies = [
 [[package]]
 name = "teloxide-statistics"
 version = "0.2.0"
-source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=3f58318c87884e31e98feb1d02a39e65768587cb#3f58318c87884e31e98feb1d02a39e65768587cb"
+source = "git+https://github.com/Mar2ianen/teloxide-statistics?rev=7e2a5859849044121b9e693bc1ed36e7440db139#7e2a5859849044121b9e693bc1ed36e7440db139"
 dependencies = [
  "anyhow",
  "serde",
@@ -3991,26 +4030,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "teloxide-storage"
-version = "0.1.0"
-source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=3f58318c87884e31e98feb1d02a39e65768587cb#3f58318c87884e31e98feb1d02a39e65768587cb"
-dependencies = [
- "futures",
- "log",
- "serde",
- "serde_json",
- "teloxide-core",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "teloxide-url"
 version = "0.1.0"
-source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=3f58318c87884e31e98feb1d02a39e65768587cb#3f58318c87884e31e98feb1d02a39e65768587cb"
+source = "git+https://github.com/Mar2ianen/teloxide-antispam?rev=ebbbe5d#ebbbe5df1697975011c78ad6077a63d5016649f0"
 dependencies = [
  "linkify",
- "teloxide",
  "url",
 ]
 
@@ -4057,11 +4081,11 @@ dependencies = [
  "sha2",
  "speechkit",
  "sqlx",
- "teloxide",
+ "telorite",
+ "telorite-statistics",
+ "telorite-url",
  "teloxide-antispam",
  "teloxide-moderation",
- "teloxide-statistics",
- "teloxide-url",
  "tempfile",
  "tokio",
  "toml",
