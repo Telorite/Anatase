@@ -1534,7 +1534,8 @@ mod tests {
             parse_top_word_args("ΟΣ İSTANBUL").unwrap().word,
             "ΟΣ İSTANBUL"
         );
-        assert!(parse_top_word_args("слово!").is_none());
+        assert_eq!(parse_top_word_args("слово!").unwrap().word, "слово");
+        assert!(parse_top_word_args("?!").is_none());
         assert!(parse_top_word_args(&"а".repeat(65)).is_none());
     }
 

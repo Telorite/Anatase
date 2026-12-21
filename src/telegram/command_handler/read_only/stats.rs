@@ -54,8 +54,7 @@ pub(super) async fn dispatch(
     let strings = StatsStrings::for_locale(&state.config.stats_locale);
     let render = output.render;
     const TOP_USAGE: &str = "Использование: /topmsg 2d, 3w или 2m. d — дни, w — недели, m — по 30 дней. Без аргумента — весь архив.";
-    const USAGE: &str =
-        "Использование: /topword слово или фраза. Ищет целые слова без учёта регистра.";
+    const USAGE: &str = "Укажи слово или фразу до 64 знаков. Например: /topword привет, как дела";
     match request.handle(&engine, &rankings, &users).await {
         Err(anatase_engine_api::Failure::Denied) => Ok(()),
         Err(anatase_engine_api::Failure::Unavailable) => Err(teloxide::RequestError::Io(

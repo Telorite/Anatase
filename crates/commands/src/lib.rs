@@ -57,19 +57,31 @@ pub fn parse_top_word_args(args: &str) -> Option<TopWordArgs> {
 }
 
 fn normalized_top_word(cleaned: &str) -> Option<String> {
-    let word = TOP_WORD_QUOTES
-        .into_iter()
-        .find_map(|(open, close)| cleaned.strip_prefix(open)?.strip_suffix(close))
-        .unwrap_or(cleaned)
-        .trim();
-    if word.is_empty()
-        || word.chars().count() > 64
-        || !word.chars().all(|c| c == ' ' || c.is_alphanumeric())
+    let cleaned = cleaned.trim();
+    let phrase = match TOP_WORD_QUOTES
+        .iter()
+        .find(|(open, _)| cleaned.starts_with(*open))
+    {
+        Some(&(open, close)) => cleaned.strip_prefix(open)?.strip_suffix(close)?.trim(),
+        None => cleaned,
+    };
+    if phrase.chars().count() > 64
+        || phrase.split_whitespace().any(|part| {
+            is_plain_render_flag(part) || is_rich_render_flag(part) || is_ephemeral_flag(part)
+        })
     {
         return None;
     }
+
+    // The archive splits messages at punctuation. Split the query the same
+    // way: a comma separates two words; it never joins them into one.
     // PostgreSQL folds both sides under the same collation.
-    Some(word.to_owned())
+    let words = phrase
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!words.is_empty()).then_some(words)
 }
 
 fn top_word_input(raw: &str) -> (String, Output) {
@@ -350,6 +362,29 @@ mod tests {
             panic!("unexpected user")
         }
     }
+    #[test]
+    fn word_phrase_punctuation_is_a_separator_not_an_error() {
+        for (typed, expected) in [
+            ("оля, что ты сделала", "оля что ты сделала"),
+            ("слово!", "слово"),
+            ("«оля, что ты сделала?!»", "оля что ты сделала"),
+            ("“раз—два… три”", "раз два три"),
+            ("123/456", "123 456"),
+            ("один,два", "один два"),
+        ] {
+            let from_command: WordArgs = typed.parse().unwrap();
+            assert_eq!(from_command.word.as_deref(), Some(expected));
+            assert_eq!(parse_top_word_args(typed).unwrap().word, expected);
+        }
+
+        for typed in ["", "…?! 🚀", "«—»", "«без пары", "-p -e"] {
+            assert!(parse_top_word_args(typed).is_none(), "{typed:?}");
+            assert!(typed.parse::<WordArgs>().unwrap().word.is_none());
+        }
+        let typed = format!("{}!", "я".repeat(64));
+        assert!(parse_top_word_args(&typed).is_none());
+    }
+
     #[test]
     fn word_flags_are_only_options_outside_quotes() {
         for raw in [
