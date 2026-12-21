@@ -201,6 +201,35 @@ pub async fn run() -> anyhow::Result<()> {
     load_environment()?;
 
     let config = Config::from_env()?;
+    // No full Turso runtime exists. Refuse an explicit backend switch
+    // rather than silently accepting it while writing to PostgreSQL.
+    if let Some(backend) = std::env::var_os("ANATASE_OPS_BACKEND")
+        && backend != "postgres"
+    {
+        anyhow::bail!(
+            "ANATASE_OPS_BACKEND supports only postgres for the bot; use the optional Turso shadow manifest for a scoped read-only check"
+        );
+    }
+    if let Some(manifest) = std::env::var_os("ANATASE_TURSO_SHADOW_MANIFEST") {
+        #[cfg(not(feature = "search-turso"))]
+        {
+            let _ = manifest;
+            anyhow::bail!("ANATASE_TURSO_SHADOW_MANIFEST requires the search-turso feature");
+        }
+        #[cfg(feature = "search-turso")]
+        {
+            let capture_seq = features::search_turso::readiness::probe_manifest(
+                std::path::Path::new(&manifest),
+                &config.community.instance.id,
+                config.discussion_chat_id,
+            )
+            .await?;
+            tracing::info!(
+                capture_seq,
+                "optional Turso shadow lexical check passed; PostgreSQL remains authoritative"
+            );
+        }
+    }
     config.validate_runtime_secrets()?;
     // Parse the migration startup mode next to the other startup-critical
     // validation, before any Telegram preflight side effects.

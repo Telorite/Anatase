@@ -61,3 +61,76 @@ B's tested boundary is the new `OpsStore` interface and
 existing Telegram inbox/poll workers or ambiguous sends/lease ownership in
 production outboxes. PostgreSQL remains the production writer. Keep B behind
 an explicit adapter and test those contracts individually before any swap.
+
+## Per-instance ready manifest and actual bot boot gate
+
+Use a distinct A shadow database **and** generation parent directory for
+each instance. Reuse an instance's source only after its writer is quiesced
+and A's independent parity audit has passed. The preparation step does not
+install PG capture, connect to PG, replay, migrate the application or change
+the live database. Separate wrapper steps with explicit source authority are
+required for any PG work; existing generation files are never replaced.
+
+Build with `--features search-turso` and use:
+```text
+turso_shadow_prepare prepare /absolute/sources.json /absolute/ready.json
+turso_shadow_prepare check /absolute/ready.json instance-a -10012345
+```
+
+Source manifest (repeat the entry for each instance, with unique existing
+absolute paths; `snapshot_id` and `capture_seq` must match the audit):
+
+```json
+[
+  {
+    "pin": {
+      "instance_id": "instance-a",
+      "scope_chat_id": -10012345,
+      "snapshot_id": "64 hexadecimal characters from A's audit",
+      "capture_seq": 42
+    },
+    "audited_file": "/srv/shadows/instance-a/source.db",
+    "output_parent": "/srv/shadows/instance-a/index-generations"
+  }
+]
+```
+
+The tool checks source identity (including inode aliases) and refuses
+duplicate instance IDs or reused source/parent paths. It builds and probes a
+fresh index per instance and writes a new ready manifest only when every
+generation is ready. It never replaces an existing manifest. On an error
+before publication, earlier unique outputs may remain but are unreferenced
+and safe to remove when no process is using them. The file pins instance,
+chat scope, snapshot ID and capture sequence. Store both file and manifest
+as private operator-managed artifacts; the generation is not a public cache.
+
+To opt in on the actual bot, set `ANATASE_TURSO_SHADOW_MANIFEST` to an
+absolute ready path. The boot check selects the matching configured
+instance and primary chat, verifies the full generation pin, and performs a
+native lexical read through a **read-only** connection before starting any
+Telegram work. A rejected generation stops only the explicitly opted-in
+instance and does not change its PostgreSQL database or Telegram polling
+state. An unavailable sibling file does not prevent the valid instance
+from opening its own generation. Removing the opt-in restores the prior PG
+boot path. The bot rejects `ANATASE_OPS_BACKEND=turso`: this narrow shadow
+operation does not change polling, writers, user-visible results, outbox,
+or PostgreSQL/MCP authority.
+
+Reproduce the 3-instance app rehearsal with a locally cached
+`localhost/nedobot-postgres-vector:17.6-pgvector0.8.7` Podman image:
+
+```sh
+export CARGO_TARGET_DIR=/absolute/path/to/anatase-build-cache
+export MIGRATION_TARGET_DIR=/absolute/path/to/migration-build-cache
+CARGO_TARGET_DIR="$MIGRATION_TARGET_DIR" cargo +stable build --offline --locked --manifest-path tools/turso-migration/Cargo.toml
+cargo +stable build --offline --locked --features search-turso,turso-ops --bin tg_ai_bot_teloxide --bin migrate --bin turso_shadow_prepare
+python3 scripts/check-turso-shadow-manifest.py
+```
+
+This starts a newly allocated cluster with three newly migrated PostgreSQL
+databases. Each chat, message and user ID is the same across all three;
+payload text is deliberately different. The fixture verifies per-instance
+archives from the normal Telegram polling and PG archive workers with the
+shadow boot check enabled. Negative controls cover repeated source inodes,
+swapped instance generations, a stale pin, a wrong scope, a missing sibling,
+and stopping an incorrectly configured bot before the first Telegram call.
