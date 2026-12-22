@@ -934,7 +934,7 @@ async fn assert_repeated_budget_offer_gate(pool: &PgPool, config: &Config) {
     let mut scoped = config.clone();
     scoped.community.instance.id = "decision_repeat_fixture".into();
     scoped.community.moderation.decision.mode =
-        tg_ai_bot_teloxide::config_file::DecisionMode::ScoreCaptcha;
+        serde_json::from_value(serde_json::json!("score_captcha")).unwrap();
     scoped.community.moderation.captcha_enabled = true;
     let config = &scoped;
     let user = USER + 500;
