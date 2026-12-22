@@ -322,6 +322,7 @@ pub(crate) async fn current_in_tx(
             job.user_id,
             &text,
             &job.input_json,
+            false,
         )
         .await?
     } else {
@@ -348,6 +349,7 @@ async fn repeated_offer_is_current(
     user: i64,
     text: &str,
     input: &Value,
+    permit_captcha_cleanup: bool,
 ) -> anyhow::Result<bool> {
     let Some(evidence) = input.get("_repeated_offer").filter(|v| !v.is_null()) else {
         return Ok(false);
@@ -355,7 +357,9 @@ async fn repeated_offer_is_current(
     if evidence["version"] != super::repeated_offer::VERSION {
         return Ok(false);
     }
-    let ids = super::repeated_offer::prior_ids(conn, chat, message, user, text).await?;
+    let ids =
+        super::repeated_offer::prior_ids(conn, chat, message, user, text, permit_captcha_cleanup)
+            .await?;
     Ok(ids.len() == 2 && evidence["prior_ids"] == serde_json::json!(ids))
 }
 
@@ -494,6 +498,7 @@ async fn captcha_source_is_current_on(
             user,
             &r.current_text,
             &r.input_json,
+            true,
         )
         .await?
         {

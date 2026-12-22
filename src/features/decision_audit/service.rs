@@ -171,8 +171,15 @@ pub async fn observe_message(
         && repeated_offer::matches(&source.text)
     {
         let mut conn = pool.acquire().await?;
-        repeated_offer::prior_ids(&mut conn, chat_id, message_id, source.user_id, &source.text)
-            .await?
+        repeated_offer::prior_ids(
+            &mut conn,
+            chat_id,
+            message_id,
+            source.user_id,
+            &source.text,
+            false,
+        )
+        .await?
     } else {
         Vec::new()
     };

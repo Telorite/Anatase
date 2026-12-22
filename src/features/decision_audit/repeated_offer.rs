@@ -66,6 +66,7 @@ pub(crate) async fn prior_ids(
     message: i32,
     user: i64,
     text: &str,
+    permit_captcha_cleanup: bool,
 ) -> anyhow::Result<Vec<i32>> {
     if !matches(text) {
         return Ok(Vec::new());
@@ -82,12 +83,13 @@ pub(crate) async fn prior_ids(
           and prior.source_channel_id is null and prior.sender_chat_id is null
           and not m.is_automatic_forward and not prior.is_automatic_forward
           and not m.is_forwarded and not prior.is_forwarded
-          and m.deleted_by_bot_at is null and prior.deleted_by_bot_at is null
+          and (m.deleted_by_bot_at is null or ($5 and m.deleted_by_bot_reason='risk_captcha_cleanup'))
+          and (prior.deleted_by_bot_at is null or ($5 and prior.deleted_by_bot_reason='risk_captcha_cleanup'))
           and m.reply_to_message_id is null and prior.reply_to_message_id is null
           and not m.raw_json ?| array['forward_origin','forward_from','forward_from_chat','forward_sender_name','quote','external_reply']
           and not prior.raw_json ?| array['forward_origin','forward_from','forward_from_chat','forward_sender_name','quote','external_reply']
         order by prior.message_id limit 2
-    "#).bind(chat).bind(message).bind(user).bind(text).fetch_all(conn).await?)
+    "#).bind(chat).bind(message).bind(user).bind(text).bind(permit_captcha_cleanup).fetch_all(conn).await?)
 }
 
 #[cfg(test)]
