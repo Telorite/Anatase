@@ -1836,7 +1836,9 @@ mod confirmed_archive_tests {
     }
 }
 
-/// SQL predicate for an authored substantive Telegram archive row. Membership
+/// Static SQL predicate for an authored substantive Telegram archive row.
+/// Callers substitute only this literal and fixed bind-parameter names into
+/// audited query templates; every runtime value is passed with sqlx bind(). Membership
 /// updates remain stored but are not the first message or a moderation sample.
 pub(crate) const AUTHORED_CONTENT_SQL: &str = r#"
     source_channel_id is null and sender_chat_id is null

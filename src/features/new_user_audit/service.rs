@@ -511,7 +511,7 @@ async fn deterministic_campaign_for_job(
         )
         .replace("$LIMIT", "$4");
     let candidate_sql = candidate_sql.replace("AUTHORED_ACTIVITY", &activity_sql);
-    let row = sqlx::query(&candidate_sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(candidate_sql))
         .bind(job.chat_id)
         .bind(job.telegram_user_id)
         .bind(&job.snapshot_hash)

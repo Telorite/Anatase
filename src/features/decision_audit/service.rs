@@ -169,7 +169,7 @@ pub async fn observe_message(
             "AUTHORED_CONTENT_PREDICATE",
             crate::db::telegram::AUTHORED_CONTENT_SQL,
         );
-    let source: Option<Source> = sqlx::query_as(&source_sql)
+    let source: Option<Source> = sqlx::query_as(sqlx::AssertSqlSafe(source_sql))
         .bind(chat_id)
         .bind(message_id)
         .bind(deterministic::text_stream_limits().0)

@@ -273,7 +273,7 @@ impl SnapshotLoader {
             "AUTHORED_CONTENT_PREDICATE",
             crate::db::telegram::AUTHORED_CONTENT_SQL,
         );
-        let row = sqlx::query(&snapshot_sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(snapshot_sql))
             .bind(chat_id)
             .bind(telegram_user_id)
             .bind(instance_id)

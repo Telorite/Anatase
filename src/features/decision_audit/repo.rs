@@ -312,7 +312,7 @@ pub(crate) async fn current_in_tx(
         .replace("$LIMIT", "$5");
     let current_sql = current_sql.replace("AUTHORED_ACTIVITY", &activity_sql);
     let current: Option<(String, Option<DateTime<Utc>>, i64, bool, bool)> =
-        sqlx::query_as(&current_sql)
+        sqlx::query_as(sqlx::AssertSqlSafe(current_sql))
             .bind(job.chat_id)
             .bind(job.message_id)
             .bind(job.user_id)
