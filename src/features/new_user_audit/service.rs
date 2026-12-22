@@ -200,6 +200,18 @@ async fn materialize_stored_assessment(
         job.review_threshold,
     );
     let deterministic_campaign = deterministic_campaign_for_job(pool, config, job).await?;
+    if deterministic_campaign.is_none() {
+        // A stored deterministic assessment originated from the old newcomer
+        // window and must not be interpreted later as an ordinary LLM result.
+        let was_deterministic: bool = sqlx::query_scalar(
+            "select exists(select 1 from new_user_audit_jobs where id=$1 and provider='deterministic_rules')",
+        ).bind(job.id).fetch_one(pool).await?;
+        if was_deterministic {
+            mark_new_user_audit_materialization_stale(pool, job, "deterministic_window_changed")
+                .await?;
+            return Ok(None);
+        }
+    }
     if let Some(campaign) = deterministic_campaign.as_ref() {
         if let Some(signals) = components.first_message_signals.as_array_mut() {
             signals.push(campaign.score_signal());
