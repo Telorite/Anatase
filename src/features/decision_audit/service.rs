@@ -331,7 +331,7 @@ pub async fn observe_message(
         "profile_signals":{"version":PROFILE_CONTEXT_VERSION,
             "feminine_first_name_pattern":feminine_name_pattern,"avatar_observable":avatar_observable,
             "telegram_id_spam_probability":id_probability,"telegram_id_model_version":id_model.as_ref().map(|model|&model.version),
-            "evaluated_on_utc":source.created_at.date_naive(),"observed_message_count":source.message_count},
+            "evaluated_on_utc":source.created_at.date_naive()},
         "text_signals":{"short_invitation":short_invitation,"priimu_bait":priimu_bait,
             "rkn_vpn_context":teloxide_antispam::scoring::is_rkn_vpn_restriction_context(source.parent_text.as_deref().unwrap_or_default())},
         "topic_context":{"chat_topic":settings.chat_topic,"post_topic":post_topic.as_ref().map(|(text,_)|text)},
@@ -340,6 +340,14 @@ pub async fn observe_message(
         "_post_context":post_topic.as_ref().map(|(_,snapshot)|snapshot),
         "score_captcha":settings.mode==crate::config_file::DecisionMode::ScoreCaptcha,
         "configuration_hash":configuration_hash(config)});
+    // The bounded activity query is exact only inside the newcomer limit.
+    // Outside it disclose a lower bound, never present it as an exact count.
+    let count_field = if source.message_count > deterministic::text_stream_limits().0 {
+        "observed_message_count_at_least"
+    } else {
+        "observed_message_count"
+    };
+    input["profile_signals"][count_field] = json!(source.message_count);
     if repeated_offer {
         input["text_signals"]["same_author_exact_offer_repeat_min"] = json!(3);
         input["_repeated_offer"] =

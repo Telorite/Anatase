@@ -41,6 +41,7 @@ fn external_input(input: &Value) -> Value {
                 "telegram_id_model_version",
                 "evaluated_on_utc",
                 "observed_message_count",
+                "observed_message_count_at_least",
             ][..],
         ),
         ("topic_context", &["chat_topic", "post_topic"][..]),
@@ -833,6 +834,22 @@ mod topic_context_tests {
             quoted.captcha_verdict_for_input(&input),
             ShadowVerdict::Abstain
         );
+    }
+    #[test]
+    fn bounded_historical_count_is_explicit_lower_bound_for_provider() {
+        let input = json!({"profile_signals":{"observed_message_count_at_least":11},
+            "_repeated_offer":{"prior_ids":[10001,10002]}});
+        let external = external_input(&input);
+        assert!(
+            external["profile_signals"]
+                .get("observed_message_count")
+                .is_none()
+        );
+        assert_eq!(
+            external["profile_signals"]["observed_message_count_at_least"],
+            11
+        );
+        assert!(external.get("_repeated_offer").is_none());
     }
     #[test]
     fn outbound_topic_context_excludes_internal_identity_and_provenance() {
