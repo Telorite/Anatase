@@ -288,8 +288,9 @@ pub(crate) async fn current_in_tx(
     if crate::telegram::identity::is_channel_sender_proxy(job.user_id) {
         return Ok(false);
     }
-    let current: Option<(String,Option<DateTime<Utc>>,i64,bool)> = sqlx::query_as(r#"
-        select coalesce(m.text,''),m.edited_at,coalesce(l.id,0),coalesce(l.label='not_spam',false)
+    let current: Option<(String,Option<DateTime<Utc>>,i64,bool,bool)> = sqlx::query_as(r#"
+        select coalesce(m.text,''),m.edited_at,coalesce(l.id,0),coalesce(l.label='not_spam',false),
+          (u.message_count between 1 and $5 and u.first_seen_at between now()-make_interval(secs=>$6::double precision) and now()) as newcomer_eligible
         from telegram_messages m
         join telegram_chat_users u on u.chat_id=m.chat_id and u.telegram_user_id=m.user_id
         left join lateral (
@@ -297,8 +298,7 @@ pub(crate) async fn current_in_tx(
           order by created_at desc,id desc limit 1) l on true
         where m.chat_id=$1 and m.message_id=$2 and m.user_id=$3 and m.source_channel_id is null
           and m.sender_chat_id is null and m.created_at>now()-interval '24 hours'
-          and u.message_count between 1 and $5
-          and u.first_seen_at between now()-make_interval(secs=>$6::double precision) and now()
+          and u.first_seen_at is not null
           and not exists(select 1 from telegram_chat_member_snapshots s where s.chat_id=m.chat_id and s.telegram_user_id=m.user_id and s.is_admin and s.is_present and s.observed_at >= now() - interval '30 days')
           and not exists(select 1 from telegram_user_profiles p where p.telegram_user_id=m.user_id and p.is_bot)
           and ($4::text is null or exists(select 1 from telegram_user_profiles p where p.telegram_user_id=m.user_id and p.profile_photo_file_unique_id=$4))
@@ -307,12 +307,31 @@ pub(crate) async fn current_in_tx(
         .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().0)
         .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().1 as f64)
         .fetch_optional(&mut **tx).await?;
-    let current = current.is_some_and(|(text, edit, label, normal)| {
-        hash_bytes(text.as_bytes()) == job.source_hash
-            && edit == job.source_edited_at
-            && label == job.label_event_id
-            && !normal
-    });
+    let Some((text, edit, label, normal, newcomer)) = current else {
+        return Ok(false);
+    };
+    let eligible = if job
+        .input_json
+        .get("_repeated_offer")
+        .is_some_and(|v| !v.is_null())
+    {
+        repeated_offer_is_current(
+            tx,
+            job.chat_id,
+            job.message_id,
+            job.user_id,
+            &text,
+            &job.input_json,
+        )
+        .await?
+    } else {
+        newcomer
+    };
+    let current = eligible
+        && hash_bytes(text.as_bytes()) == job.source_hash
+        && edit == job.source_edited_at
+        && label == job.label_event_id
+        && !normal;
     if !current
         || !super::examples::sources_are_current(tx, job.chat_id, job.user_id, &job.input_json)
             .await?
@@ -320,6 +339,24 @@ pub(crate) async fn current_in_tx(
         return Ok(false);
     }
     super::topics::snapshot_is_current(tx, job.chat_id, &job.input_json).await
+}
+
+async fn repeated_offer_is_current(
+    conn: &mut PgConnection,
+    chat: i64,
+    message: i32,
+    user: i64,
+    text: &str,
+    input: &Value,
+) -> anyhow::Result<bool> {
+    let Some(evidence) = input.get("_repeated_offer").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    if evidence["version"] != super::repeated_offer::VERSION {
+        return Ok(false);
+    }
+    let ids = super::repeated_offer::prior_ids(conn, chat, message, user, text).await?;
+    Ok(ids.len() == 2 && evidence["prior_ids"] == serde_json::json!(ids))
 }
 
 /// CAS и повторная проверка источника/ручной метки; action outbox только в score_captcha.
@@ -442,6 +479,26 @@ async fn captcha_source_is_current_on(
         || !super::examples::sources_are_current(connection, chat, user, &r.input_json).await?
     {
         return Ok(false);
+    }
+    if r.input_json
+        .get("_repeated_offer")
+        .is_some_and(|v| !v.is_null())
+    {
+        // Obtain the message identity belonging to this already-scoped Decision job.
+        let message: i32 = sqlx::query_scalar("select message_id from moderation_decision_jobs where id=$1 and chat_id=$2 and user_id=$3")
+            .bind(id).bind(chat).bind(user).fetch_one(&mut *connection).await?;
+        if !repeated_offer_is_current(
+            connection,
+            chat,
+            message,
+            user,
+            &r.current_text,
+            &r.input_json,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
     }
     super::topics::snapshot_is_current(connection, chat, &r.input_json).await
 }

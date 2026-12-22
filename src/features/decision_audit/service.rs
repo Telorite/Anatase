@@ -1,5 +1,6 @@
 use super::{
     client::{DecisionClient, Failure, POLICY_VERSION, QUESTIONS},
+    repeated_offer,
     repo::{self, DecisionJob},
 };
 use crate::{
@@ -162,9 +163,21 @@ pub async fn observe_message(
     if crate::telegram::identity::is_channel_sender_proxy(source.user_id) {
         return Ok(());
     }
-    let eligible = deterministic::text_stream_eligible(source.message_count, source.age_seconds)
-        && !source.normal_veto
-        && !source.trusted;
+    let newcomer_eligible =
+        deterministic::text_stream_eligible(source.message_count, source.age_seconds);
+    let allowed = !source.normal_veto && !source.trusted;
+    let prior_offer_ids = if allowed
+        && super::repo::enabled_for_chat(config, chat_id)
+        && repeated_offer::matches(&source.text)
+    {
+        let mut conn = pool.acquire().await?;
+        repeated_offer::prior_ids(&mut conn, chat_id, message_id, source.user_id, &source.text)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let repeated_offer = prior_offer_ids.len() == 2;
+    let eligible = allowed && (newcomer_eligible || repeated_offer);
     let campaign = eligible
         .then(|| {
             deterministic::classify(
@@ -206,13 +219,15 @@ pub async fn observe_message(
         feminine_name_pattern,
         avatar_observable,
     );
-    let local_candidate = campaign.is_some() || short_bait_candidate;
+    let local_candidate = campaign.is_some() || short_bait_candidate || repeated_offer;
     let reason = if source.normal_veto {
         "manual_not_spam"
     } else if source.trusted {
         "trusted"
     } else if !eligible {
         "not_eligible"
+    } else if repeated_offer {
+        "repeated_budget_offer"
     } else if contacts.external_candidate() {
         "external_contact"
     } else if local_candidate {
@@ -227,9 +242,13 @@ pub async fn observe_message(
     }
     let features = structure::extract(&source.text);
     let source_hash = hash_bytes(source.text.as_bytes());
-    let observation = json!({"structure":features,"normalization":prepare_text(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()).flags,
+    let mut observation = json!({"structure":features,"normalization":prepare_text(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()).flags,
         "external_contacts":contacts,"normalization_version":PREPROCESSING_VERSION,"rule":campaign.as_ref().map(|c|&c.rule),"rule_version":deterministic::RULE_VERSION,
         "short_bait_candidate":short_bait_candidate});
+    if repeated_offer {
+        observation["repeated_offer"] =
+            json!({"version": repeated_offer::VERSION, "prior_ids": prior_offer_ids});
+    }
     sqlx::query("insert into moderation_text_observations (instance_id,chat_id,message_id,user_id,source_hash,eligible,reason,local_candidate,features) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (instance_id,chat_id,message_id) do update set source_hash=excluded.source_hash,eligible=excluded.eligible,reason=excluded.reason,local_candidate=excluded.local_candidate,features=excluded.features,observed_at=now()")
         .bind(&config.community.instance.id).bind(chat_id).bind(message_id).bind(source.user_id).bind(&source_hash)
         .bind(eligible).bind(reason).bind(local_candidate).bind(&observation).execute(pool).await?;
@@ -281,7 +300,7 @@ pub async fn observe_message(
     let id_probability = id_model
         .as_ref()
         .map(|model| telegram_id_spam_probability(source.user_id, model));
-    let input = json!({"author_message":crate::features::new_user_analysis::bounded_audit_text_with_limit(Some(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()), settings.max_input_chars),
+    let mut input = json!({"author_message":crate::features::new_user_analysis::bounded_audit_text_with_limit(Some(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()), settings.max_input_chars),
         "chat_policy":settings.chat_policy,"structural_features":features,"external_contacts":contacts,
         "profile_signals":{"version":PROFILE_CONTEXT_VERSION,
             "feminine_first_name_pattern":feminine_name_pattern,"avatar_observable":avatar_observable,
@@ -295,6 +314,11 @@ pub async fn observe_message(
         "_post_context":post_topic.as_ref().map(|(_,snapshot)|snapshot),
         "score_captcha":settings.mode==crate::config_file::DecisionMode::ScoreCaptcha,
         "configuration_hash":configuration_hash(config)});
+    if repeated_offer {
+        input["text_signals"]["same_author_exact_offer_repeat_min"] = json!(3);
+        input["_repeated_offer"] =
+            json!({"version": repeated_offer::VERSION, "prior_ids": prior_offer_ids});
+    }
     let (avatar_file_id, avatar_unique_id) = match (
         settings.avatar_enabled,
         source.avatar_file_id,

@@ -46,7 +46,12 @@ fn external_input(input: &Value) -> Value {
         ("topic_context", &["chat_topic", "post_topic"][..]),
         (
             "text_signals",
-            &["short_invitation", "priimu_bait", "rkn_vpn_context"][..],
+            &[
+                "short_invitation",
+                "priimu_bait",
+                "rkn_vpn_context",
+                "same_author_exact_offer_repeat_min",
+            ][..],
         ),
     ] {
         if let Some(source) = input.get(field) {

@@ -160,6 +160,7 @@ pub async fn assert_decision_shadow(pool: &PgPool) {
     assert_post_topic_provenance(pool, &c).await;
     assert_channel_sender_is_not_a_person(pool, &c).await;
     assert_confirmed_spam_examples_are_scoped_and_revocable(pool, &c).await;
+    assert_repeated_budget_offer_gate(pool, &c).await;
     assert_sticker_embedding_observation(pool).await;
     // Новые таблицы недоступны настоящей MCP роли и не входят в public views.
     let mut tx = pool.begin().await.unwrap();
@@ -912,4 +913,116 @@ async fn assert_channel_sender_is_not_a_person(pool: &PgPool, config: &Config) {
     .await
     .unwrap();
     assert_eq!(count, 1);
+}
+
+/// An established account is not generically eligible. Only independently
+/// persisted same-author offers open the configured Decision path, with fencing.
+async fn assert_repeated_budget_offer_gate(pool: &PgPool, config: &Config) {
+    let user = USER + 500;
+    let text = "+150$ к бюджету? Почему бы и нет! пишите @fixture_contact";
+    for i in 0..5 {
+        let id = 10000 + i;
+        source(pool, user, id).await;
+        query("update telegram_messages set text=$2 where chat_id=$1 and message_id=$3")
+            .bind(CHAT)
+            .bind(text)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        query("update telegram_chat_users set message_count=$3, first_seen_at=now()-interval '8 days' where chat_id=$1 and telegram_user_id=$2")
+            .bind(CHAT).bind(user).bind(i64::from(i+1)).execute(pool).await.unwrap();
+        observe_message(pool, config, CHAT, id).await.unwrap();
+        observe_message(pool, config, CHAT, id).await.unwrap();
+    }
+    let jobs: Vec<repo::DecisionJob> = sqlx::query_as("select * from moderation_decision_jobs where instance_id=$1 and chat_id=$2 and user_id=$3 order by message_id")
+        .bind(&config.community.instance.id).bind(CHAT).bind(user).fetch_all(pool).await.unwrap();
+    assert_eq!(
+        jobs.iter().map(|j| j.message_id).collect::<Vec<_>>(),
+        vec![10002, 10003, 10004]
+    );
+    for job in &jobs {
+        assert_eq!(
+            job.input_json["_repeated_offer"]["prior_ids"],
+            serde_json::json!([10000, 10001])
+        );
+        assert!(repo::source_is_current(pool, job).await.unwrap());
+    }
+    // Editing/removing prior evidence invalidates the immutable snapshot.
+    query("update telegram_messages set text='Обсуждение бюджета' where chat_id=$1 and message_id=10001")
+        .bind(CHAT).execute(pool).await.unwrap();
+    for job in &jobs {
+        assert!(!repo::source_is_current(pool, job).await.unwrap());
+    }
+
+    // Existing manual ham and admin veto cannot be bypassed by repetition.
+    record_not_spam(pool, CHAT, user, "fixture", &serde_json::json!({}), None)
+        .await
+        .unwrap();
+    source(pool, user, 10005).await;
+    query("update telegram_messages set text=$2 where chat_id=$1 and message_id=10005")
+        .bind(CHAT)
+        .bind(text)
+        .execute(pool)
+        .await
+        .unwrap();
+    observe_message(pool, config, CHAT, 10005).await.unwrap();
+    let count: i64 = query_scalar(
+        "select count(*) from moderation_decision_jobs where chat_id=$1 and user_id=$2",
+    )
+    .bind(CHAT)
+    .bind(user)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 3);
+    // Ordinary discussion, quoted ad, admin/bot and forwarded ad
+    // must not open the historical-account gate. No production data is used.
+    for (n, text, quote) in [
+        (
+            1,
+            "Обсуждение бюджета: 150$, пишите @fixture_contact",
+            false,
+        ),
+        (
+            2,
+            "+150$ к бюджету? Почему бы и нет! пишите @fixture_contact",
+            true,
+        ),
+        (
+            3,
+            "«+150$ к бюджету? Почему бы и нет! пишите @fixture_contact»",
+            false,
+        ),
+        (4, text, false),
+        (5, text, false),
+    ] {
+        let user = user + n;
+        for i in 0..3 {
+            let id = 10100 + (n as i32) * 10 + i;
+            source(pool, user, id).await;
+            query("update telegram_messages set text=$2, raw_json=case when $4 then jsonb_build_object('forward_origin',jsonb_build_object()) else raw_json end where chat_id=$1 and message_id=$3")
+                .bind(CHAT).bind(text).bind(id).bind(quote).execute(pool).await.unwrap();
+            query("update telegram_chat_users set message_count=100, first_seen_at=now()-interval '8 days' where chat_id=$1 and telegram_user_id=$2")
+                .bind(CHAT).bind(user).execute(pool).await.unwrap();
+            if n == 4 {
+                query("insert into telegram_chat_member_snapshots (chat_id,telegram_user_id,status,is_admin,is_present) values ($1,$2,'administrator',true,true) on conflict do nothing")
+                    .bind(CHAT).bind(user).execute(pool).await.unwrap();
+            }
+            if n == 5 {
+                query("insert into telegram_user_profiles (telegram_user_id,is_bot) values ($1,true) on conflict do nothing")
+                    .bind(user).execute(pool).await.unwrap();
+            }
+            observe_message(pool, config, CHAT, id).await.unwrap();
+        }
+        let count: i64 = query_scalar(
+            "select count(*) from moderation_decision_jobs where chat_id=$1 and user_id=$2",
+        )
+        .bind(CHAT)
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 0, "case {n}");
+    }
 }
