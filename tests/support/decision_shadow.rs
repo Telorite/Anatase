@@ -1112,6 +1112,15 @@ async fn assert_first_content_age_not_join(pool: &PgPool, config: &Config) {
         jobs[0].input_json["profile_signals"]["observed_message_count"],
         1
     );
+    let first = repo::claim(pool, &config).await.unwrap().unwrap();
+    assert_eq!(first.message_id, 30001);
+    assert!(
+        repo::complete(pool, &first, &assessment(), 1)
+            .await
+            .unwrap()
+    );
+    let pending = repo::claim(pool, &config).await.unwrap().unwrap();
+    assert_eq!(pending.message_id, 30002);
 
     // Backfilled author media proves the first actual content is old.
     // The pending ordinary-newcomer job becomes stale, and later text
@@ -1120,6 +1129,11 @@ async fn assert_first_content_age_not_join(pool: &PgPool, config: &Config) {
     source(pool, user, old_media).await;
     query("update telegram_messages set text=null,has_photo=true,created_at=now()-interval '30 days' where chat_id=$1 and message_id=$2").bind(CHAT).bind(old_media).execute(pool).await.unwrap();
     assert!(!repo::source_is_current(pool, &jobs[0]).await.unwrap());
+    assert!(
+        !repo::complete(pool, &pending, &assessment(), 1)
+            .await
+            .unwrap()
+    );
     source(pool, user, 30006).await;
     query("update telegram_messages set text='Обычный разговор' where chat_id=$1 and message_id=30006").bind(CHAT).execute(pool).await.unwrap();
     observe_message(pool, &config, CHAT, 30006).await.unwrap();
