@@ -288,25 +288,39 @@ pub(crate) async fn current_in_tx(
     if crate::telegram::identity::is_channel_sender_proxy(job.user_id) {
         return Ok(false);
     }
-    let current: Option<(String,Option<DateTime<Utc>>,i64,bool,bool)> = sqlx::query_as(r#"
+    let current_sql = r#"
         select coalesce(m.text,''),m.edited_at,coalesce(l.id,0),coalesce(l.label='not_spam',false),
-          (u.message_count between 1 and $5 and u.first_seen_at between now()-make_interval(secs=>$6::double precision) and now()) as newcomer_eligible
+          coalesce(activity.message_count between 1 and $5 and activity.first_content_at between now()-make_interval(secs=>$6::double precision) and now(),false) as newcomer_eligible
         from telegram_messages m
         join telegram_chat_users u on u.chat_id=m.chat_id and u.telegram_user_id=m.user_id
+        cross join lateral (AUTHORED_ACTIVITY) activity
         left join lateral (
           select id,label from spam_label_events where chat_id=m.chat_id and telegram_user_id=m.user_id
           order by created_at desc,id desc limit 1) l on true
         where m.chat_id=$1 and m.message_id=$2 and m.user_id=$3 and m.source_channel_id is null
           and m.sender_chat_id is null and m.created_at>now()-interval '24 hours'
-          and u.first_seen_at is not null
+          and not m.is_automatic_forward
           and not exists(select 1 from telegram_chat_member_snapshots s where s.chat_id=m.chat_id and s.telegram_user_id=m.user_id and s.is_admin and s.is_present and s.observed_at >= now() - interval '30 days')
           and not exists(select 1 from telegram_user_profiles p where p.telegram_user_id=m.user_id and p.is_bot)
           and ($4::text is null or exists(select 1 from telegram_user_profiles p where p.telegram_user_id=m.user_id and p.profile_photo_file_unique_id=$4))
-        for share of m"#)
-        .bind(job.chat_id).bind(job.message_id).bind(job.user_id).bind(&job.avatar_unique_id)
-        .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().0)
-        .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().1 as f64)
-        .fetch_optional(&mut **tx).await?;
+        for share of m"#;
+    let activity_sql = crate::db::telegram::AUTHORED_ACTIVITY_SQL
+        .replace(
+            "AUTHORED_CONTENT_PREDICATE",
+            crate::db::telegram::AUTHORED_CONTENT_SQL,
+        )
+        .replace("$LIMIT", "$5");
+    let current_sql = current_sql.replace("AUTHORED_ACTIVITY", &activity_sql);
+    let current: Option<(String, Option<DateTime<Utc>>, i64, bool, bool)> =
+        sqlx::query_as(&current_sql)
+            .bind(job.chat_id)
+            .bind(job.message_id)
+            .bind(job.user_id)
+            .bind(&job.avatar_unique_id)
+            .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().0)
+            .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().1 as f64)
+            .fetch_optional(&mut **tx)
+            .await?;
     let Some((text, edit, label, normal, newcomer)) = current else {
         return Ok(false);
     };

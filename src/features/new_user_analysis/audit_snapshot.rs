@@ -17,14 +17,13 @@ impl SnapshotLoader {
         if crate::telegram::identity::is_channel_sender_proxy(telegram_user_id) {
             return Ok(None);
         }
-        let row = sqlx::query(
-        r#"
+        let snapshot_sql = r#"
         with user_messages as (
             select *
             from telegram_messages
             where chat_id = $1
               and user_id = $2
-              and source_channel_id is null
+              and AUTHORED_CONTENT_PREDICATE
         ), first_msg as (
             select message_id, text, reply_to_message_id
             from user_messages
@@ -51,6 +50,7 @@ impl SnapshotLoader {
         ), msg_stats as (
             select
                 count(*)::bigint as message_count,
+                min(created_at) as first_content_at,
                 count(*) filter (where reply_to_message_id is not null)::bigint as reply_count,
                 count(*) filter (where has_links)::bigint as link_count,
                 count(*) filter (where has_photo or has_video or has_document or has_audio or has_voice or has_sticker or has_animation)::bigint as media_count,
@@ -103,10 +103,10 @@ impl SnapshotLoader {
             cu.first_seen_at,
             cu.last_seen_at,
             extract(epoch from (coalesce(cu.last_seen_at, now()) - cu.first_seen_at))::bigint as account_seen_age_sec,
-            extract(epoch from (now() - cu.first_seen_at))::bigint as chat_age_sec,
+            extract(epoch from (now() - ms.first_content_at))::bigint as chat_age_sec,
             cu.first_message_id,
             cu.last_message_id,
-            coalesce(ms.message_count, cu.message_count, 0)::bigint as message_count,
+            coalesce(ms.message_count, 0)::bigint as message_count,
             coalesce(ms.reply_count, cu.reply_count, 0)::bigint as reply_count,
             coalesce(ms.link_count, cu.link_count, 0)::bigint as link_count,
             coalesce(ms.media_count, cu.media_count, 0)::bigint as media_count,
@@ -267,13 +267,17 @@ impl SnapshotLoader {
             where o.telegram_user_id = cu.telegram_user_id
         ) ident on true
         where cu.chat_id = $1 and cu.telegram_user_id = $2
-        "#,
-    )
-    .bind(chat_id)
-    .bind(telegram_user_id)
-    .bind(instance_id)
-    .fetch_optional(pool)
-    .await?;
+        "#;
+        let snapshot_sql = snapshot_sql.replace(
+            "AUTHORED_CONTENT_PREDICATE",
+            crate::db::telegram::AUTHORED_CONTENT_SQL,
+        );
+        let row = sqlx::query(&snapshot_sql)
+            .bind(chat_id)
+            .bind(telegram_user_id)
+            .bind(instance_id)
+            .fetch_optional(pool)
+            .await?;
 
         Ok(row.map(|row| {
             let status: Option<String> = row.get("member_status");

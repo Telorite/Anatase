@@ -1835,3 +1835,26 @@ mod confirmed_archive_tests {
         Ok(())
     }
 }
+
+/// SQL predicate for an authored substantive Telegram archive row. Membership
+/// updates remain stored but are not the first message or a moderation sample.
+pub(crate) const AUTHORED_CONTENT_SQL: &str = r#"
+    source_channel_id is null and sender_chat_id is null
+    and not is_automatic_forward
+    and not (raw_json ?| array['new_chat_members','left_chat_member'])
+    and (nullif(btrim(text),'') is not null
+        or has_photo or has_video or has_document or has_audio
+        or has_voice or has_sticker or has_animation
+        or raw_json ?| array['poll','video_note','contact','location','venue','dice','paid_media','story','game'])
+"#;
+
+/// At most limit+1 rows suffice to distinguish a newcomer from an established
+/// participant. Ordering uses the existing chat/user/created_at index.
+pub(crate) const AUTHORED_ACTIVITY_SQL: &str = r#"
+    select count(*) as message_count, min(created_at) as first_content_at
+    from (
+        select created_at from telegram_messages
+        where chat_id=m.chat_id and user_id=m.user_id and AUTHORED_CONTENT_PREDICATE
+        order by created_at,message_id limit ($LIMIT::bigint+1)
+    ) content
+"#;

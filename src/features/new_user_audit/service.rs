@@ -495,18 +495,19 @@ async fn deterministic_campaign_for_job(
             .filter(CampaignMatch::can_short_circuit_audit)
         }));
     }
-    let row = sqlx::query(
-        r#"select first_message_text, message_count, first_seen_at,
+    let candidate_sql = r#"select first_message_text,
+                  (select count(*) from telegram_messages where chat_id=$1 and user_id=$2 and AUTHORED_CONTENT_PREDICATE) as message_count,
+                  (select min(created_at) from telegram_messages where chat_id=$1 and user_id=$2 and AUTHORED_CONTENT_PREDICATE) as first_seen_at,
                   personal_channel_has_adult_links
            from telegram_new_user_profile_audits
            where chat_id = $1 and telegram_user_id = $2
-             and unified_audit_snapshot_hash = $3"#,
-    )
-    .bind(job.chat_id)
-    .bind(job.telegram_user_id)
-    .bind(&job.snapshot_hash)
-    .fetch_optional(pool)
-    .await?;
+             and unified_audit_snapshot_hash = $3"#.replace("AUTHORED_CONTENT_PREDICATE",crate::db::telegram::AUTHORED_CONTENT_SQL);
+    let row = sqlx::query(&candidate_sql)
+        .bind(job.chat_id)
+        .bind(job.telegram_user_id)
+        .bind(&job.snapshot_hash)
+        .fetch_optional(pool)
+        .await?;
     let Some(row) = row else { return Ok(None) };
     let first_message = has_first_message_input(&job.input_json)
         .then(|| row.get::<Option<String>, _>("first_message_text"))
