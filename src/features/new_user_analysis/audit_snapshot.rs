@@ -51,6 +51,7 @@ impl SnapshotLoader {
             select
                 count(*)::bigint as message_count,
                 min(created_at) as first_content_at,
+                max(created_at) as last_content_at,
                 count(*) filter (where reply_to_message_id is not null)::bigint as reply_count,
                 count(*) filter (where has_links)::bigint as link_count,
                 count(*) filter (where has_photo or has_video or has_document or has_audio or has_voice or has_sticker or has_animation)::bigint as media_count,
@@ -118,9 +119,9 @@ impl SnapshotLoader {
             coalesce(ms.message_count_24h, 0)::bigint as message_count_24h,
             coalesce(ms.link_count_24h, 0)::bigint as link_count_24h,
             case
-                when cu.first_seen_at is null or cu.last_seen_at is null then null
-                when extract(epoch from (cu.last_seen_at - cu.first_seen_at)) <= 0 then null
-                else (coalesce(ms.message_count, cu.message_count, 0)::double precision / greatest(extract(epoch from (cu.last_seen_at - cu.first_seen_at)) / 60.0, 1.0))
+                when ms.first_content_at is null or ms.last_content_at is null then null
+                when extract(epoch from (ms.last_content_at - ms.first_content_at)) <= 0 then null
+                else (ms.message_count::double precision / greatest(extract(epoch from (ms.last_content_at - ms.first_content_at)) / 60.0, 1.0))
             end as burst_messages_per_min,
             fm.message_id as first_message_id_from_messages,
             fm.text as first_message_text,
