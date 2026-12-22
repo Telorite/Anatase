@@ -5,6 +5,7 @@ pub mod contacts;
 pub mod diagnostics;
 pub mod evaluation;
 pub(crate) mod examples;
+pub(crate) mod repeated_offer;
 pub mod repo;
 pub mod scoring;
 pub mod service;

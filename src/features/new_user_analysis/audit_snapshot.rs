@@ -17,14 +17,13 @@ impl SnapshotLoader {
         if crate::telegram::identity::is_channel_sender_proxy(telegram_user_id) {
             return Ok(None);
         }
-        let row = sqlx::query(
-        r#"
+        let snapshot_sql = r#"
         with user_messages as (
             select *
             from telegram_messages
             where chat_id = $1
               and user_id = $2
-              and source_channel_id is null
+              and AUTHORED_CONTENT_PREDICATE
         ), first_msg as (
             select message_id, text, reply_to_message_id
             from user_messages
@@ -51,6 +50,8 @@ impl SnapshotLoader {
         ), msg_stats as (
             select
                 count(*)::bigint as message_count,
+                min(created_at) as first_content_at,
+                max(created_at) as last_content_at,
                 count(*) filter (where reply_to_message_id is not null)::bigint as reply_count,
                 count(*) filter (where has_links)::bigint as link_count,
                 count(*) filter (where has_photo or has_video or has_document or has_audio or has_voice or has_sticker or has_animation)::bigint as media_count,
@@ -103,10 +104,10 @@ impl SnapshotLoader {
             cu.first_seen_at,
             cu.last_seen_at,
             extract(epoch from (coalesce(cu.last_seen_at, now()) - cu.first_seen_at))::bigint as account_seen_age_sec,
-            extract(epoch from (now() - cu.first_seen_at))::bigint as chat_age_sec,
+            extract(epoch from (now() - ms.first_content_at))::bigint as chat_age_sec,
             cu.first_message_id,
             cu.last_message_id,
-            coalesce(ms.message_count, cu.message_count, 0)::bigint as message_count,
+            coalesce(ms.message_count, 0)::bigint as message_count,
             coalesce(ms.reply_count, cu.reply_count, 0)::bigint as reply_count,
             coalesce(ms.link_count, cu.link_count, 0)::bigint as link_count,
             coalesce(ms.media_count, cu.media_count, 0)::bigint as media_count,
@@ -118,9 +119,9 @@ impl SnapshotLoader {
             coalesce(ms.message_count_24h, 0)::bigint as message_count_24h,
             coalesce(ms.link_count_24h, 0)::bigint as link_count_24h,
             case
-                when cu.first_seen_at is null or cu.last_seen_at is null then null
-                when extract(epoch from (cu.last_seen_at - cu.first_seen_at)) <= 0 then null
-                else (coalesce(ms.message_count, cu.message_count, 0)::double precision / greatest(extract(epoch from (cu.last_seen_at - cu.first_seen_at)) / 60.0, 1.0))
+                when ms.first_content_at is null or ms.last_content_at is null then null
+                when extract(epoch from (ms.last_content_at - ms.first_content_at)) <= 0 then null
+                else (ms.message_count::double precision / greatest(extract(epoch from (ms.last_content_at - ms.first_content_at)) / 60.0, 1.0))
             end as burst_messages_per_min,
             fm.message_id as first_message_id_from_messages,
             fm.text as first_message_text,
@@ -267,13 +268,17 @@ impl SnapshotLoader {
             where o.telegram_user_id = cu.telegram_user_id
         ) ident on true
         where cu.chat_id = $1 and cu.telegram_user_id = $2
-        "#,
-    )
-    .bind(chat_id)
-    .bind(telegram_user_id)
-    .bind(instance_id)
-    .fetch_optional(pool)
-    .await?;
+        "#;
+        let snapshot_sql = snapshot_sql.replace(
+            "AUTHORED_CONTENT_PREDICATE",
+            crate::db::telegram::AUTHORED_CONTENT_SQL,
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(snapshot_sql))
+            .bind(chat_id)
+            .bind(telegram_user_id)
+            .bind(instance_id)
+            .fetch_optional(pool)
+            .await?;
 
         Ok(row.map(|row| {
             let status: Option<String> = row.get("member_status");
@@ -430,5 +435,133 @@ impl SnapshotLoader {
                 membership_context,
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod authored_content_snapshot_tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "requires migrated disposable TEST_DATABASE_URL"]
+    async fn snapshot_newcomer_age_uses_first_contribution_and_preserves_membership() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let chat = -100_899_223_010_i64;
+        let user = 899_223_010_i64;
+        sqlx::query("insert into telegram_chat_users(chat_id,telegram_user_id,first_seen_at,message_count) values ($1,$2,now()-interval '30 days',99)")
+            .bind(chat).bind(user).execute(&pool).await.unwrap();
+        for (id, age, text, raw) in [
+            (
+                1,
+                30,
+                None::<&str>,
+                serde_json::json!({"new_chat_members":[{"id":user}]}),
+            ),
+            (
+                2,
+                25,
+                None,
+                serde_json::json!({"left_chat_member":{"id":user}}),
+            ),
+            (
+                3,
+                20,
+                None,
+                serde_json::json!({"new_chat_members":[{"id":user}]}),
+            ),
+        ] {
+            sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,created_at,text,raw_json) values ($1,$2,$3,now()-make_interval(days=>$4),$5,$6)")
+                .bind(chat).bind(user).bind(id).bind(age).bind(text).bind(raw).execute(&pool).await.unwrap();
+        }
+        let service_only = SnapshotLoader::load(&pool, chat, user, "fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .features;
+        assert_eq!(service_only.message_count, 0);
+        assert!(service_only.chat_age_sec.is_none());
+        assert!(service_only.burst_messages_per_min.is_none());
+        assert!(
+            service_only
+                .account_seen_age_sec
+                .is_some_and(|age| age >= 29 * 86400)
+        );
+        sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,created_at,text) values ($1,$2,4,now()-interval '1 minute','Первый текст')")
+            .bind(chat).bind(user).execute(&pool).await.unwrap();
+        let fresh = SnapshotLoader::load(&pool, chat, user, "fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .features;
+        assert_eq!(fresh.message_count, 1);
+        assert!(
+            fresh
+                .chat_age_sec
+                .is_some_and(|age| (59..120).contains(&age))
+        );
+        assert_eq!(fresh.first_seen_at, service_only.first_seen_at);
+        assert!(
+            fresh
+                .account_seen_age_sec
+                .is_some_and(|age| age >= 29 * 86400)
+        );
+        assert!(fresh.burst_messages_per_min.is_none());
+        // Ordinary messages a minute apart do not acquire a high burst from
+        // old join/leave rows: only substantive message count and span apply.
+        sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,text) values ($1,$2,6,'Обычное сообщение')")
+            .bind(chat).bind(user).execute(&pool).await.unwrap();
+        let ordinary = SnapshotLoader::load(&pool, chat, user, "fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .features;
+        assert_eq!(ordinary.message_count, 2);
+        assert!(
+            ordinary
+                .burst_messages_per_min
+                .is_some_and(|rate| rate > 1.8 && rate <= 2.0)
+        );
+        assert!(
+            fresh
+                .first_seen_at
+                .is_some_and(
+                    |seen| chrono::Utc::now().signed_duration_since(seen).num_days() >= 29
+                )
+        );
+        // A historical media contribution still counts after a soft delete
+        // and caption removal. A newer rejoin does not restart this clock.
+        sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,created_at,text,raw_json,has_photo,deleted_by_bot_at,edited_at) values ($1,$2,5,now()-interval '10 days',null,jsonb_build_object('photo',jsonb_build_array(jsonb_build_object('file_id','fixture'))),true,now(),now())")
+            .bind(chat).bind(user).execute(&pool).await.unwrap();
+        let historical = SnapshotLoader::load(&pool, chat, user, "fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .features;
+        assert_eq!(historical.message_count, 3);
+        assert!(
+            historical
+                .burst_messages_per_min
+                .is_some_and(|rate| rate < 1.0)
+        );
+        assert!(historical.chat_age_sec.is_some_and(|age| age >= 10 * 86400));
+        assert_eq!(historical.first_seen_at, fresh.first_seen_at);
+        assert!(
+            historical
+                .account_seen_age_sec
+                .is_some_and(|age| age >= 29 * 86400)
+        );
+        sqlx::query("delete from telegram_messages where chat_id=$1 and user_id=$2")
+            .bind(chat)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from telegram_chat_users where chat_id=$1 and telegram_user_id=$2")
+            .bind(chat)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

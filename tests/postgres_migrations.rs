@@ -207,6 +207,7 @@ async fn clean_test_database_applies_migrations_and_preserves_comment_job_lifecy
     assert_report_contract(&pool).await;
     assert_report_deduplication_and_card_query(&pool).await;
     assert_spam_label_events(&pool).await;
+    assert_membership_service_not_spam_message(&pool).await;
     assert_auto_moderation_evidence_gate(&pool).await;
     assert_risk_captcha_state_transitions(&pool).await;
     risk_captcha_cleanup::assert_cleanup(&pool).await;
@@ -6394,6 +6395,86 @@ async fn assert_spam_label_events(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("spam label fixture user must be removable");
+}
+
+/// A label on a spam author must preserve join/leave service observations,
+/// while text and media content remain covered by the same label writer.
+async fn assert_membership_service_not_spam_message(pool: &PgPool) {
+    const CHAT: i64 = -1_009_991_122;
+    const USER: i64 = 9_991_122;
+    query("insert into telegram_chat_users(chat_id,telegram_user_id) values ($1,$2)")
+        .bind(CHAT)
+        .bind(USER)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (id, text, raw) in [
+        (
+            1,
+            Some("synthetic ad"),
+            serde_json::json!({"text":"synthetic ad"}),
+        ),
+        (
+            2,
+            None,
+            serde_json::json!({"photo":[{"file_id":"fixture"}]}),
+        ),
+        (
+            3,
+            None,
+            serde_json::json!({"new_chat_members":[{"id":USER}]}),
+        ),
+        (4, None, serde_json::json!({"left_chat_member":{"id":USER}})),
+    ] {
+        query("insert into telegram_messages(chat_id,message_id,user_id,text,raw_json) values ($1,$2,$3,$4,$5)")
+            .bind(CHAT).bind(id).bind(USER).bind(text).bind(raw).execute(pool).await.unwrap();
+    }
+    record_spam(
+        pool,
+        CHAT,
+        USER,
+        &SpamLabel {
+            subtype: "fixture".into(),
+            source: LabelSource::OwnerManual,
+            reason: "synthetic".into(),
+            evidence: serde_json::json!({}),
+            operator_id: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let stamps:Vec<(i32,bool)>=query_as("select message_id,spam_marked_at is not null from telegram_messages where chat_id=$1 and user_id=$2 order by message_id")
+        .bind(CHAT).bind(USER).fetch_all(pool).await.unwrap();
+    assert_eq!(stamps, vec![(1, true), (2, true), (3, false), (4, false)]);
+    let count:i64=query_scalar("select spam_message_count from telegram_chat_users where chat_id=$1 and telegram_user_id=$2").bind(CHAT).bind(USER).fetch_one(pool).await.unwrap();
+    assert_eq!(count, 2);
+    // A legacy stamp from another source is not text spam, and remains
+    // intact (the writer must not erase unrelated provenance).
+    query("update telegram_messages set spam_marked_at=now(),spam_source='legacy',spam_type='fixture' where chat_id=$1 and message_id=3")
+        .bind(CHAT).execute(pool).await.unwrap();
+    record_not_spam(pool, CHAT, USER, "synthetic", &serde_json::json!({}), None)
+        .await
+        .unwrap();
+    let count:i64=query_scalar("select spam_message_count from telegram_chat_users where chat_id=$1 and telegram_user_id=$2").bind(CHAT).bind(USER).fetch_one(pool).await.unwrap();
+    assert_eq!(count, 0);
+    let unchanged:bool=query_scalar("select raw_json ? 'new_chat_members' and spam_source='legacy' from telegram_messages where chat_id=$1 and message_id=3").bind(CHAT).fetch_one(pool).await.unwrap();
+    assert!(unchanged);
+    query("delete from telegram_messages where chat_id=$1")
+        .bind(CHAT)
+        .execute(pool)
+        .await
+        .unwrap();
+    query("delete from spam_label_events where chat_id=$1")
+        .bind(CHAT)
+        .execute(pool)
+        .await
+        .unwrap();
+    query("delete from telegram_chat_users where chat_id=$1")
+        .bind(CHAT)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 async fn assert_review_decisions_write_spam_label_events(pool: &PgPool) {

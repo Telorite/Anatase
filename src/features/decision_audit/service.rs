@@ -1,5 +1,6 @@
 use super::{
     client::{DecisionClient, Failure, POLICY_VERSION, QUESTIONS},
+    repeated_offer,
     repo::{self, DecisionJob},
 };
 use crate::{
@@ -35,7 +36,7 @@ struct Source {
     message_count: i64,
     text_ordinal: i64,
     entities: serde_json::Value,
-    age_seconds: i64,
+    age_seconds: Option<i64>,
     label_id: i64,
     normal_veto: bool,
     trusted: bool,
@@ -132,15 +133,15 @@ pub async fn observe_message(
     if !local_enabled && !repo::enabled_for_chat(config, chat_id) {
         return Ok(());
     }
-    let source: Option<Source> = sqlx::query_as(r#"
-        select m.user_id,coalesce(m.text,'') as text,m.edited_at,m.created_at,u.message_count,
+    let source_sql = r#"
+        select m.user_id,coalesce(m.text,'') as text,m.edited_at,m.created_at,activity.message_count,
           (select count(*)+1 from (select 1 from telegram_messages earlier
             where earlier.chat_id=m.chat_id and earlier.user_id=m.user_id
-              and earlier.message_id<m.message_id and earlier.source_channel_id is null
-              and earlier.sender_chat_id is null and nullif(trim(earlier.text),'') is not null limit 10
+              and earlier.message_id<m.message_id and AUTHORED_CONTENT_PREDICATE
+              and nullif(trim(earlier.text),'') is not null limit 10
           ) prior_texts) as text_ordinal,
           coalesce(m.raw_json->'entities',m.raw_json->'caption_entities','[]'::jsonb) as entities,
-          extract(epoch from (now()-u.first_seen_at))::bigint as age_seconds,
+          extract(epoch from (now()-activity.first_content_at))::bigint as age_seconds,
           coalesce(l.id,0) as label_id,coalesce(l.label='not_spam',false) as normal_veto,
           (coalesce(p.is_bot,false) or (coalesce(s.is_admin,false) and coalesce(s.is_present,false) and s.observed_at >= now() - interval '30 days')) as trusted,
           m.raw_json->'sticker' as sticker_obj,
@@ -148,29 +149,67 @@ pub async fn observe_message(
           p.first_name,
           p.profile_photo_file_id as avatar_file_id,p.profile_photo_file_unique_id as avatar_unique_id
         from telegram_messages m join telegram_chat_users u on u.chat_id=m.chat_id and u.telegram_user_id=m.user_id
+        cross join lateral (AUTHORED_ACTIVITY) activity
         left join telegram_user_profiles p on p.telegram_user_id=m.user_id
         left join telegram_chat_member_snapshots s on s.chat_id=m.chat_id and s.telegram_user_id=m.user_id
         left join lateral (select id,label from spam_label_events where chat_id=m.chat_id and telegram_user_id=m.user_id
           order by created_at desc,id desc limit 1) l on true
         left join lateral (select p.text from telegram_messages p
           where p.chat_id=m.chat_id and p.message_id=m.reply_to_message_id limit 1) parent on true
-        where m.chat_id=$1 and m.message_id=$2 and m.source_channel_id is null and m.sender_chat_id is null and u.first_seen_at is not null"#)
-        .bind(chat_id).bind(message_id).fetch_optional(pool).await?;
+        where m.chat_id=$1 and m.message_id=$2 and m.source_channel_id is null and m.sender_chat_id is null and not m.is_automatic_forward"#;
+    let activity_sql = crate::db::telegram::AUTHORED_ACTIVITY_SQL
+        .replace(
+            "AUTHORED_CONTENT_PREDICATE",
+            crate::db::telegram::AUTHORED_CONTENT_SQL,
+        )
+        .replace("$LIMIT", "$3");
+    let source_sql = source_sql
+        .replace("AUTHORED_ACTIVITY", &activity_sql)
+        .replace(
+            "AUTHORED_CONTENT_PREDICATE",
+            crate::db::telegram::AUTHORED_CONTENT_SQL,
+        );
+    let source: Option<Source> = sqlx::query_as(sqlx::AssertSqlSafe(source_sql))
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(deterministic::text_stream_limits().0)
+        .fetch_optional(pool)
+        .await?;
     let Some(source) = source else {
         return Ok(());
     };
     if crate::telegram::identity::is_channel_sender_proxy(source.user_id) {
         return Ok(());
     }
-    let eligible = deterministic::text_stream_eligible(source.message_count, source.age_seconds)
-        && !source.normal_veto
-        && !source.trusted;
+    let newcomer_eligible = source
+        .age_seconds
+        .is_some_and(|age| deterministic::text_stream_eligible(source.message_count, age));
+    let allowed = !source.normal_veto && !source.trusted;
+    let prior_offer_ids = if allowed
+        && super::repo::enabled_for_chat(config, chat_id)
+        && repeated_offer::matches(&source.text)
+    {
+        let mut conn = pool.acquire().await?;
+        repeated_offer::prior_ids(
+            &mut conn,
+            chat_id,
+            message_id,
+            source.user_id,
+            &source.text,
+            false,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let repeated_offer = prior_offer_ids.len() == 2;
+    let eligible = allowed && (newcomer_eligible || repeated_offer);
     let campaign = eligible
         .then(|| {
             deterministic::classify(
                 Some(&source.text),
                 source.message_count,
-                Some(source.age_seconds),
+                source.age_seconds,
                 false,
             )
         })
@@ -206,13 +245,15 @@ pub async fn observe_message(
         feminine_name_pattern,
         avatar_observable,
     );
-    let local_candidate = campaign.is_some() || short_bait_candidate;
+    let local_candidate = campaign.is_some() || short_bait_candidate || repeated_offer;
     let reason = if source.normal_veto {
         "manual_not_spam"
     } else if source.trusted {
         "trusted"
     } else if !eligible {
         "not_eligible"
+    } else if repeated_offer {
+        "repeated_budget_offer"
     } else if contacts.external_candidate() {
         "external_contact"
     } else if local_candidate {
@@ -227,9 +268,13 @@ pub async fn observe_message(
     }
     let features = structure::extract(&source.text);
     let source_hash = hash_bytes(source.text.as_bytes());
-    let observation = json!({"structure":features,"normalization":prepare_text(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()).flags,
+    let mut observation = json!({"structure":features,"normalization":prepare_text(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()).flags,
         "external_contacts":contacts,"normalization_version":PREPROCESSING_VERSION,"rule":campaign.as_ref().map(|c|&c.rule),"rule_version":deterministic::RULE_VERSION,
         "short_bait_candidate":short_bait_candidate});
+    if repeated_offer {
+        observation["repeated_offer"] =
+            json!({"version": repeated_offer::VERSION, "prior_ids": prior_offer_ids});
+    }
     sqlx::query("insert into moderation_text_observations (instance_id,chat_id,message_id,user_id,source_hash,eligible,reason,local_candidate,features) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (instance_id,chat_id,message_id) do update set source_hash=excluded.source_hash,eligible=excluded.eligible,reason=excluded.reason,local_candidate=excluded.local_candidate,features=excluded.features,observed_at=now()")
         .bind(&config.community.instance.id).bind(chat_id).bind(message_id).bind(source.user_id).bind(&source_hash)
         .bind(eligible).bind(reason).bind(local_candidate).bind(&observation).execute(pool).await?;
@@ -281,12 +326,12 @@ pub async fn observe_message(
     let id_probability = id_model
         .as_ref()
         .map(|model| telegram_id_spam_probability(source.user_id, model));
-    let input = json!({"author_message":crate::features::new_user_analysis::bounded_audit_text_with_limit(Some(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()), settings.max_input_chars),
+    let mut input = json!({"author_message":crate::features::new_user_analysis::bounded_audit_text_with_limit(Some(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()), settings.max_input_chars),
         "chat_policy":settings.chat_policy,"structural_features":features,"external_contacts":contacts,
         "profile_signals":{"version":PROFILE_CONTEXT_VERSION,
             "feminine_first_name_pattern":feminine_name_pattern,"avatar_observable":avatar_observable,
             "telegram_id_spam_probability":id_probability,"telegram_id_model_version":id_model.as_ref().map(|model|&model.version),
-            "evaluated_on_utc":source.created_at.date_naive(),"observed_message_count":source.message_count},
+            "evaluated_on_utc":source.created_at.date_naive()},
         "text_signals":{"short_invitation":short_invitation,"priimu_bait":priimu_bait,
             "rkn_vpn_context":teloxide_antispam::scoring::is_rkn_vpn_restriction_context(source.parent_text.as_deref().unwrap_or_default())},
         "topic_context":{"chat_topic":settings.chat_topic,"post_topic":post_topic.as_ref().map(|(text,_)|text)},
@@ -295,6 +340,19 @@ pub async fn observe_message(
         "_post_context":post_topic.as_ref().map(|(_,snapshot)|snapshot),
         "score_captcha":settings.mode==crate::config_file::DecisionMode::ScoreCaptcha,
         "configuration_hash":configuration_hash(config)});
+    // The bounded activity query is exact only inside the newcomer limit.
+    // Outside it disclose a lower bound, never present it as an exact count.
+    let count_field = if source.message_count > deterministic::text_stream_limits().0 {
+        "observed_message_count_at_least"
+    } else {
+        "observed_message_count"
+    };
+    input["profile_signals"][count_field] = json!(source.message_count);
+    if repeated_offer {
+        input["text_signals"]["same_author_exact_offer_repeat_min"] = json!(3);
+        input["_repeated_offer"] =
+            json!({"version": repeated_offer::VERSION, "prior_ids": prior_offer_ids});
+    }
     let (avatar_file_id, avatar_unique_id) = match (
         settings.avatar_enabled,
         source.avatar_file_id,

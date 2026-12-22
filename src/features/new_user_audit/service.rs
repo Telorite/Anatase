@@ -200,6 +200,18 @@ async fn materialize_stored_assessment(
         job.review_threshold,
     );
     let deterministic_campaign = deterministic_campaign_for_job(pool, config, job).await?;
+    if deterministic_campaign.is_none() {
+        // A stored deterministic assessment originated from the old newcomer
+        // window and must not be interpreted later as an ordinary LLM result.
+        let was_deterministic: bool = sqlx::query_scalar(
+            "select exists(select 1 from new_user_audit_jobs where id=$1 and provider='deterministic_rules')",
+        ).bind(job.id).fetch_one(pool).await?;
+        if was_deterministic {
+            mark_new_user_audit_materialization_stale(pool, job, "deterministic_window_changed")
+                .await?;
+            return Ok(None);
+        }
+    }
     if let Some(campaign) = deterministic_campaign.as_ref() {
         if let Some(signals) = components.first_message_signals.as_array_mut() {
             signals.push(campaign.score_signal());
@@ -486,6 +498,40 @@ async fn deterministic_campaign_for_job(
     {
         return Ok(None);
     }
+    let candidate_sql = r#"select m.first_message_text,activity.message_count,
+                  activity.first_content_at, m.personal_channel_has_adult_links
+           from (select chat_id,telegram_user_id as user_id,first_message_text,personal_channel_has_adult_links
+                 from telegram_new_user_profile_audits
+                 where chat_id = $1 and telegram_user_id = $2 and unified_audit_snapshot_hash = $3) m
+           cross join lateral (AUTHORED_ACTIVITY) activity"#;
+    let activity_sql = crate::db::telegram::AUTHORED_ACTIVITY_SQL
+        .replace(
+            "AUTHORED_CONTENT_PREDICATE",
+            crate::db::telegram::AUTHORED_CONTENT_SQL,
+        )
+        .replace("$LIMIT", "$4");
+    let candidate_sql = candidate_sql.replace("AUTHORED_ACTIVITY", &activity_sql);
+    let row = sqlx::query(sqlx::AssertSqlSafe(candidate_sql))
+        .bind(job.chat_id)
+        .bind(job.telegram_user_id)
+        .bind(&job.snapshot_hash)
+        .bind(deterministic::text_stream_limits().0)
+        .fetch_optional(pool)
+        .await?;
+    let Some(row) = row else { return Ok(None) };
+    let first_message = has_first_message_input(&job.input_json)
+        .then(|| row.get::<Option<String>, _>("first_message_text"))
+        .flatten();
+    let first_content_at = row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("first_content_at");
+    let chat_age_seconds =
+        first_content_at.map(|seen| chrono::Utc::now().signed_duration_since(seen).num_seconds());
+    // Revalidate the live archive boundary even for a stored deterministic
+    // rule: backfilled older content must not authorize the newcomer shortcut.
+    let message_count: i64 = row.get("message_count");
+    if !chat_age_seconds.is_some_and(|age| deterministic::text_stream_eligible(message_count, age))
+    {
+        return Ok(None);
+    }
     if let Some(rule) = job.input_json.get("deterministic_campaign_rule") {
         return Ok(rule.as_str().and_then(|rule| {
             deterministic::CampaignMatch::from_stored_evidence(
@@ -495,28 +541,9 @@ async fn deterministic_campaign_for_job(
             .filter(CampaignMatch::can_short_circuit_audit)
         }));
     }
-    let row = sqlx::query(
-        r#"select first_message_text, message_count, first_seen_at,
-                  personal_channel_has_adult_links
-           from telegram_new_user_profile_audits
-           where chat_id = $1 and telegram_user_id = $2
-             and unified_audit_snapshot_hash = $3"#,
-    )
-    .bind(job.chat_id)
-    .bind(job.telegram_user_id)
-    .bind(&job.snapshot_hash)
-    .fetch_optional(pool)
-    .await?;
-    let Some(row) = row else { return Ok(None) };
-    let first_message = has_first_message_input(&job.input_json)
-        .then(|| row.get::<Option<String>, _>("first_message_text"))
-        .flatten();
-    let first_seen_at = row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("first_seen_at");
-    let chat_age_seconds =
-        first_seen_at.map(|seen| chrono::Utc::now().signed_duration_since(seen).num_seconds());
     Ok(deterministic::classify(
         first_message.as_deref(),
-        row.get("message_count"),
+        message_count,
         chat_age_seconds,
         row.get("personal_channel_has_adult_links"),
     )

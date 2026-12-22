@@ -138,6 +138,9 @@ pub async fn assert_decision_shadow(pool: &PgPool) {
     // Eligibility повторяется перед внешним запросом, а не только во время ingest.
     source(pool, USER + 5, 6).await;
     observe_message(pool, &c, CHAT, 6).await.unwrap();
+    for id in 20000..20010 {
+        source(pool, USER + 5, id).await;
+    }
     query(
         "update telegram_chat_users set message_count=11 where chat_id=$1 and telegram_user_id=$2",
     )
@@ -160,6 +163,8 @@ pub async fn assert_decision_shadow(pool: &PgPool) {
     assert_post_topic_provenance(pool, &c).await;
     assert_channel_sender_is_not_a_person(pool, &c).await;
     assert_confirmed_spam_examples_are_scoped_and_revocable(pool, &c).await;
+    assert_repeated_budget_offer_gate(pool, &c).await;
+    assert_first_content_age_not_join(pool, &c).await;
     assert_sticker_embedding_observation(pool).await;
     // Новые таблицы недоступны настоящей MCP роли и не входят в public views.
     let mut tx = pool.begin().await.unwrap();
@@ -610,6 +615,15 @@ async fn assert_short_bait_enqueue_gate(pool: &PgPool, config: &Config) {
         query("update telegram_chat_users set message_count=$3,first_seen_at=now()-make_interval(secs=>$4::double precision) where chat_id=$1 and telegram_user_id=$2")
             .bind(CHAT).bind(user).bind(if veto=="count" {11_i64} else {2})
             .bind(if veto=="old" {259201.0_f64} else {0.0}).execute(pool).await.unwrap();
+        if veto == "old" {
+            query("update telegram_messages set created_at=now()-interval '4 days' where chat_id=$1 and message_id=$2").bind(CHAT).bind(prior).execute(pool).await.unwrap();
+        }
+        if veto == "count" {
+            for id in 21000..21009 {
+                source(pool, user, id).await;
+            }
+        }
+
         query("insert into telegram_user_profiles (telegram_user_id,first_name,username,is_bot,profile_photo_file_id,profile_photo_file_unique_id) values ($1,$2,'synthetic_private_name',$3,$4,$5)")
             .bind(user).bind(if name {"Катюша"} else {"Тест"}).bind(veto=="bot")
             .bind(avatar.then_some("synthetic-file")).bind(avatar.then_some("synthetic-unique"))
@@ -912,4 +926,226 @@ async fn assert_channel_sender_is_not_a_person(pool: &PgPool, config: &Config) {
     .await
     .unwrap();
     assert_eq!(count, 1);
+}
+
+/// An established account is not generically eligible. Only independently
+/// persisted same-author offers open the configured Decision path, with fencing.
+async fn assert_repeated_budget_offer_gate(pool: &PgPool, config: &Config) {
+    let mut scoped = config.clone();
+    scoped.community.instance.id = "decision_repeat_fixture".into();
+    scoped.community.moderation.decision.mode =
+        serde_json::from_value(serde_json::json!("score_captcha")).unwrap();
+    scoped.community.moderation.captcha_enabled = true;
+    let config = &scoped;
+    let user = USER + 500;
+    let text = "+150$ к бюджету? Почему бы и нет! пишите @fixture_contact";
+    source(pool, user, 9999).await;
+    query("update telegram_messages set text='Старое обычное сообщение',created_at=now()-interval '8 days' where chat_id=$1 and message_id=9999")
+        .bind(CHAT).execute(pool).await.unwrap();
+    for i in 0..5 {
+        let id = 10000 + i;
+        source(pool, user, id).await;
+        query("update telegram_messages set text=$2 where chat_id=$1 and message_id=$3")
+            .bind(CHAT)
+            .bind(text)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        query("update telegram_chat_users set message_count=$3, first_seen_at=now()-interval '8 days' where chat_id=$1 and telegram_user_id=$2")
+            .bind(CHAT).bind(user).bind(i64::from(i+1)).execute(pool).await.unwrap();
+        observe_message(pool, config, CHAT, id).await.unwrap();
+        observe_message(pool, config, CHAT, id).await.unwrap();
+    }
+    let jobs: Vec<repo::DecisionJob> = sqlx::query_as("select * from moderation_decision_jobs where instance_id=$1 and chat_id=$2 and user_id=$3 order by message_id")
+        .bind(&config.community.instance.id).bind(CHAT).bind(user).fetch_all(pool).await.unwrap();
+    assert_eq!(
+        jobs.iter().map(|j| j.message_id).collect::<Vec<_>>(),
+        vec![10002, 10003, 10004]
+    );
+    for job in &jobs {
+        assert_eq!(
+            job.input_json["_repeated_offer"]["prior_ids"],
+            serde_json::json!([10000, 10001])
+        );
+        assert!(repo::source_is_current(pool, job).await.unwrap());
+    }
+    // Actual queue path, no model/network or Telegram side effect. A valid
+    // negative assessment still completes, but only the configured action
+    // worker may later decide whether anything should occur.
+    let first = repo::claim(pool, config).await.unwrap().unwrap();
+    assert_eq!(first.message_id, 10002);
+    assert!(
+        repo::complete(pool, &first, &assessment(), 1)
+            .await
+            .unwrap()
+    );
+    let state: (String, String) =
+        sqlx::query_as("select status,action_status from moderation_decision_jobs where id=$1")
+            .bind(first.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(state, ("succeeded".into(), "pending".into()));
+    let second = repo::claim(pool, config).await.unwrap().unwrap();
+    assert_eq!(second.message_id, 10003);
+    // Editing/removing prior evidence invalidates the immutable snapshot.
+    query("update telegram_messages set text='Обсуждение бюджета' where chat_id=$1 and message_id=10001")
+        .bind(CHAT).execute(pool).await.unwrap();
+    for job in &jobs {
+        assert!(!repo::source_is_current(pool, job).await.unwrap());
+    }
+    assert!(
+        !repo::complete(pool, &second, &assessment(), 1)
+            .await
+            .unwrap()
+    );
+    let state: (String, String) =
+        sqlx::query_as("select status,action_status from moderation_decision_jobs where id=$1")
+            .bind(second.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(state, ("stale".into(), "not_requested".into()));
+    // Existing manual ham and admin veto cannot be bypassed by repetition.
+    record_not_spam(pool, CHAT, user, "fixture", &serde_json::json!({}), None)
+        .await
+        .unwrap();
+    source(pool, user, 10005).await;
+    query("update telegram_messages set text=$2 where chat_id=$1 and message_id=10005")
+        .bind(CHAT)
+        .bind(text)
+        .execute(pool)
+        .await
+        .unwrap();
+    observe_message(pool, config, CHAT, 10005).await.unwrap();
+    let count: i64 = query_scalar(
+        "select count(*) from moderation_decision_jobs where chat_id=$1 and user_id=$2",
+    )
+    .bind(CHAT)
+    .bind(user)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 3);
+    // Ordinary discussion, quoted ad, admin/bot and forwarded ad
+    // must not open the historical-account gate. No production data is used.
+    for (n, text, quote) in [
+        (
+            1,
+            "Обсуждение бюджета: 150$, пишите @fixture_contact",
+            false,
+        ),
+        (
+            2,
+            "+150$ к бюджету? Почему бы и нет! пишите @fixture_contact",
+            true,
+        ),
+        (
+            3,
+            "«+150$ к бюджету? Почему бы и нет! пишите @fixture_contact»",
+            false,
+        ),
+        (4, text, false),
+        (5, text, false),
+    ] {
+        let user = user + n;
+        let old_id = 10100 + (n as i32) * 10 - 1;
+        source(pool, user, old_id).await;
+        query("update telegram_messages set text='Старое обычное сообщение',created_at=now()-interval '8 days' where chat_id=$1 and message_id=$2")
+            .bind(CHAT).bind(old_id).execute(pool).await.unwrap();
+        for i in 0..3 {
+            let id = 10100 + (n as i32) * 10 + i;
+            source(pool, user, id).await;
+            query("update telegram_messages set text=$2, raw_json=case when $4 then jsonb_build_object('forward_origin',jsonb_build_object()) else raw_json end where chat_id=$1 and message_id=$3")
+                .bind(CHAT).bind(text).bind(id).bind(quote).execute(pool).await.unwrap();
+            query("update telegram_chat_users set message_count=100, first_seen_at=now()-interval '8 days' where chat_id=$1 and telegram_user_id=$2")
+                .bind(CHAT).bind(user).execute(pool).await.unwrap();
+            if n == 4 {
+                query("insert into telegram_chat_member_snapshots (chat_id,telegram_user_id,status,is_admin,is_present) values ($1,$2,'administrator',true,true) on conflict do nothing")
+                    .bind(CHAT).bind(user).execute(pool).await.unwrap();
+            }
+            if n == 5 {
+                query("insert into telegram_user_profiles (telegram_user_id,is_bot) values ($1,true) on conflict do nothing")
+                    .bind(user).execute(pool).await.unwrap();
+            }
+            observe_message(pool, config, CHAT, id).await.unwrap();
+        }
+        let count: i64 = query_scalar(
+            "select count(*) from moderation_decision_jobs where chat_id=$1 and user_id=$2",
+        )
+        .bind(CHAT)
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 0, "case {n}");
+    }
+}
+
+async fn assert_first_content_age_not_join(pool: &PgPool, config: &Config) {
+    let mut config = config.clone();
+    config.community.instance.id = "decision_first_content_fixture".into();
+    config.community.moderation.decision.initial_texts = 10;
+    let user = USER + 600;
+    let join_id = 30000;
+    source(pool, user, join_id).await;
+    query("update telegram_messages set text=null, raw_json=jsonb_build_object('new_chat_members',jsonb_build_array(jsonb_build_object('id',$2::bigint))),created_at=now()-interval '8 days' where chat_id=$1 and message_id=30000")
+        .bind(CHAT).bind(user).execute(pool).await.unwrap();
+    query("update telegram_chat_users set first_seen_at=now()-interval '8 days',message_count=1 where chat_id=$1 and telegram_user_id=$2")
+        .bind(CHAT).bind(user).execute(pool).await.unwrap();
+    observe_message(pool, &config, CHAT, join_id).await.unwrap();
+    for id in 30001..=30005 {
+        source(pool, user, id).await;
+        query("update telegram_messages set text='+150$ к бюджету? Почему бы и нет! пишите @fixture_contact' where chat_id=$1 and message_id=$2")
+            .bind(CHAT).bind(id).execute(pool).await.unwrap();
+        observe_message(pool, &config, CHAT, id).await.unwrap();
+    }
+    let jobs:Vec<repo::DecisionJob>=sqlx::query_as("select * from moderation_decision_jobs where instance_id=$1 and chat_id=$2 and user_id=$3 order by message_id")
+        .bind(&config.community.instance.id).bind(CHAT).bind(user).fetch_all(pool).await.unwrap();
+    assert_eq!(
+        jobs.iter().map(|j| j.message_id).collect::<Vec<_>>(),
+        vec![30001, 30002, 30003, 30004, 30005]
+    );
+    assert!(repo::source_is_current(pool, &jobs[0]).await.unwrap());
+    assert_eq!(
+        jobs[0].input_json["profile_signals"]["observed_message_count"],
+        1
+    );
+    let first = repo::claim(pool, &config).await.unwrap().unwrap();
+    assert_eq!(first.message_id, 30001);
+    assert!(
+        repo::complete(pool, &first, &assessment(), 1)
+            .await
+            .unwrap()
+    );
+    let pending = repo::claim(pool, &config).await.unwrap().unwrap();
+    assert_eq!(pending.message_id, 30002);
+
+    // Backfilled author media proves the first actual content is old.
+    // The pending ordinary-newcomer job becomes stale, and later text
+    // receives no free initial slot merely because the old content is media.
+    let old_media = 29999;
+    source(pool, user, old_media).await;
+    query("update telegram_messages set text=null,has_photo=true,created_at=now()-interval '30 days' where chat_id=$1 and message_id=$2").bind(CHAT).bind(old_media).execute(pool).await.unwrap();
+    assert!(!repo::source_is_current(pool, &jobs[0]).await.unwrap());
+    assert!(
+        !repo::complete(pool, &pending, &assessment(), 1)
+            .await
+            .unwrap()
+    );
+    source(pool, user, 30006).await;
+    query("update telegram_messages set text='Обычный разговор' where chat_id=$1 and message_id=30006").bind(CHAT).execute(pool).await.unwrap();
+    observe_message(pool, &config, CHAT, 30006).await.unwrap();
+    let count: i64 = query_scalar(
+        "select count(*) from moderation_decision_jobs where chat_id=$1 and message_id=30006",
+    )
+    .bind(CHAT)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+    // Membership remains intact rather than changing the join history.
+    let join:bool=query_scalar("select raw_json ? 'new_chat_members' from telegram_messages where chat_id=$1 and message_id=30000").bind(CHAT).fetch_one(pool).await.unwrap();
+    assert!(join);
 }
