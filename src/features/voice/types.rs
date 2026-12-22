@@ -90,7 +90,7 @@ impl VoiceMedia {
                 file_id: voice.file.id.to_string(),
                 file_unique_id: Some(voice.file.unique_id.to_string()),
                 duration_sec: Some(voice.duration.seconds()),
-                file_size: Some(voice.file.size as u64),
+                file_size: voice.file.size,
                 mime_type: voice.mime_type.as_ref().map(ToString::to_string),
             });
         }
@@ -104,7 +104,7 @@ impl VoiceMedia {
                 file_id: audio.file.id.to_string(),
                 file_unique_id: Some(audio.file.unique_id.to_string()),
                 duration_sec: Some(audio.duration.seconds()),
-                file_size: Some(audio.file.size as u64),
+                file_size: audio.file.size,
                 mime_type: audio.mime_type.as_ref().map(ToString::to_string),
             });
         }
@@ -117,7 +117,7 @@ impl VoiceMedia {
             file_id: video_note.file.id.to_string(),
             file_unique_id: Some(video_note.file.unique_id.to_string()),
             duration_sec: Some(video_note.duration.seconds()),
-            file_size: Some(video_note.file.size as u64),
+            file_size: video_note.file.size,
             mime_type: Some(VIDEO_NOTE_MIME_TYPE.to_string()),
         })
     }

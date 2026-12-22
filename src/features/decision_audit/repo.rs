@@ -223,10 +223,12 @@ pub async fn claim(pool: &PgPool, config: &Config) -> anyhow::Result<Option<Deci
         .map(|c| c.id)
         .collect();
     let mut tx = pool.begin().await?;
+    let question_version = hash_bytes(super::client::QUESTIONS.as_bytes());
+    let configuration_hash = super::service::configuration_hash(config);
     sqlx::query("update moderation_decision_jobs set status='stale',completed_at=now(),lease_expires_at=null,error_kind='obsolete_version' where instance_id=$1 and status in ('pending','retry_wait','processing') and (not(chat_id=any($2)) or model<>$3 or question_version<>$4 or policy_version<>$5 or input_json->>'configuration_hash' is distinct from $6 or normalization_version<>$7 or created_at<now()-interval '24 hours')")
         .bind(&config.community.instance.id).bind(&chats).bind(&config.community.moderation.decision.model)
-        .bind(hash_bytes(super::client::QUESTIONS.as_bytes())).bind(super::client::POLICY_VERSION)
-        .bind(super::service::configuration_hash(config)).bind(teloxide_antispam::preprocess::PREPROCESSING_VERSION)
+        .bind(&question_version).bind(super::client::POLICY_VERSION)
+        .bind(&configuration_hash).bind(teloxide_antispam::preprocess::PREPROCESSING_VERSION)
         .execute(&mut *tx).await?;
     let job: Option<DecisionJob> = sqlx::query_as(
         r#"
@@ -240,9 +242,9 @@ pub async fn claim(pool: &PgPool, config: &Config) -> anyhow::Result<Option<Deci
     .bind(&config.community.instance.id)
     .bind(chats)
     .bind(&config.community.moderation.decision.model)
-    .bind(hash_bytes(super::client::QUESTIONS.as_bytes()))
+    .bind(&question_version)
     .bind(super::client::POLICY_VERSION)
-    .bind(super::service::configuration_hash(config))
+    .bind(&configuration_hash)
     .bind(teloxide_antispam::preprocess::PREPROCESSING_VERSION)
     .fetch_optional(&mut *tx)
     .await?;
@@ -279,6 +281,8 @@ pub async fn claim(pool: &PgPool, config: &Config) -> anyhow::Result<Option<Deci
     Ok(Some(job))
 }
 
+type CurrentDecisionRow = (String, Option<DateTime<Utc>>, i64, bool, bool);
+
 pub(crate) async fn current_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     job: &DecisionJob,
@@ -286,32 +290,92 @@ pub(crate) async fn current_in_tx(
     if crate::telegram::identity::is_channel_sender_proxy(job.user_id) {
         return Ok(false);
     }
-    let current: Option<(String,Option<DateTime<Utc>>,i64,bool)> = sqlx::query_as(r#"
-        select coalesce(m.text,''),m.edited_at,coalesce(l.id,0),coalesce(l.label='not_spam',false)
+    let current_sql = r#"
+        select coalesce(m.text,''),m.edited_at,coalesce(l.id,0),coalesce(l.label='not_spam',false),
+          coalesce(activity.message_count between 1 and $5 and activity.first_content_at between now()-make_interval(secs=>$6::double precision) and now(),false) as newcomer_eligible
         from telegram_messages m
         join telegram_chat_users u on u.chat_id=m.chat_id and u.telegram_user_id=m.user_id
+        cross join lateral (AUTHORED_ACTIVITY) activity
         left join lateral (
           select id,label from spam_label_events where chat_id=m.chat_id and telegram_user_id=m.user_id
           order by created_at desc,id desc limit 1) l on true
         where m.chat_id=$1 and m.message_id=$2 and m.user_id=$3 and m.source_channel_id is null
           and m.sender_chat_id is null and m.created_at>now()-interval '24 hours'
-          and u.message_count between 1 and $5
-          and u.first_seen_at between now()-make_interval(secs=>$6::double precision) and now()
-          and not exists(select 1 from telegram_chat_member_snapshots s where s.chat_id=m.chat_id and s.telegram_user_id=m.user_id and s.is_admin)
+          and not m.is_automatic_forward
+          and not exists(select 1 from telegram_chat_member_snapshots s where s.chat_id=m.chat_id and s.telegram_user_id=m.user_id and s.is_admin and s.is_present and s.observed_at >= now() - interval '30 days')
           and not exists(select 1 from telegram_user_profiles p where p.telegram_user_id=m.user_id and p.is_bot)
           and ($4::text is null or exists(select 1 from telegram_user_profiles p where p.telegram_user_id=m.user_id and p.profile_photo_file_unique_id=$4))
-        for share of m"#)
-        .bind(job.chat_id).bind(job.message_id).bind(job.user_id).bind(&job.avatar_unique_id)
+        for share of m"#;
+    let activity_sql = crate::db::telegram::AUTHORED_ACTIVITY_SQL
+        .replace(
+            "AUTHORED_CONTENT_PREDICATE",
+            crate::db::telegram::AUTHORED_CONTENT_SQL,
+        )
+        .replace("$LIMIT", "$5");
+    let current_sql = current_sql.replace("AUTHORED_ACTIVITY", &activity_sql);
+    let current: Option<CurrentDecisionRow> = sqlx::query_as(sqlx::AssertSqlSafe(current_sql))
+        .bind(job.chat_id)
+        .bind(job.message_id)
+        .bind(job.user_id)
+        .bind(&job.avatar_unique_id)
         .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().0)
         .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().1 as f64)
-        .fetch_optional(&mut **tx).await?;
-    let current = current.is_some_and(|(text, edit, label, normal)| {
-        hash_bytes(text.as_bytes()) == job.source_hash
-            && edit == job.source_edited_at
-            && label == job.label_event_id
-            && !normal
-    });
-    Ok(current && super::topics::snapshot_is_current(tx, job.chat_id, &job.input_json).await?)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some((text, edit, label, normal, newcomer)) = current else {
+        return Ok(false);
+    };
+    let eligible = if job
+        .input_json
+        .get("_repeated_offer")
+        .is_some_and(|v| !v.is_null())
+    {
+        repeated_offer_is_current(
+            tx,
+            job.chat_id,
+            job.message_id,
+            job.user_id,
+            &text,
+            &job.input_json,
+            false,
+        )
+        .await?
+    } else {
+        newcomer
+    };
+    let current = eligible
+        && hash_bytes(text.as_bytes()) == job.source_hash
+        && edit == job.source_edited_at
+        && label == job.label_event_id
+        && !normal;
+    if !current
+        || !super::examples::sources_are_current(tx, job.chat_id, job.user_id, &job.input_json)
+            .await?
+    {
+        return Ok(false);
+    }
+    super::topics::snapshot_is_current(tx, job.chat_id, &job.input_json).await
+}
+
+async fn repeated_offer_is_current(
+    conn: &mut PgConnection,
+    chat: i64,
+    message: i32,
+    user: i64,
+    text: &str,
+    input: &Value,
+    permit_captcha_cleanup: bool,
+) -> anyhow::Result<bool> {
+    let Some(evidence) = input.get("_repeated_offer").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    if evidence["version"] != super::repeated_offer::VERSION {
+        return Ok(false);
+    }
+    let ids =
+        super::repeated_offer::prior_ids(conn, chat, message, user, text, permit_captcha_cleanup)
+            .await?;
+    Ok(ids.len() == 2 && evidence["prior_ids"] == serde_json::json!(ids))
 }
 
 /// CAS и повторная проверка источника/ручной метки; action outbox только в score_captcha.
@@ -430,7 +494,33 @@ async fn captcha_source_is_current_on(
     let current = !r.normal_veto
         && r.source_edited_at == r.current_edit
         && hash_bytes(r.current_text.as_bytes()) == r.source_hash;
-    Ok(current && super::topics::snapshot_is_current(connection, chat, &r.input_json).await?)
+    if !current
+        || !super::examples::sources_are_current(connection, chat, user, &r.input_json).await?
+    {
+        return Ok(false);
+    }
+    if r.input_json
+        .get("_repeated_offer")
+        .is_some_and(|v| !v.is_null())
+    {
+        // Obtain the message identity belonging to this already-scoped Decision job.
+        let message: i32 = sqlx::query_scalar("select message_id from moderation_decision_jobs where id=$1 and chat_id=$2 and user_id=$3")
+            .bind(id).bind(chat).bind(user).fetch_one(&mut *connection).await?;
+        if !repeated_offer_is_current(
+            connection,
+            chat,
+            message,
+            user,
+            &r.current_text,
+            &r.input_json,
+            true,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
+    }
+    super::topics::snapshot_is_current(connection, chat, &r.input_json).await
 }
 
 #[cfg(test)]

@@ -82,7 +82,7 @@ async fn dispatch_utility(
                         std::io::Error::other("database check failed").into(),
                     )
                 })?;
-            send_command_html(bot, msg, state, "PostgreSQL: OK").await?;
+            send_command_html(bot, msg, state, "База отвечает.").await?;
         }
         Command::Memory => {
             send_memory_notes(bot, msg.chat.id, &state.pool, command_audience(msg, state)).await?;
@@ -90,12 +90,6 @@ async fn dispatch_utility(
         _ => unreachable!("only utility commands are routed here"),
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct ChatScope {
-    output_chat: ChatId,
-    stats_chat_id: i64,
 }
 
 /// Statistics read scope: the invoking chat in groups, or the primary
@@ -115,14 +109,30 @@ struct Actor {
     sender_user_id: Option<i64>,
 }
 
+impl Actor {
+    fn from_message(message: &Message) -> Self {
+        Self {
+            // On-behalf-of-chat messages can also contain a compatibility
+            // `from` user; it is not the author. Limit this rule to stats.
+            reply_user_id: message
+                .reply_to_message()
+                .filter(|reply| reply.sender_chat.is_none())
+                .and_then(super::sender_user_id),
+            sender_user_id: if message.sender_chat.is_none() {
+                super::sender_user_id(message)
+            } else {
+                None
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Audience(Option<MessageAudience>);
 
 struct CommandContext<'a> {
     bot: &'a teloxide::adaptors::DefaultParseMode<Bot>,
-    message: &'a Message,
     state: &'a AppState,
-    scope: ChatScope,
     actor: Actor,
     audience: Audience,
 }
@@ -132,25 +142,15 @@ impl<'a> CommandContext<'a> {
         bot: &'a teloxide::adaptors::DefaultParseMode<Bot>,
         message: &'a Message,
         state: &'a AppState,
-        args: &str,
+        ephemeral: bool,
     ) -> Self {
         Self {
             bot,
-            message,
             state,
-            scope: ChatScope {
-                output_chat: message.chat.id,
-                stats_chat_id: stats_scope_chat_id(
-                    state.config.discussion_chat_id,
-                    message.chat.id.0,
-                    message.chat.is_private(),
-                ),
-            },
-            actor: Actor {
-                reply_user_id: super::reply_user_id(message),
-                sender_user_id: super::sender_user_id(message),
-            },
-            audience: Audience(super::command_audience_for_args(message, state, args)),
+            actor: Actor::from_message(message),
+            audience: Audience(super::command_audience_with_ephemeral_override(
+                message, state, ephemeral,
+            )),
         }
     }
 }

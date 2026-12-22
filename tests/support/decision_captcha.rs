@@ -8,7 +8,7 @@ use tg_ai_bot_teloxide::{
             contacts, repo,
             service::observe_message,
         },
-        labels::record_not_spam,
+        labels::{LabelSource, SpamLabel, record_not_spam, record_spam},
         manual_moderation::{
             ActionPreparation, create_batch, mark_action_failed, prepare_action,
         },
@@ -171,6 +171,7 @@ pub async fn assert_policy(pool: &PgPool, bot: &Bot, stub: &TelegramStub) {
     assert_contacts(pool).await;
     assert_profile_combination_handoff(pool, bot, stub).await;
     assert_offtopic_combination_handoff(pool, bot, stub).await;
+    assert_example_similarity_bonus(pool, bot, stub).await;
     let mut c = config();
     let a = positive();
     reset(pool, stub).await;
@@ -488,6 +489,125 @@ pub async fn assert_policy(pool: &PgPool, bot: &Bot, stub: &TelegramStub) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+async fn add_confirmed_example(pool: &PgPool, user_id: i64, message_id: i32) {
+    query("insert into telegram_chat_users(chat_id,telegram_user_id,first_seen_at,message_count) values($1,$2,now(),1)")
+        .bind(CHAT_ID).bind(user_id).execute(pool).await.unwrap();
+    query("insert into telegram_messages(chat_id,message_id,user_id,text,created_at) values($1,$2,$3,'Есть отдельная работа, напишите в личные сообщения https://t.me/old_campaign',now())")
+        .bind(CHAT_ID).bind(message_id).bind(user_id).execute(pool).await.unwrap();
+    record_spam(
+        pool,
+        CHAT_ID,
+        user_id,
+        &SpamLabel {
+            subtype: "synthetic_example".into(),
+            source: LabelSource::OwnerReview,
+            reason: "synthetic fixture".into(),
+            evidence: json!({}),
+            operator_id: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+}
+
+async fn assert_example_similarity_bonus(pool: &PgPool, bot: &Bot, stub: &TelegramStub) {
+    let c = config();
+    let mut assessment = positive();
+    for (question, noul) in [
+        ("unsolicited_promotion", 0.8),
+        ("work_solicitation", 0.1),
+        ("private_contact_funnel", 0.1),
+        ("spam_example_similarity", 0.95),
+    ] {
+        assessment.answers.insert(
+            question.into(),
+            Answer::Noul {
+                noul,
+                confidence: 0.95,
+            },
+        );
+    }
+    assert!(assessment.validate().is_ok());
+
+    reset(pool, stub).await;
+    add_confirmed_example(pool, USER_ID + 50_000, 5_000).await;
+    let job = completed(pool, &c, &assessment).await;
+    assert_eq!(job.input_json["spam_examples"].as_array().unwrap().len(), 1);
+    assert!(actions::process_next(bot, pool, &c).await.unwrap());
+    assert_eq!(send_count(stub), 1);
+    let (risk_score, decision_score): (i32, i32) = sqlx::query_as(
+        "select risk_score,risk_decision_score from telegram_new_user_profile_audits where chat_id=$1",
+    )
+    .bind(CHAT_ID)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(decision_score, 97, "expected base score plus 25");
+    assert!(risk_score >= 85, "expected the bounded bonus to cross CAPTCHA threshold");
+    reset(pool, stub).await;
+
+    // A correction to an example account after Decision completion revokes the
+    // source snapshot before any CAPTCHA Telegram effect.
+    let example_user = USER_ID + 50_001;
+    add_confirmed_example(pool, example_user, 5_001).await;
+    let job = completed(pool, &c, &assessment).await;
+    record_not_spam(
+        pool,
+        CHAT_ID,
+        example_user,
+        "synthetic correction",
+        &json!({}),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !repo::captcha_source_is_current(pool, job.id, CHAT_ID, USER_ID)
+            .await
+            .unwrap()
+    );
+    assert!(actions::process_next(bot, pool, &c).await.unwrap());
+    assert_eq!(send_count(stub), 0);
+    let action_status: String =
+        query_scalar("select action_status from moderation_decision_jobs where id=$1")
+            .bind(job.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(action_status, "skipped");
+    reset(pool, stub).await;
+
+    // Deleting a source message after completion also revokes the CAPTCHA
+    // snapshot; only the local stub is available for observable effects.
+    let example_user = USER_ID + 50_002;
+    add_confirmed_example(pool, example_user, 5_002).await;
+    let job = completed(pool, &c, &assessment).await;
+    let source = &job.input_json["_spam_example_sources"][0];
+    query("update telegram_messages set deleted_by_bot_at=now() where chat_id=$1 and user_id=$2 and message_id=$3")
+        .bind(CHAT_ID)
+        .bind(source["author_id"].as_i64().unwrap())
+        .bind(source["message_id"].as_i64().unwrap() as i32)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        !repo::captcha_source_is_current(pool, job.id, CHAT_ID, USER_ID)
+            .await
+            .unwrap()
+    );
+    assert!(actions::process_next(bot, pool, &c).await.unwrap());
+    assert_eq!(send_count(stub), 0);
+    let action_status: String =
+        query_scalar("select action_status from moderation_decision_jobs where id=$1")
+            .bind(job.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(action_status, "skipped");
+    reset(pool, stub).await;
 }
 
 /// Полный synthetic handoff: контекст профиля + короткое приглашение +

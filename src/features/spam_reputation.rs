@@ -1,7 +1,49 @@
 use std::{collections::HashSet, path::Path, time::Duration};
 
+use crate::config_file::SqliteFilePermissions;
 use anyhow::Context;
 use sqlx::{PgPool, QueryBuilder, Row, SqlitePool, sqlite::SqlitePoolOptions};
+
+// An ACL is an operator contract; the library must not replace it with chmod.
+#[cfg(unix)]
+async fn validate_managed_sqlite(path: &Path) -> anyhow::Result<()> {
+    use std::{ffi::OsString, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    let parent = path
+        .parent()
+        .context("operator-managed SQLite requires a parent directory")?;
+    let directory = tokio::fs::symlink_metadata(parent)
+        .await
+        .context("inspect operator-managed SQLite directory")?;
+    anyhow::ensure!(
+        directory.is_dir() && directory.permissions().mode() & 0o007 == 0,
+        "operator-managed SQLite requires a real directory with no access for others"
+    );
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = OsString::from(path.as_os_str());
+        name.push(suffix);
+        let entry = PathBuf::from(name);
+        let metadata = match tokio::fs::symlink_metadata(&entry).await {
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            result => result.with_context(|| {
+                format!("inspect operator-managed SQLite file {}", entry.display())
+            })?,
+        };
+        anyhow::ensure!(
+            metadata.is_file() && metadata.permissions().mode() & 0o007 == 0,
+            "operator-managed SQLite requires regular files with no access for others: {}",
+            entry.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn validate_managed_sqlite(_path: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("operator-managed SQLite permissions are supported only on Unix")
+}
 
 #[derive(Clone)]
 pub struct SpamReputationStore {
@@ -16,8 +58,18 @@ pub struct SyncSummary {
 
 impl SpamReputationStore {
     pub async fn connect(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        Self::connect_with_permissions(path, SqliteFilePermissions::Private).await
+    }
+
+    pub async fn connect_with_permissions(
+        path: impl AsRef<Path>,
+        permissions: SqliteFilePermissions,
+    ) -> anyhow::Result<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
+        let private = permissions == SqliteFilePermissions::Private;
+        if !private {
+            validate_managed_sqlite(path).await?;
+        } else if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await.with_context(|| {
                 format!("create spam reputation directory {}", parent.display())
             })?;
@@ -25,7 +77,7 @@ impl SpamReputationStore {
 
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true)
+            .create_if_missing(private)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(10))
@@ -55,7 +107,7 @@ impl SpamReputationStore {
         .await?;
 
         #[cfg(unix)]
-        {
+        if private {
             use std::os::unix::fs::PermissionsExt;
             let permissions = std::fs::Permissions::from_mode(0o600);
             tokio::fs::set_permissions(path, permissions)
@@ -139,31 +191,51 @@ impl SpamReputationStore {
         .into_iter()
         .collect::<HashSet<_>>();
 
-        for (telegram_user_id, is_spammer) in local_decisions {
-            if *is_spammer {
-                sqlx::query(
-                    "insert into spammer_decisions (instance_id, telegram_user_id, is_spammer)
-                     values (?, ?, 1)
-                     on conflict (instance_id, telegram_user_id) do update set
-                         is_spammer = 1,
-                         updated_at = cast(strftime('%s', 'now') as integer)
-                     where spammer_decisions.is_spammer <> 1",
-                )
-                .bind(instance_id)
-                .bind(telegram_user_id)
-                .execute(&mut *tx)
-                .await?;
-            } else if previously_active.contains(telegram_user_id) {
-                sqlx::query(
-                    "update spammer_decisions
-                     set is_spammer = 0, updated_at = cast(strftime('%s', 'now') as integer)
-                     where instance_id = ? and telegram_user_id = ? and is_spammer = 1",
-                )
-                .bind(instance_id)
-                .bind(telegram_user_id)
-                .execute(&mut *tx)
-                .await?;
-            }
+        // Bulk-путь: локальные решения инстанса могут быть десятками тысяч
+        // строк; построчный execute на каждый id забивал SQLite-транзакцию.
+        const CHUNK: usize = 500;
+        let spammer_ids: Vec<i64> = local_decisions
+            .iter()
+            .filter(|(_, is_spammer)| *is_spammer)
+            .map(|(id, _)| *id)
+            .collect();
+        // Multi-row VALUES через QueryBuilder: INSERT ... SELECT ...
+        // ON CONFLICT не парсится используемой версией SQLite.
+        for chunk in spammer_ids.chunks(200) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "insert into spammer_decisions (instance_id, telegram_user_id, is_spammer) ",
+            );
+            query.push_values(chunk.iter(), |mut builder, id| {
+                builder
+                    .push_bind(instance_id)
+                    .push_bind(id)
+                    .push_bind(1_i64);
+            });
+            query.push(
+                " on conflict (instance_id, telegram_user_id) do update set \
+                     is_spammer = 1, \
+                     updated_at = cast(strftime('%s', 'now') as integer) \
+                 where spammer_decisions.is_spammer <> 1",
+            );
+            query.build().execute(&mut *tx).await?;
+        }
+        let deactivations: Vec<i64> = local_decisions
+            .iter()
+            .filter(|(id, is_spammer)| !*is_spammer && previously_active.contains(id))
+            .map(|(id, _)| *id)
+            .collect();
+        for chunk in deactivations.chunks(CHUNK) {
+            let ids = serde_json::to_string(chunk)?;
+            sqlx::query(
+                "update spammer_decisions
+                 set is_spammer = 0, updated_at = cast(strftime('%s', 'now') as integer)
+                 where instance_id = ? and is_spammer = 1
+                   and telegram_user_id in (select value from json_each(?))",
+            )
+            .bind(instance_id)
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -370,5 +442,87 @@ mod tests {
             restarted.active_decisions().await.unwrap(),
             vec![(77, "nedonews".to_string())]
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod operator_managed_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    async fn set_mode(path: &Path, mode: u32) {
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn operator_permissions_preserve_shared_mode_and_private_remains_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shared.db");
+        let p = SpamReputationStore::connect(&file).await.unwrap();
+        p.pool.close().await;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        set_mode(dir.path(), 0o770).await;
+        set_mode(&file, 0o660).await;
+        let s = SpamReputationStore::connect_with_permissions(
+            &file,
+            SqliteFilePermissions::OperatorManaged,
+        )
+        .await
+        .unwrap();
+        sqlx::query("insert into spammer_decisions (instance_id, telegram_user_id, is_spammer) values ('fixture', 1, 1)")
+            .execute(&s.pool).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_permissions_refuse_missing_world_access_and_symlink_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        set_mode(dir.path(), 0o770).await;
+        let file = dir.path().join("shared.db");
+        let managed = SqliteFilePermissions::OperatorManaged;
+        assert!(
+            SpamReputationStore::connect_with_permissions(&file, managed)
+                .await
+                .is_err()
+        );
+        assert!(!file.exists());
+        tokio::fs::write(&file, []).await.unwrap();
+        set_mode(&file, 0o664).await;
+        assert!(
+            SpamReputationStore::connect_with_permissions(&file, managed)
+                .await
+                .is_err()
+        );
+        set_mode(&file, 0o660).await;
+        set_mode(dir.path(), 0o775).await;
+        assert!(
+            SpamReputationStore::connect_with_permissions(&file, managed)
+                .await
+                .is_err()
+        );
+        set_mode(dir.path(), 0o770).await;
+        let link = dir.path().join("linked.db");
+        symlink(&file, &link).unwrap();
+        assert!(
+            SpamReputationStore::connect_with_permissions(&link, managed)
+                .await
+                .is_err()
+        );
+        let sidecar = dir.path().join("shared.db-wal");
+        symlink(&file, &sidecar).unwrap();
+        assert!(
+            SpamReputationStore::connect_with_permissions(&file, managed)
+                .await
+                .is_err()
+        );
+        assert!(std::fs::symlink_metadata(sidecar).unwrap().is_symlink());
     }
 }

@@ -122,6 +122,10 @@ pub fn explicit_note_is_safe(question: &str, note: &str) -> bool {
         "password",
         "телефон",
         "phone number",
+        "номер",
+        "почт",
+        "email",
+        "e-mail",
         "адрес",
         "address",
         "паспорт",
@@ -170,6 +174,15 @@ pub fn explicit_note_is_safe(question: &str, note: &str) -> bool {
                 let digits = token.chars().filter(char::is_ascii_digit).count();
                 token.chars().count() >= 7 && digits >= 3
             })
+        || has_long_digit_sequence(note)
+        || note.split_whitespace().any(|token| {
+            let token = token.trim_matches(|character: char| {
+                !character.is_alphanumeric() && character != '@' && character != '.'
+            });
+            token
+                .rsplit_once('@')
+                .is_some_and(|(_, host)| host.contains('.'))
+        })
         || note.split_whitespace().any(secret_like_identifier)
     {
         return false;
@@ -242,6 +255,65 @@ fn negation_signature(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Phone/card numbers are routinely written with grouping separators
+/// (`+7 916 123-45-67`, `1234 5678 9012 3456`). Join digit groups across
+/// separators and reject any resulting run of >= 7 digits. ISO dates
+/// (`2026-01-15`) are exempted: they are not identifiers.
+fn has_long_digit_sequence(note: &str) -> bool {
+    let chars: Vec<char> = note.chars().collect();
+    let is_iso_date_start = |start: usize| -> bool {
+        let digit = |offset: usize| {
+            chars
+                .get(start + offset)
+                .is_some_and(|c| c.is_ascii_digit())
+        };
+        let dash = |offset: usize| chars.get(start + offset) == Some(&'-');
+        digit(0)
+            && digit(1)
+            && digit(2)
+            && digit(3)
+            && dash(4)
+            && digit(5)
+            && digit(6)
+            && dash(7)
+            && digit(8)
+            && digit(9)
+    };
+    let mut run = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        if is_iso_date_start(index) {
+            run = 0;
+            index += 10;
+            continue;
+        }
+        if character.is_ascii_digit() {
+            run += 1;
+            if run >= 7 {
+                return true;
+            }
+        } else if matches!(character, ' ' | '-' | '.' | '/' | '(' | ')' | '+') && run == 0 {
+            // separator before any digit: not part of a sequence
+        } else if matches!(character, ' ' | '-' | '.' | '/' | '(' | ')') {
+            // separator inside a digit run: lookahead to next digit
+            let mut lookahead = index + 1;
+            while lookahead < chars.len()
+                && matches!(chars[lookahead], ' ' | '-' | '.' | '/' | '(' | ')')
+            {
+                lookahead += 1;
+            }
+            if lookahead >= chars.len() || !chars[lookahead].is_ascii_digit() {
+                run = 0;
+            }
+        } else {
+            run = 0;
+        }
+        index += 1;
+    }
+    false
+}
+
 fn secret_like_identifier(value: &str) -> bool {
     let value = value.trim_matches(|character: char| !character.is_alphanumeric());
     let has_separator = value.contains('-') || value.contains('_');
@@ -308,6 +380,23 @@ mod tests {
         assert!(!explicit_note_is_safe(
             "Запомни: я не люблю Rust",
             "я люблю Rust"
+        ));
+        // Grouped digits / bare e-mail bypasses must stay rejected.
+        assert!(!explicit_note_is_safe(
+            "Запомни: мой телефон +7 916 123-45-67",
+            "+7 916 123-45-67"
+        ));
+        assert!(!explicit_note_is_safe(
+            "Запомни: моя карта 1234 5678 9012 3456",
+            "1234 5678 9012 3456"
+        ));
+        assert!(!explicit_note_is_safe(
+            "Запомни: моя почта ivan.petrov@gmail.com",
+            "ivan.petrov@gmail.com"
+        ));
+        assert!(explicit_note_is_safe(
+            "Запомни: встреча 2026-01-15 в 12:30",
+            "встреча 2026-01-15 в 12:30"
         ));
         assert!(explicit_note_is_safe(
             "Запомни: я не люблю Rust",

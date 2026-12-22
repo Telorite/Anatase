@@ -87,7 +87,7 @@ struct HostAggregate {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let mut args = std::env::args().skip(1);
     let mut chat_id = None;
     let mut output = None;
@@ -280,7 +280,10 @@ async fn export(pool: &PgPool, chat_id: i64, output: &str, show_paths: bool) -> 
                         continue;
                     }
                 };
-            for found in teloxide_url::adapter::extract_from_message(&message) {
+            for found in teloxide::types::extract_from_message(&message)
+                .into_iter()
+                .filter(|item| item.kind != Kind::Email)
+            {
                 let kind = match found.kind {
                     Kind::Url => "url",
                     Kind::Mention => "telegram_username",

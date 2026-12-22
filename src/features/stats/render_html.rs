@@ -1,3 +1,4 @@
+use super::document::{linked_message, moderation_summary};
 use crate::features::stats::document::{Kv, Section};
 use crate::features::stats::strings::StatsStrings;
 use crate::features::stats::types::{
@@ -81,53 +82,22 @@ fn daily_active_value(
     value
 }
 
-fn retention_value(
-    retention: &crate::features::stats::types::RetentionSummary,
-    strings: &StatsStrings,
-) -> String {
-    let part = |value: Option<f64>| match value {
-        Some(rate) => format!("<b>{:.0}%</b>", rate * 100.0),
-        None => strings.not_available.to_string(),
-    };
-    format!(
-        "D+1 {}, D+7 {}, D+30 {}",
-        part(retention.d1),
-        part(retention.d7),
-        part(retention.d30)
-    )
-}
-
-fn engagement_value(
-    active_users: i64,
-    member_count: Option<i64>,
-    strings: &StatsStrings,
-) -> String {
-    match member_count.filter(|&total| total > 0) {
-        Some(total) => match teloxide_statistics::engagement::engagement_rate(
-            active_users.max(0) as u64,
-            total as u64,
-        ) {
-            Some(rate) => format!("<b>{:.1}%</b>", rate * 100.0),
-            None => strings.not_available.to_string(),
-        },
-        None => strings.not_available.to_string(),
-    }
-}
-
 pub fn chat_stats(
     data: &ChatStatsReportData,
     time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let summary = &data.summary;
-    let attraction = &data.attraction;
     let period_start = DateTimeToken::instant_in_unix(
         time,
-        summary.start_at.timestamp(),
+        summary
+            .start_at
+            .timestamp()
+            .clamp(-377705116800, 253402300799),
         DateTimeFormat::DateTime,
     )
-    .expect("Postgres timestamptz must fit into a Telegram timestamp")
-    .to_html();
+    .map(|t| t.to_html())
+    .unwrap_or_else(|_| strings.not_available.into());
     let mut report = format!(
         "<b>{} {}</b>\n{} {}",
         strings.report_title,
@@ -135,7 +105,7 @@ pub fn chat_stats(
         strings.period_since,
         period_start,
     );
-    let summary_section = Section {
+    let mut summary_section = Section {
         title: None,
         rows: vec![
             Kv {
@@ -159,16 +129,7 @@ pub fn chat_stats(
             },
             Kv {
                 label: strings.channel_posts,
-                value: format!(
-                    "{}, {}: {}",
-                    bold_num(summary.channel_posts),
-                    strings.bot_comments,
-                    bold_num(summary.bot_comments),
-                ),
-            },
-            Kv {
-                label: strings.bot_replies,
-                value: bold_num(summary.replies_to_bot),
+                value: bold_num(summary.channel_posts),
             },
             Kv {
                 label: strings.reaction_additions,
@@ -178,10 +139,6 @@ pub fn chat_stats(
                     strings.messages_with_reaction_count_update,
                     bold_num(summary.messages_with_reaction_count_update),
                 ),
-            },
-            Kv {
-                label: strings.bot_comment_reactions,
-                value: bold_num(summary.bot_comment_reactions),
             },
             Kv {
                 label: strings.joins,
@@ -210,27 +167,54 @@ pub fn chat_stats(
             },
             Kv {
                 label: strings.returns,
-                value: retention_value(&data.retention, strings),
+                value: super::document::returns(&data.retention, strings),
             },
             Kv {
                 label: strings.engagement,
-                value: engagement_value(summary.active_users, data.member_count, strings),
+                value: super::document::activity_counts(
+                    summary.active_users,
+                    data.member_count,
+                    strings,
+                ),
             },
         ],
     };
+    super::document::append_comment_summary(&mut summary_section, data, strings, bold_num);
     report.push_str(&format!("\n\n{}", summary_section.emit_html()));
-    report.push_str(&format!(
-        "\n\n{}: {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>",
-        strings.attraction,
-        strings.window_5m,
-        escape_html(&attraction.messages_5m),
-        strings.window_30m,
-        escape_html(&attraction.messages_30m),
-        strings.window_24h,
-        escape_html(&attraction.messages_24h),
-        strings.people_30m,
-        escape_html(&attraction.users_30m),
-    ));
+    if let Some(attraction) = &data.attraction {
+        report.push_str(&format!(
+            "\n\n{}: {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>, {} <b>{}</b>",
+            strings.attraction,
+            strings.window_5m,
+            escape_html(
+                attraction
+                    .messages_5m
+                    .as_deref()
+                    .unwrap_or(strings.not_available)
+            ),
+            strings.window_30m,
+            escape_html(
+                attraction
+                    .messages_30m
+                    .as_deref()
+                    .unwrap_or(strings.not_available)
+            ),
+            strings.window_24h,
+            escape_html(
+                attraction
+                    .messages_24h
+                    .as_deref()
+                    .unwrap_or(strings.not_available)
+            ),
+            strings.people_30m,
+            escape_html(
+                attraction
+                    .users_30m
+                    .as_deref()
+                    .unwrap_or(strings.not_available)
+            ),
+        ));
+    }
     if !data.top_users.is_empty() {
         report.push_str(&format!("\n\n<b>{}</b>\n", strings.top_users));
         report.push_str(
@@ -255,7 +239,7 @@ pub fn chat_stats(
                 .join("\n"),
         );
     }
-    if !data.bot_comments.is_empty() {
+    if data.attraction.is_some() && !data.bot_comments.is_empty() {
         report.push_str(&format!("\n\n<b>{}</b>\n", strings.bot_comments_title));
         report.push_str(
             &data
@@ -300,20 +284,20 @@ pub fn bottom_messages(data: &TopMessagesReportData, strings: &StatsStrings) -> 
 }
 
 pub fn top_word(data: &TopWordReportData, strings: &StatsStrings) -> String {
+    let mut report = format!(
+        "<b>{} «{}»</b>",
+        strings.top_word_usage,
+        escape_html(&data.word)
+    );
     if data.users.is_empty() {
-        return strings.no_data.to_string();
+        report.push_str(&format!("\n{}", strings.no_data));
+        return report;
     }
-    let mut report = String::new();
-    for (index, row) in data.users.iter().enumerate() {
-        if index > 0 {
-            report.push_str("\n\n");
-        }
+    for row in &data.users {
         report.push_str(&format!(
-            "{}. {}: <b>{}</b> {}",
-            index + 1,
+            "\n{} · {}",
             row.user.linked_with_known_badges(),
-            row.occurrences,
-            strings.word_occurrences,
+            strings.format_top_word_counts(row.occurrences, row.messages)
         ));
     }
     report
@@ -321,11 +305,11 @@ pub fn top_word(data: &TopWordReportData, strings: &StatsStrings) -> String {
 
 fn ranked_users(data: &TopMessagesReportData, title: &str, strings: &StatsStrings) -> String {
     let mut report = format!(
-        "<b>{title}</b>\n{}; {}; {}.\n",
-        strings.all_time, strings.latest_snapshot, strings.ranked_scope
+        "<b>{title}</b>\n{}\n",
+        strings.ranking_period(data.lookback)
     );
     if data.users.is_empty() {
-        report.push_str("\nНет данных.");
+        report.push_str(&format!("\n{}", strings.no_data));
         return report;
     }
     for (index, row) in data.users.iter().enumerate() {
@@ -450,6 +434,7 @@ pub fn user_stats(
     data: Option<&UserStatsReportData>,
     requested_target: Option<&str>,
     discussion_chat_id: i64,
+    time: &TimeContext,
     strings: &StatsStrings,
 ) -> String {
     let Some(data) = data else {
@@ -466,14 +451,7 @@ pub fn user_stats(
         rows: vec![
             Kv {
                 label: strings.status_updated,
-                value: format!(
-                    "<code>{}</code>",
-                    escape_html(data.observed_at.as_deref().unwrap_or(strings.no_timestamp))
-                ),
-            },
-            Kv {
-                label: strings.moderation_row,
-                value: moderation_summary(&data.moderation, strings),
+                value: super::document::observed_at(data.observed_at, strings, time),
             },
             Kv {
                 label: strings.membership_row,
@@ -486,24 +464,32 @@ pub fn user_stats(
                 label: strings.first_message,
                 value: linked_message(
                     discussion_chat_id,
-                    &data.first_seen_at,
+                    data.first_seen_at,
                     &data.first_message_id,
                     data.first_seen_days_ago,
                     strings,
+                    time,
                 ),
             },
             Kv {
                 label: strings.last_message,
                 value: linked_message(
                     discussion_chat_id,
-                    &data.last_seen_at,
+                    data.last_seen_at,
                     &data.last_message_id,
                     data.last_seen_days_ago,
                     strings,
+                    time,
                 ),
             },
         ],
     };
+    if let Some(m) = &data.moderation {
+        head.rows.push(Kv {
+            label: strings.moderation_row,
+            value: moderation_summary(m, strings, time),
+        });
+    }
     if let Some(tag) = data
         .written_tag
         .as_deref()
@@ -527,7 +513,7 @@ pub fn user_stats(
         });
     }
     let top_words = if data.top_words.is_empty() {
-        strings.no_timestamp.to_string()
+        "0".to_owned()
     } else {
         data.top_words
             .iter()
@@ -539,7 +525,7 @@ pub fn user_stats(
         label: strings.frequent_words,
         value: top_words,
     });
-    let activity = Section {
+    let mut activity = Section {
         title: None,
         rows: vec![
             Kv {
@@ -553,10 +539,6 @@ pub fn user_stats(
             Kv {
                 label: strings.comments,
                 value: bold_num(data.activity_extras.post_comments),
-            },
-            Kv {
-                label: strings.bot_replies,
-                value: bold_num(data.activity_extras.replies_to_bot),
             },
             Kv {
                 label: strings.links,
@@ -588,42 +570,16 @@ pub fn user_stats(
         strings.user_stats_title,
         data.user.linked_with_badges()
     );
+    if let Some(n) = data.activity_extras.replies_to_bot {
+        activity.rows.push(Kv {
+            label: strings.bot_replies,
+            value: bold_num(n),
+        });
+    }
     report.push_str(&head.emit_html());
     report.push_str("\n\n");
     report.push_str(&activity.emit_html());
     report
-}
-
-fn moderation_summary(
-    summary: &crate::features::stats::types::UserModerationSummary,
-    strings: &StatsStrings,
-) -> String {
-    let restriction = if summary.unknown_restriction {
-        strings.unknown_measure.to_string()
-    } else if let Some(action) = summary.active_restriction.as_deref() {
-        let label = if action == "ban" {
-            strings.ban_label
-        } else {
-            strings.mute_label
-        };
-        match summary.restriction_expires_at {
-            Some(expires_at) => format!(
-                "{label} {} {} UTC",
-                strings.until_utc,
-                expires_at.format("%d.%m.%Y %H:%M")
-            ),
-            None => format!("{label} {}", strings.forever),
-        }
-    } else {
-        strings.no_active_restrictions.to_string()
-    };
-    format!(
-        "{}: {}; {}: {}/3",
-        strings.moderation_line,
-        escape_html(&restriction),
-        strings.warnings,
-        summary.active_warnings
-    )
 }
 
 pub fn message_preview(
@@ -670,31 +626,6 @@ pub fn message_url(chat_id: i64, message_id: i32) -> String {
     format!("https://t.me/c/{internal_chat_id}/{message_id}")
 }
 
-fn linked_message(
-    chat_id: i64,
-    date_label: &str,
-    message_id: &str,
-    days_ago: Option<i64>,
-    strings: &StatsStrings,
-) -> String {
-    let label = days_ago.map_or_else(
-        || date_label.to_string(),
-        |days| format!("{date_label} ({days} {})", strings.days_ago),
-    );
-    match message_id.parse::<i32>() {
-        Ok(message_id) => format!(
-            "{} (#<code>{}</code>)",
-            Html::link(label, message_url(chat_id, message_id)).into_string(),
-            message_id
-        ),
-        Err(_) => format!(
-            "{} (#<code>{}</code>)",
-            escape_html(date_label),
-            escape_html(message_id)
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,6 +636,7 @@ mod tests {
 
     fn ranked_fixture() -> TopMessagesReportData {
         TopMessagesReportData {
+            lookback: None,
             users: vec![TopMessageUser {
                 user: UserPresentation {
                     user_id: 7,
@@ -772,6 +704,16 @@ mod tests {
     }
 
     #[test]
+    fn ranking_shows_exact_rolling_period_without_claiming_all_archive() {
+        let mut data = ranked_fixture();
+        data.lookback = crate::features::stats::types::RankingLookback::from_days(60);
+        let strings = StatsStrings::russian();
+        let report = top_messages(&data, &strings);
+        assert!(report.contains("Последние 60 дн."));
+        assert!(!report.contains(strings.all_time));
+    }
+
+    #[test]
     fn bottom_ranking_uses_quiet_title() {
         let report = bottom_messages(&ranked_fixture(), &StatsStrings::russian());
         assert!(report.contains("Тихони чата"));
@@ -784,26 +726,60 @@ mod tests {
     }
 
     #[test]
-    fn top_word_omits_headings_and_shows_occurrences() {
-        let data = TopWordReportData {
+    fn ranking_shows_only_the_period_before_the_rows() {
+        let data = ranked_fixture();
+        let report = top_messages(&data, &StatsStrings::russian());
+        assert_eq!(report.lines().nth(1), Some("Сохранённая история"));
+        assert!(!report.contains("снимк"));
+        assert!(!report.contains("считаются"));
+    }
+
+    #[test]
+    fn top_word_uses_unranked_lines_and_only_shows_distinct_counts() {
+        let mut data = TopWordReportData {
             word: "<слово>".to_string(),
             users: vec![TopWordUser {
                 user: UserPresentation {
                     user_id: 7,
-                    display_name: "Участник".to_string(),
+                    display_name: "А & Б".to_string(),
                     is_bot: false,
                     status: None,
                     is_admin: false,
                     is_present: None,
                 },
                 username: None,
-                occurrences: 12,
+                occurrences: 5,
+                messages: 2,
             }],
         };
 
-        let report = top_word(&data, &StatsStrings::russian());
-        assert!(report.contains("<b>12</b> вхождений"));
-        assert!(!report.contains("Топ употреблений слова"));
+        let mut single = data.users[0].clone();
+        single.user.display_name = "Другой".to_string();
+        single.occurrences = 1;
+        single.messages = 1;
+        data.users.push(single);
+
+        let strings = StatsStrings::russian();
+        let report = top_word(&data, &strings);
+        assert!(report.contains("Кто писал «&lt;слово&gt;»"));
+        assert!(report.contains("А &amp; Б"));
+        assert!(report.contains(" · 5 раз в 2 сообщениях"));
+        assert!(report.contains(" · 1 сообщение"));
+        assert!(!report.contains(" · 1 раз"));
+        assert!(!report.contains("<table"));
+        assert!(!report.contains("1. "));
+        assert!(!report.contains("совпаден"));
         assert!(!report.contains("За всё время"));
+
+        let plain = crate::telegram::service_messages::html_to_plain_text(&report);
+        assert_eq!(
+            plain,
+            "Кто писал «<слово>»\nА & Б · 5 раз в 2 сообщениях\nДругой · 1 сообщение"
+        );
+
+        data.users.clear();
+        let empty = top_word(&data, &strings);
+        assert!(empty.contains(strings.no_data));
+        assert!(!empty.contains(" · "));
     }
 }

@@ -134,6 +134,30 @@ pub async fn assert_message_persistence_effects(pool: &PgPool) {
         }
     );
 
+    let mut stale = serde_json::to_value(&edited).unwrap();
+    stale["edit_date"] = serde_json::json!(1_700_000_050);
+    stale["text"] = serde_json::json!("old content");
+    let stale = serde_json::from_value(stale).unwrap();
+    let (a, b) = tokio::join!(
+        save_edited_telegram_message(pool, &stale, &config),
+        save_edited_telegram_message(pool, &edited, &config)
+    );
+    assert!(!a.unwrap().applied && !b.unwrap().applied);
+    assert!(
+        !save_telegram_message(pool, &original, &config)
+            .await
+            .unwrap()
+            .applied
+    );
+    let history: i64 = query_scalar(
+        "select count(*) from telegram_message_edits where chat_id=$1 and message_id=$2",
+    )
+    .bind(chat_id)
+    .bind(MESSAGE_ID)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(history, 1);
     let evidence_after_edit: i64 = query_scalar(
         "select count(*) from telegram_message_url_evidence where chat_id = $1 and message_id = $2",
     )
@@ -632,7 +656,7 @@ fn poll_message(chat_id: i64) -> teloxide::types::Message {
             "description_entities": [{"type":"custom_emoji","offset":8,"length":2,"custom_emoji_id":"description-emoji-id"}],
             "options": [
                 {"text": "First ✨", "text_entities": [{"type":"custom_emoji","offset":6,"length":2,"custom_emoji_id":"option-emoji-id"}], "voter_count": 2, "persistent_id": "private-option-id", "added_by_user": {"id": USER_ID, "is_bot": false, "first_name": "Private option author"}, "media": {"photo": [{"file_id":"poll-option-photo-file","file_unique_id":"poll-option-photo-unique","width":320,"height":240,"file_size":1536}]}},
-                {"text": "Second option", "voter_count": 3, "media": {"video": {"file_id":"poll-option-video-file","file_unique_id":"poll-option-video-unique","width":320,"height":240,"duration":8,"mime_type":"video/mp4","file_size":5120}}}
+                {"text": "Second option", "persistent_id": "second", "voter_count": 3, "media": {"video": {"file_id":"poll-option-video-file","file_unique_id":"poll-option-video-unique","width":320,"height":240,"duration":8,"mime_type":"video/mp4","file_size":5120}}}
             ],
             "is_closed": true,
             "total_voter_count": 5,

@@ -1,0 +1,25 @@
+[Unit]
+Description=Anatase (%i, rootless Podman)
+
+[Container]
+# Replace with the immutable image config ID verified from the CI OCI archive.
+Image=sha256:REPLACE_WITH_IMAGE_ID
+Pull=never
+ContainerName=anatase-%i
+UserNS=keep-id
+User=%U
+Group=%G
+EnvironmentFile=%h/.config/anatase/%i/instance.env
+Volume=%h/.config/anatase/%i/config:/run/anatase/config:ro,Z
+Volume=%h/.local/state/anatase/%i:/var/lib/anatase:rw,Z
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev,size=64m
+NoNewPrivileges=true
+DropCapability=all
+# Leave room for the 120s bounded worker drain before Podman sends SIGKILL.
+StopTimeout=135
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=155

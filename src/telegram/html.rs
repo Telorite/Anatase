@@ -1,3 +1,5 @@
+use teloxide::utils::html as telegram_html;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Html(String);
 
@@ -19,11 +21,11 @@ impl Html {
     }
 
     pub fn bold(value: impl AsRef<str>) -> Self {
-        Self(format!("<b>{}</b>", escape(value.as_ref())))
+        Self(telegram_html::bold(&escape(value.as_ref())))
     }
 
     pub fn code(value: impl AsRef<str>) -> Self {
-        Self(format!("<code>{}</code>", escape(value.as_ref())))
+        Self(telegram_html::code_inline(value.as_ref()).replace('"', "&quot;"))
     }
 
     pub fn link(label: impl AsRef<str>, url: impl AsRef<str>) -> Self {
@@ -43,10 +45,7 @@ impl Html {
     }
 
     pub fn expandable_blockquote(text: impl AsRef<str>) -> Self {
-        Self(format!(
-            "<blockquote expandable>{}</blockquote>",
-            escape(text.as_ref())
-        ))
+        Self(telegram_html::expandable_blockquote(&escape(text.as_ref())))
     }
 
     pub fn push(&mut self, part: Html) {
@@ -76,10 +75,8 @@ impl Html {
 }
 
 pub fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    // The existing application contract also escapes quotes in attribute values.
+    telegram_html::escape(text).replace('"', "&quot;")
 }
 
 pub fn bold(text: impl AsRef<str>) -> Html {
@@ -119,9 +116,15 @@ pub fn is_safe_len(html: &str) -> bool {
     html.chars().count() <= SAFE_TEXT_LIMIT
 }
 
+/// Каноническая обрезка под бюджет: результат никогда не длиннее
+/// `max_chars` (при `max_chars == 0` — пустая строка).
 pub fn truncate_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+    if max_chars == 0 || text.chars().count() <= max_chars {
+        return if max_chars == 0 {
+            String::new()
+        } else {
+            text.to_string()
+        };
     }
 
     text.chars()
@@ -250,9 +253,9 @@ mod tests {
                 if total <= max_chars {
                     prop_assert_eq!(truncated, text);
                 } else if max_chars == 0 {
-                    // Characterization pin: limit 0 yields "…" (1 char),
-                    // a consequence of saturating_sub(1). Do not "fix" here.
-                    prop_assert_eq!(truncated.as_str(), "…");
+                    // Каноническая семантика: результат никогда не длиннее
+                    // бюджета, при нуле — пустая строка.
+                    prop_assert_eq!(truncated.as_str(), "");
                 } else {
                     prop_assert_eq!(truncated.chars().count(), max_chars);
                     prop_assert!(truncated.ends_with('…'));

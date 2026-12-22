@@ -21,7 +21,10 @@ use rmcp::transport::streamable_http_server::{
 use tracing::info;
 
 use super::{
-    bootstrap::{DATABASE_URL_ENV, MANIFEST_PATH_ENV, RmcpStdioConfig, build_chat_mcp_server},
+    bootstrap::{
+        DATABASE_URL_ENV, MANIFEST_PATH_ENV, RmcpStdioConfig, build_chat_mcp_server,
+        build_staging_sidecar,
+    },
     server::ChatMcpServer,
 };
 use crate::config::load_mcp_instance_settings;
@@ -166,6 +169,61 @@ pub async fn run_public_http() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Staging-only private-container listener. Publish it only to the loopback
+/// interface on the host using the paired Quadlet deployment config.
+pub async fn run_staging_sidecar(expected_instance: &str) -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+    let bind = SocketAddr::from(([0, 0, 0, 0], 8787));
+    let instance = load_mcp_instance_settings(&required_env("LLM_PROFILES_PATH")?)?;
+    anyhow::ensure!(
+        instance.public_enabled,
+        "MCP HTTP is disabled for this instance"
+    );
+    anyhow::ensure!(
+        instance.scope.instance_id() == expected_instance,
+        "MCP sidecar profile instance does not match the unit instance"
+    );
+    let path = parse_static_route(&required_env("MCP_PATH")?)?;
+    let server = build_staging_sidecar(
+        required_env(DATABASE_URL_ENV)?,
+        required_env(MANIFEST_PATH_ENV)?,
+        instance.scope,
+        required_env("ANATASE_EXPECTED_DATABASE_NAME")?,
+    )
+    .await?;
+    let app = router(
+        server,
+        &path,
+        DEFAULT_ALLOWED_HOSTS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        Vec::new(),
+    );
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    info!(%bind, %path, "Anatase staging MCP sidecar started");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(staging_shutdown())
+        .await?;
+    Ok(())
+}
+
+async fn staging_shutdown() {
+    #[cfg(unix)]
+    if let Ok(mut sigterm) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = sigterm.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 fn router(
@@ -658,7 +716,7 @@ mod tests {
             } else if case == "body at the configured byte cap" {
                 assert_eq!(
                     response.status(),
-                    reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    reqwest::StatusCode::BAD_REQUEST,
                     "an exact-cap body must reach RMCP JSON parsing instead of size rejection"
                 );
             }

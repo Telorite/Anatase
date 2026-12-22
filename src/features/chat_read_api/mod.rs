@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 
 pub mod catalog;
 pub mod policy;
+mod polls;
 pub mod query;
 pub mod semantic;
 pub mod service;
@@ -179,11 +180,11 @@ impl ChatReadApi {
             .remove(&message_id))
     }
 
-    pub async fn reply_thread(&self, message_id: i32) -> anyhow::Result<Vec<ChatMessage>> {
-        let mut messages =
+    pub async fn reply_thread(&self, message_id: i32) -> anyhow::Result<(Vec<ChatMessage>, bool)> {
+        let (mut messages, truncated) =
             service::reply_thread(&self.pool, self.scope.discussion_chat_id, message_id).await?;
         self.enrich_messages(&mut messages).await?;
-        Ok(messages)
+        Ok((messages, truncated))
     }
 
     pub async fn user_interactions(
@@ -207,17 +208,24 @@ impl ChatReadApi {
                 ids.push(replied_to.message_id);
             }
         }
+        let polls = polls::projections(&self.pool, self.scope.discussion_chat_id, &ids).await;
         let projections = self
             .rich_message_projections(
                 &ids,
                 0,
                 crate::telegram::rich_content::PUBLIC_RICH_PAGE_MAX_BLOCKS,
             )
-            .await?;
+            .await
+            .unwrap_or_else(|err| {
+                crate::engine::diagnose("mcp_optional_rich", &err);
+                BTreeMap::new()
+            });
         for interaction in &mut interactions {
+            interaction.message.poll = polls.get(&interaction.message.message_id).cloned();
             interaction.message.rich_message =
                 projections.get(&interaction.message.message_id).cloned();
             if let Some(replied_to) = &mut interaction.replied_to {
+                replied_to.poll = polls.get(&replied_to.message_id).cloned();
                 replied_to.rich_message = projections.get(&replied_to.message_id).cloned();
             }
         }
@@ -229,14 +237,20 @@ impl ChatReadApi {
             .iter()
             .map(|message| message.message_id)
             .collect::<Vec<_>>();
+        let polls = polls::projections(&self.pool, self.scope.discussion_chat_id, &ids).await;
         let projections = self
             .rich_message_projections(
                 &ids,
                 0,
                 crate::telegram::rich_content::PUBLIC_RICH_PAGE_MAX_BLOCKS,
             )
-            .await?;
+            .await
+            .unwrap_or_else(|err| {
+                crate::engine::diagnose("mcp_optional_rich", &err);
+                BTreeMap::new()
+            });
         for message in messages {
+            message.poll = polls.get(&message.message_id).cloned();
             message.rich_message = projections.get(&message.message_id).cloned();
         }
         Ok(())

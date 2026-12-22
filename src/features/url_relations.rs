@@ -594,12 +594,14 @@ pub async fn recent_link_relationship_summary(
                  on message.chat_id = evidence.chat_id and message.message_id = evidence.message_id
                where message.chat_id = $1 and message.user_id = $2
                  and message.created_at >= now() - interval '24 hours'
+                 and evidence.parser_version = $3
                  and evidence.source = 'qr' and evidence.kind = 'url'
                order by message.created_at desc, message.message_id desc
                limit 128"#,
         )
         .bind(chat_id)
         .bind(telegram_user_id)
+        .bind(crate::db::url_evidence::URL_EVIDENCE_PARSER_VERSION)
         .fetch_all(pool)
         .await?;
         verified_threat_feed_hit |= qr_hashes
@@ -678,7 +680,7 @@ fn is_bot_candidate(username: &str) -> bool {
 fn relation_targets(raw_json: Value, text: Option<&str>) -> Vec<Found> {
     crate::telegram::entities::deserialize_stored_message(raw_json)
         .ok()
-        .map(|message| teloxide_url::adapter::extract_from_message(&message))
+        .map(|message| crate::telegram::url_targets::extract_message_evidence(&message))
         .unwrap_or_else(|| text.map(find_urls).unwrap_or_default())
 }
 
@@ -837,6 +839,8 @@ mod tests {
                     peer: TelegramPeer::ChatId(-1002),
                     message_id: 1,
                     topic_id: None,
+                    thread_id: None,
+                    comment_id: None,
                 },
                 &context
             ),
@@ -848,6 +852,8 @@ mod tests {
                     peer: TelegramPeer::ChatId(-1003),
                     message_id: 1,
                     topic_id: None,
+                    thread_id: None,
+                    comment_id: None,
                 },
                 &context
             ),

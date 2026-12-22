@@ -171,6 +171,15 @@ impl PublicCatalog {
             }
             validate_public_view_scope(pool, table).await?;
         }
+        if sqlx::query_scalar::<_, bool>(
+            "select to_regclass('mcp_private.telegram_poll_status') is not null",
+        )
+        .fetch_one(pool)
+        .await?
+        {
+            validate_scoped_view(pool, "mcp_private", "telegram_poll_status", &mut Vec::new())
+                .await?;
+        }
         validate_scoped_view(pool, "mcp_private", "telegram_media", &mut Vec::new()).await?;
         validate_scoped_view(
             pool,

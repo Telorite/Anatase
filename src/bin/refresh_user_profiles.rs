@@ -19,7 +19,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
 
     let args = parse_args()?;
     let config = Config::from_env()?;
@@ -125,6 +125,8 @@ fn parse_args() -> anyhow::Result<Args> {
             _ => bail!("unknown option: {arg}"),
         }
     }
+
+    anyhow::ensure!(limit >= 0, "--limit must be >= 0");
 
     Ok(Args {
         chat_id,

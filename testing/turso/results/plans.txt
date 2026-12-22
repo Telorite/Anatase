@@ -1,0 +1,81 @@
+probe=days hash=false sql=select human,at from facts where instance=?1 and chat=?2 and at<?3 and human is not null order by human,at
+SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at<?)
+USE SORTER FOR ORDER BY
+{"Affinity", "Column", "ColumnRange", "DeferredSeek", "Goto", "Halt", "IdxGE", "Init", "IsNull", "MakeRecord", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "SeekGT", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "Transaction", "Variable"}
+probe=literal hash=false sql=select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and (instr(folded,?5)>0) order by at desc,message desc limit ?6
+SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at>=? AND at<?)
+USE TEMP B-TREE FOR ORDER BY
+{"Affinity", "Column", "DeferredSeek", "Delete", "Function", "Goto", "Halt", "IdxGE", "IdxInsert", "IdxLE", "IfNeg", "IfNot", "IfPos", "Init", "Integer", "IsNull", "Last", "Le", "MakeRecord", "MustBeInt", "Next", "OpenEphemeral", "OpenRead", "ResultRow", "Rewind", "SeekGE", "Sequence", "Transaction", "Variable"}
+probe=fts hash=false sql=select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and (fts_match(folded,?5)) order by at desc,message desc limit ?6
+QUERY INDEX METHOD fts
+USE TEMP B-TREE FOR ORDER BY
+{"Column", "DeferredSeek", "Delete", "Ge", "Goto", "Halt", "IdxInsert", "IdxLE", "IfNeg", "IfNot", "IfPos", "IndexMethodQuery", "Init", "Integer", "Last", "Lt", "MakeRecord", "MustBeInt", "Ne", "Next", "OpenEphemeral", "OpenRead", "ResultRow", "Rewind", "Sequence", "String8", "Transaction", "Variable"}
+probe=vector hash=false sql=select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and (body is not null and embedding is not null and ?5 is not null) order by vector_distance_cos(embedding,?7),message desc limit ?6
+SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at>=? AND at<?)
+USE TEMP B-TREE FOR ORDER BY
+{"Affinity", "Column", "DeferredSeek", "Delete", "Function", "Goto", "Halt", "IdxGE", "IdxInsert", "IdxLE", "IfNeg", "IfNot", "IfPos", "Init", "IsNull", "Last", "MakeRecord", "MustBeInt", "Next", "OpenEphemeral", "OpenRead", "ResultRow", "Rewind", "SeekGE", "Sequence", "Transaction", "Variable"}
+probe=hybrid hash=false sql=select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and (instr(folded,?5)>0 or (body is not null and embedding is not null)) order by case when instr(folded,?5)>0 then 0 else 1 end,case when embedding is null then 3.0 else vector_distance_cos(embedding,?7) end,message desc limit ?6
+SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at>=? AND at<?)
+USE TEMP B-TREE FOR ORDER BY
+{"Affinity", "Column", "DeferredSeek", "Delete", "Eq", "Function", "Goto", "Gt", "Halt", "IdxGE", "IdxInsert", "IdxLE", "IfNeg", "IfNot", "IfPos", "Init", "Integer", "IsNull", "Last", "MakeRecord", "MustBeInt", "Next", "Null", "OpenEphemeral", "OpenRead", "Real", "ResultRow", "Rewind", "SeekGE", "Sequence", "Transaction", "Variable", "ZeroOrNull"}
+probe=distinct hash=false sql=select distinct human from facts where instance='bench' and chat=42
+SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
+USE HASH TABLE FOR DISTINCT
+{"Column", "DeferredSeek", "Goto", "Halt", "HashClear", "HashDistinct", "IdxGT", "Init", "Integer", "Next", "OpenRead", "ResultRow", "SeekGE", "String8", "Transaction"}
+us=[422321, 443091, 467254, 467657, 486555] median_us=467254 VmHWM:	   28272 kB
+probe=wide hash=false sql=select distinct at+0 from facts where instance='bench' and chat=42
+SEARCH facts USING COVERING INDEX facts_time (instance=? AND chat=?)
+USE HASH TABLE FOR DISTINCT
+{"Add", "Column", "Goto", "Halt", "HashClear", "HashDistinct", "IdxGT", "Init", "Integer", "Next", "OpenRead", "ResultRow", "SeekGE", "String8", "Transaction"}
+us=[5983130, 6017743, 6254166, 6319572, 10720800] median_us=6254166 VmHWM:	  349004 kB
+probe=group hash=false sql=select human,count(*) as n from facts where instance='bench' and chat=42 group by human order by n desc,human
+SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
+USE SORTER FOR GROUP BY
+USE SORTER FOR ORDER BY
+{"AggFinal", "AggStep", "Column", "Compare", "Copy", "DeferredSeek", "Gosub", "Goto", "Halt", "IdxGT", "If", "IfPos", "Init", "Integer", "Jump", "MakeRecord", "Move", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "Return", "SeekGE", "Sequence", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "String8", "Transaction"}
+us=[737647, 783754, 785297, 799496, 807420] median_us=785297 VmHWM:	  147376 kB
+probe=days hash=false sql=select human,at from facts where instance=?1 and chat=?2 and at<?3 and human is not null order by human,at
+SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at<?)
+USE SORTER FOR ORDER BY
+{"Affinity", "Column", "ColumnRange", "DeferredSeek", "Goto", "Halt", "IdxGE", "Init", "IsNull", "MakeRecord", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "SeekGT", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "Transaction", "Variable"}
+probe=literal hash=false sql=select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and (instr(folded,?5)>0) order by at desc,message desc limit ?6
+SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at>=? AND at<?)
+USE TEMP B-TREE FOR ORDER BY
+{"Affinity", "Column", "DeferredSeek", "Delete", "Function", "Goto", "Halt", "IdxGE", "IdxInsert", "IdxLE", "IfNeg", "IfNot", "IfPos", "Init", "Integer", "IsNull", "Last", "Le", "MakeRecord", "MustBeInt", "Next", "OpenEphemeral", "OpenRead", "ResultRow", "Rewind", "SeekGE", "Sequence", "Transaction", "Variable"}
+probe=fts hash=false sql=select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and (fts_match(folded,?5)) order by at desc,message desc limit ?6
+QUERY INDEX METHOD fts
+USE TEMP B-TREE FOR ORDER BY
+{"Column", "DeferredSeek", "Delete", "Ge", "Goto", "Halt", "IdxInsert", "IdxLE", "IfNeg", "IfNot", "IfPos", "IndexMethodQuery", "Init", "Integer", "Last", "Lt", "MakeRecord", "MustBeInt", "Ne", "Next", "OpenEphemeral", "OpenRead", "ResultRow", "Rewind", "Sequence", "String8", "Transaction", "Variable"}
+probe=vector hash=false sql=select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and (body is not null and embedding is not null and ?5 is not null) order by vector_distance_cos(embedding,?7),message desc limit ?6
+SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at>=? AND at<?)
+USE TEMP B-TREE FOR ORDER BY
+{"Affinity", "Column", "DeferredSeek", "Delete", "Function", "Goto", "Halt", "IdxGE", "IdxInsert", "IdxLE", "IfNeg", "IfNot", "IfPos", "Init", "IsNull", "Last", "MakeRecord", "MustBeInt", "Next", "OpenEphemeral", "OpenRead", "ResultRow", "Rewind", "SeekGE", "Sequence", "Transaction", "Variable"}
+probe=hybrid hash=false sql=select message from facts where instance=?1 and chat=?2 and at>=?3 and at<?4 and (instr(folded,?5)>0 or (body is not null and embedding is not null)) order by case when instr(folded,?5)>0 then 0 else 1 end,case when embedding is null then 3.0 else vector_distance_cos(embedding,?7) end,message desc limit ?6
+SEARCH facts USING INDEX facts_time (instance=? AND chat=? AND at>=? AND at<?)
+USE TEMP B-TREE FOR ORDER BY
+{"Affinity", "Column", "DeferredSeek", "Delete", "Eq", "Function", "Goto", "Gt", "Halt", "IdxGE", "IdxInsert", "IdxLE", "IfNeg", "IfNot", "IfPos", "Init", "Integer", "IsNull", "Last", "MakeRecord", "MustBeInt", "Next", "Null", "OpenEphemeral", "OpenRead", "Real", "ResultRow", "Rewind", "SeekGE", "Sequence", "Transaction", "Variable", "ZeroOrNull"}
+probe=distinct hash=false sql=select distinct human from facts where instance='bench' and chat=42
+SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
+USE HASH TABLE FOR DISTINCT
+{"Column", "DeferredSeek", "Goto", "Halt", "HashClear", "HashDistinct", "IdxGT", "Init", "Integer", "Next", "OpenRead", "ResultRow", "SeekGE", "String8", "Transaction"}
+us=[396200, 399686, 401089, 406268, 407607] median_us=401089 VmHWM:	   27972 kB
+probe=wide hash=false sql=select distinct at+0 from facts where instance='bench' and chat=42
+SEARCH facts USING COVERING INDEX facts_time (instance=? AND chat=?)
+USE HASH TABLE FOR DISTINCT
+{"Add", "Column", "Goto", "Halt", "HashClear", "HashDistinct", "IdxGT", "Init", "Integer", "Next", "OpenRead", "ResultRow", "SeekGE", "String8", "Transaction"}
+us=[9660221, 9736907, 9832035, 9994831, 10955213] median_us=9832035 VmHWM:	  210792 kB
+probe=group hash=false sql=select human,count(*) as n from facts where instance='bench' and chat=42 group by human order by n desc,human
+SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
+USE SORTER FOR GROUP BY
+USE SORTER FOR ORDER BY
+{"AggFinal", "AggStep", "Column", "Compare", "Copy", "DeferredSeek", "Gosub", "Goto", "Halt", "IdxGT", "If", "IfPos", "Init", "Integer", "Jump", "MakeRecord", "Move", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "Return", "SeekGE", "Sequence", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "String8", "Transaction"}
+us=[694112, 705859, 716816, 720694, 724867] median_us=716816 VmHWM:	  149240 kB
+probe=control hash=true sql=select human,count(*) from facts where instance='bench' and chat=42 group by human
+SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
+USE SORTER FOR GROUP BY
+{"AggFinal", "AggStep", "Column", "Compare", "Copy", "DeferredSeek", "Gosub", "Goto", "Halt", "IdxGT", "If", "IfPos", "Init", "Integer", "Jump", "MakeRecord", "Move", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "Return", "SeekGE", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "String8", "Transaction"}
+probe=group hash=true sql=select human,count(*) as n from facts where instance='bench' and chat=42 group by human order by n desc,human
+SEARCH facts USING INDEX sqlite_autoindex_facts_1 (instance=? AND chat=?)
+USE SORTER FOR ORDER BY
+{"Column", "Copy", "DeferredSeek", "Goto", "Halt", "HashAggInit", "HashAggNext", "HashAggStep", "HashClose", "IdxGT", "Init", "Integer", "MakeRecord", "Next", "Null", "OpenPseudo", "OpenRead", "ResultRow", "SeekGE", "Sequence", "SorterData", "SorterInsert", "SorterNext", "SorterOpen", "SorterSort", "String8", "Transaction"}
+us=[457017, 462503, 463752, 470660, 471279] median_us=463752 VmHWM:	   28776 kB

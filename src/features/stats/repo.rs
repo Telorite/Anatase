@@ -1,7 +1,8 @@
 use sqlx::PgPool;
 
 use crate::features::stats::types::{
-    ChatStatsSummary, ReportWindow, StatsPeriod, UserActivity, UserModerationSummary,
+    ChatStatsSummary, RankingLookback, ReportWindow, StatsPeriod, UserActivity,
+    UserModerationSummary,
 };
 
 /// Telegram's built-in service account. It is excluded from human activity rankings.
@@ -47,11 +48,11 @@ struct ChatStatsSummaryRow {
     links: i64,
     media: i64,
     channel_posts: i64,
-    bot_comments: i64,
-    replies_to_bot: i64,
+    bot_comments: Option<i64>,
+    replies_to_bot: Option<i64>,
     reaction_additions: i64,
     messages_with_reaction_count_update: i64,
-    bot_comment_reactions: i64,
+    bot_comment_reactions: Option<i64>,
     joins: i64,
     leaves: i64,
 }
@@ -79,10 +80,10 @@ impl From<ChatStatsSummaryRow> for ChatStatsSummary {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AttractionMetricsRow {
-    pub messages_5m: String,
-    pub messages_30m: String,
-    pub messages_24h: String,
-    pub users_30m: String,
+    pub messages_5m: Option<String>,
+    pub messages_30m: Option<String>,
+    pub messages_24h: Option<String>,
+    pub users_30m: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -138,6 +139,7 @@ pub struct TopWordUserRow {
     pub is_admin: bool,
     pub is_present: bool,
     pub occurrences: i64,
+    pub messages: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -178,14 +180,14 @@ pub struct ChatMemberSnapshot {
     pub status: String,
     pub is_admin: bool,
     pub is_present: bool,
-    pub observed_at: Option<String>,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub written_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ChatUserStats {
-    pub first_seen_at: Option<String>,
-    pub last_seen_at: Option<String>,
+    pub first_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
     pub first_message_id: Option<i32>,
     pub last_message_id: Option<i32>,
     pub first_seen_days_ago: Option<i64>,
@@ -276,6 +278,25 @@ pub async fn user_moderation_summary(
 // пользовательские значения остаются bind-параметрами (проверка SQLx 0.9).
 /// Resolves the editorial period once so all report queries use identical bounds.
 pub async fn report_window(pool: &PgPool, period: StatsPeriod) -> anyhow::Result<ReportWindow> {
+    resolve_window(pool, period_start_sql(period)).await
+}
+
+pub async fn rolling_ranking_window(
+    pool: &PgPool,
+    lookback: RankingLookback,
+) -> anyhow::Result<ReportWindow> {
+    let (end_at, chat_day_index): (chrono::DateTime<chrono::Utc>, i64) = sqlx::query_as(
+        "select now(), (date_trunc('day',now() at time zone 'Europe/Moscow' - interval '5 hours')::date - date '1970-01-01')::bigint",
+    )
+    .fetch_one(pool)
+    .await?;
+    let start_at = end_at
+        .checked_sub_days(chrono::Days::new(u64::from(lookback.days())))
+        .ok_or_else(|| anyhow::anyhow!("ranking lookback outside representable timestamps"))?;
+    Ok(ReportWindow::new(start_at, end_at, chat_day_index))
+}
+
+async fn resolve_window(pool: &PgPool, start_sql: &str) -> anyhow::Result<ReportWindow> {
     #[derive(sqlx::FromRow)]
     struct ReportWindowRow {
         start_at: chrono::DateTime<chrono::Utc>,
@@ -286,7 +307,7 @@ pub async fn report_window(pool: &PgPool, period: StatsPeriod) -> anyhow::Result
     let sql = format!(
         "select {} as start_at, now() as end_at, \
          (date_trunc('day', now() at time zone 'Europe/Moscow' - interval '5 hours')::date - date '1970-01-01')::bigint as chat_day_index",
-        period_start_sql(period)
+        start_sql
     );
     let row: ReportWindowRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .fetch_one(pool)
@@ -303,6 +324,40 @@ pub async fn chat_stats_summary(
     discussion_chat_id: i64,
     window: ReportWindow,
 ) -> anyhow::Result<ChatStatsSummary> {
+    scoped_summary(pool, discussion_chat_id, window, true).await
+}
+
+fn summary_sql(comments: bool) -> String {
+    let (ctes, columns) = if comments {
+        (
+            r#"        bot_comments as (
+            select j.* from post_comment_jobs j, bounds b
+            where j.discussion_chat_id = $1 and j.status = 'sent'
+              and j.sent_at >= b.start_at and j.sent_at < b.end_at
+        ),
+        sent_bot_comments as (
+            select distinct j.bot_comment_message_id from post_comment_jobs j
+            where j.discussion_chat_id = $1 and j.status = 'sent'
+        ),
+        bot_comment_reactions as (
+            select coalesce(sum(rc.total_count), 0)::bigint as total
+            from bot_comments j
+            left join telegram_message_reaction_counts rc
+              on rc.chat_id = j.discussion_chat_id
+             and rc.message_id = j.bot_comment_message_id
+        ),
+"#,
+            r#"            (select count(*) from bot_comments)::bigint as bot_comments,
+            (select count(*) from human_messages m join sent_bot_comments j on m.reply_to_message_id = j.bot_comment_message_id)::bigint as replies_to_bot,
+            (select total from bot_comment_reactions)::bigint as bot_comment_reactions,
+"#,
+        )
+    } else {
+        (
+            "",
+            "null::bigint as bot_comments,null::bigint as replies_to_bot,null::bigint as bot_comment_reactions,",
+        )
+    };
     let sql = r#"
         with bounds as (
             select $3::timestamptz as start_at, $4::timestamptz as end_at
@@ -317,15 +372,7 @@ pub async fn chat_stats_summary(
             left join telegram_user_profiles p on p.telegram_user_id = m.user_id
             where {human_message_filter}
         ),
-        bot_comments as (
-            select j.* from post_comment_jobs j, bounds b
-            where j.discussion_chat_id = $1 and j.status = 'sent'
-              and j.sent_at >= b.start_at and j.sent_at < b.end_at
-        ),
-        sent_bot_comments as (
-            select distinct j.bot_comment_message_id from post_comment_jobs j
-            where j.discussion_chat_id = $1 and j.status = 'sent'
-        ),
+        {comment_ctes}
         reactions as (
             select r.* from telegram_message_reactions r, bounds b
             where r.chat_id = $1 and r.event_at >= b.start_at and r.event_at < b.end_at
@@ -334,13 +381,7 @@ pub async fn chat_stats_summary(
             select rc.* from telegram_message_reaction_counts rc, bounds b
             where rc.chat_id = $1 and rc.event_at >= b.start_at and rc.event_at < b.end_at
         ),
-        bot_comment_reactions as (
-            select coalesce(sum(rc.total_count), 0)::bigint as total
-            from bot_comments j
-            left join telegram_message_reaction_counts rc
-              on rc.chat_id = j.discussion_chat_id
-             and rc.message_id = j.bot_comment_message_id
-        ),
+
         member_events as (
             select e.*,
                    case when e.old_status = 'restricted'
@@ -359,8 +400,7 @@ pub async fn chat_stats_summary(
             {user_activity_message_aggregates},
             count(distinct m.user_id)::bigint as active_users,
             (select count(*) from messages where is_automatic_forward)::bigint as channel_posts,
-            (select count(*) from bot_comments)::bigint as bot_comments,
-            (select count(*) from human_messages m join sent_bot_comments j on m.reply_to_message_id = j.bot_comment_message_id)::bigint as replies_to_bot,
+            {comment_columns}
             (select count(*)
              from reactions r,
                   jsonb_array_elements(r.new_reactions) as added(value)
@@ -369,12 +409,30 @@ pub async fn chat_stats_summary(
                  where previous.value = added.value
              ))::bigint as reaction_additions,
             (select count(*) from reaction_counts)::bigint as messages_with_reaction_count_update,
-            (select total from bot_comment_reactions)::bigint as bot_comment_reactions,
+
             (select count(*) from member_events where not old_is_present and new_is_present)::bigint as joins,
             (select count(*) from member_events where old_is_present and not new_is_present)::bigint as leaves
         from human_messages m
         "#;
-    let sql = with_user_activity_aggregates(&with_human_message_filter(sql, "$2"));
+    let sql = sql
+        .replace("{comment_ctes}", ctes)
+        .replace("{comment_columns}", columns);
+    with_user_activity_aggregates(&with_human_message_filter(&sql, "$2"))
+}
+
+#[test]
+fn disabled_comments_have_no_job_dependency() {
+    assert!(!summary_sql(false).contains("post_comment_jobs"));
+    assert!(summary_sql(true).contains("post_comment_jobs"));
+}
+
+pub(super) async fn scoped_summary(
+    pool: &PgPool,
+    discussion_chat_id: i64,
+    window: ReportWindow,
+    comments: bool,
+) -> anyhow::Result<ChatStatsSummary> {
+    let sql = summary_sql(comments);
 
     let row: ChatStatsSummaryRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
@@ -416,10 +474,10 @@ pub async fn chat_attraction_metrics(
               and j.sent_at >= (select start_at from bounds) and j.sent_at < (select end_at from bounds)
             group by j.sent_at, j.bot_comment_message_id
         )
-        select coalesce(round((avg(messages_5m) filter (where sent_at + interval '5 minutes' <= (select end_at from bounds)))::numeric, 2)::text, '-') as messages_5m,
-               coalesce(round((avg(messages_30m) filter (where sent_at + interval '30 minutes' <= (select end_at from bounds)))::numeric, 2)::text, '-') as messages_30m,
-               coalesce(round((avg(messages_24h) filter (where sent_at + interval '24 hours' <= (select end_at from bounds)))::numeric, 2)::text, '-') as messages_24h,
-               coalesce(round((avg(users_30m) filter (where sent_at + interval '30 minutes' <= (select end_at from bounds)))::numeric, 2)::text, '-') as users_30m
+        select round((avg(messages_5m) filter (where sent_at + interval '5 minutes' <= (select end_at from bounds)))::numeric, 2)::text as messages_5m,
+               round((avg(messages_30m) filter (where sent_at + interval '30 minutes' <= (select end_at from bounds)))::numeric, 2)::text as messages_30m,
+               round((avg(messages_24h) filter (where sent_at + interval '24 hours' <= (select end_at from bounds)))::numeric, 2)::text as messages_24h,
+               round((avg(users_30m) filter (where sent_at + interval '30 minutes' <= (select end_at from bounds)))::numeric, 2)::text as users_30m
         from metrics
         "#;
     let sql = with_human_message_filter(sql, "$2");
@@ -521,7 +579,7 @@ pub async fn top_message_users(
     discussion_chat_id: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<TopMessage>> {
-    ranked_message_users(pool, discussion_chat_id, limit, false).await
+    ranked_message_users(pool, discussion_chat_id, limit, false, None).await
 }
 
 pub async fn bottom_message_users(
@@ -529,7 +587,24 @@ pub async fn bottom_message_users(
     discussion_chat_id: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<TopMessage>> {
-    ranked_message_users(pool, discussion_chat_id, limit, true).await
+    ranked_message_users(pool, discussion_chat_id, limit, true, None).await
+}
+
+// Deliberately lexical, not a URL parser. Explicit protocols and www links
+// are removed conservatively through the next whitespace. Keep URL-separated
+// text in separate spans so a phrase cannot match across a removed link.
+const STATS_WORD_URL: &str = "'(?<![[:alnum:]_.@-])(https?://|tg://|www[.])[^[:space:]<>]+'";
+const STATS_COMMAND_PREFIX: &str = "'^[[:space:]]*/[a-z0-9_]+(@[a-z0-9_]+)?([[:space:]]+|$)'";
+
+// A search command must not create matches for its own query, even when it
+// has already been archived. Other command arguments keep their old lexical
+// behavior, and the archive itself is unchanged.
+const STATS_WORD_SEARCH_COMMAND: &str = "'^[[:space:]]*/topword(@[a-z0-9_]+)?([[:space:]]+|$)'";
+
+fn stats_word_sql(sql: &str) -> String {
+    sql.replace("{word_url}", STATS_WORD_URL)
+        .replace("{command_prefix}", STATS_COMMAND_PREFIX)
+        .replace("{word_search_command}", STATS_WORD_SEARCH_COMMAND)
 }
 
 pub async fn top_word_users(
@@ -539,26 +614,38 @@ pub async fn top_word_users(
     limit: i64,
 ) -> anyhow::Result<Vec<TopWordUserRow>> {
     let sql = r#"
-        with eligible_messages as (
-            select m.user_id, m.text
+        with needle as (
+            select string_to_array(lower($3), ' ') as tokens
+        ), eligible_messages as (
+            select m.user_id, m.message_id, m.text
             from telegram_messages m
             left join telegram_user_profiles p on p.telegram_user_id = m.user_id
             where m.chat_id = $1 and {human_message_filter}
-              and lower(coalesce(m.text, '')) like '%' || lower($3) || '%'
-        ), word_counts as (
-            select m.user_id, count(*)::bigint as occurrences
+              and lower(coalesce(m.text, '')) !~ {word_search_command}
+              and lower(coalesce(m.text, '')) like '%' || split_part(lower($3), ' ', 1) || '%'
+        ), matches_per_message as (
+            select m.user_id, m.message_id, count(*)::bigint as occurrences
             from eligible_messages m
+            cross join needle n
             cross join lateral regexp_split_to_table(
-                lower(coalesce(m.text, '')), '[^[:alnum:]а-яё]+'
-            ) as tokens(token)
-            where tokens.token = lower($3)
-            group by m.user_id
+                regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''),
+                {word_url}
+            ) as segments(segment)
+            cross join lateral (
+                select regexp_split_to_array(segment, '[^[:alnum:]а-яё]+') as tokens
+            ) as haystack
+            cross join lateral generate_subscripts(haystack.tokens, 1) as positions(i)
+            where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens
+            group by m.user_id, m.message_id
+        ), word_counts as (
+            select user_id, sum(occurrences)::bigint as occurrences, count(*)::bigint as messages
+            from matches_per_message group by user_id
         )
         select counts.user_id, p.username,
                coalesce(nullif(case when p.first_name = 'пользователь' then '' else p.first_name end, ''), raw_name.display_name, 'скрытый пользователь') as first_name,
                p.last_name, coalesce(p.is_bot, false) as is_bot, coalesce(s.status, 'unknown') as status,
                coalesce(s.is_admin, false) as is_admin, coalesce(s.is_present, false) as is_present,
-               counts.occurrences
+               counts.occurrences, counts.messages
         from word_counts counts
         left join telegram_user_profiles p on p.telegram_user_id = counts.user_id
         left join telegram_chat_member_snapshots s on s.chat_id = $1 and s.telegram_user_id = counts.user_id
@@ -572,7 +659,7 @@ pub async fn top_word_users(
         order by counts.occurrences desc, counts.user_id asc
         limit $4
         "#;
-    let sql = with_human_message_filter(sql, "$2");
+    let sql = with_human_message_filter(&stats_word_sql(sql), "$2");
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
@@ -584,12 +671,27 @@ pub async fn top_word_users(
         .map_err(Into::into)
 }
 
+pub async fn top_message_users_in_window(
+    pool: &PgPool,
+    discussion_chat_id: i64,
+    limit: i64,
+    window: ReportWindow,
+) -> anyhow::Result<Vec<TopMessage>> {
+    ranked_message_users(pool, discussion_chat_id, limit, false, Some(window)).await
+}
+
 async fn ranked_message_users(
     pool: &PgPool,
     discussion_chat_id: i64,
     limit: i64,
     ascending: bool,
+    window: Option<ReportWindow>,
 ) -> anyhow::Result<Vec<TopMessage>> {
+    let time_filter = if window.is_some() {
+        "and m.created_at >= $4 and m.created_at < $5"
+    } else {
+        ""
+    };
     let order = if ascending {
         "messages asc, reactions_received asc, m.user_id asc"
     } else {
@@ -616,7 +718,7 @@ async fn ranked_message_users(
               and coalesce(nullif(tm.raw_json #>> '{{from,first_name}}', ''), nullif(tm.raw_json ->> 'from', '')) is not null
             order by tm.created_at desc limit 1
         ) raw_name on true
-        where m.chat_id = $1 and {{human_message_filter}}
+        where m.chat_id = $1 and {{human_message_filter}} {time_filter}
         group by m.user_id, p.username, p.first_name, p.last_name, p.is_bot, s.status, s.is_admin, s.is_present, raw_name.display_name
         order by {order}
         limit $3
@@ -624,13 +726,16 @@ async fn ranked_message_users(
     );
     let sql = with_human_message_filter(&sql, "$2");
 
-    sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let query = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
         .bind(TELEGRAM_SERVICE_USER_ID)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .map_err(Into::into)
+        .bind(limit);
+    let query = if let Some(window) = window {
+        query.bind(window.start_at).bind(window.end_at)
+    } else {
+        query
+    };
+    query.fetch_all(pool).await.map_err(Into::into)
 }
 
 /// Daily active users for a chat window: `(chat_day, users)` ordered by day.
@@ -683,12 +788,26 @@ pub async fn daily_active_users(
 }
 
 /// First-seen day plus active days per user over the trailing lookback window.
-/// Feeds `teloxide_statistics::engagement::retention_table`; day indices use
-/// the same 05:00 Moscow reporting boundary as `/userstatus` active days.
+pub(super) struct PgCohorts<'a>(pub &'a PgPool, pub i64);
+
+impl anatase_engine_api::Cohorts<chrono::DateTime<chrono::Utc>> for PgCohorts<'_> {
+    type Error = anyhow::Error;
+    async fn human_days(
+        &self,
+        since: chrono::DateTime<chrono::Utc>,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<(i64, i64)>> {
+        cohort_activity(self.0, self.1, since, cutoff).await
+    }
+}
+
+/// D0 at or after since, using all available earlier history in this chat.
+/// The upper bound is exclusive and uses the same clock as report_window.
 pub async fn cohort_activity(
     pool: &PgPool,
     discussion_chat_id: i64,
     since: chrono::DateTime<chrono::Utc>,
+    cutoff: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Vec<(i64, i64)>> {
     #[derive(sqlx::FromRow)]
     struct ActivityRow {
@@ -700,7 +819,7 @@ pub async fn cohort_activity(
         with eligible_users as (
             select m.user_id from telegram_messages m
             left join telegram_user_profiles p on p.telegram_user_id = m.user_id
-            where m.chat_id = $1 and {human_message_filter}
+            where m.chat_id = $1 and m.created_at < $4 and {human_message_filter}
             group by m.user_id having min(m.created_at) >= $3
         )
         select m.user_id,
@@ -709,7 +828,7 @@ pub async fn cohort_activity(
         from telegram_messages m
         join eligible_users u on u.user_id = m.user_id
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
-        where m.chat_id = $1 and {human_message_filter} and m.created_at >= $3
+        where m.chat_id = $1 and m.created_at < $4 and {human_message_filter} and m.created_at >= $3
         group by m.user_id, 2
         "#;
     let sql = with_human_message_filter(sql, "$2");
@@ -718,6 +837,7 @@ pub async fn cohort_activity(
         .bind(discussion_chat_id)
         .bind(TELEGRAM_SERVICE_USER_ID)
         .bind(since)
+        .bind(cutoff)
         .fetch_all(pool)
         .await?;
     Ok(rows.into_iter().map(|row| (row.user_id, row.day)).collect())
@@ -863,7 +983,7 @@ pub async fn chat_member_snapshot(
     sqlx::query_as(
         r#"
         select status, is_admin, is_present,
-               to_char(observed_at at time zone 'Europe/Moscow', 'YYYY-MM-DD HH24:MI') as observed_at,
+               observed_at,
                coalesce(nullif(raw_json #>> '{custom_title}', ''), nullif(raw_json #>> '{kind,custom_title}', ''),
                         nullif(raw_json #>> '{administrator,custom_title}', ''), nullif(raw_json #>> '{owner,custom_title}', ''),
                         nullif(raw_json #>> '{member,custom_title}', ''), nullif(raw_json #>> '{restricted,custom_title}', '')) as written_tag
@@ -884,8 +1004,8 @@ pub async fn chat_user_stats(
 ) -> anyhow::Result<Option<ChatUserStats>> {
     sqlx::query_as(
         r#"
-        select to_char(first_seen_at at time zone 'Europe/Moscow', 'YYYY-MM-DD HH24:MI') as first_seen_at,
-               to_char(last_seen_at at time zone 'Europe/Moscow', 'YYYY-MM-DD HH24:MI') as last_seen_at,
+        select first_seen_at,
+               last_seen_at,
                first_message_id, last_message_id,
                floor(extract(epoch from (now() - first_seen_at)) / 86400)::bigint as first_seen_days_ago,
                floor(extract(epoch from (now() - last_seen_at)) / 86400)::bigint as last_seen_days_ago,
@@ -906,7 +1026,16 @@ pub async fn user_activity(
     pool: &PgPool,
     discussion_chat_id: i64,
     user_id: i64,
+    comments: bool,
 ) -> anyhow::Result<UserActivitySummary> {
+    let replies = if comments {
+        r#"count(*) filter (where m.reply_to_message_id in (
+                       select bot_comment_message_id from post_comment_jobs
+                       where discussion_chat_id = $1 and status = 'sent'
+                   ))::bigint"#
+    } else {
+        "0::bigint"
+    };
     let sql = r#"
         with human_messages as (
             select m.*
@@ -933,10 +1062,7 @@ pub async fn user_activity(
         message_counts as (
             select {user_activity_message_aggregates},
                    count(distinct date_trunc('day', m.created_at at time zone 'Europe/Moscow' - interval '5 hours'))::bigint as active_days,
-                   count(*) filter (where m.reply_to_message_id in (
-                       select bot_comment_message_id from post_comment_jobs
-                       where discussion_chat_id = $1 and status = 'sent'
-                   ))::bigint as replies_to_bot,
+                   {replies} as replies_to_bot,
                    {user_activity_reactions_received_aggregate}
             from human_messages m
             left join telegram_message_reaction_counts rc
@@ -948,6 +1074,8 @@ pub async fn user_activity(
                mc.replies_to_bot
         from message_counts mc
         "#;
+    let sql = sql.replace("{replies}", replies);
+    let sql = sql.as_str();
     let sql = with_user_activity_aggregates(&with_human_message_filter(sql, "$3"));
     let row: UserActivityCountsRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
@@ -1030,13 +1158,17 @@ pub async fn user_top_words(
         select word, count(*)::bigint as usage_count
         from telegram_messages m
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
-        cross join lateral regexp_split_to_table(lower(coalesce(m.text, '')), '[^[:alnum:]а-яё]+') as word
+        cross join lateral regexp_split_to_table(
+            regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''), {word_url}
+        ) as segments(segment)
+        cross join lateral regexp_split_to_table(segments.segment, '[^[:alnum:]а-яё]+') as word
         where m.chat_id = $1 and m.user_id = $2 and {human_message_filter}
+          and lower(coalesce(m.text, '')) !~ {word_search_command}
           and char_length(word) >= 3 and word !~ '^[0-9]+$'
           and not (word = any($3::text[]))
         group by word order by usage_count desc, word asc limit $4
         "#;
-    let sql = with_human_message_filter(sql, "$5");
+    let sql = with_human_message_filter(&stats_word_sql(sql), "$5");
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
@@ -1055,9 +1187,13 @@ pub async fn resolve_user_id(
     target: Option<&str>,
     reply_user_id: Option<i64>,
 ) -> anyhow::Result<Option<i64>> {
-    let clean = target.map(clean_target_arg).unwrap_or_default();
-    if clean.is_empty() {
+    let Some(target) = target else {
         return Ok(reply_user_id);
+    };
+    let clean = clean_target_arg(target);
+    if clean.is_empty() {
+        // An explicit but malformed target never selects someone else.
+        return Ok(None);
     }
     if let Ok(user_id) = clean.parse::<i64>() {
         return Ok(Some(user_id));

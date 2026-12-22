@@ -75,7 +75,7 @@ pub fn target_from_reply(msg: &Message, reason: &str) -> Option<ReportTarget> {
         target_text: crate::telegram::entities::message_text(target).map(|text| text.into_owned()),
         target_media: media_kind(target),
         target_reply_to_message_id: target.reply_to_message().map(|message| message.id.0),
-        target_created_at: target.date,
+        target_created_at: crate::telegram::entities::timestamp_to_chrono(target.date),
         reporter_snapshot: user_snapshot(reporter),
         target_snapshot: user_snapshot(target_user),
     })
@@ -473,19 +473,28 @@ async fn mark_delivery_sent(
     delivery: &ReportDelivery,
     message_id: i32,
 ) -> anyhow::Result<()> {
-    sqlx::query(
+    // attempt_count is the claim generation: a worker whose lease was
+    // reclaimed (attempt incremented) must not overwrite the winner's
+    // sent marker or telegram_message_id.
+    let updated = sqlx::query(
         r#"
         update telegram_report_deliveries
         set status = 'sent', telegram_message_id = $3, lease_expires_at = null,
             error_kind = null, updated_at = now()
         where report_id = $1 and admin_user_id = $2 and status = 'processing'
+          and attempt_count = $4
         "#,
     )
     .bind(delivery.report_id)
     .bind(delivery.admin_user_id)
     .bind(message_id)
+    .bind(delivery.attempt_count)
     .execute(pool)
     .await?;
+    anyhow::ensure!(
+        updated.rows_affected() == 1,
+        "report delivery lease lost before sent was recorded"
+    );
     Ok(())
 }
 
@@ -499,12 +508,13 @@ async fn mark_delivery_failed(
     } else {
         "unreachable"
     };
-    sqlx::query(
+    let updated = sqlx::query(
         r#"
         update telegram_report_deliveries
         set status = $3, next_attempt_at = now() + ($4 * interval '1 second'),
             lease_expires_at = null, error_kind = $5, updated_at = now()
         where report_id = $1 and admin_user_id = $2 and status = 'processing'
+          and attempt_count = $6
         "#,
     )
     .bind(delivery.report_id)
@@ -512,8 +522,17 @@ async fn mark_delivery_failed(
     .bind(status)
     .bind(failure.delay_seconds)
     .bind(failure.error_kind)
+    .bind(delivery.attempt_count)
     .execute(pool)
     .await?;
+    if updated.rows_affected() == 0 {
+        tracing::warn!(
+            report_id = delivery.report_id,
+            admin_user_id = delivery.admin_user_id,
+            attempt_count = delivery.attempt_count,
+            "report delivery mark-failed lost its lease fence"
+        );
+    }
     Ok(())
 }
 
@@ -638,6 +657,13 @@ pub async fn apply_action(
         ReportAction::Reject => ReportResolution::Rejected,
     };
     let status = resolution.as_str();
+    // Resolution and the corpus label commit together: a crash between
+    // them previously left the report resolved with the confirmed label
+    // lost forever (a second click only sees AlreadyResolved).
+    // Подтверждённые решения уходят в корпус: accepted штампует спам,
+    // rejected пишет confirmed-ham для reuse-сигналов.
+    let card = repo::load_report(pool, report_id).await?;
+    let mut tx = pool.begin().await?;
     let rows = sqlx::query(
         r#"
         update telegram_reports
@@ -648,27 +674,25 @@ pub async fn apply_action(
     .bind(report_id)
     .bind(status)
     .bind(actor_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if rows.rows_affected() == 0 {
         let exists: Option<(String,)> =
             sqlx::query_as("select resolution from telegram_reports where id = $1")
                 .bind(report_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *tx)
                 .await?;
+        tx.rollback().await?;
         return Ok(if exists.is_some() {
             ReportActionResult::AlreadyResolved
         } else {
             ReportActionResult::Missing
         });
     }
-    // Подтверждённые решения уходят в корпус: accepted штампует спам,
-    // rejected пишет confirmed-ham для reuse-сигналов.
-    let card = repo::load_report(pool, report_id).await?;
     match action {
         ReportAction::Accept => {
-            crate::features::labels::record_spam(
-                pool,
+            crate::features::labels::record_spam_in_transaction(
+                &mut tx,
                 card.chat_id,
                 card.reported_user_id,
                 &crate::features::labels::SpamLabel {
@@ -683,8 +707,8 @@ pub async fn apply_action(
             .await?;
         }
         ReportAction::Reject => {
-            crate::features::labels::record_not_spam(
-                pool,
+            crate::features::labels::record_not_spam_in_transaction(
+                &mut tx,
                 card.chat_id,
                 card.reported_user_id,
                 "Owner rejected report",
@@ -694,6 +718,7 @@ pub async fn apply_action(
             .await?;
         }
     }
+    tx.commit().await?;
     Ok(ReportActionResult::Applied(resolution))
 }
 

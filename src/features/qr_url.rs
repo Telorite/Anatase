@@ -4,12 +4,7 @@ use std::{
     time::Duration,
 };
 
-use teloxide::{
-    adaptors::DefaultParseMode,
-    net::Download,
-    prelude::*,
-    types::{FileId, Message},
-};
+use teloxide::{adaptors::DefaultParseMode, prelude::*, types::Message};
 
 use crate::{
     db::url_evidence::{
@@ -22,7 +17,6 @@ use crate::{
         worker::{PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker},
     },
     state::AppState,
-    telegram::media::LimitedBytesWriter,
 };
 
 const QR_SCAN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -66,26 +60,26 @@ async fn download_and_decode_payloads(
     bot: &Bot,
     file_id: &str,
 ) -> Result<Vec<Vec<u8>>, QrDownloadError> {
-    let file = bot
-        .get_file(FileId(file_id.to_owned()))
-        .await
-        .map_err(|_| QrDownloadError::TelegramApi)?;
-    if usize::try_from(file.size).unwrap_or(usize::MAX) > nedobot_qr::MAX_COMPRESSED_BYTES {
-        return Err(QrDownloadError::FileTooLarge);
-    }
-    let mut writer = LimitedBytesWriter::new(nedobot_qr::MAX_COMPRESSED_BYTES);
-    bot.download_file(&file.path, &mut writer)
-        .await
-        .map_err(|_| QrDownloadError::Download)?;
-    run_bounded_qr_decode(writer.into_inner())
-        .await
-        .map_err(|error| {
-            if error == "decoder_join_failed" {
-                QrDownloadError::DecoderJoin
-            } else {
-                QrDownloadError::Decode
-            }
-        })
+    let bytes = crate::telegram::media::download_file_bounded(
+        bot,
+        file_id,
+        nedobot_qr::MAX_COMPRESSED_BYTES,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::telegram::media::BoundedDownloadError::TooLarge(_) => QrDownloadError::FileTooLarge,
+        crate::telegram::media::BoundedDownloadError::LookupFailed(_) => {
+            QrDownloadError::TelegramApi
+        }
+        crate::telegram::media::BoundedDownloadError::Failed(_) => QrDownloadError::Download,
+    })?;
+    run_bounded_qr_decode(bytes).await.map_err(|error| {
+        if error == "decoder_join_failed" {
+            QrDownloadError::DecoderJoin
+        } else {
+            QrDownloadError::Decode
+        }
+    })
 }
 
 pub async fn handle_qr_command(

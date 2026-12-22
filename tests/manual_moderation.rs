@@ -1091,3 +1091,382 @@ async fn unwarn_defaults_to_latest_and_only_explicit_all_revokes_every_warning()
 
     cleanup(&pool, &[user_id], &batch_ids).await;
 }
+
+#[tokio::test]
+#[ignore = "requires a migrated disposable PostgreSQL"]
+async fn simultaneous_undo_deliveries_revoke_one_warning_once() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let user = Utc::now().timestamp_micros();
+    let actor = user + 1;
+    let batch = create_batch(
+        &pool,
+        CHAT_ID,
+        actor,
+        MESSAGE_ID.fetch_add(1, Ordering::Relaxed),
+        "warn",
+    )
+    .await?;
+    let w = add_warning(
+        &pool,
+        batch.id,
+        CHAT_ID,
+        user,
+        actor,
+        std::time::Duration::from_secs(3600),
+        None,
+    )
+    .await?;
+    let undo = create_batch(
+        &pool,
+        CHAT_ID,
+        actor,
+        MESSAGE_ID.fetch_add(1, Ordering::Relaxed),
+        "undo",
+    )
+    .await?;
+    let claim = || claim_undo_action(&pool, undo.id, batch.id, w.action_id, actor);
+    let (a, b) = tokio::try_join!(claim(), claim())?;
+    assert!(matches!(
+        (a, b),
+        (UndoClaim::WarningRevoked, UndoClaim::Conflict)
+            | (UndoClaim::Conflict, UndoClaim::WarningRevoked)
+    ));
+    assert_eq!(claim().await?, UndoClaim::Conflict);
+    let count:i64=sqlx::query_scalar("select count(*) from manual_moderation_events where batch_id=$1 and action_id=$2 and event='revoked'").bind(undo.id).bind(w.action_id).fetch_one(&pool).await?;
+    assert_eq!(count, 1);
+    cleanup(&pool, &[user], &[batch.id, undo.id]).await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run against the disposable local test database"]
+async fn undo_facts_distinguish_inflight_restore_and_expiration() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let user = Utc::now().timestamp_micros() + 7_000_000_000;
+    let actor = user + 1;
+    let batch = |command| {
+        create_batch(
+            &pool,
+            CHAT_ID,
+            actor,
+            MESSAGE_ID.fetch_add(1, Ordering::Relaxed),
+            command,
+        )
+    };
+    let original = batch("mute").await?;
+    let undo = batch("undo").await?;
+    let restore = batch("undo").await?;
+    let later = batch("undo").await?;
+    let id = prepare_action(
+        &pool,
+        ActionPreparation {
+            batch_id: original.id,
+            chat_id: CHAT_ID,
+            target_user_id: user,
+            actor_user_id: actor,
+            action: "mute",
+            reason: None,
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            automatic: false,
+        },
+    )
+    .await?
+    .unwrap();
+    mark_action_succeeded(&pool, id).await?;
+    let claim = |attempt, target| claim_undo_action(&pool, attempt, target, id, actor);
+    assert_eq!(
+        claim(undo.id, original.id).await?,
+        UndoClaim::RestrictionClaimed
+    );
+    assert_eq!(claim(restore.id, original.id).await?, UndoClaim::Conflict);
+    assert!(start_undo_operation(&pool, undo.id, id).await?);
+    assert_eq!(claim(undo.id, original.id).await?, UndoClaim::Conflict);
+    finish_undo(&pool, undo.id, id, actor, true, false, false).await?;
+    for _ in 0..2 {
+        assert_eq!(
+            claim(restore.id, undo.id).await?,
+            UndoClaim::RestrictionReapplyClaimed
+        );
+    }
+    assert!(start_undo_operation(&pool, restore.id, id).await?);
+    finish_undo(&pool, restore.id, id, actor, true, false, true).await?;
+    sqlx::query(
+        "update manual_moderation_actions set created_at=now()-interval '1 hour',expires_at=now()-interval '1 second' where id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await?;
+    assert_eq!(claim(later.id, restore.id).await?, UndoClaim::Expired);
+    let facts: (String, Vec<String>) = sqlx::query_as(
+        "select status,array(select operation_kind::text from manual_moderation_operations
+        where action_id=$1 order by id) from manual_moderation_actions where id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(facts.0, "expired");
+    assert_eq!(facts.1, ["apply", "undo", "restore"]);
+    let abandoned = prepare_action(
+        &pool,
+        ActionPreparation {
+            batch_id: original.id,
+            chat_id: CHAT_ID,
+            target_user_id: user + 2,
+            actor_user_id: actor,
+            action: "mute",
+            reason: None,
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            automatic: false,
+        },
+    )
+    .await?
+    .unwrap();
+    sqlx::query("update manual_moderation_operations set lease_expires_at=now()-interval '1 second' where action_id=$1")
+        .bind(abandoned).execute(&pool).await?;
+    let fresh = batch("ban").await?;
+    let recovered:(String,String,i64)=sqlx::query_as("select a.status,o.status,
+         (select count(*) from manual_moderation_events where action_id=a.id and event='unknown')
+         from manual_moderation_actions a join manual_moderation_operations o on o.action_id=a.id where a.id=$1")
+        .bind(abandoned).fetch_one(&pool).await?;
+    assert_eq!(recovered, ("unknown".to_owned(), "unknown".to_owned(), 1));
+    cleanup(&pool, &[user + 2], &[fresh.id]).await;
+    cleanup(
+        &pool,
+        &[user],
+        &[original.id, undo.id, restore.id, later.id],
+    )
+    .await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run against the disposable local test database"]
+async fn undo_start_revalidates_expiry_and_status_under_target_lock() -> anyhow::Result<()> {
+    let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let user = Utc::now().timestamp_micros() + 9_000_000_000;
+    let actor = user + 1;
+    // Timestamp-derived source ids stay unique across reruns even if a
+    // previous failed attempt left residue behind.
+    let seq =
+        std::sync::atomic::AtomicI32::new((Utc::now().timestamp_micros() % 2_000_000_000) as i32);
+    let batch = |command| {
+        create_batch(
+            &pool,
+            CHAT_ID,
+            actor,
+            seq.fetch_add(1, Ordering::Relaxed),
+            command,
+        )
+    };
+    let original = batch("mute").await?;
+    let undo = batch("undo").await?;
+
+    // Expiry passes between claim commit and start: start must refuse,
+    // settle the operation as failed, and mark the action expired.
+    let expiring = prepare_action(
+        &pool,
+        ActionPreparation {
+            batch_id: original.id,
+            chat_id: CHAT_ID,
+            target_user_id: user,
+            actor_user_id: actor,
+            action: "mute",
+            reason: None,
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            automatic: false,
+        },
+    )
+    .await?
+    .unwrap();
+    mark_action_succeeded(&pool, expiring).await?;
+    assert_eq!(
+        claim_undo_action(&pool, undo.id, original.id, expiring, actor).await?,
+        UndoClaim::RestrictionClaimed
+    );
+    sqlx::query("update manual_moderation_actions set created_at=now()-interval '2 hours',expires_at=now()-interval '1 second' where id=$1")
+        .bind(expiring)
+        .execute(&pool)
+        .await?;
+    assert!(
+        !start_undo_operation(&pool, undo.id, expiring).await?,
+        "expired action must not start its undo effect"
+    );
+    let (action_status, operation_status): (String, String) = sqlx::query_as(
+        "select a.status,o.status from manual_moderation_actions a \
+         join manual_moderation_operations o on o.action_id=a.id \
+         where a.id=$1 and o.operation_kind='undo'",
+    )
+    .bind(expiring)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (action_status.as_str(), operation_status.as_str()),
+        ("expired", "failed")
+    );
+
+    // Status changes to superseded between claim and start: refuse too,
+    // and do not rewrite the superseding status.
+    let superseded_user = user + 10;
+    let superseded = prepare_action(
+        &pool,
+        ActionPreparation {
+            batch_id: original.id,
+            chat_id: CHAT_ID,
+            target_user_id: superseded_user,
+            actor_user_id: actor,
+            action: "mute",
+            reason: None,
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            automatic: false,
+        },
+    )
+    .await?
+    .unwrap();
+    mark_action_succeeded(&pool, superseded).await?;
+    assert_eq!(
+        claim_undo_action(&pool, undo.id, original.id, superseded, actor).await?,
+        UndoClaim::RestrictionClaimed
+    );
+    sqlx::query("update manual_moderation_actions set status='superseded' where id=$1")
+        .bind(superseded)
+        .execute(&pool)
+        .await?;
+    assert!(
+        !start_undo_operation(&pool, undo.id, superseded).await?,
+        "superseded action must not start its undo effect"
+    );
+    let (action_status, operation_status): (String, String) = sqlx::query_as(
+        "select a.status,o.status from manual_moderation_actions a \
+         join manual_moderation_operations o on o.action_id=a.id \
+         where a.id=$1 and o.operation_kind='undo'",
+    )
+    .bind(superseded)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (action_status.as_str(), operation_status.as_str()),
+        ("superseded", "failed")
+    );
+    // The refusal is audit-trailed, not just stamped on the operation.
+    let skipped_events: i64 = sqlx::query_scalar(
+        "select count(*) from manual_moderation_events where action_id=$1 and event='undo_skipped'",
+    )
+    .bind(superseded)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(skipped_events, 1);
+
+    // Latest-active: the unique partial index
+    // manual_moderation_one_applied_restriction_idx makes a second
+    // applied restriction for the same target impossible, so the
+    // latest-active branch is defense-in-depth. Exercise it by
+    // mutating the claimed row's kind out-of-band between claim and
+    // start: it no longer matches the applied-restriction set the
+    // latest query scans, so start must refuse and leave it applied.
+    let latest_user = user + 20;
+    let older = prepare_action(
+        &pool,
+        ActionPreparation {
+            batch_id: original.id,
+            chat_id: CHAT_ID,
+            target_user_id: latest_user,
+            actor_user_id: actor,
+            action: "mute",
+            reason: None,
+            expires_at: Some(Utc::now() + Duration::hours(2)),
+            automatic: false,
+        },
+    )
+    .await?
+    .unwrap();
+    mark_action_succeeded(&pool, older).await?;
+    assert_eq!(
+        claim_undo_action(&pool, undo.id, original.id, older, actor).await?,
+        UndoClaim::RestrictionClaimed
+    );
+    sqlx::query("update manual_moderation_actions set action='warn' where id=$1")
+        .bind(older)
+        .execute(&pool)
+        .await?;
+    assert!(
+        !start_undo_operation(&pool, undo.id, older).await?,
+        "non-latest action must not start its undo effect"
+    );
+    let older_status: String =
+        sqlx::query_scalar("select status from manual_moderation_actions where id=$1")
+            .bind(older)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(older_status, "applied");
+
+    // Double-start: a second start after a successful one returns
+    // false but must not settle the processing operation to failed.
+    let double_user = user + 30;
+    let undo2 = batch("undo").await?;
+    let normal = prepare_action(
+        &pool,
+        ActionPreparation {
+            batch_id: original.id,
+            chat_id: CHAT_ID,
+            target_user_id: double_user,
+            actor_user_id: actor,
+            action: "mute",
+            reason: None,
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            automatic: false,
+        },
+    )
+    .await?
+    .unwrap();
+    mark_action_succeeded(&pool, normal).await?;
+    assert_eq!(
+        claim_undo_action(&pool, undo2.id, original.id, normal, actor).await?,
+        UndoClaim::RestrictionClaimed
+    );
+    assert!(start_undo_operation(&pool, undo2.id, normal).await?);
+    assert!(!start_undo_operation(&pool, undo2.id, normal).await?);
+    let op_status: String = sqlx::query_scalar(
+        "select status from manual_moderation_operations where action_id=$1 and operation_kind='undo' order by id desc limit 1",
+    )
+    .bind(normal)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(op_status, "processing");
+    finish_undo(&pool, undo2.id, normal, actor, true, false, false).await?;
+
+    // Restore-kind: the revoked action expires in the claim->start
+    // window; start must refuse and flip revoked -> expired.
+    let restore = batch("undo").await?;
+    assert_eq!(
+        claim_undo_action(&pool, restore.id, undo2.id, normal, actor).await?,
+        UndoClaim::RestrictionReapplyClaimed
+    );
+    sqlx::query("update manual_moderation_actions set created_at=now()-interval '2 hours',expires_at=now()-interval '1 second' where id=$1")
+        .bind(normal)
+        .execute(&pool)
+        .await?;
+    assert!(
+        !start_undo_operation(&pool, restore.id, normal).await?,
+        "expired restore must not start its effect"
+    );
+    let (action_status, operation_status): (String, String) = sqlx::query_as(
+        "select a.status,o.status from manual_moderation_actions a \
+         join manual_moderation_operations o on o.action_id=a.id \
+         where a.id=$1 and o.operation_kind='restore'",
+    )
+    .bind(normal)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (action_status.as_str(), operation_status.as_str()),
+        ("expired", "failed")
+    );
+
+    cleanup(
+        &pool,
+        &[user, superseded_user, latest_user, double_user],
+        &[original.id, undo.id, undo2.id, restore.id],
+    )
+    .await;
+    Ok(())
+}

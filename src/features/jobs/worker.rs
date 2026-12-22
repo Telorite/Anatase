@@ -33,6 +33,7 @@ pub enum WorkerId {
     ProfileRefresh,
     ProfileRefreshReconciler,
     SpammerAvatarEmbedding,
+    StickerEmbedding,
     NewUserAudit,
     RiskCaptchaLifecycle,
     SpamReviewDelivery,
@@ -41,6 +42,10 @@ pub enum WorkerId {
     PostHistory,
     ChatRetrievalEmbedding,
     VoiceTranscription,
+    HealthArchive,
+    PollInbox,
+    OutgoingArchive,
+    UpdateInboxPrune,
     Unknown,
 }
 
@@ -57,6 +62,7 @@ impl WorkerId {
             Self::ProfileRefresh => "profile_refresh",
             Self::ProfileRefreshReconciler => "profile_refresh_reconciler",
             Self::SpammerAvatarEmbedding => "spammer_avatar_embedding",
+            Self::StickerEmbedding => "sticker_embedding",
             Self::NewUserAudit => "new_user_audit",
             Self::RiskCaptchaLifecycle => "risk_captcha_lifecycle",
             Self::SpamReviewDelivery => "spam_review_delivery",
@@ -65,6 +71,10 @@ impl WorkerId {
             Self::PostHistory => "post_history",
             Self::ChatRetrievalEmbedding => "chat_retrieval_embedding",
             Self::VoiceTranscription => "voice_transcription",
+            Self::PollInbox => "poll_inbox",
+            Self::OutgoingArchive => "outgoing_archive",
+            Self::UpdateInboxPrune => "update_inbox_prune",
+            Self::HealthArchive => "health_archive",
             Self::Unknown => "unknown",
         }
     }

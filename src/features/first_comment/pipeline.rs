@@ -20,7 +20,6 @@ use crate::features::first_comment::repo::{
     mark_operator_retry_post_comment_terminal_failed, mark_post_comment_delivery_unknown,
     mark_post_comment_pre_send_failed, mark_post_comment_send_rejected,
 };
-use crate::features::ingest::ingest_message;
 use crate::features::jobs::claim::CasResult;
 use crate::features::memory::service::load_relevant_memory_notes;
 use crate::features::search::repo::{
@@ -176,7 +175,12 @@ pub async fn process_claimed_post_comment_job(
     };
     match outcome {
         JobOutcome::Prepared(completed) => {
-            match deliver_prepared_post_comment(bot, state, job, completed).await? {
+            match crate::telegram::archive::scope(
+                state,
+                deliver_prepared_post_comment(bot, state, job, completed),
+            )
+            .await?
+            {
                 JobOutcome::LeaseLost => tracing::info!(
                     job_id = job.id,
                     "post comment worker lost its current delivery attempt"
@@ -239,15 +243,27 @@ async fn process_post_comment_job(
     let config = &state.config;
     let render_config =
         config.first_comment_render_config(job.discussion_chat_id, job.source_channel_id);
-    let image_base64 = download_photo_base64(bot, job.image_file_id.as_deref(), config)
-        .await
-        .map_err(|err| {
+    let image_base64 = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        download_photo_base64(bot, job.image_file_id.as_deref(), config),
+    )
+    .await
+    {
+        Err(_) => {
+            return Err(CommentFailure::new(
+                CommentErrorKind::ImageUnavailable,
+                "image_download_timeout",
+                "image download timed out".to_string(),
+            ));
+        }
+        Ok(result) => result.map_err(|err| {
             CommentFailure::new(
                 CommentErrorKind::ImageUnavailable,
                 "image_download",
                 format!("{err:#}"),
             )
-        })?;
+        })?,
+    };
     let chat_member_count = get_chat_member_count(bot, job.discussion_chat_id).await;
     let memory_notes = load_relevant_memory_notes(
         pool,
@@ -531,10 +547,30 @@ async fn deliver_prepared_post_comment(
         effect => return handle_post_comment_delivery_effect(state, job, effect).await,
     };
 
-    if let Err(err) = ingest_message(&state.pool, &sent, &state.config).await {
-        tracing::warn!(%err, message_id = sent.id.0, "failed to save bot comment message");
+    if !crate::telegram::archive::committed().await {
+        tracing::error!(
+            job_id = job.id,
+            message_id = sent.id.0,
+            "confirmed comment needs archive reconciliation, suppressing redelivery"
+        );
+        let Ok(Ok(applied)) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            mark_post_comment_delivery_unknown(&state.pool, job),
+        )
+        .await
+        else {
+            tracing::error!(
+                job_id = job.id,
+                "could not mark uncertain delivery, leaving sending lease for reconciliation"
+            );
+            return Ok(JobOutcome::LeaseLost);
+        };
+        return Ok(if applied == CasResult::Applied {
+            JobOutcome::Completed
+        } else {
+            JobOutcome::LeaseLost
+        });
     }
-
     finalize_completed_post_comment_job(bot, state, job, completed, sent.id.0).await
 }
 
@@ -568,7 +604,18 @@ async fn handle_post_comment_delivery_effect(
             }
         }
         SendFailure::DeliveryUnknown => {
-            let result = mark_post_comment_delivery_unknown(&state.pool, job).await?;
+            let Ok(Ok(result)) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                mark_post_comment_delivery_unknown(&state.pool, job),
+            )
+            .await
+            else {
+                tracing::error!(
+                    job_id = job.id,
+                    "could not mark uncertain delivery, leaving sending lease for reconciliation"
+                );
+                return Ok(JobOutcome::LeaseLost);
+            };
             if result == CasResult::Applied {
                 tracing::warn!(job_id = job.id, "post comment delivery outcome is unknown");
                 Ok(JobOutcome::Completed)

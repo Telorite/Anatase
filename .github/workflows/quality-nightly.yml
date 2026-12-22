@@ -23,6 +23,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Distinct job id on purpose: the release CI gate keys check-runs by
+  # name, and ci.yml has its own embedded-turso job for the release SHA.
+  embedded-turso-nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Exercise import, reopen, isolation and retrieval on real files
+        run: cargo +1.100.1 test --manifest-path testing/turso/Cargo.toml --locked --all-targets
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: embedded-turso-lock
+          path: testing/turso/Cargo.lock
+
   stress-and-mutation:
     runs-on: ubuntu-latest
     timeout-minutes: 75

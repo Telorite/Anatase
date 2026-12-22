@@ -1,4 +1,5 @@
 use anyhow::Context;
+use std::future::Future;
 use teloxide::{Bot, prelude::RequesterExt, types::ParseMode};
 use tg_ai_bot_teloxide::{
     config::Config,
@@ -10,7 +11,6 @@ use tg_ai_bot_teloxide::{
             inspect_post_comment_job, list_delivery_unknown_post_comment_jobs,
             mark_delivery_unknown_post_comment_delivered,
             mark_delivery_unknown_post_comment_failed,
-            mark_operator_retry_post_comment_terminal_failed,
         },
     },
     state::AppState,
@@ -46,7 +46,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let command = parse_args()?;
     let pool = build_pool().await?;
 
@@ -99,56 +99,75 @@ async fn main() -> anyhow::Result<()> {
             actor,
             reason,
         } => {
-            let Some(job) = claim_delivery_unknown_post_comment_for_operator_retry(
-                &pool,
-                job_id,
-                OperatorAuditParams {
-                    actor: &actor,
-                    reason: &reason,
+            let ((bot, state), job) = claim_after_preflight(
+                async {
+                    let config = Config::from_env()?;
+                    config.validate_runtime_secrets()?;
+                    let token = std::env::var("TELOXIDE_TOKEN")
+                        .ok()
+                        .filter(|token| !token.trim().is_empty())
+                        .context("TELOXIDE_TOKEN is missing")?;
+                    let bot = Bot::new(token).parse_mode(ParseMode::Html);
+                    let state = AppState::new(pool.clone(), config)
+                        .bind_archive_identity(bot.inner())
+                        .await
+                        .map_err(safe_identity_error)?;
+                    Ok((bot, state))
+                },
+                || {
+                    claim_delivery_unknown_post_comment_for_operator_retry(
+                        &pool,
+                        job_id,
+                        OperatorAuditParams {
+                            actor: &actor,
+                            reason: &reason,
+                        },
+                    )
                 },
             )
-            .await?
-            else {
+            .await?;
+            let Some(job) = job else {
                 anyhow::bail!(
                     "post comment job {job_id} is not delivery_unknown or was claimed by another operator"
                 );
             };
-
-            // Config and Bot are deliberately initialized only after the exact operator claim.
-            let config = match Config::from_env().and_then(|config| {
-                config.validate_runtime_secrets()?;
-                Ok(config)
-            }) {
-                Ok(config) => config,
-                Err(error) => {
-                    mark_operator_retry_post_comment_terminal_failed(
-                        &pool,
-                        &job,
-                        tg_ai_bot_teloxide::features::first_comment::repo::CommentErrorKind::Configuration,
-                    ).await?;
-                    return Err(error.context("operator retry claimed the job but runtime configuration is invalid; job was terminally failed"));
-                }
-            };
-            let token = match std::env::var("TELOXIDE_TOKEN") {
-                Ok(token) if !token.trim().is_empty() => token,
-                _ => {
-                    mark_operator_retry_post_comment_terminal_failed(
-                        &pool,
-                        &job,
-                        tg_ai_bot_teloxide::features::first_comment::repo::CommentErrorKind::Configuration,
-                    ).await?;
-                    anyhow::bail!(
-                        "operator retry claimed the job but TELOXIDE_TOKEN is missing; job was terminally failed"
-                    );
-                }
-            };
-            let state = AppState::new(pool.clone(), config);
-            let bot = Bot::new(token).parse_mode(ParseMode::Html);
             process_claimed_post_comment_job(&bot, &state, &job).await?;
             println!("operator retry processed post comment job {}", job.id);
         }
     }
     Ok(())
+}
+
+// The CLI can expose a safe category rather than an API body, request URL
+// or raw diagnostic chain. A new preflight attempt is a manual decision.
+fn safe_identity_error(error: anyhow::Error) -> anyhow::Error {
+    use teloxide::RequestError;
+    let category = match error.downcast_ref::<RequestError>() {
+        Some(RequestError::RetryAfter(seconds)) => {
+            return anyhow::anyhow!(
+                "operator retry could not verify bot identity (rate limited; retry after {seconds})"
+            );
+        }
+        Some(RequestError::Network(error)) if error.is_timeout() => "timeout",
+        Some(RequestError::Network(_)) => "network error",
+        Some(RequestError::Api(_)) => "Telegram rejected getMe",
+        Some(RequestError::InvalidJson { .. }) => "invalid Telegram response",
+        _ => "invalid bot identity",
+    };
+    anyhow::anyhow!("operator retry could not verify bot identity ({category})")
+}
+
+// Config and getMe are read-only preflight. In particular a timeout or
+// rate limit is not a failed delivery attempt and must never mutate the job.
+async fn claim_after_preflight<P, J, Claim>(
+    preflight: impl Future<Output = anyhow::Result<P>>,
+    claim: impl FnOnce() -> Claim,
+) -> anyhow::Result<(P, J)>
+where
+    Claim: Future<Output = anyhow::Result<J>>,
+{
+    let prepared = preflight.await?;
+    Ok((prepared, claim().await?))
 }
 
 fn print_job(
@@ -280,4 +299,69 @@ fn print_usage() {
     println!(
         "Usage:\n  reconcile_comment_delivery list [--limit 20]\n  reconcile_comment_delivery inspect --job-id ID\n  reconcile_comment_delivery mark-delivered --job-id ID --bot-comment-message-id ID --actor ACTOR --reason REASON\n  reconcile_comment_delivery mark-failed --job-id ID --actor ACTOR --reason REASON\n  reconcile_comment_delivery retry --job-id ID --actor ACTOR --reason REASON --acknowledge-duplicate-risk"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::ready};
+    use teloxide::prelude::Requester;
+
+    #[tokio::test]
+    async fn get_me_rate_limit_does_not_claim_operator_retry() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new().fallback(post(|| async {
+            Json(serde_json::json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 10",
+                "parameters": { "retry_after": 10 },
+            }))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?).parse()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let bot = Bot::new("777001:fixture").set_api_url(url);
+        let claims = Cell::new(0);
+        let result = claim_after_preflight(
+            async {
+                bot.get_me()
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .map_err(safe_identity_error)
+            },
+            || {
+                claims.set(claims.get() + 1);
+                ready(Ok(()))
+            },
+        )
+        .await;
+        server.abort();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("rate limited"));
+        assert!(!format!("{error:?}").contains("777001:fixture"));
+        assert_eq!(claims.get(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn valid_operator_preflight_claims_once_after_success() -> anyhow::Result<()> {
+        let prepared = Cell::new(false);
+        let claims = Cell::new(0);
+        let (identity, job) = claim_after_preflight(
+            async {
+                prepared.set(true);
+                Ok(777001)
+            },
+            || {
+                assert!(prepared.get());
+                claims.set(claims.get() + 1);
+                ready(Ok(Some(37)))
+            },
+        )
+        .await?;
+        assert_eq!((identity, job, claims.get()), (777001, Some(37), 1));
+        Ok(())
+    }
 }

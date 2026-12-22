@@ -86,6 +86,13 @@ pub fn qr_media_candidate(message: &Message) -> Option<QrMediaCandidate> {
 }
 
 pub async fn enqueue_qr_scan_job(pool: &PgPool, message: &Message) -> anyhow::Result<bool> {
+    enqueue_qr_scan_job_on(pool, message).await
+}
+
+pub(crate) async fn enqueue_qr_scan_job_on<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    message: &Message,
+) -> anyhow::Result<bool> {
     let Some(candidate) = qr_media_candidate(message) else {
         return Ok(false);
     };
@@ -99,13 +106,21 @@ pub async fn enqueue_qr_scan_job(pool: &PgPool, message: &Message) -> anyhow::Re
     .bind(message.id.0)
     .bind(candidate.file_id)
     .bind(candidate.file_unique_id)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(result.rows_affected() > 0)
 }
 
 pub async fn supersede_qr_scan_jobs(
     pool: &PgPool,
+    message: &Message,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    supersede_qr_scan_jobs_on(pool, message, enabled).await
+}
+
+pub(crate) async fn supersede_qr_scan_jobs_on<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     message: &Message,
     enabled: bool,
 ) -> anyhow::Result<()> {
@@ -124,7 +139,7 @@ pub async fn supersede_qr_scan_jobs(
     .bind(message.chat.id.0)
     .bind(message.id.0)
     .bind(current_id)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -277,6 +292,18 @@ pub async fn replace_message_url_evidence_with_qr(
     message: &Message,
     qr_urls: Option<&[String]>,
 ) -> anyhow::Result<usize> {
+    let mut tx = pool.begin().await?;
+    let total_count =
+        replace_message_url_evidence_in_transaction(&mut tx, message, qr_urls).await?;
+    tx.commit().await?;
+    Ok(total_count)
+}
+
+pub(crate) async fn replace_message_url_evidence_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    message: &Message,
+    qr_urls: Option<&[String]>,
+) -> anyhow::Result<usize> {
     let classified_qr_urls = qr_urls.map(|urls| {
         urls.iter()
             .cloned()
@@ -286,11 +313,7 @@ pub async fn replace_message_url_evidence_with_qr(
             })
             .collect::<Vec<_>>()
     });
-    let mut tx = pool.begin().await?;
-    let total_count =
-        UrlEvidenceStore::materialize(&mut tx, message, classified_qr_urls.as_deref()).await?;
-    tx.commit().await?;
-    Ok(total_count)
+    UrlEvidenceStore::materialize(tx, message, classified_qr_urls.as_deref()).await
 }
 
 /// Persists QR results only while this exact media revision still owns the lease.
@@ -302,6 +325,18 @@ pub async fn replace_qr_evidence_for_job(
     qr_urls: &[QrUrlEvidence],
 ) -> anyhow::Result<Option<usize>> {
     let mut tx = pool.begin().await?;
+    // Lock the message before its QR row, as confirmed message writes do.
+    let message_row: Option<(serde_json::Value, Option<i64>)> = sqlx::query_as(
+        "select raw_json, user_id from public.telegram_messages where chat_id = $1 and message_id = $2 for update",
+    )
+    .bind(job.chat_id)
+    .bind(job.message_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((raw_json, user_id)) = message_row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
     let lease_file_id: Option<String> = sqlx::query_scalar(
         "select file_unique_id from public.telegram_qr_scan_jobs where id = $1 and status = 'leased' and lease_generation = $2 for update",
     )
@@ -314,17 +349,6 @@ pub async fn replace_qr_evidence_for_job(
         return Ok(None);
     }
 
-    let message_row: Option<(serde_json::Value, Option<i64>)> = sqlx::query_as(
-        "select raw_json, user_id from public.telegram_messages where chat_id = $1 and message_id = $2 for update",
-    )
-    .bind(job.chat_id)
-    .bind(job.message_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((raw_json, user_id)) = message_row else {
-        tx.rollback().await?;
-        return Ok(None);
-    };
     let message: Message = crate::telegram::entities::deserialize_stored_message(raw_json)?;
     let current_file_id = qr_media_candidate(&message).map(|candidate| candidate.file_unique_id);
     if current_file_id.as_deref() != Some(job.file_unique_id.as_str()) {
@@ -424,7 +448,7 @@ pub async fn backfill_url_evidence(
             summary.unreadable += 1;
             continue;
         };
-        let count = teloxide_url::adapter::extract_from_message(&message).len();
+        let count = crate::telegram::url_targets::extract_message_evidence(&message).len();
         summary.references += count;
         if apply {
             replace_message_url_evidence(pool, &message).await?;
@@ -504,7 +528,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let found = teloxide_url::adapter::extract_from_message(&message);
+        let found = crate::telegram::url_targets::extract_message_evidence(&message);
         let row = encode(&found[0], 0, None).unwrap();
         assert_eq!(row.source, "telegram_entity");
         assert_eq!(row.kind, "url");

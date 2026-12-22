@@ -1,18 +1,8 @@
-use std::{
-    io,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use teloxide::{
-    net::Download,
-    prelude::{Bot, Requester},
-    types::FileId,
-};
-use tokio::io::AsyncWrite;
+use teloxide::prelude::Bot;
 
 use crate::{
     config::Config,
@@ -352,52 +342,21 @@ async fn mark_failed(
 }
 
 async fn download_avatar_base64(bot: &Bot, file_id: &str) -> Result<String, AvatarDownloadFailure> {
-    let file = bot
-        .get_file(FileId(file_id.to_string()))
+    let bytes = crate::telegram::media::download_file_bounded(bot, file_id, MAX_AVATAR_BYTES)
         .await
-        .map_err(|_| AvatarDownloadFailure::Failed)?;
-    if usize::try_from(file.size).unwrap_or(usize::MAX) > MAX_AVATAR_BYTES {
-        return Err(AvatarDownloadFailure::TooLarge);
-    }
-    let mut writer = BoundedAvatarWriter::default();
-    bot.download_file(&file.path, &mut writer)
-        .await
-        .map_err(|_| AvatarDownloadFailure::Failed)?;
-    let bytes = writer.bytes;
+        .map_err(|error| match error {
+            crate::telegram::media::BoundedDownloadError::TooLarge(_) => {
+                AvatarDownloadFailure::TooLarge
+            }
+            crate::telegram::media::BoundedDownloadError::Failed(_)
+            | crate::telegram::media::BoundedDownloadError::LookupFailed(_) => {
+                AvatarDownloadFailure::Failed
+            }
+        })?;
     if bytes.is_empty() {
         return Err(AvatarDownloadFailure::Failed);
     }
     Ok(BASE64.encode(bytes))
-}
-
-#[derive(Default)]
-struct BoundedAvatarWriter {
-    bytes: Vec<u8>,
-}
-
-impl AsyncWrite for BoundedAvatarWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buffer.len() > MAX_AVATAR_BYTES.saturating_sub(self.bytes.len()) {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "profile avatar exceeds configured limit",
-            )));
-        }
-        self.bytes.extend_from_slice(buffer);
-        Poll::Ready(Ok(buffer.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
 }
 
 use crate::features::jobs::policy::WorkerPollPolicy;

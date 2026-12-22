@@ -10,7 +10,7 @@ use tg_ai_bot_teloxide::{
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let mut requires_images = false;
     for argument in std::env::args().skip(1) {
         if argument == "--image" {
@@ -39,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
         &config,
         GenerateChatOptions {
             fallback_offset: 0,
-            route: "ask",
+            route: config.ask_agent_route(),
             system_prompt: Some("Диагностика native tools. Верни вызов inspect с query=test."),
             messages: vec![ChatMessage::user(MessageContent::from_parts(parts))],
             tools: Some(vec![tool]),

@@ -376,7 +376,7 @@ pub async fn process_next_setup(
         if unchanged {
             cleanup_after_delivery(bot, pool, &challenge).await?;
         } else {
-            set_status(pool, challenge.id, "overridden").await?;
+            set_status(pool, challenge.id, "overridden", challenge.setup_attempts).await?;
         }
         return Ok(true);
     }
@@ -462,7 +462,7 @@ async fn deliver_challenge(
     );
     set_message_sent(
         pool,
-        challenge.id,
+        challenge,
         sent.id.0,
         sent.ephemeral_message_id,
         ttl_seconds,
@@ -622,7 +622,7 @@ async fn retry_or_finish_setup(
         } else {
             "overridden"
         };
-        set_status(pool, challenge.id, status).await?;
+        set_status(pool, challenge.id, status, challenge.setup_attempts).await?;
         tracing::error!(
             chat_id = challenge.chat_id,
             user_id = challenge.user_id,
@@ -634,13 +634,23 @@ async fn retry_or_finish_setup(
     }
 
     let delay_seconds = setup_retry_delay_seconds(challenge.setup_attempts);
-    sqlx::query(
-        "update telegram_risk_captcha_challenges set status = 'preparing', setup_next_attempt_at = now() + ($2 * interval '1 second'), setup_lease_expires_at = null, setup_error_kind = 'setup_attempt_failed', updated_at = now() where id = $1 and status = 'setting_up'",
+    // Fence по setup_attempts: проигравший lease воркер не должен сбрасывать
+    // актуальный claim нового владельца обратно в preparing.
+    let updated = sqlx::query(
+        "update telegram_risk_captcha_challenges set status = 'preparing', setup_next_attempt_at = now() + ($2 * interval '1 second'), setup_lease_expires_at = null, setup_error_kind = 'setup_attempt_failed', updated_at = now() where id = $1 and status = 'setting_up' and setup_attempts = $3",
     )
     .bind(challenge.id)
     .bind(delay_seconds)
+    .bind(challenge.setup_attempts)
     .execute(pool)
     .await?;
+    if updated.rows_affected() == 0 {
+        tracing::debug!(
+            challenge_id = %challenge.id,
+            attempts = challenge.setup_attempts,
+            "risk captcha setup retry lost its lease fence"
+        );
+    }
     Ok(())
 }
 
@@ -1528,21 +1538,44 @@ fn decode_challenge(row: PgRow) -> anyhow::Result<CaptchaChallenge> {
 
 async fn set_message_sent(
     pool: &PgPool,
-    id: Uuid,
+    challenge: &CaptchaChallenge,
     message_id: i32,
     ephemeral_message_id: Option<i32>,
     ttl_seconds: i64,
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        "update telegram_risk_captcha_challenges set status = 'pending', message_id = coalesce(message_id, $2), ephemeral_message_id = coalesce(ephemeral_message_id, $3), expires_at = coalesce(expires_at, now() + ($4 * interval '1 second')), setup_lease_expires_at = null, setup_error_kind = null, updated_at = now() where id = $1 and status in ('preparing', 'setting_up', 'pending')",
-    )
-    .bind(id)
-    .bind(message_id)
-    .bind(ephemeral_message_id)
-    .bind(ttl_seconds)
-    .execute(pool)
-    .await?;
-    Ok(())
+    // The ephemeral card is already delivered at this point. A transient
+    // DB error here must be retried locally first: propagating it sends
+    // the user a duplicate card on setup retry (Telegram has no
+    // idempotency key) while coalesce() keeps the first message id.
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let result = sqlx::query(
+            "update telegram_risk_captcha_challenges set status = 'pending', message_id = coalesce(message_id, $2), ephemeral_message_id = coalesce(ephemeral_message_id, $3), expires_at = coalesce(expires_at, now() + ($4 * interval '1 second')), setup_lease_expires_at = null, setup_error_kind = null, updated_at = now() where id = $1 and status in ('preparing', 'setting_up', 'pending') and setup_attempts = $5",
+        )
+        .bind(challenge.id)
+        .bind(message_id)
+        .bind(ephemeral_message_id)
+        .bind(ttl_seconds)
+        .bind(challenge.setup_attempts)
+        .execute(pool)
+        .await;
+        match result {
+            Ok(updated) => {
+                anyhow::ensure!(
+                    updated.rows_affected() == 1,
+                    "captcha challenge left the sendable state before its message was recorded"
+                );
+                return Ok(());
+            }
+            Err(error) if attempt < 3 => {
+                let diagnosed = anyhow::Error::new(error);
+                crate::engine::diagnose("risk_captcha_record_sent", &diagnosed);
+                tokio::time::sleep(std::time::Duration::from_millis(100 << (attempt - 1))).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 async fn mark_restriction_applied_in_tx(
@@ -1578,14 +1611,27 @@ async fn set_status_in_tx(
     Ok(())
 }
 
-async fn set_status(pool: &PgPool, id: Uuid, status: &str) -> anyhow::Result<()> {
-    sqlx::query(
-        "update telegram_risk_captcha_challenges set status = $2, setup_lease_expires_at = null, updated_at = now() where id = $1 and status not in ('passed', 'failed', 'overridden', 'setup_failed')",
+async fn set_status(
+    pool: &PgPool,
+    id: Uuid,
+    status: &str,
+    setup_attempts: i32,
+) -> anyhow::Result<()> {
+    let updated = sqlx::query(
+        "update telegram_risk_captcha_challenges set status = $2, setup_lease_expires_at = null, updated_at = now() where id = $1 and status not in ('passed', 'failed', 'overridden', 'setup_failed') and setup_attempts = $3",
     )
     .bind(id)
     .bind(status)
+    .bind(setup_attempts)
     .execute(pool)
     .await?;
+    if updated.rows_affected() == 0 {
+        tracing::debug!(
+            challenge_id = %id,
+            attempts = setup_attempts,
+            "risk captcha status transition lost its lease fence"
+        );
+    }
     Ok(())
 }
 

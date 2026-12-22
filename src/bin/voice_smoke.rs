@@ -24,7 +24,7 @@ type VoiceJobRow = (
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     ensure_latest_argument()?;
 
     let config = Config::from_env()?;

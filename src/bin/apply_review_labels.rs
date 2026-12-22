@@ -122,12 +122,13 @@ async fn apply(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let mut args = std::env::args().skip(1);
     let mut chat_id: Option<i64> = None;
     let mut operator_id: Option<i64> = None;
     let mut input: Option<PathBuf> = None;
     let mut dry_run = false;
+    let mut confirm_write = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--chat-id" => {
@@ -152,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
                 )
             }
             "--dry-run" => dry_run = true,
+            "--confirm-write" => confirm_write = true,
             other => anyhow::bail!("unknown arg {other:?}"),
         }
     }
@@ -167,10 +169,26 @@ async fn main() -> anyhow::Result<()> {
         spam,
         decisions.len() - spam
     );
+    // Identity and chat are validated even for dry runs: a destructive
+    // labelling tool must not accept arbitrary ids silently. Writes
+    // additionally require an explicit --confirm-write acknowledgement.
+    let config = Config::from_env()?;
+    anyhow::ensure!(
+        config.chat_by_id(chat_id).is_some(),
+        "--chat-id {chat_id} is not a configured chat"
+    );
+    anyhow::ensure!(
+        config.owner_telegram_id == Some(operator_id)
+            || config.reviewer_user_ids().contains(&operator_id),
+        "--operator-id {operator_id} is neither the instance owner nor a configured reviewer"
+    );
     if dry_run {
         return Ok(());
     }
-    let config = Config::from_env()?;
+    anyhow::ensure!(
+        confirm_write,
+        "refusing to write labels without --confirm-write (or pass --dry-run)"
+    );
     let pool = build_pool().await?;
     apply(
         &pool,

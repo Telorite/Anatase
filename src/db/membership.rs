@@ -50,6 +50,15 @@ pub async fn record_confirmed_membership(
     user_id: i64,
     observed_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
+    record_confirmed_membership_on(pool, chat_id, user_id, observed_at).await
+}
+
+pub(crate) async fn record_confirmed_membership_on<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    chat_id: i64,
+    user_id: i64,
+    observed_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
     sqlx::query(
         r#"insert into telegram_chat_users
              (chat_id,telegram_user_id,membership_first_confirmed_at,membership_last_confirmed_at)
@@ -57,7 +66,7 @@ pub async fn record_confirmed_membership(
            on conflict (chat_id,telegram_user_id) do update set
              membership_first_confirmed_at=least(telegram_chat_users.membership_first_confirmed_at,$3),
              membership_last_confirmed_at=greatest(telegram_chat_users.membership_last_confirmed_at,$3)"#,
-    ).bind(chat_id).bind(user_id).bind(observed_at).execute(pool).await?;
+    ).bind(chat_id).bind(user_id).bind(observed_at).execute(executor).await?;
     Ok(())
 }
 
@@ -94,20 +103,41 @@ pub async fn observe_member(
 }
 
 pub async fn observe_service_message(pool: &PgPool, message: &Message) -> anyhow::Result<()> {
-    if !message.chat.is_group() && !message.chat.is_supergroup() {
-        return Ok(());
-    }
-    if let Some(users) = message.new_chat_members() {
-        for user in users {
-            record_confirmed_membership(pool, message.chat.id.0, user.id.0 as i64, message.date)
-                .await?;
-        }
-    }
-    if let Some(user) = message.left_chat_member() {
-        record_confirmed_membership(pool, message.chat.id.0, user.id.0 as i64, message.date)
-            .await?;
+    for user in membership_users(message) {
+        record_confirmed_membership(
+            pool,
+            message.chat.id.0,
+            user.id.0 as i64,
+            crate::telegram::entities::timestamp_to_chrono(message.date),
+        )
+        .await?;
     }
     Ok(())
+}
+
+pub(crate) async fn observe_service_message_on(
+    connection: &mut sqlx::PgConnection,
+    message: &Message,
+) -> anyhow::Result<()> {
+    for user in membership_users(message) {
+        record_confirmed_membership_on(
+            &mut *connection,
+            message.chat.id.0,
+            user.id.0 as i64,
+            crate::telegram::entities::timestamp_to_chrono(message.date),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn membership_users(message: &Message) -> impl Iterator<Item = &teloxide::types::User> {
+    message
+        .new_chat_members()
+        .unwrap_or_default()
+        .iter()
+        .chain(message.left_chat_member())
+        .filter(move |_| message.chat.is_group() || message.chat.is_supergroup())
 }
 
 #[cfg(test)]

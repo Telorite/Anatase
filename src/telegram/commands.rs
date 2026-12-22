@@ -1,3 +1,10 @@
+#[cfg(test)]
+use anatase_commands::StatsRender;
+pub use anatase_commands::{Output, PeriodArgs, TopArgs, UserStatsArgs, WordArgs};
+#[cfg(test)]
+pub(crate) use anatase_commands::{
+    parse_top_word_args, parse_user_stats_args, status_period_from_args,
+};
 use teloxide::utils::command::BotCommands;
 
 #[cfg(test)]
@@ -20,7 +27,7 @@ mod top_word_tests {
     fn topword_command_parses_the_word_and_render_flag() {
         assert!(matches!(
             Command::parse("/topword амудятел -p", "nedobot"),
-            Ok(Command::TopWord(args)) if args == "амудятел -p"
+            Ok(Command::TopWord(args)) if args.word.as_deref()==Some("амудятел") && args.output.render==crate::features::stats::types::StatsRender::Html
         ));
     }
 
@@ -87,131 +94,115 @@ mod top_word_tests {
 #[derive(BotCommands, Clone)]
 #[command(rename_rule = "snake_case")]
 pub enum Command {
-    #[command(description = "показать это меню")]
+    #[command(description = "список команд")]
     Help,
-    #[command(description = "диагностика бота; /ping [full|probe]")]
+    #[command(description = "проверить, отвечает ли бот")]
     Ping(String),
-    #[command(description = "проверить подключение к базе")]
+    #[command(description = "проверить базу")]
     Db,
-    #[command(description = "показать custom_emoji_id из сообщения")]
+    #[command(description = "показать ID эмодзи из сообщения")]
     EmojiIds,
     #[cfg(feature = "emoji")]
-    #[command(description = "показать premium emoji из сообщения reply")]
+    #[command(description = "показать премиум-эмодзи из сообщения")]
     Emoji,
     #[cfg(feature = "moderation")]
-    #[command(description = "прочитать QR-коды из изображения reply")]
+    #[command(description = "прочитать QR-код на картинке")]
     Qr,
     #[cfg(feature = "auto-comment")]
-    #[command(description = "проверить формат первого комментария")]
+    #[command(description = "проверить вид первого комментария")]
     FormatTest(String),
-    #[command(description = "показать последние заметки памяти")]
+    #[command(description = "последние заметки о постах")]
     Memory,
     #[cfg(feature = "voice")]
-    #[command(description = "расшифровать voice, audio или кружок в reply")]
+    #[command(description = "расшифровать голосовое, аудиофайл или кружок (ответом)")]
     Transcribe,
     #[cfg(feature = "ask")]
-    #[command(description = "спросить помощника по истории чата; /ask <вопрос>")]
+    #[command(description = "задать вопрос по истории чата")]
     Ask(String),
     #[cfg(feature = "ask")]
-    #[command(description = "забыть твою память этого диалога")]
+    #[command(description = "удалить сохранённый контекст диалога")]
     Forget(String),
     #[cfg(feature = "ask")]
-    #[command(description = "добавить общую заметку чата; /chat_note <текст>")]
+    #[command(description = "добавить заметку для чата")]
     ChatNote(String),
     #[cfg(feature = "ask")]
-    #[command(description = "добавить заметку о пользователе reply; /user_note <текст>")]
+    #[command(description = "ответь на сообщение участника с текстом заметки")]
     UserNote(String),
     #[cfg(feature = "moderation")]
-    #[command(description = "пожаловаться на сообщение reply; /report [причина]")]
+    #[command(description = "ответь на сообщение, чтобы пожаловаться")]
     Report(String),
     #[cfg(feature = "moderation")]
-    #[command(description = "пометить сообщение reply как не спам (reviewer)")]
+    #[command(description = "ответь на сообщение, чтобы отметить его как не спам")]
     Notspam(String),
     #[cfg(feature = "manual-moderation")]
-    #[command(
-        description = "ограничить участника на 1 день или указанный срок; причина необязательна"
-    )]
+    #[command(description = "ограничить участника (по умолчанию на день)")]
     Mute(String),
     #[cfg(feature = "manual-moderation")]
-    #[command(
-        description = "забанить участника навсегда или на указанный срок; причина необязательна"
-    )]
+    #[command(description = "заблокировать участника (по умолчанию навсегда)")]
     Ban(String),
     #[cfg(feature = "manual-moderation")]
     #[command(
-        description = "выдать предупреждение; три активных предупреждения дают мут на 5 дней"
+        description = "предупредить участника; три активных предупреждения дают мут на 5 дней"
     )]
     Warn(String),
     #[cfg(feature = "manual-moderation")]
-    #[command(description = "снять выданный ботом mute")]
+    #[command(description = "снять ограничение бота")]
     Unmute(String),
     #[cfg(feature = "manual-moderation")]
-    #[command(description = "снять выданный ботом ban")]
+    #[command(description = "снять бан бота")]
     Unban(String),
     #[cfg(feature = "manual-moderation")]
-    #[command(description = "отозвать предупреждения: /unwarn [цель] [#id|all]")]
+    #[command(description = "снять предупреждение по номеру или все")]
     Unwarn(String),
     #[cfg(feature = "manual-moderation")]
-    #[command(description = "показать предупреждения участника: /warns <id|username> или reply")]
+    #[command(description = "предупреждения участника")]
     Warns(String),
     #[cfg(feature = "manual-moderation")]
-    #[command(description = "показать журнал модерации: /modlog [цель] [лимит]")]
+    #[command(description = "журнал модерации")]
     Modlog(String),
     #[cfg(feature = "manual-moderation")]
-    #[command(description = "отменить последнюю свою команду модерации в этом чате")]
+    #[command(description = "отменить своё последнее действие модерации")]
     Undo,
     #[cfg(feature = "manual-moderation")]
     #[command(
         rename = "channelops",
-        description = "показать или подтвердить незавершённые операции с каналами: /channelops [id applied|not_applied]"
+        description = "проверить незавершённые действия с каналами"
     )]
     ChannelOps(String),
-    #[command(description = "статистика за текущий день с 05:00 МСК; [-r|-p] [-e]")]
-    StatsDay(String),
-    #[command(description = "статистика за текущую неделю с понедельника 05:00 МСК; [-r|-p] [-e]")]
-    StatsWeek(String),
-    #[command(description = "статистика за текущий месяц с 1 числа 05:00 МСК; [-r|-p] [-e]")]
-    StatsMonth(String),
+    #[command(description = "статистика за сегодня с 05:00 МСК")]
+    StatsDay(Output),
+    #[command(description = "статистика с понедельника, 05:00 МСК")]
+    StatsWeek(Output),
+    #[command(description = "статистика с 1-го числа, 05:00 МСК")]
+    StatsMonth(Output),
     #[command(
         rename = "status",
-        description = "статистика: /status day|week|month [-r|-p] [-e]"
+        description = "статистика чата: day, week или month"
     )]
-    Status(String),
+    Status(PeriodArgs),
     #[command(
         rename = "topmsg",
-        description = "топ 20 пользователей по сообщениям; [-r|-p] [-e]"
+        description = "кто писал больше всех, например /topmsg 7d"
     )]
-    TopMsg(String),
-    #[command(
-        rename = "topword",
-        description = "топ 20 пользователей по употреблению слова; /topword <слово> [-r|-p] [-e]"
-    )]
-    TopWord(String),
+    TopMsg(TopArgs),
+    #[command(rename = "topword", description = "кто писал слово или фразу")]
+    TopWord(WordArgs),
     #[command(
         rename = "topreact",
-        description = "топ 20 сообщений по реакциям со ссылками; [-r|-p] [-e]"
+        description = "сообщения с наибольшим числом реакций"
     )]
-    TopReact(String),
-    #[command(
-        rename = "bottommsg",
-        description = "20 самых молчаливых пользователей; [-r|-p] [-e]"
-    )]
-    BottomMsg(String),
+    TopReact(Output),
+    #[command(rename = "bottommsg", description = "кто писал меньше всех")]
+    BottomMsg(Output),
     #[command(
         rename = "userstats",
-        description = "статистика пользователя: /userstats <id|username> [-r|-p] [-e], или reply на сообщение"
+        description = "статистика участника: ответь на сообщение или укажи @имя"
     )]
-    UserStats(String),
-    #[command(
-        rename = "userstatus",
-        description = "alias /userstats: /userstatus <id|username> [-r|-p] [-e], или reply"
-    )]
-    UserStatus(String),
-    #[command(
-        rename = "me",
-        description = "своя статистика: /me [-r|-p] [-e]; явная цель /me <id|username> — как /userstats"
-    )]
-    Me(String),
+    UserStats(UserStatsArgs),
+    #[command(rename = "userstatus", description = "то же, что /userstats")]
+    UserStatus(UserStatsArgs),
+    #[command(rename = "me", description = "твоя статистика")]
+    Me(UserStatsArgs),
 }
 
 #[cfg(all(test, feature = "moderation"))]
@@ -252,6 +243,25 @@ mod manual_moderation_tests {
 mod command_inventory_tests {
     use super::Command;
     use teloxide::utils::command::BotCommands;
+
+    #[test]
+    fn public_command_descriptions_are_short_and_user_facing() {
+        let commands = Command::bot_commands();
+        assert!(!commands.is_empty());
+        for command in commands {
+            let text = command.description;
+            assert_eq!(text, text.trim(), "/{}", command.command);
+            assert!(
+                (1..=90).contains(&text.chars().count()),
+                "/{}",
+                command.command
+            );
+            assert!(!text.contains('\n'), "/{}", command.command);
+            for clutter in ["reply", "alias", "custom_emoji_id", "[-r|-p]"] {
+                assert!(!text.contains(clutter), "/{}: {text}", command.command);
+            }
+        }
+    }
 
     #[test]
     fn ungated_commands_remain_parseable() {
@@ -357,5 +367,21 @@ mod command_inventory_tests {
     #[test]
     fn format_test_command_is_not_registered_without_auto_comment_feature() {
         assert!(Command::parse("/format_test synthetic", "nedobot").is_err());
+    }
+}
+
+#[test]
+fn addressed_alias_and_flags_keep_the_same_target() {
+    for name in ["userstats", "userstatus", "me"] {
+        let input = format!("/{name}@NedoBot -r -e @name --plain");
+        let (Command::UserStats(a) | Command::UserStatus(a) | Command::Me(a)) =
+            Command::parse(&input, "nedobot").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(a.target.as_deref(), Some("@name"));
+        assert!(a.ephemeral);
+        assert_eq!(a.render, StatsRender::Html);
+        assert!(Command::parse(&input, "someone_else").is_err());
     }
 }

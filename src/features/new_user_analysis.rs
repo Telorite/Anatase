@@ -1216,7 +1216,7 @@ mod tests {
         );
         assert_eq!(
             revision_hash,
-            "8e0f519a2d64ad8af10cbc7e1a07c939e4611753a2582abe3e1c2b698d6d2e11"
+            "1cb34ff99141d61b421b6ca7aad1d9c3b08aff5219728f101e6c5b1592e7666f"
         );
         assert_eq!(snapshot["profile"]["username"], "reader_42");
         assert_eq!(
@@ -1241,6 +1241,27 @@ mod tests {
         assert_eq!(
             bounded_audit_text(Some("(telegram.me/+secret)")),
             Some("[link]".to_string())
+        );
+        // Bare invite tokens, e-mails and non-http schemes must not leak
+        // into audit input or the external decision provider.
+        for secret in [
+            "telegram.dog/+SECRETTOKEN",
+            "example.org/invite/SECRETTOKEN",
+            "victim@example.org",
+            "tg://resolve?domain=private_channel",
+            "t.me/+baretoken",
+            "example.org",
+        ] {
+            assert_eq!(
+                bounded_audit_text(Some(&format!("hi {secret} there"))),
+                Some("hi [link] there".to_string()),
+                "{secret} must be redacted"
+            );
+        }
+        // Ordinary prose survives untouched (numbers are not hosts).
+        assert_eq!(
+            bounded_audit_text(Some("price 3.14 and version 1.2.3 today")),
+            Some("price 3.14 and version 1.2.3 today".to_string())
         );
     }
 

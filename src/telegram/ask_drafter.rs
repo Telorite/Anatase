@@ -29,10 +29,8 @@ impl AskDrafterBackend {
         use_native_draft: bool,
         reply_parameters: ReplyParameters,
     ) -> Self {
-        if use_native_draft {
-            Self::Native(Box::new(
-                NativeRichBackend::new(bot, user_id).reply_parameters(reply_parameters),
-            ))
+        if use_native_draft && let Ok(backend) = NativeRichBackend::new(bot.clone(), user_id) {
+            Self::Native(Box::new(backend.reply_parameters(reply_parameters)))
         } else {
             Self::Edit(Box::new(
                 RichEditInPlaceBackend::new(bot.inner().clone(), chat_id)

@@ -169,6 +169,48 @@ pub struct MessageSearchPage {
     pub scan_limit_reached: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PollOption {
+    pub index: i32,
+    pub text: Option<String>,
+    pub text_entities: Vec<serde_json::Value>,
+    pub snapshot_voter_count: Option<i64>,
+    pub voter_count: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChatPoll {
+    pub question: String,
+    pub question_entities: Vec<serde_json::Value>,
+    pub description: Option<String>,
+    pub description_entities: Vec<serde_json::Value>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub is_closed: Option<bool>,
+    pub is_anonymous: Option<bool>,
+    pub allows_multiple_answers: Option<bool>,
+    pub allows_revoting: Option<bool>,
+    pub members_only: Option<bool>,
+    pub has_media: Option<bool>,
+    pub options: Vec<PollOption>,
+    pub snapshot_at: Option<DateTime<Utc>>,
+    pub last_delta_at: Option<DateTime<Utc>>,
+    pub origin: String,
+    pub source: String,
+    #[serde(default)]
+    pub freshness: String,
+    #[serde(default = "poll_visibility")]
+    pub visibility: String,
+    pub snapshot_voter_count: Option<i64>,
+    pub snapshot_selection_count: Option<i64>,
+    pub total_voter_count: Option<i64>,
+    pub selection_count: Option<i64>,
+}
+
+fn poll_visibility() -> String {
+    "Bot API snapshots only. Updates cover bot-sent or manually stopped polls. Individual votes are limited to non-anonymous polls sent by this bot. Open counts and option lists may be incomplete.".into()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ChatMessage {
     pub message_id: i32,
@@ -186,6 +228,8 @@ pub struct ChatMessage {
     /// Sanitized first page of typed Telegram RichMessage blocks, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rich_message: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll: Option<ChatPoll>,
     /// Safe attachment-kind flags from the reviewed public message projection.
     pub media: ChatMediaFlags,
     /// Latest delivered voice transcription, kept separate from Telegram text.
@@ -312,6 +356,7 @@ mod response_schema_tests {
             forwarded_from: None,
             text: "hello".to_owned(),
             rich_message,
+            poll: None,
             media: ChatMediaFlags {
                 photo: true,
                 video: false,

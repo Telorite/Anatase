@@ -190,7 +190,7 @@ impl MessageRevision {
     pub fn from_message(message: &Message) -> Self {
         match message.edit_date() {
             Some(edit_date) => Self::Edited {
-                edit_date_unix: Some(edit_date.timestamp()),
+                edit_date_unix: Some(edit_date.as_second()),
             },
             None => Self::Original,
         }
@@ -953,5 +953,38 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["https://example.org/legacy"]
         );
+    }
+}
+
+/// Preserve the exact instant across the Telorite Jiff → Chrono/SQLx boundary.
+/// Jiff nanoseconds are signed; Euclidean division handles pre-epoch values.
+pub(crate) fn timestamp_to_chrono(
+    value: teloxide::types::Timestamp,
+) -> chrono::DateTime<chrono::Utc> {
+    let n = value.as_nanosecond();
+    let seconds = n.div_euclid(1_000_000_000);
+    let nanos = n.rem_euclid(1_000_000_000);
+    chrono::DateTime::from_timestamp(seconds as i64, nanos as u32)
+        .expect("Jiff timestamp range fits Chrono")
+}
+
+#[cfg(test)]
+mod timestamp_bridge_tests {
+    #[test]
+    fn jiff_bridge_preserves_full_range_and_subseconds() {
+        use teloxide::types::Timestamp;
+        for value in [
+            Timestamp::MIN,
+            Timestamp::MAX,
+            Timestamp::UNIX_EPOCH,
+            Timestamp::from_nanosecond(-1).unwrap(),
+            Timestamp::from_nanosecond(-1_500_000_001).unwrap(),
+            Timestamp::from_nanosecond(1_500_000_001).unwrap(),
+        ] {
+            let chrono = super::timestamp_to_chrono(value);
+            let actual = i128::from(chrono.timestamp()) * 1_000_000_000
+                + i128::from(chrono.timestamp_subsec_nanos());
+            assert_eq!(actual, value.as_nanosecond());
+        }
     }
 }

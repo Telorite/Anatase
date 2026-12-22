@@ -49,7 +49,16 @@ const RETIRED_LEGACY_VIEWS: &[&str] = &[
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
+    if env::args()
+        .skip(1)
+        .any(|arg| arg == "-h" || arg == "--help")
+    {
+        println!(
+            "Usage: generate_mcp_db_manifest [output.toml]  (default: config/mcp_db_manifest.toml)"
+        );
+        return Ok(());
+    }
     let database_url = env::var("DATABASE_URL")
         .or_else(|_| env::var("ASK_DATABASE_URL"))
         .context("DATABASE_URL or ASK_DATABASE_URL is required")?;
@@ -59,9 +68,14 @@ async fn main() -> anyhow::Result<()> {
         bail!("LLM_PROFILES_PATH must not be empty");
     }
     let configured_scope = load_mcp_instance_settings(&profile_path)?.scope;
-    let output = env::args()
-        .nth(1)
+    let mut cli_args = env::args().skip(1);
+    let output = cli_args
+        .next()
         .unwrap_or_else(|| "config/mcp_db_manifest.toml".into());
+    anyhow::ensure!(
+        cli_args.next().is_none(),
+        "unexpected extra arguments; pass at most one output path"
+    );
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .connect(&database_url)

@@ -395,8 +395,11 @@ running/internal hashes совпали с artifact, Rust ERROR и journal priori
 foreign/forged scope и private memory rejection. Подключённый публичный HTTPS
 MCP также выполнил own-scope SELECT.
 
-В **обоих публичных community** включён нативный `gemini-decision-1` в shadow,
-с аватаром при доступной versioned фотографии, budget=30 попыток/час/instance,
+В **обоих публичных community** включён нативный Decision в shadow
+(мигрировано на `gemini-decision-2`, policy `decision-score-v5`; дефолты в
+коде: budget=600 попыток/час/instance, первые 3 текста новичка — живой
+инстанс-конфиг может отличаться и требует перенастройки под новую модель),
+с аватаром при доступной versioned фотографии,
 backlog≤100. Existing env/secrets, billing, generative routes, enforcement,
 captcha и review-delivery flags сохранены. Слабый work/contact сигнал не
 short-circuit прежний аудит и не передаётся generative judge.
@@ -1703,6 +1706,31 @@ GET могут быть нормальным результатом: health-chec
 создать annotated tag на утверждённый коммит `main`. Запускать workflow с
 `main`, передав тег как `ref`. Публикация тега фиксирует кандидата, а не
 успех выкладки; факт выкладки подтверждают restart, smoke и запись релиза.
+Release workflow перед сборкой проверяет, что required CI checks (`unit`,
+`features`, `postgres`, `fuzz`, `embedded-turso`) завершились успешно именно
+на собираемом SHA, и без этого отказывает (fail-closed); поэтому тег ставить
+только после зелёного CI на этом точном коммите `main` — сам по себе push тега
+CI не запускает. Скрипт гейта скачивается из коммита запуска workflow, а не из
+кандидатного дерева. Старые SHA без сохранённых check-runs через этот workflow
+не пересобираются — для rollback использовать ранее собранный артефакт; SHA,
+чью историю CI-чеков мог загрязнить ночной `embedded-turso` до его
+переименования в `embedded-turso-nightly`, тегом не помечать.
+
+Staging-промоушн (тот же артефакт, что уйдёт в прод): собрать бандл
+(`release_bundle.sh pack` + `BUILD_INFO.txt` с хэшем `Cargo.lock` +
+перегенерация `SHA256SUMS` + `verify`), выгрузить в изолированный staging
+(отдельный каталог и отдельный PostgreSQL-контейнер с лимитом памяти на
+loopback-порту; прод-сервисы, прод-БД и их контейнеры не трогать), на staging
+верифицировать бандл, прогнать `scripts/two_db_rehearsal.py` и
+`scripts/e2e_mock_gate.py` release-бинарями бандла, записать
+promotion-record (SHA коммита, хэш `SHA256SUMS`, результаты) в staging-каталог.
+Такой прогон выполнен 2026-12-15 на `vps-153`
+(`/opt/anatase-staging/promotion-record.txt`); контейнер остановлен после
+прогона, данные staging-БД сохранены в volume для повторных прогонов.
+Там же на временных staging-юнитах проверен systemd-цикл: cold start,
+SIGKILL с `Restart=on-failure`, failed-start при неверной привязке БД
+(StartLimit → failed) и восстановление после исправления env
+(`docs/systemd-drill.log`); юниты после дрилла удалены.
 
 ```bash
 git tag -a deploy-YYYY-MM-DD-scope <merged-main-sha> \
@@ -1714,19 +1742,30 @@ git push origin deploy-YYYY-MM-DD-scope
 TOML-профиля в закрытый каталог под `/var/backups/nedobot`, проверяет копии и
 выводит путь в журнал. `ABSENT`, если есть, перечисляет бинарники, которых до
 установки не было. Во время rollout workflow меняет в `.env` только
-`NEDOBOT_PRIVACY_MODE_POLICY=observe`. При ошибке health gate installer
+`NEDOBOT_PRIVACY_MODE_POLICY=observe` и
+`ANATASE_STARTUP_MIGRATION_MODE=verify`. При ошибке health gate installer
 проверяет backup и пытается восстановить бинарники и `.env`, после чего
 workflow по очереди перезапускает сервисы и проверяет их hashes. Если rollback
 или его health check не проходит, job завершится ошибкой и потребует operator
 intervention. Частичные backup удаляются; уже завершённый backup остаётся для
 расследования.
 
-Профили backup-ятся для аудита, но автоматически не восстанавливаются, так как
-workflow их не меняет. Бинарь запускает SQLx migrations при старте, поэтому
-workflow до установки требует, чтобы обе БД уже находились ровно на migration
-version собранного артефакта и не содержали failed migration rows. Обычный
-binary rollout не запускает schema migrations неявно и не требует PostgreSQL
-backup; если gate не проходит, deployment останавливается до замены файлов.
+Профили backup-ятся и при rollback восстанавливаются из проверенного
+бэкапа; отличающиеся текущие версии сохраняются рядом как
+`*.pre-rollback.*`, а не затираются молча. Release rollout выставляет
+`ANATASE_STARTUP_MIGRATION_MODE=verify` в обоих `.env`: бинарь при старте
+только проверяет оба журнала миграций read-only и отказывается стартовать
+при дрейфе, DDL/ACL при старте не меняет. Поэтому workflow до установки
+требует, чтобы обе БД уже находились ровно на migration version собранного
+артефакта и не содержали failed migration rows, а новая схема применялась
+заранее отдельной операторкой процедурой (`migrate`-бинарь + бэкап обеих БД).
+Обычный binary rollout не запускает schema migrations неявно и не требует
+PostgreSQL backup; если gate не проходит, deployment останавливается до
+замены файлов. Грант чтения MCP тоже не выдаётся бандлом: workflow только
+проверяет read-only наличие операторского гранта
+(`GRANT SELECT (chat_id, message_id, embedding, embedding_model, status)
+ON TABLE public.telegram_message_embeddings_gemma2 TO nedobot_mcp_ro`)
+и при отсутствии останавливает rollout до рестартов.
 Намеренная миграция требует отдельной проверенной процедуры с предварительным
 backup обеих БД, проверкой backup и планом восстановления. БД автоматически не
 восстанавливаются, чтобы не терять записи после старта сервисов. Для rollback

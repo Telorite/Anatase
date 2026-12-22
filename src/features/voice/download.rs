@@ -1,9 +1,4 @@
-use std::{
-    io,
-    path::PathBuf,
-    pin::Pin,
-    task::{Context, Poll},
-};
+use std::path::PathBuf;
 
 use teloxide::net::Download;
 use teloxide::prelude::*;
@@ -12,6 +7,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::config::Config;
 use crate::features::voice::types::{VoiceMedia, VoiceMediaKind};
+use crate::limited_writer::LimitedWriter;
 
 pub struct DownloadedMedia {
     pub path: PathBuf,
@@ -102,9 +98,13 @@ pub async fn download_media_file(
 
     let mut dst = tokio::fs::File::create(&path).await?;
     let size = {
-        let mut bounded = LimitedWriter::new(&mut dst, max_size_bytes);
-        bot.download_file(&file.path, &mut bounded).await?;
-        bounded.written
+        let mut bounded = LimitedWriter::new(
+            &mut dst,
+            usize::try_from(max_size_bytes).unwrap_or(usize::MAX),
+        );
+        bot.download_file(file.download_path()?, &mut bounded)
+            .await?;
+        bounded.written_bytes() as u64
     };
     dst.flush().await?;
 
@@ -115,59 +115,6 @@ pub async fn download_media_file(
         size,
         _temp_path: temp_path,
     })
-}
-
-struct LimitedWriter<W> {
-    inner: W,
-    written: u64,
-    limit: u64,
-}
-
-impl<W> LimitedWriter<W> {
-    fn new(inner: W, limit: u64) -> Self {
-        Self {
-            inner,
-            written: 0,
-            limit,
-        }
-    }
-}
-
-impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for LimitedWriter<W> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if buffer.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        let remaining = this.limit.saturating_sub(this.written);
-        if remaining == 0 {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "download exceeds configured media size limit",
-            )));
-        }
-        let remaining = usize::try_from(remaining).unwrap_or(usize::MAX);
-        let write_len = buffer.len().min(remaining);
-        match Pin::new(&mut this.inner).poll_write(context, &buffer[..write_len]) {
-            Poll::Ready(Ok(written)) => {
-                this.written += written as u64;
-                Poll::Ready(Ok(written))
-            }
-            other => other,
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(context)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
-    }
 }
 
 fn file_suffix(media: &VoiceMedia) -> String {
@@ -393,9 +340,9 @@ mod tests {
                 .write_all(b"0123456789")
                 .await
                 .expect_err("writer must reject the first byte beyond its cap");
-            (error.kind(), bounded.written)
+            (error.kind(), bounded.written_bytes())
         };
-        assert_eq!(error_kind, io::ErrorKind::FileTooLarge);
+        assert_eq!(error_kind, std::io::ErrorKind::WriteZero);
         assert_eq!(written, 4);
         output.flush().await.expect("written prefix must flush");
         assert_eq!(tokio::fs::metadata(path).await.unwrap().len(), 4);

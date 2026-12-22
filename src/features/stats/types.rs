@@ -14,18 +14,9 @@ pub struct UserActivity {
     pub reactions_received: i64,
 }
 
-#[derive(Clone, Copy)]
-pub enum StatsPeriod {
-    Day,
-    Week,
-    Month,
-}
+pub use anatase_engine_api::{RankingLookback, StatsPeriod};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StatsRender {
-    Html,
-    Rich,
-}
+pub use anatase_commands::StatsRender;
 
 /// Fixed bounds shared by every query of one period report.
 ///
@@ -62,15 +53,15 @@ pub struct ChatStatsSummary {
     /// Human messages with any supported media type; a message counts once.
     pub media: i64,
     pub channel_posts: i64,
-    pub bot_comments: i64,
+    pub bot_comments: Option<i64>,
     /// Human messages in the report window replying directly to any sent bot comment.
-    pub replies_to_bot: i64,
+    pub replies_to_bot: Option<i64>,
     /// Added reaction identities in event updates; removals do not decrement this.
     pub reaction_additions: i64,
     /// Messages whose latest stored reaction-count snapshot was updated in the window.
     pub messages_with_reaction_count_update: i64,
     /// Sum of latest stored reaction counts on bot comments created in the window.
-    pub bot_comment_reactions: i64,
+    pub bot_comment_reactions: Option<i64>,
     /// Present-state transitions, including `restricted.is_member` changes.
     pub joins: i64,
     pub leaves: i64,
@@ -82,14 +73,15 @@ pub struct ChatStatsSummary {
 pub struct ChatStatsReportData {
     pub period: StatsPeriod,
     pub summary: ChatStatsSummary,
-    pub attraction: AttractionMetrics,
+    /// None disables all first-comment sections, including summary counters.
+    pub attraction: Option<AttractionMetrics>,
     pub top_users: Vec<PeriodTopUser>,
     pub bot_comments: Vec<BotCommentStats>,
     pub reaction_sentiment: teloxide_statistics::sentiment::SentimentCounts,
     pub daily_active: Vec<DailyActive>,
     pub daily_activity_summary: Option<DailyActivitySummary>,
     pub retention: RetentionSummary,
-    /// Live member count at report time for the engagement denominator.
+    /// Live member count shown separately from period authors.
     /// `None` when the Bot API lookup fails; renderers show a dash.
     pub member_count: Option<i64>,
 }
@@ -122,22 +114,27 @@ impl DailyActivitySummary {
     }
 }
 
-/// Cohort return rates: share of each first-day cohort active again after
-/// the offset, averaged over complete cohorts. `None` without cohorts.
+/// Unique human authors in fully observed cohorts. None means no denominator.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Returns {
+    pub returned: usize,
+    pub eligible: usize,
+}
+
 #[derive(Clone, Default)]
 pub struct RetentionSummary {
-    pub d1: Option<f64>,
-    pub d7: Option<f64>,
-    pub d30: Option<f64>,
+    pub d1: Option<Returns>,
+    pub d7: Option<Returns>,
+    pub d30: Option<Returns>,
 }
 
 #[derive(Clone)]
 pub struct AttractionMetrics {
     /// Averages across fully completed post-comment windows only.
-    pub messages_5m: String,
-    pub messages_30m: String,
-    pub messages_24h: String,
-    pub users_30m: String,
+    pub messages_5m: Option<String>,
+    pub messages_30m: Option<String>,
+    pub messages_24h: Option<String>,
+    pub users_30m: Option<String>,
 }
 
 #[derive(Clone)]
@@ -165,6 +162,7 @@ pub struct BotCommentStats {
 
 #[derive(Clone)]
 pub struct TopMessagesReportData {
+    pub lookback: Option<RankingLookback>,
     pub users: Vec<TopMessageUser>,
 }
 
@@ -179,6 +177,7 @@ pub struct TopWordUser {
     pub user: UserPresentation,
     pub username: Option<String>,
     pub occurrences: i64,
+    pub messages: i64,
 }
 
 #[derive(Clone)]
@@ -223,11 +222,11 @@ pub struct UserStatsReportData {
     pub avatar_url: Option<String>,
     pub(crate) profile_photo_file_id: Option<String>,
     pub(crate) profile_photo_file_unique_id: Option<String>,
-    pub observed_at: Option<String>,
-    pub moderation: UserModerationSummary,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub moderation: Option<UserModerationSummary>,
     pub written_tag: Option<String>,
-    pub first_seen_at: String,
-    pub last_seen_at: String,
+    pub first_seen_at: Option<DateTime<Utc>>,
+    pub last_seen_at: Option<DateTime<Utc>>,
     pub first_message_id: String,
     pub last_message_id: String,
     pub first_seen_days_ago: Option<i64>,
@@ -253,7 +252,7 @@ pub struct UserActivityExtras {
     /// Human messages anywhere below a channel post in its reply tree.
     pub post_comments: i64,
     /// Human messages replying directly to a sent bot comment.
-    pub replies_to_bot: i64,
+    pub replies_to_bot: Option<i64>,
 }
 
 #[derive(Clone)]

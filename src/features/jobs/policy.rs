@@ -63,9 +63,14 @@ pub const EXTERNAL_REQUEST_LEASE: LeasePolicy = LeasePolicy::new(10 * 60);
 pub const VOICE_TRANSCRIPTION_LEASE: LeasePolicy = LeasePolicy::new(10 * 60);
 pub const CHAT_EMBEDDING_LEASE: LeasePolicy = LeasePolicy::new(10 * 60);
 pub const SPAMMER_AVATAR_EMBEDDING_LEASE: LeasePolicy = LeasePolicy::new(10 * 60);
+pub const STICKER_EMBEDDING_LEASE: LeasePolicy = LeasePolicy::new(10 * 60);
 pub const POST_HISTORY_LEASE: LeasePolicy = LeasePolicy::new(5 * 60);
-pub const CHAT_EMBEDDING_RETRY: RetryPolicy = RetryPolicy::new(&[15, 30, 60, 120]);
+// Long tail: a multi-minute embedding-provider outage must not bury
+// messages permanently after ~4 minutes of retries.
+pub const CHAT_EMBEDDING_RETRY: RetryPolicy =
+    RetryPolicy::new(&[15, 30, 60, 120, 300, 1800, 21_600, 24 * 60 * 60]);
 pub const SPAMMER_AVATAR_EMBEDDING_RETRY: RetryPolicy = RetryPolicy::new(&[15, 30, 60, 120, 300]);
+pub const STICKER_EMBEDDING_RETRY: RetryPolicy = RetryPolicy::new(&[15, 30, 60, 120, 300]);
 pub const POST_HISTORY_RETRY: RetryPolicy =
     RetryPolicy::new(&[15, 30, 60, 120, 240, 480, 960, 1_920, 3_600]);
 pub const ANALYSIS_RETRY: RetryPolicy = RetryPolicy::new(&[15, 30, 60, 5 * 60, 24 * 60 * 60]);
@@ -78,6 +83,7 @@ pub const EXTERNAL_ANALYSIS_POLL: WorkerPollPolicy = WorkerPollPolicy::new(5, 5)
 pub const PROFILE_REFRESH_INTENT_POLL: WorkerPollPolicy = WorkerPollPolicy::new(15, 15);
 pub const POST_HISTORY_POLL: WorkerPollPolicy = WorkerPollPolicy::new(5, 5);
 pub const SPAMMER_AVATAR_EMBEDDING_POLL: WorkerPollPolicy = WorkerPollPolicy::new(5, 10);
+pub const STICKER_EMBEDDING_POLL: WorkerPollPolicy = WorkerPollPolicy::new(5, 10);
 pub const VOICE_TRANSCRIPTION_POLL: WorkerPollPolicy = WorkerPollPolicy::new(5, 5);
 
 #[cfg(test)]
@@ -111,7 +117,9 @@ mod tests {
         assert_eq!(POST_HISTORY_LEASE.seconds(), 300);
         assert_eq!(CHAT_EMBEDDING_RETRY.delay_seconds(1, None), Some(15));
         assert_eq!(CHAT_EMBEDDING_RETRY.delay_seconds(4, None), Some(120));
-        assert_eq!(CHAT_EMBEDDING_RETRY.delay_seconds(5, None), None);
+        assert_eq!(CHAT_EMBEDDING_RETRY.delay_seconds(5, None), Some(300));
+        assert_eq!(CHAT_EMBEDDING_RETRY.delay_seconds(8, None), Some(86_400));
+        assert_eq!(CHAT_EMBEDDING_RETRY.delay_seconds(9, None), None);
         assert_eq!(POST_HISTORY_RETRY.delay_seconds(1, None), Some(15));
         assert_eq!(POST_HISTORY_RETRY.delay_seconds(9, None), Some(3_600));
         assert_eq!(POST_HISTORY_RETRY.delay_seconds(10, None), None);

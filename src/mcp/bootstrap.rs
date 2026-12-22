@@ -148,6 +148,13 @@ fn semantic_search_from_env() -> anyhow::Result<Option<SemanticSearchConfig>> {
 
 /// Builds a pool that rejects writes even when a tool implementation regresses.
 pub async fn build_readonly_pool(database_url: &str) -> anyhow::Result<PgPool> {
+    build_readonly_pool_with_identity(database_url, None).await
+}
+
+async fn build_readonly_pool_with_identity(
+    database_url: &str,
+    expected_database: Option<String>,
+) -> anyhow::Result<PgPool> {
     let pool_id = NEXT_READONLY_POOL_ID.fetch_add(1, Ordering::Relaxed);
     let connect_options = PgConnectOptions::from_str(database_url)
         .context("MCP database URL is invalid")?
@@ -155,9 +162,13 @@ pub async fn build_readonly_pool(database_url: &str) -> anyhow::Result<PgPool> {
             "nedobot-mcp-readonly-{}-{pool_id}",
             std::process::id()
         ));
-    PgPoolOptions::new()
-        .max_connections(2)
-        .after_connect(|connection, _| {
+    let mut options = PgPoolOptions::new().max_connections(2);
+    if expected_database.is_some() {
+        options = options.acquire_timeout(std::time::Duration::from_secs(5));
+    }
+    options
+        .after_connect(move |connection, _| {
+            let expected_database = expected_database.clone();
             Box::pin(async move {
                 sqlx::query("set default_transaction_read_only = on")
                     .execute(&mut *connection)
@@ -171,6 +182,26 @@ pub async fn build_readonly_pool(database_url: &str) -> anyhow::Result<PgPool> {
                 sqlx::query("set idle_in_transaction_session_timeout = '5s'")
                     .execute(&mut *connection)
                     .await?;
+                if let Some(expected_database) = expected_database {
+                    let allowed: bool = sqlx::query_scalar(
+                        "select current_database() = $1
+                             and current_user = 'nedobot_mcp_ro'
+                             and session_user = current_user
+                             and exists (select from pg_roles where rolname = current_user
+                                         and not (rolsuper or rolcreatedb or rolcreaterole
+                                                  or rolreplication or rolbypassrls))
+                             and not has_table_privilege(current_user, 'public.telegram_messages', 'SELECT')
+                             and not has_table_privilege(current_user, 'mcp_private.instance_scope', 'UPDATE')",
+                    )
+                    .bind(expected_database)
+                    .fetch_one(&mut *connection)
+                    .await?;
+                    if !allowed {
+                        return Err(sqlx::Error::Protocol(
+                            "MCP sidecar database identity or restricted role check failed".into(),
+                        ));
+                    }
+                }
                 Ok(())
             })
         })
@@ -205,6 +236,21 @@ pub async fn build_chat_mcp_server(config: RmcpStdioConfig) -> anyhow::Result<Ch
     Ok(ChatMcpServer::new(Arc::new(api))
         .with_youtube_subtitles(config.youtube_subtitles)
         .with_telegram_media(config.telegram_media))
+}
+
+/// Staging sidecar: same verified read model, but requires the intended database
+/// and a genuine restricted login on every connection. It has no provider tools.
+pub(crate) async fn build_staging_sidecar(
+    database_url: String,
+    manifest_path: String,
+    scope: ChatReadScope,
+    expected_database: String,
+) -> anyhow::Result<ChatMcpServer> {
+    let catalog = PublicCatalog::load(&manifest_path, &scope)?;
+    let pool = build_readonly_pool_with_identity(&database_url, Some(expected_database)).await?;
+    let api = ChatReadApi::new(pool, scope, catalog)?;
+    api.validate().await?;
+    Ok(ChatMcpServer::new(Arc::new(api)))
 }
 
 #[cfg(test)]

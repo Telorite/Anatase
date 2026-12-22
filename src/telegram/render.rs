@@ -61,7 +61,10 @@ pub async fn send_rich_message(
     chat_id: ChatId,
     rich_message: InputRichMessage,
 ) -> ResponseResult<Message> {
-    bot.send_rich_message(rich_message).chat_id(chat_id).await
+    crate::telegram::archive::public(chat_id, async {
+        bot.send_rich_message(rich_message).chat_id(chat_id).await
+    })
+    .await
 }
 
 pub async fn send_rich_message_reply(
@@ -70,10 +73,15 @@ pub async fn send_rich_message_reply(
     reply_to_message_id: MessageId,
     rich_message: InputRichMessage,
 ) -> ResponseResult<Message> {
-    bot.send_rich_message(rich_message)
-        .chat_id(chat_id)
-        .reply_parameters(ReplyParameters::new(reply_to_message_id).allow_sending_without_reply())
-        .await
+    crate::telegram::archive::public(chat_id, async {
+        bot.send_rich_message(rich_message)
+            .chat_id(chat_id)
+            .reply_parameters(
+                ReplyParameters::new(reply_to_message_id).allow_sending_without_reply(),
+            )
+            .await
+    })
+    .await
 }
 
 pub fn escape_html(text: &str) -> String {
@@ -139,7 +147,6 @@ pub(crate) fn disabled_link_preview() -> LinkPreviewOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jiff::Timestamp;
     use teloxide::utils::time::{DateTimeFormat, DateTimeToken, TimeContext};
 
     #[test]
@@ -181,7 +188,7 @@ mod tests {
     #[test]
     fn generated_time_entities_pass_production_rich_validation() {
         let context = TimeContext::from_name("Europe/Moscow").unwrap();
-        let instant = "2026-08-03T11:00:00Z".parse::<Timestamp>().unwrap();
+        let instant = "2026-08-03T11:00:00Z".parse().unwrap();
         let examples = [
             DateTimeToken::instant_in(&context, instant, DateTimeFormat::Time).to_markdown(),
             DateTimeToken::instant_in(&context, instant, DateTimeFormat::Date).to_markdown(),

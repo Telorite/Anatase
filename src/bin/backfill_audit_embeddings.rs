@@ -23,7 +23,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    dotenvy::dotenv().ok();
+    tg_ai_bot_teloxide::app::load_env_file()?;
     let args = parse_args()?;
     let database_url = required_env("DATABASE_URL")?;
     let embedding_url = required_env("RAG_EMBEDDING_URL")?;
@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
             embed_text_batch_at(&embedding_url, embedding_timeout_sec, &inputs).await?;
         for (row, embedding) in chunk.iter().zip(embeddings.iter()) {
             let literal = pgvector_literal(embedding)?;
-            sqlx::query(
+            let updated = sqlx::query(
                 "update telegram_new_user_profile_audits set first_message_embedding_gemma2 = $3::vector, first_message_embedding_gemma2_model = $4 where chat_id = $1 and telegram_user_id = $2 and first_message_embedding_gemma2 is null",
             )
             .bind(row.chat_id)
@@ -69,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
             .bind(&embedding_model)
             .execute(&pool)
             .await?;
-            stored += 1;
+            stored += updated.rows_affected() as usize;
         }
         println!("backfill audit embeddings: stored={stored}");
     }

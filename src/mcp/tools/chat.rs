@@ -86,6 +86,7 @@ pub struct SearchMessagesInput {
     pub has_live_photo: Option<bool>,
     pub match_mode: Option<MatchMode>,
     pub sort: Option<Sort>,
+    /// Single search page size. Defaults to 10, clamped to 1..=100.
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     #[serde(default)]
@@ -177,6 +178,7 @@ pub struct RecentMessagesInput {
     pub has_video_note: Option<bool>,
     pub has_live_photo: Option<bool>,
     pub sort: Option<Sort>,
+    /// Defaults to 20, clamped to 1..=100.
     pub limit: Option<i64>,
     #[serde(default)]
     pub include_forwards: bool,
@@ -211,6 +213,7 @@ pub struct MessageContextInput {
 pub struct UserInteractionsInput {
     pub first_user_id: i64,
     pub second_user_id: i64,
+    /// Defaults to 20, clamped to 1..=100 interaction rows; an interaction may also include the replied-to message.
     pub limit: Option<i64>,
 }
 
@@ -322,7 +325,7 @@ pub async fn search_messages(
     let page = api
         .search_messages(&search_request(input)?)
         .await
-        .map_err(|_| internal_error("chat search failed"))?;
+        .map_err(|error| search_failure(error, "chat search failed"))?;
     serde_json::to_value(page).map_err(|_| internal_error("cannot encode chat result"))
 }
 
@@ -431,7 +434,7 @@ pub async fn search_messages_batch(
                 include_forwards: plan.include_forwards,
             })
             .await
-            .map_err(|_| internal_error("chat batch search failed"))?;
+            .map_err(|error| search_failure(error, "chat batch search failed"))?;
         results.push(BatchSearchResult {
             query,
             total_count: messages.total_count,
@@ -655,13 +658,14 @@ pub async fn reply_thread(
     api: &ChatReadApi,
     input: MessageIdInput,
 ) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
-    let messages = api
+    let (messages, truncated) = api
         .reply_thread(input.message_id)
         .await
         .map_err(|_| internal_error("reply thread lookup failed"))?;
     Ok(serde_json::json!({
         "root_message_id": input.message_id,
         "thread": messages,
+        "truncated": truncated,
     }))
 }
 
@@ -844,12 +848,17 @@ mod tests {
 
     #[test]
     fn recent_and_interaction_limits_are_bounded_before_dispatch() {
+        assert_eq!(recent_limit(None), 20);
+        assert_eq!(interaction_limit(1, 2, None).unwrap(), 20);
         for (input, expected) in [
             (i64::MIN, 1),
             (0, 1),
             (1, 1),
-            (MAX_RESULT_LIMIT, MAX_RESULT_LIMIT),
-            (i64::MAX, MAX_RESULT_LIMIT),
+            (50, 50),
+            (99, 99),
+            (100, 100),
+            (101, 100),
+            (i64::MAX, 100),
         ] {
             let recent =
                 serde_json::from_value::<RecentMessagesInput>(serde_json::json!({"limit": input}))
@@ -1010,17 +1019,52 @@ mod tests {
 
     #[test]
     fn search_page_limit_clamps_at_each_boundary() {
-        assert_eq!(search_limit(None), DEFAULT_SEARCH_LIMIT);
+        assert_eq!(search_limit(None), 10);
         for (input, expected) in [
             (i64::MIN, 1),
             (0, 1),
             (1, 1),
-            (MAX_RESULT_LIMIT - 1, MAX_RESULT_LIMIT - 1),
-            (MAX_RESULT_LIMIT, MAX_RESULT_LIMIT),
-            (MAX_RESULT_LIMIT + 1, MAX_RESULT_LIMIT),
-            (i64::MAX, MAX_RESULT_LIMIT),
+            (50, 50),
+            (99, 99),
+            (100, 100),
+            (101, 100),
+            (i64::MAX, 100),
         ] {
             assert_eq!(search_limit(Some(input)), expected);
         }
     }
+}
+
+fn search_failure(error: anyhow::Error, message: &'static str) -> super::ToolError {
+    let class = search_failure_class(&error);
+    tracing::warn!(class, "public chat search failed");
+    internal_error(message)
+}
+
+fn search_failure_class(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<sqlx::Error>() {
+        Some(sqlx::Error::Database(db)) => match db.code().as_deref() {
+            Some("42501") => "permission_denied",
+            Some("42P01" | "42703" | "42883") => "schema",
+            Some("57014") => "cancelled",
+            _ => "database",
+        },
+        Some(sqlx::Error::PoolTimedOut) => "pool_timeout",
+        Some(sqlx::Error::PoolClosed | sqlx::Error::Io(_)) => "unavailable",
+        Some(sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)) => "decode",
+        Some(_) => "storage",
+        None => "search",
+    }
+}
+
+#[test]
+fn search_diagnostics_exclude_private_error_context() {
+    let error = anyhow::Error::new(sqlx::Error::PoolTimedOut).context("private query and token");
+    assert_eq!(search_failure_class(&error), "pool_timeout");
+    assert_eq!(
+        search_failure_class(&anyhow::anyhow!("private query")),
+        "search"
+    );
+    let public = search_failure(error, "chat search failed");
+    assert!(!format!("{public:?}").contains("private"));
 }

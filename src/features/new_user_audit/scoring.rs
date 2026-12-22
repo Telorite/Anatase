@@ -3,8 +3,9 @@ use sqlx::{PgPool, Row};
 use teloxide_antispam::text::{jaccard, token_set};
 
 const TEMPLATE_MATCH_SQL: &str = r#"
-    select distinct m.text
-    from telegram_messages m
+    select text from (
+      select distinct on (m.text) m.text, m.spam_marked_at
+      from telegram_messages m
     where m.chat_id = $1
       and m.spam_marked_at is not null
       and m.spam_source = 'manual_owner_confirmation'
@@ -16,8 +17,10 @@ const TEMPLATE_MATCH_SQL: &str = r#"
           order by e.created_at desc, e.id desc
           limit 1
       ) in ('owner_review', 'owner_manual', 'legacy_backfill')
-      and m.user_id <> $2
-      and m.text is not null
+        and m.user_id <> $2
+        and m.text is not null
+      order by m.text, m.spam_marked_at desc
+    ) recent order by recent.spam_marked_at desc limit 500
     "#;
 
 /// DB-доступ для first-message скоринга. Чистый скоринг живёт в

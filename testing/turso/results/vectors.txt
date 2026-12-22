@@ -1,0 +1,6 @@
+exact n=4096 queries=100 payload_bytes=0 build_ms=0 recall10=1.0000 p50_us=319 p95_us=344 p99_us=423 VmHWM:	   11736 kB
+tq n=4096 queries=100 payload_bytes=1081344 build_ms=2528 recall10=0.7180 p50_us=1312558 p95_us=1705142 p99_us=1774842 VmHWM:	   15304 kB
+pbq n=4096 queries=100 payload_bytes=1146880 build_ms=866 recall10=0.6870 p50_us=467776 p95_us=661759 p99_us=777260 VmHWM:	   14812 kB
+bounded n=4096 queries=100 payload_bytes=16384 build_ms=1 recall10=1.0000 p50_us=1930 p95_us=2187 p99_us=2393 VmHWM:	   11900 kB
+cascade n=4096 queries=100 payload_bytes=16384 build_ms=2 recall10=0.5170 p50_us=1094 p95_us=2367 p99_us=2520 VmHWM:	   11624 kB
+dense n=4096 queries=100 payload_bytes=2162688 build_ms=2 recall10=0.5170 p50_us=528 p95_us=1022 p99_us=1030 VmHWM:	   13880 kB

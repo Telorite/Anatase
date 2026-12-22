@@ -12,6 +12,8 @@ pub mod auto_moderation;
 #[allow(dead_code)]
 pub mod chat_read_api;
 pub mod chat_retrieval;
+#[cfg(feature = "flood")]
+pub mod conversation_window;
 #[cfg(feature = "emoji")]
 pub mod emoji_analysis;
 #[cfg(feature = "emoji")]
@@ -41,6 +43,8 @@ pub mod reports;
 #[cfg(feature = "moderation")]
 pub mod risk_captcha;
 pub mod search;
+#[cfg(feature = "search-turso")]
+pub mod search_turso;
 pub mod service_message_cleanup;
 #[cfg(feature = "spam-sync")]
 pub mod spam_reputation;
@@ -48,6 +52,7 @@ pub mod spam_reputation;
 pub mod spam_review;
 pub mod spammer_avatar_embeddings;
 pub mod stats;
+pub mod sticker_embeddings;
 /// Только локальное сопоставление; загрузка списка и политика остаются в приложении.
 #[cfg(feature = "moderation")]
 pub mod url_feeds;

@@ -87,7 +87,7 @@ fn effective_chapters(clean: &CleanTranscript) -> Vec<TranscriptChapter> {
 
 fn render_chapters(chapters: &[TranscriptChapter], expandable: bool) -> String {
     let mut out = Html::empty();
-    out.line(Html::bold("Расшифровка голосового"));
+    out.line(Html::bold("Расшифровка"));
     for chapter in chapters {
         out.blank_line();
         let mut title = Html::empty();
@@ -104,13 +104,13 @@ fn render_chapters(chapters: &[TranscriptChapter], expandable: bool) -> String {
 
 fn render_rich_text(text: &str) -> String {
     format!(
-        "<h3>Расшифровка голосового</h3><details><summary>Полная расшифровка</summary><p>{}</p></details>",
+        "<h3>Расшифровка</h3><details><summary>Полная расшифровка</summary><p>{}</p></details>",
         escape_rich_text(text)
     )
 }
 
 fn render_rich_chapters(chapters: &[TranscriptChapter]) -> String {
-    let mut html = String::from("<h3>Расшифровка голосового</h3>");
+    let mut html = String::from("<h3>Расшифровка</h3>");
     for chapter in chapters {
         html.push_str("<details><summary>");
         html.push_str(&crate::telegram::html::escape(&chapter.title));
@@ -131,7 +131,7 @@ fn render_preview(
     expandable: bool,
 ) -> String {
     let mut preview = Html::empty();
-    preview.line(Html::bold("Расшифровка голосового"));
+    preview.line(Html::bold("Расшифровка"));
     if let Some(summary) = clean
         .short_summary
         .as_deref()
@@ -173,7 +173,7 @@ fn render_one_chapter(chapter: &TranscriptChapter, body: &str, expandable: bool)
 }
 
 fn render_file_body(clean: &CleanTranscript, chapters: &[TranscriptChapter]) -> String {
-    let mut body = String::from("Расшифровка голосового\n\n");
+    let mut body = String::from("Расшифровка\n\n");
     if let Some(summary) = clean
         .short_summary
         .as_deref()
