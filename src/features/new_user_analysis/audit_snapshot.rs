@@ -436,3 +436,86 @@ impl SnapshotLoader {
         }))
     }
 }
+
+#[cfg(test)]
+mod authored_content_snapshot_tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "requires migrated disposable TEST_DATABASE_URL"]
+    async fn snapshot_newcomer_age_uses_first_contribution_and_preserves_membership() {
+        let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        let chat = -100_899_223_010_i64;
+        let user = 899_223_010_i64;
+        sqlx::query("insert into telegram_chat_users(chat_id,telegram_user_id,first_seen_at,message_count) values ($1,$2,now()-interval '30 days',99)")
+            .bind(chat).bind(user).execute(&pool).await.unwrap();
+        for (id, age, text, raw) in [
+            (
+                1,
+                30,
+                None,
+                serde_json::json!({"new_chat_members":[{"id":user}]}),
+            ),
+            (
+                2,
+                25,
+                None,
+                serde_json::json!({"left_chat_member":{"id":user}}),
+            ),
+            (
+                3,
+                20,
+                None,
+                serde_json::json!({"new_chat_members":[{"id":user}]}),
+            ),
+            (
+                4,
+                0,
+                Some("Первый текст"),
+                serde_json::json!({"text":"Первый текст"}),
+            ),
+        ] {
+            sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,created_at,text,raw_json) values ($1,$2,$3,now()-make_interval(days=>$4),$5,$6)")
+                .bind(chat).bind(user).bind(id).bind(age).bind(text).bind(raw).execute(&pool).await.unwrap();
+        }
+        let fresh = SnapshotLoader::load(&pool, chat, user, "fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .features;
+        assert_eq!(fresh.message_count, 1);
+        assert!(fresh.chat_age_sec.is_some_and(|age| (0..60).contains(&age)));
+        assert!(
+            fresh
+                .first_seen_at
+                .is_some_and(
+                    |seen| chrono::Utc::now().signed_duration_since(seen).num_days() >= 29
+                )
+        );
+        // A historical media contribution still counts after a soft delete
+        // and caption removal. A newer rejoin does not restart this clock.
+        sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,created_at,text,raw_json,has_photo,deleted_by_bot_at,edited_at) values ($1,$2,5,now()-interval '10 days',null,jsonb_build_object('photo',jsonb_build_array(jsonb_build_object('file_id','fixture'))),true,now(),now())")
+            .bind(chat).bind(user).execute(&pool).await.unwrap();
+        let historical = SnapshotLoader::load(&pool, chat, user, "fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .features;
+        assert_eq!(historical.message_count, 2);
+        assert!(historical.chat_age_sec.is_some_and(|age| age >= 10 * 86400));
+        assert_eq!(historical.first_seen_at, fresh.first_seen_at);
+        sqlx::query("delete from telegram_messages where chat_id=$1 and user_id=$2")
+            .bind(chat)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from telegram_chat_users where chat_id=$1 and telegram_user_id=$2")
+            .bind(chat)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
