@@ -86,7 +86,7 @@ pub async fn record_spam_in_transaction(
         .execute(&mut **tx)
         .await?;
     // Join/leave are durable service observations, not author spam messages.
-    sqlx::query("update telegram_messages set spam_marked_at = coalesce(spam_marked_at, now()), spam_reason = $3, spam_source = $5, spam_type = coalesce(spam_type, $4) where chat_id = $1 and user_id = $2 and source_channel_id is null and not (raw_json ?| array['new_chat_members','left_chat_member'])")
+    sqlx::query("update telegram_messages set spam_marked_at = coalesce(spam_marked_at, now()), spam_reason = $3, spam_source = $5, spam_type = coalesce(spam_type, $4) where chat_id = $1 and user_id = $2 and source_channel_id is null and not coalesce(raw_json ?| array['new_chat_members','left_chat_member'],false)")
         .bind(chat_id)
         .bind(user_id)
         .bind(&label.reason)
@@ -94,7 +94,7 @@ pub async fn record_spam_in_transaction(
         .bind(label.source.message_source())
         .execute(&mut **tx)
         .await?;
-    sqlx::query("update telegram_chat_users set spam_message_count = (select count(*) from telegram_messages where chat_id = $1 and user_id = $2 and spam_marked_at is not null and not (raw_json ?| array['new_chat_members','left_chat_member'])), spam_types = coalesce(spam_types, '{}'::jsonb) || jsonb_build_object($3, (select count(*) from telegram_messages where chat_id = $1 and user_id = $2 and spam_marked_at is not null and not (raw_json ?| array['new_chat_members','left_chat_member']))) where chat_id = $1 and telegram_user_id = $2")
+    sqlx::query("update telegram_chat_users set spam_message_count = (select count(*) from telegram_messages where chat_id = $1 and user_id = $2 and spam_marked_at is not null and not coalesce(raw_json ?| array['new_chat_members','left_chat_member'],false)), spam_types = coalesce(spam_types, '{}'::jsonb) || jsonb_build_object($3, (select count(*) from telegram_messages where chat_id = $1 and user_id = $2 and spam_marked_at is not null and not coalesce(raw_json ?| array['new_chat_members','left_chat_member'],false))) where chat_id = $1 and telegram_user_id = $2")
         .bind(chat_id)
         .bind(user_id)
         .bind(&label.subtype)
@@ -156,13 +156,13 @@ pub async fn record_not_spam_in_transaction(
     sqlx::query(
         r#"update telegram_chat_users
            set is_spammer = false, spam_score = 0, spam_last_marked_at = null, spam_reason = null, spam_type = null,
-               spam_message_count = (select count(*) from telegram_messages where chat_id = $1 and user_id = $2 and spam_marked_at is not null and not (raw_json ?| array['new_chat_members','left_chat_member'])),
+               spam_message_count = (select count(*) from telegram_messages where chat_id = $1 and user_id = $2 and spam_marked_at is not null and not coalesce(raw_json ?| array['new_chat_members','left_chat_member'],false)),
                spam_types = coalesce((
                    select jsonb_object_agg(subtype, cnt)
                    from (
                        select spam_type as subtype, count(*) as cnt
                        from telegram_messages
-                       where chat_id = $1 and user_id = $2 and spam_marked_at is not null and spam_type is not null and not (raw_json ?| array['new_chat_members','left_chat_member'])
+                       where chat_id = $1 and user_id = $2 and spam_marked_at is not null and spam_type is not null and not coalesce(raw_json ?| array['new_chat_members','left_chat_member'],false)
                        group by spam_type
                    ) grouped
                ), '{}'::jsonb),
