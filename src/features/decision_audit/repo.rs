@@ -281,6 +281,8 @@ pub async fn claim(pool: &PgPool, config: &Config) -> anyhow::Result<Option<Deci
     Ok(Some(job))
 }
 
+type CurrentDecisionRow = (String, Option<DateTime<Utc>>, i64, bool, bool);
+
 pub(crate) async fn current_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     job: &DecisionJob,
@@ -311,16 +313,15 @@ pub(crate) async fn current_in_tx(
         )
         .replace("$LIMIT", "$5");
     let current_sql = current_sql.replace("AUTHORED_ACTIVITY", &activity_sql);
-    let current: Option<(String, Option<DateTime<Utc>>, i64, bool, bool)> =
-        sqlx::query_as(sqlx::AssertSqlSafe(current_sql))
-            .bind(job.chat_id)
-            .bind(job.message_id)
-            .bind(job.user_id)
-            .bind(&job.avatar_unique_id)
-            .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().0)
-            .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().1 as f64)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let current: Option<CurrentDecisionRow> = sqlx::query_as(sqlx::AssertSqlSafe(current_sql))
+        .bind(job.chat_id)
+        .bind(job.message_id)
+        .bind(job.user_id)
+        .bind(&job.avatar_unique_id)
+        .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().0)
+        .bind(crate::features::new_user_audit::diagnostics::newcomer_limits().1 as f64)
+        .fetch_optional(&mut **tx)
+        .await?;
     let Some((text, edit, label, normal, newcomer)) = current else {
         return Ok(false);
     };
