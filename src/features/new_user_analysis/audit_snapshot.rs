@@ -455,7 +455,7 @@ mod authored_content_snapshot_tests {
             (
                 1,
                 30,
-                None,
+                None::<&str>,
                 serde_json::json!({"new_chat_members":[{"id":user}]}),
             ),
             (
@@ -470,23 +470,58 @@ mod authored_content_snapshot_tests {
                 None,
                 serde_json::json!({"new_chat_members":[{"id":user}]}),
             ),
-            (
-                4,
-                0,
-                Some("Первый текст"),
-                serde_json::json!({"text":"Первый текст"}),
-            ),
         ] {
             sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,created_at,text,raw_json) values ($1,$2,$3,now()-make_interval(days=>$4),$5,$6)")
                 .bind(chat).bind(user).bind(id).bind(age).bind(text).bind(raw).execute(&pool).await.unwrap();
         }
+        let service_only = SnapshotLoader::load(&pool, chat, user, "fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .features;
+        assert_eq!(service_only.message_count, 0);
+        assert!(service_only.chat_age_sec.is_none());
+        assert!(service_only.burst_messages_per_min.is_none());
+        assert!(
+            service_only
+                .account_seen_age_sec
+                .is_some_and(|age| age >= 29 * 86400)
+        );
+        sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,created_at,text) values ($1,$2,4,now()-interval '1 minute','Первый текст')")
+            .bind(chat).bind(user).execute(&pool).await.unwrap();
         let fresh = SnapshotLoader::load(&pool, chat, user, "fixture")
             .await
             .unwrap()
             .unwrap()
             .features;
         assert_eq!(fresh.message_count, 1);
-        assert!(fresh.chat_age_sec.is_some_and(|age| (0..60).contains(&age)));
+        assert!(
+            fresh
+                .chat_age_sec
+                .is_some_and(|age| (59..120).contains(&age))
+        );
+        assert_eq!(fresh.first_seen_at, service_only.first_seen_at);
+        assert!(
+            fresh
+                .account_seen_age_sec
+                .is_some_and(|age| age >= 29 * 86400)
+        );
+        assert!(fresh.burst_messages_per_min.is_none());
+        // Ordinary messages a minute apart do not acquire a high burst from
+        // old join/leave rows: only substantive message count and span apply.
+        sqlx::query("insert into telegram_messages(chat_id,user_id,message_id,text) values ($1,$2,6,'Обычное сообщение')")
+            .bind(chat).bind(user).execute(&pool).await.unwrap();
+        let ordinary = SnapshotLoader::load(&pool, chat, user, "fixture")
+            .await
+            .unwrap()
+            .unwrap()
+            .features;
+        assert_eq!(ordinary.message_count, 2);
+        assert!(
+            ordinary
+                .burst_messages_per_min
+                .is_some_and(|rate| rate > 1.8 && rate <= 2.0)
+        );
         assert!(
             fresh
                 .first_seen_at
@@ -503,9 +538,19 @@ mod authored_content_snapshot_tests {
             .unwrap()
             .unwrap()
             .features;
-        assert_eq!(historical.message_count, 2);
+        assert_eq!(historical.message_count, 3);
+        assert!(
+            historical
+                .burst_messages_per_min
+                .is_some_and(|rate| rate < 1.0)
+        );
         assert!(historical.chat_age_sec.is_some_and(|age| age >= 10 * 86400));
         assert_eq!(historical.first_seen_at, fresh.first_seen_at);
+        assert!(
+            historical
+                .account_seen_age_sec
+                .is_some_and(|age| age >= 29 * 86400)
+        );
         sqlx::query("delete from telegram_messages where chat_id=$1 and user_id=$2")
             .bind(chat)
             .bind(user)
