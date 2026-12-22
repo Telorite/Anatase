@@ -931,6 +931,12 @@ async fn assert_channel_sender_is_not_a_person(pool: &PgPool, config: &Config) {
 /// An established account is not generically eligible. Only independently
 /// persisted same-author offers open the configured Decision path, with fencing.
 async fn assert_repeated_budget_offer_gate(pool: &PgPool, config: &Config) {
+    let mut scoped = config.clone();
+    scoped.community.instance.id = "decision_repeat_fixture".into();
+    scoped.community.moderation.decision.mode =
+        tg_ai_bot_teloxide::config_file::DecisionMode::ScoreCaptcha;
+    scoped.community.moderation.captcha_enabled = true;
+    let config = &scoped;
     let user = USER + 500;
     let text = "+150$ к бюджету? Почему бы и нет! пишите @fixture_contact";
     source(pool, user, 9999).await;
@@ -964,13 +970,43 @@ async fn assert_repeated_budget_offer_gate(pool: &PgPool, config: &Config) {
         );
         assert!(repo::source_is_current(pool, job).await.unwrap());
     }
+    // Actual queue path, no model/network or Telegram side effect. A valid
+    // negative assessment still completes, but only the configured action
+    // worker may later decide whether anything should occur.
+    let first = repo::claim(pool, config).await.unwrap().unwrap();
+    assert_eq!(first.message_id, 10002);
+    assert!(
+        repo::complete(pool, &first, &assessment(), 1)
+            .await
+            .unwrap()
+    );
+    let state: (String, String) =
+        sqlx::query_as("select status,action_status from moderation_decision_jobs where id=$1")
+            .bind(first.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(state, ("succeeded".into(), "pending".into()));
+    let second = repo::claim(pool, config).await.unwrap().unwrap();
+    assert_eq!(second.message_id, 10003);
     // Editing/removing prior evidence invalidates the immutable snapshot.
     query("update telegram_messages set text='Обсуждение бюджета' where chat_id=$1 and message_id=10001")
         .bind(CHAT).execute(pool).await.unwrap();
     for job in &jobs {
         assert!(!repo::source_is_current(pool, job).await.unwrap());
     }
-
+    assert!(
+        !repo::complete(pool, &second, &assessment(), 1)
+            .await
+            .unwrap()
+    );
+    let state: (String, String) =
+        sqlx::query_as("select status,action_status from moderation_decision_jobs where id=$1")
+            .bind(second.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(state, ("stale".into(), "not_requested".into()));
     // Existing manual ham and admin veto cannot be bypassed by repetition.
     record_not_spam(pool, CHAT, user, "fixture", &serde_json::json!({}), None)
         .await
@@ -1049,6 +1085,7 @@ async fn assert_repeated_budget_offer_gate(pool: &PgPool, config: &Config) {
 
 async fn assert_first_content_age_not_join(pool: &PgPool, config: &Config) {
     let mut config = config.clone();
+    config.community.instance.id = "decision_first_content_fixture".into();
     config.community.moderation.decision.initial_texts = 10;
     let user = USER + 600;
     let join_id = 30000;
