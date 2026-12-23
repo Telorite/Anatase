@@ -62,3 +62,6 @@ pub mod decision_audit;
 
 #[cfg(feature = "moderation")]
 pub mod url_shadow_projection;
+
+#[cfg(feature = "rules")]
+pub mod rules;

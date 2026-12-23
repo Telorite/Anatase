@@ -1,0 +1,976 @@
+//! Embedded Turso implementation of [`RuleStore`].
+//!
+//! Same SQLite-dialect schema (`embedded.sql`) and the same transactional
+//! contract as the PostgreSQL/SQLite stores: optimistic read-set checks,
+//! event dedup, timer generation fencing, awards ledger, timer plans and
+//! outbox rows commit atomically, and a send claim pre-marks the row
+//! `unknown` so a crash can never cause a blind resend.
+//!
+//! The worker is single-connection per operation over an
+//! [`std::sync::Arc<turso::Database>`]; Turso itself serializes writers.
+
+use super::plan::{CommitOutcome, PlanRejection, RuleAction, VersionedValue};
+use super::store::{
+    AuditEntry, CommitRequest, DeliveryInfo, DueTimer, OutboxRow, RevisionInfo, RuleStore,
+    StoreError, StoredRevision, validate_plan,
+};
+use serde_json::Value;
+use turso::params;
+use turso::transaction::TransactionBehavior;
+
+fn err(e: impl std::fmt::Display) -> StoreError {
+    // Mirrors store.rs `sys_err`: database/serde failures are system errors.
+    StoreError::System(e.to_string())
+}
+
+#[derive(Clone)]
+pub struct TursoRuleStore {
+    db: std::sync::Arc<turso::Database>,
+}
+
+impl TursoRuleStore {
+    /// Opens (creating if needed) the embedded database at `path`
+    /// (`":memory:"` for a private in-memory database) and applies the
+    /// rules schema.
+    pub async fn open(path: &str) -> Result<Self, StoreError> {
+        let db = turso::Builder::new_local(path).build().await.map_err(err)?;
+        let store = Self {
+            db: std::sync::Arc::new(db),
+        };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    pub async fn in_memory() -> Result<Self, StoreError> {
+        Self::open(":memory:").await
+    }
+
+    pub async fn migrate(&self) -> Result<(), StoreError> {
+        let conn = self.db.connect().map_err(err)?;
+        conn.execute_batch(include_str!("embedded.sql"))
+            .await
+            .map_err(err)
+    }
+
+    fn conn(&self) -> Result<turso::Connection, StoreError> {
+        self.db.connect().map_err(err)
+    }
+
+    async fn all_rows(
+        conn: &turso::Connection,
+        sql: &str,
+        params: impl turso::IntoParams,
+    ) -> Result<Vec<turso::Row>, StoreError> {
+        let mut rows = conn.query(sql, params).await.map_err(err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(err)? {
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    async fn one_row(
+        conn: &turso::Connection,
+        sql: &str,
+        params: impl turso::IntoParams,
+    ) -> Result<Option<turso::Row>, StoreError> {
+        let mut rows = conn.query(sql, params).await.map_err(err)?;
+        rows.next().await.map_err(err)
+    }
+}
+
+fn g_i64(row: &turso::Row, idx: usize) -> Result<i64, StoreError> {
+    row.get::<i64>(idx).map_err(err)
+}
+fn g_str(row: &turso::Row, idx: usize) -> Result<String, StoreError> {
+    row.get::<String>(idx).map_err(err)
+}
+fn g_opt_str(row: &turso::Row, idx: usize) -> Result<Option<String>, StoreError> {
+    row.get::<Option<String>>(idx).map_err(err)
+}
+fn g_opt_i64(row: &turso::Row, idx: usize) -> Result<Option<i64>, StoreError> {
+    row.get::<Option<i64>>(idx).map_err(err)
+}
+
+#[async_trait::async_trait]
+impl RuleStore for TursoRuleStore {
+    async fn revision_info(
+        &self,
+        bot: i64,
+        chat: i64,
+        limit: i64,
+    ) -> Result<Vec<RevisionInfo>, StoreError> {
+        let conn = self.conn()?;
+        let rows = Self::all_rows(
+            &conn,
+            "select revision_id,content_hash,is_active,is_pinned from rule_revisions \
+             where bot_id=? and chat_id=? order by revision_id desc limit ?",
+            params![bot, chat, limit.clamp(1, 1024)],
+        )
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(RevisionInfo {
+                revision_id: g_i64(row, 0)?,
+                content_hash: g_str(row, 1)?,
+                is_active: g_i64(row, 2)? != 0,
+                is_pinned: g_i64(row, 3)? != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn diagnostics(
+        &self,
+        bot: i64,
+        chat: i64,
+        event: &str,
+    ) -> Result<(Vec<AuditEntry>, Vec<DeliveryInfo>), StoreError> {
+        let conn = self.conn()?;
+        let mut audit = Vec::new();
+        for row in Self::all_rows(
+            &conn,
+            "select event_id, rule_id, revision_id, outcome, reason, trace_json, fuel_used, \
+             duration_us from rule_audit_log where bot_id = ? and chat_id = ? and event_id = ? \
+             order by id limit 1024",
+            params![bot, chat, event],
+        )
+        .await?
+        {
+            audit.push(parse_audit(&row)?);
+        }
+        let mut delivery = Vec::new();
+        for row in Self::all_rows(
+            &conn,
+            "select rule_id,revision_id,action_index,effect_kind,status,attempts,last_error_kind \
+             from rule_outbox where bot_id=? and chat_id=? and event_id=? order by id limit 1024",
+            params![bot, chat, event],
+        )
+        .await?
+        {
+            delivery.push(DeliveryInfo {
+                rule_id: g_str(&row, 0)?,
+                revision_id: g_i64(&row, 1)?,
+                action_index: g_i64(&row, 2)? as i32,
+                effect_kind: g_str(&row, 3)?,
+                status: g_str(&row, 4)?,
+                attempts: g_i64(&row, 5)? as i32,
+                last_error_kind: g_opt_str(&row, 6)?,
+            });
+        }
+        Ok((audit, delivery))
+    }
+
+    async fn pin_event(
+        &self,
+        bot: i64,
+        chat: i64,
+        event: &str,
+        revision: i64,
+    ) -> Result<(i64, bool), StoreError> {
+        let conn = self.conn()?;
+        let row = Self::one_row(
+            &conn,
+            "insert into rule_event_progress(bot_id,chat_id,event_id,revision_id,status) \
+             values(?,?,?,?,'running') \
+             on conflict(bot_id,chat_id,event_id) do update set event_id=excluded.event_id \
+             returning revision_id,status",
+            params![bot, chat, event, revision],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("pin_event returned no row".into()))?;
+        Ok((g_i64(&row, 0)?, g_str(&row, 1)? == "completed"))
+    }
+
+    async fn revision(
+        &self,
+        bot: i64,
+        chat: i64,
+        revision: i64,
+    ) -> Result<(String, Value), StoreError> {
+        let conn = self.conn()?;
+        let row = Self::one_row(
+            &conn,
+            "select content_hash,cast(snapshot_json as text) from rule_revisions \
+             where bot_id=? and chat_id=? and revision_id=?",
+            params![bot, chat, revision],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("revision not found".into()))?;
+        let json = g_str(&row, 1)?;
+        Ok((g_str(&row, 0)?, serde_json::from_str(&json).map_err(err)?))
+    }
+
+    async fn claim_send(&self, row: &OutboxRow, now: i64) -> Result<bool, StoreError> {
+        // Pre-mark unknown: a crash/cancellation after this CAS can never cause a blind resend.
+        let conn = self.conn()?;
+        let changed = conn
+            .execute(
+                "update rule_outbox set status='unknown',attempts=attempts+1,\
+                 last_error_kind='attempt_started' \
+                 where id=? and attempts=? and next_attempt_at<=? \
+                 and status in ('pending','retry_wait')",
+                params![row.id, row.attempts as i64, now],
+            )
+            .await
+            .map_err(err)?;
+        Ok(changed == 1)
+    }
+
+    async fn read_state(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        rule_id: &str,
+        key: &str,
+    ) -> Result<VersionedValue, StoreError> {
+        let conn = self.conn()?;
+        let row = Self::one_row(
+            &conn,
+            "select value_json, version from rule_scope_state \
+             where bot_id = ? and chat_id = ? and rule_id = ? and state_key = ?",
+            params![bot_id, chat_id, rule_id, key],
+        )
+        .await?;
+        Ok(match row {
+            Some(row) => {
+                let version = g_i64(&row, 1)?;
+                let value = match g_opt_str(&row, 0)? {
+                    Some(v) => Some(serde_json::from_str(&v).map_err(err)?),
+                    None => None,
+                };
+                VersionedValue {
+                    key: key.to_owned(),
+                    value,
+                    version,
+                }
+            }
+            None => VersionedValue {
+                key: key.to_owned(),
+                value: None,
+                version: 0,
+            },
+        })
+    }
+
+    async fn commit_plan(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError> {
+        let bot_id = req.policy.bot_id;
+        let chat_id = req.policy.chat_id;
+
+        if let Err(rejection) = validate_plan(req.policy, req.plan) {
+            return Ok(CommitOutcome::Rejected(rejection));
+        }
+
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .map_err(err)?;
+
+        tx.execute(
+            "insert or ignore into rule_event_progress \
+             (bot_id, chat_id, event_id, revision_id, status) values (?, ?, ?, ?, 'running')",
+            params![bot_id, chat_id, req.event_id, req.revision_id],
+        )
+        .await
+        .map_err(err)?;
+
+        let already = Self::one_row(
+            &tx,
+            "select 1 from rule_event_dedup \
+             where bot_id = ? and chat_id = ? and event_id = ? and rule_id = ?",
+            params![bot_id, chat_id, req.event_id, req.rule_id],
+        )
+        .await?;
+        if already.is_some() {
+            tx.rollback().await.map_err(err)?;
+            return Ok(CommitOutcome::Duplicate);
+        }
+
+        let stopped_by = Self::one_row(
+            &tx,
+            "select stopped_by_rule_id from rule_event_progress \
+             where bot_id = ? and chat_id = ? and event_id = ?",
+            params![bot_id, chat_id, req.event_id],
+        )
+        .await?;
+        if let Some(Some(rule)) = stopped_by.as_ref().map(|r| g_opt_str(r, 0)).transpose()? {
+            tx.rollback().await.map_err(err)?;
+            return Ok(CommitOutcome::SkippedAfterStop { stopped_by: rule });
+        }
+
+        let progress = Self::one_row(
+            &tx,
+            "select revision_id,status from rule_event_progress \
+             where bot_id=? and chat_id=? and event_id=?",
+            params![bot_id, chat_id, req.event_id],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("event progress missing".into()))?;
+        if g_i64(&progress, 0)? != req.revision_id || g_str(&progress, 1)? == "completed" {
+            tx.rollback().await.map_err(err)?;
+            return Ok(CommitOutcome::Duplicate);
+        }
+        if req.plan.iter().any(|a| {
+            matches!(
+                a,
+                RuleAction::Schedule { .. }
+                    | RuleAction::Cancel { .. }
+                    | RuleAction::Mute { .. }
+                    | RuleAction::Delete { .. }
+            )
+        }) {
+            let active = Self::one_row(
+                &tx,
+                "select revision_id from rule_revisions where bot_id=? and chat_id=? and is_active",
+                params![bot_id, chat_id],
+            )
+            .await?;
+            if active.is_some_and(|r| g_i64(&r, 0).unwrap_or(-1) != req.revision_id) {
+                tx.rollback().await.map_err(err)?;
+                return Ok(CommitOutcome::Rejected(PlanRejection::InvalidAction(
+                    "stale sanction".into(),
+                )));
+            }
+        }
+        if let (Some(key), Some(generation)) = (req.timer_job_key, req.timer_generation) {
+            let fired = tx
+                .execute(
+                    "update rule_timers set status='fired' \
+                     where bot_id=? and chat_id=? and rule_id=? and job_key=? and generation=? \
+                     and rule_revision=? and status='pending' and due_at<=?",
+                    params![
+                        bot_id,
+                        chat_id,
+                        req.rule_id,
+                        key,
+                        generation,
+                        req.revision_id,
+                        req.now
+                    ],
+                )
+                .await
+                .map_err(err)?;
+            if fired != 1 {
+                tx.rollback().await.map_err(err)?;
+                return Ok(CommitOutcome::Duplicate);
+            }
+        }
+        for (key, expected_ver) in req.read_set {
+            let current = Self::one_row(
+                &tx,
+                "select version from rule_scope_state \
+                 where bot_id = ? and chat_id = ? and rule_id = ? and state_key = ?",
+                params![bot_id, chat_id, req.rule_id, key.as_str()],
+            )
+            .await?;
+            let current_ver = current
+                .as_ref()
+                .map(|r| g_i64(r, 0))
+                .transpose()?
+                .unwrap_or(0);
+            if current_ver != *expected_ver {
+                tx.rollback().await.map_err(err)?;
+                return Err(StoreError::Conflict);
+            }
+        }
+
+        let mut outbox_ids = Vec::new();
+        for (idx, action) in req.plan.iter().enumerate() {
+            match action {
+                RuleAction::ClaimFirst {
+                    user_id,
+                    message_id,
+                } => {
+                    let claimed = tx
+                        .execute(
+                            "insert into rule_first_text_claims(bot_id,chat_id,user_id,message_id,claimed_at) \
+                             values(?,?,?,?,?) on conflict do nothing",
+                            params![bot_id, chat_id, user_id.as_str(), message_id, req.now],
+                        )
+                        .await
+                        .map_err(err)?;
+                    if claimed == 0 {
+                        tx.rollback().await.map_err(err)?;
+                        return Ok(CommitOutcome::Duplicate);
+                    }
+                }
+                RuleAction::StatePut { key, value } => {
+                    let v = serde_json::to_string(value).map_err(err)?;
+                    tx.execute(
+                        "insert into rule_scope_state \
+                         (bot_id, chat_id, rule_id, state_key, value_json, version) \
+                         values (?, ?, ?, ?, ?, 1) \
+                         on conflict (bot_id, chat_id, rule_id, state_key) do update \
+                         set value_json = excluded.value_json, version = rule_scope_state.version + 1",
+                        params![bot_id, chat_id, req.rule_id, key.as_str(), v],
+                    )
+                    .await
+                    .map_err(err)?;
+                }
+                RuleAction::Points {
+                    user_id,
+                    delta,
+                    business_key,
+                    reason,
+                } => {
+                    tx.execute(
+                        "insert or ignore into rule_rewards \
+                         (bot_id, chat_id, rule_id, user_id, delta, business_key, reason) \
+                         values (?, ?, ?, ?, ?, ?, ?)",
+                        params![
+                            bot_id,
+                            chat_id,
+                            req.rule_id,
+                            user_id.as_str(),
+                            *delta,
+                            business_key.as_str(),
+                            reason.as_str()
+                        ],
+                    )
+                    .await
+                    .map_err(err)?;
+                }
+                RuleAction::PointsCompensate {
+                    original_business_key,
+                    reason,
+                } => {
+                    let orig = Self::one_row(
+                        &tx,
+                        "select id, user_id, delta, rule_id from rule_rewards \
+                         where bot_id = ? and chat_id = ? and business_key = ?",
+                        params![bot_id, chat_id, original_business_key.as_str()],
+                    )
+                    .await?;
+                    if let Some(orig) = orig {
+                        let (orig_id, user_id, delta, rule_id) = (
+                            g_i64(&orig, 0)?,
+                            g_str(&orig, 1)?,
+                            g_i64(&orig, 2)?,
+                            g_str(&orig, 3)?,
+                        );
+                        let comp_key = format!("compensate:{original_business_key}");
+                        tx.execute(
+                            "insert or ignore into rule_rewards \
+                             (bot_id, chat_id, rule_id, user_id, delta, business_key, reason, compensates_id) \
+                             values (?, ?, ?, ?, ?, ?, ?, ?)",
+                            params![
+                                bot_id,
+                                chat_id,
+                                rule_id,
+                                user_id.as_str(),
+                                -delta,
+                                comp_key,
+                                reason.as_str(),
+                                orig_id
+                            ],
+                        )
+                        .await
+                        .map_err(err)?;
+                    }
+                }
+                RuleAction::Schedule {
+                    job_key,
+                    after_seconds,
+                    payload,
+                } => {
+                    let due_at = req.now.saturating_add(*after_seconds);
+                    let p = serde_json::to_string(payload).map_err(err)?;
+                    tx.execute(
+                        "insert into rule_timers \
+                         (bot_id, chat_id, rule_id, job_key, generation, rule_revision, due_at, payload_json, status) \
+                         values (?, ?, ?, ?, 1, ?, ?, ?, 'pending') \
+                         on conflict (bot_id, chat_id, rule_id, job_key) do update \
+                         set generation = rule_timers.generation + 1, \
+                             rule_revision = excluded.rule_revision, \
+                             due_at = excluded.due_at, \
+                             payload_json = excluded.payload_json, \
+                             status = 'pending'",
+                        params![bot_id, chat_id, req.rule_id, job_key.as_str(), req.revision_id, due_at, p],
+                    )
+                    .await
+                    .map_err(err)?;
+                }
+                RuleAction::Cancel { job_key } => {
+                    tx.execute(
+                        "update rule_timers \
+                         set status = 'cancelled', generation = generation + 1 \
+                         where bot_id = ? and chat_id = ? and rule_id = ? and job_key = ?",
+                        params![bot_id, chat_id, req.rule_id, job_key.as_str()],
+                    )
+                    .await
+                    .map_err(err)?;
+                }
+                external if external.is_external() => {
+                    let idem =
+                        serde_json::to_string(&(req.event_id, req.rule_id, idx)).map_err(err)?;
+                    let p = serde_json::to_string(external).map_err(err)?;
+                    let inserted = tx
+                        .execute(
+                            "insert or ignore into rule_outbox \
+                             (bot_id, chat_id, rule_id, revision_id, event_id, action_index, idempotency_key, \
+                              effect_kind, payload_json, timer_job_key, timer_generation, next_attempt_at) \
+                             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            params![
+                                bot_id,
+                                chat_id,
+                                req.rule_id,
+                                req.revision_id,
+                                req.event_id,
+                                idx as i64,
+                                idem,
+                                external.required_grant().as_str(),
+                                p,
+                                req.timer_job_key,
+                                req.timer_generation,
+                                req.now
+                            ],
+                        )
+                        .await
+                        .map_err(err)?;
+                    if inserted > 0 {
+                        let rowid_row =
+                            Self::one_row(&tx, "select last_insert_rowid()", params![]).await?;
+                        if let Some(r) = rowid_row {
+                            outbox_ids.push(g_i64(&r, 0)?);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        tx.execute(
+            "insert into rule_event_dedup (bot_id, chat_id, event_id, rule_id, revision_id, outcome) \
+             values (?, ?, ?, ?, ?, 'committed')",
+            params![bot_id, chat_id, req.event_id, req.rule_id, req.revision_id],
+        )
+        .await
+        .map_err(err)?;
+
+        if req.is_stop {
+            tx.execute(
+                "update rule_event_progress set stopped_by_rule_id = ?, status = 'completed' \
+                 where bot_id = ? and chat_id = ? and event_id = ?",
+                params![req.rule_id, bot_id, chat_id, req.event_id],
+            )
+            .await
+            .map_err(err)?;
+        }
+
+        if !req.policy.authorized() {
+            tx.rollback().await.map_err(err)?;
+            return Ok(CommitOutcome::Rejected(
+                PlanRejection::DisabledOrUnconfirmed,
+            ));
+        }
+        tx.commit().await.map_err(err)?;
+        Ok(CommitOutcome::Committed { outbox_ids })
+    }
+
+    async fn mark_event_completed(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        event_id: &str,
+        revision_id: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "insert into rule_event_progress (bot_id, chat_id, event_id, revision_id, status) \
+             values (?, ?, ?, ?, 'completed') \
+             on conflict (bot_id, chat_id, event_id) do update set status = 'completed'",
+            params![bot_id, chat_id, event_id, revision_id],
+        )
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
+    async fn timer_is_current(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        rule_id: &str,
+        job_key: &str,
+        generation: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn()?;
+        let row = Self::one_row(
+            &conn,
+            "select 1 from rule_timers \
+             where bot_id = ? and chat_id = ? and rule_id = ? and job_key = ? \
+             and generation = ? and status in ('pending','fired')",
+            params![bot_id, chat_id, rule_id, job_key, generation],
+        )
+        .await?;
+        Ok(row.is_some())
+    }
+
+    async fn cancel_timers_for_rule(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        rule_id: &str,
+    ) -> Result<u64, StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "update rule_timers set status = 'cancelled', generation = generation + 1 \
+             where bot_id = ? and chat_id = ? and rule_id = ? and status in ('pending','fired')",
+            params![bot_id, chat_id, rule_id],
+        )
+        .await
+        .map_err(err)
+    }
+
+    async fn due_timers(
+        &self,
+        bot: i64,
+        chat: i64,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<DueTimer>, StoreError> {
+        let conn = self.conn()?;
+        let rows = Self::all_rows(
+            &conn,
+            "select bot_id, chat_id, rule_id, job_key, generation, rule_revision, due_at, payload_json \
+             from rule_timers where bot_id=? and chat_id=? and status = 'pending' and due_at <= ? \
+             order by due_at, job_key limit ?",
+            params![bot, chat, now, limit.clamp(1, 1024)],
+        )
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let payload_s = g_str(row, 7)?;
+            out.push(DueTimer {
+                bot_id: g_i64(row, 0)?,
+                chat_id: g_i64(row, 1)?,
+                rule_id: g_str(row, 2)?,
+                job_key: g_str(row, 3)?,
+                generation: g_i64(row, 4)?,
+                rule_revision: g_i64(row, 5)?,
+                due_at: g_i64(row, 6)?,
+                payload: serde_json::from_str(&payload_s).map_err(err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn pending_outbox(&self, now: i64, limit: i64) -> Result<Vec<OutboxRow>, StoreError> {
+        let conn = self.conn()?;
+        let rows = Self::all_rows(
+            &conn,
+            "select id, bot_id, chat_id, rule_id, revision_id, event_id, action_index, \
+             idempotency_key, payload_json, timer_job_key, timer_generation, attempts, status \
+             from rule_outbox where status in ('pending','retry_wait') and next_attempt_at <= ? \
+             order by next_attempt_at, id limit ?",
+            params![now, limit.clamp(1, 1024)],
+        )
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let p = g_str(row, 8)?;
+            // A corrupt/schema-evolved payload quarantines its own row
+            // instead of aborting the whole drain (head-of-line poison).
+            let action = match serde_json::from_str::<RuleAction>(&p) {
+                Ok(action) => action,
+                Err(_) => {
+                    tracing::warn!("rule outbox payload undecodable; quarantined");
+                    let id = g_i64(row, 0)?;
+                    let _ = conn
+                        .execute(
+                            "update rule_outbox set status='unknown',last_error_kind='payload_decode' \
+                             where id=? and status in ('pending','retry_wait')",
+                            params![id],
+                        )
+                        .await;
+                    continue;
+                }
+            };
+            out.push(OutboxRow {
+                id: g_i64(row, 0)?,
+                bot_id: g_i64(row, 1)?,
+                chat_id: g_i64(row, 2)?,
+                rule_id: g_str(row, 3)?,
+                revision_id: g_i64(row, 4)?,
+                event_id: g_str(row, 5)?,
+                action_index: g_i64(row, 6)? as i32,
+                idempotency_key: g_str(row, 7)?,
+                action,
+                timer_job_key: g_opt_str(row, 9)?,
+                timer_generation: g_opt_i64(row, 10)?,
+                attempts: g_i64(row, 11)? as i32,
+                status: g_str(row, 12)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn update_outbox_status(
+        &self,
+        id: i64,
+        status: &str,
+        next_attempt_at: i64,
+        error_kind: Option<&str>,
+        fence: i32,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        let changed = conn
+            .execute(
+                "update rule_outbox set status=?,next_attempt_at=?,last_error_kind=? \
+                 where id=? and attempts=? and status='unknown' and last_error_kind='attempt_started'",
+                params![status, next_attempt_at, error_kind, id, fence as i64],
+            )
+            .await
+            .map_err(err)?;
+        if changed != 1 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn reward_balance(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        user_id: &str,
+    ) -> Result<i64, StoreError> {
+        let conn = self.conn()?;
+        let row = Self::one_row(
+            &conn,
+            "select coalesce(sum(delta), 0) from rule_rewards \
+             where bot_id = ? and chat_id = ? and user_id = ?",
+            params![bot_id, chat_id, user_id],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("reward balance missing".into()))?;
+        g_i64(&row, 0)
+    }
+
+    async fn apply_reaction(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        message_id: i64,
+        user_id: &str,
+        liked: bool,
+        event_id: &str,
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .map_err(err)?;
+        let fresh = tx
+            .execute(
+                "insert into rule_reaction_events(bot_id,chat_id,event_id) values(?,?,?) \
+                 on conflict do nothing",
+                params![bot_id, chat_id, event_id],
+            )
+            .await
+            .map_err(err)?;
+        if fresh > 0 {
+            if liked {
+                tx.execute(
+                    "insert or ignore into rule_message_likes (bot_id, chat_id, message_id, user_id) \
+                     values (?, ?, ?, ?)",
+                    params![bot_id, chat_id, message_id, user_id],
+                )
+                .await
+                .map_err(err)?;
+            } else {
+                tx.execute(
+                    "delete from rule_message_likes \
+                     where bot_id = ? and chat_id = ? and message_id = ? and user_id = ?",
+                    params![bot_id, chat_id, message_id, user_id],
+                )
+                .await
+                .map_err(err)?;
+            }
+        }
+        let row = Self::one_row(
+            &tx,
+            "select count(*) from rule_message_likes \
+             where bot_id = ? and chat_id = ? and message_id = ?",
+            params![bot_id, chat_id, message_id],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("like count missing".into()))?;
+        let count = g_i64(&row, 0)?;
+        tx.commit().await.map_err(err)?;
+        Ok(count)
+    }
+
+    async fn record_flood_message(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        user_id: &str,
+        message_id: i64,
+        occurred_at: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "insert or ignore into rule_flood_events (bot_id, chat_id, user_id, message_id, occurred_at) \
+             values (?, ?, ?, ?, ?)",
+            params![bot_id, chat_id, user_id, message_id, occurred_at],
+        )
+        .await
+        .map_err(err)?;
+        // Retention: flood rows carry a 24h purpose; prune beyond 48h.
+        conn.execute(
+            "delete from rule_flood_events where occurred_at <= ?",
+            params![occurred_at.saturating_sub(172_800)],
+        )
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
+    async fn flood_count_24h(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        user_id: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let lower = now.saturating_sub(86_400);
+        let conn = self.conn()?;
+        let row = Self::one_row(
+            &conn,
+            "select count(*) from rule_flood_events \
+             where bot_id = ? and chat_id = ? and user_id = ? and occurred_at > ? and occurred_at <= ?",
+            params![bot_id, chat_id, user_id, lower, now],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("flood count missing".into()))?;
+        g_i64(&row, 0)
+    }
+
+    async fn save_revision(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        revision_id: i64,
+        content_hash: &str,
+        snapshot_json: &Value,
+        pin: bool,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .map_err(err)?;
+        tx.execute(
+            "update rule_timers set status='cancelled',generation=generation+1 \
+             where bot_id=? and chat_id=? and status in ('pending','fired') and rule_revision<>?",
+            params![bot_id, chat_id, revision_id],
+        )
+        .await
+        .map_err(err)?;
+        tx.execute(
+            "update rule_scope_state set value_json=null,version=version+1 \
+             where bot_id=? and chat_id=? and rule_id='game' and state_key like 'pending/%'",
+            params![bot_id, chat_id],
+        )
+        .await
+        .map_err(err)?;
+        tx.execute(
+            "update rule_revisions set is_active = 0 where bot_id = ? and chat_id = ?",
+            params![bot_id, chat_id],
+        )
+        .await
+        .map_err(err)?;
+        let snap = serde_json::to_string(snapshot_json).map_err(err)?;
+        tx.execute(
+            "insert into rule_revisions \
+             (bot_id, chat_id, revision_id, content_hash, snapshot_json, is_pinned, is_active) \
+             values (?, ?, ?, ?, ?, ?, 1)",
+            params![
+                bot_id,
+                chat_id,
+                revision_id,
+                content_hash,
+                snap,
+                if pin { 1i64 } else { 0i64 }
+            ],
+        )
+        .await
+        .map_err(err)?;
+        tx.commit().await.map_err(err)?;
+        Ok(())
+    }
+
+    async fn load_active_revision(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+    ) -> Result<Option<StoredRevision>, StoreError> {
+        let conn = self.conn()?;
+        let row = Self::one_row(
+            &conn,
+            "select revision_id, content_hash, snapshot_json, is_pinned, is_active \
+             from rule_revisions where bot_id = ? and chat_id = ? and is_active = 1 \
+             order by revision_id desc limit 1",
+            params![bot_id, chat_id],
+        )
+        .await?;
+        match row {
+            Some(row) => {
+                let snap = g_str(&row, 2)?;
+                Ok(Some(StoredRevision {
+                    revision_id: g_i64(&row, 0)?,
+                    content_hash: g_str(&row, 1)?,
+                    snapshot_json: serde_json::from_str(&snap).map_err(err)?,
+                    is_pinned: g_i64(&row, 3)? != 0,
+                    is_active: g_i64(&row, 4)? != 0,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn append_audit(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        entry: &AuditEntry,
+    ) -> Result<(), StoreError> {
+        let trace_s = serde_json::to_string(&entry.trace_json).map_err(err)?;
+        let conn = self.conn()?;
+        conn.execute(
+            "insert into rule_audit_log \
+             (bot_id, chat_id, event_id, rule_id, revision_id, outcome, reason, trace_json, fuel_used, duration_us) \
+             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                bot_id,
+                chat_id,
+                entry.event_id.as_str(),
+                entry.rule_id.as_str(),
+                entry.revision_id,
+                entry.outcome.as_str(),
+                entry.reason.as_deref(),
+                trace_s,
+                entry.fuel_used,
+                entry.duration_us
+            ],
+        )
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+}
+
+fn parse_audit(row: &turso::Row) -> Result<AuditEntry, StoreError> {
+    let trace_s = g_str(row, 5)?;
+    Ok(AuditEntry {
+        event_id: g_str(row, 0)?,
+        rule_id: g_str(row, 1)?,
+        revision_id: g_i64(row, 2)?,
+        outcome: g_str(row, 3)?,
+        reason: g_opt_str(row, 4)?,
+        trace_json: serde_json::from_str(&trace_s).map_err(err)?,
+        fuel_used: g_opt_i64(row, 6)?,
+        duration_us: g_opt_i64(row, 7)?,
+    })
+}
