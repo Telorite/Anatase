@@ -391,6 +391,10 @@ pub async fn run() -> anyhow::Result<()> {
             .endpoint(telegram::updates::handle_bot_membership_change),
     });
 
+    #[cfg(feature = "rules")]
+    let handler =
+        features::rules::ingress::attach(handler, &mut workers, &state, verified_id).await;
+
     let mut dispatcher = Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state, profile_refresh_queue])
         .enable_ctrlc_handler()

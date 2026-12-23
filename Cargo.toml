@@ -32,6 +32,35 @@ manual-moderation = ["dep:teloxide-moderation"]
 emoji = ["dep:emojis", "dep:icu_properties", "dep:icu_segmenter"]
 emoji-legacy-differential = ["emoji", "dep:unicode-segmentation"]
 flood = ["teloxide-antispam/flood"]
+rules = [
+    "dep:telorite_dptree",
+    "dep:telorite",
+    "dep:notify",
+]
+rules-djs = [
+    "rules",
+    "dep:wasmi",
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_parser",
+    "dep:oxc_semantic",
+    "dep:oxc_span",
+]
+# Embedded Turso RuleStore (same schema/contract as PostgreSQL/SQLite).
+# Pinned to the same revision as the testing/turso laboratory.
+rules-turso = [
+    "rules",
+    "dep:turso",
+]
+
+[[bin]]
+name = "rulesctl"
+path = "src/bin/rulesctl.rs"
+required-features = ["rules"]
+
+[[example]]
+name = "rules_bench"
+required-features = ["rules"]
 
 [[bin]]
 name = "chat_db_mcp"
@@ -149,6 +178,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
+telorite_dptree = { package = "telorite-dptree", path = "../../dptree/declarative", default-features = false, features = ["hot-reload", "declarative"], optional = true }
+telorite = { path = "../../telorite/declarative-event-ops/crates/teloxide", default-features = false, features = ["event-ops","rustls-native-roots"], optional = true }
+notify = { version = "9.0.0", optional = true }
+wasmi = { version = "2.0.6", optional = true }
+turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false, features = ["simd"], optional = true }
+oxc_allocator = { version = "0.164.0", optional = true }
+oxc_ast = { version = "0.164.0", optional = true }
+oxc_parser = { version = "0.164.0", default-features = false, optional = true }
+oxc_span = { version = "0.164.0", optional = true }
+oxc_semantic = { version = "0.164.0", optional = true }
 
 [dev-dependencies]
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }

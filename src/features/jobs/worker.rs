@@ -45,6 +45,8 @@ pub enum WorkerId {
     PollInbox,
     OutgoingArchive,
     UpdateInboxPrune,
+    #[cfg(feature = "rules")]
+    Rules,
     Unknown,
 }
 
@@ -72,6 +74,8 @@ impl WorkerId {
             Self::PollInbox => "poll_inbox",
             Self::OutgoingArchive => "outgoing_archive",
             Self::UpdateInboxPrune => "update_inbox_prune",
+            #[cfg(feature = "rules")]
+            Self::Rules => "rules",
             Self::HealthArchive => "health_archive",
             Self::Unknown => "unknown",
         }
