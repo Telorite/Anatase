@@ -178,8 +178,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
-telorite_dptree = { package = "telorite-dptree", path = "../../dptree/declarative", default-features = false, features = ["hot-reload", "declarative"], optional = true }
-telorite = { path = "../../telorite/declarative-event-ops/crates/teloxide", default-features = false, features = ["event-ops","rustls-native-roots"], optional = true }
+# Pinned by rev to the declarative/event-ops branches under review
+# (Telorite/dptree PR #17, Telorite/telorite PR #966). Bump the revs when
+# those land; do not switch back to sibling-worktree paths.
+telorite_dptree = { package = "telorite-dptree", git = "https://github.com/Mar2ianen/dptree", rev = "81048bfd030808ad0867c1a2e50a33752ae57cb3", default-features = false, features = ["hot-reload", "declarative"], optional = true }
+telorite = { git = "https://github.com/Telorite/telorite", rev = "79830bfe092b8fdc535952a3f730c7d0b74e7fd1", default-features = false, features = ["event-ops","rustls-native-roots"], optional = true }
 notify = { version = "9.0.0", optional = true }
 wasmi = { version = "2.0.6", optional = true }
 turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false, features = ["simd"], optional = true }

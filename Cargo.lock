@@ -4937,7 +4937,8 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "telorite"
-version = "0.21.0"
+version = "0.21.0-rc.2"
+source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
 dependencies = [
  "either",
  "futures",
@@ -4960,7 +4961,8 @@ dependencies = [
 
 [[package]]
 name = "telorite-core"
-version = "0.17.0"
+version = "0.17.0-rc.3"
+source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
 dependencies = [
  "bitflags",
  "bytes",
@@ -4998,6 +5000,7 @@ checksum = "7ff7d9952e4710756ca5c09d718105e5de5bac68e12b099d1b83a406d532a4fd"
 [[package]]
 name = "telorite-dptree"
 version = "0.6.1"
+source = "git+https://github.com/Mar2ianen/dptree?rev=81048bfd030808ad0867c1a2e50a33752ae57cb3#81048bfd030808ad0867c1a2e50a33752ae57cb3"
 dependencies = [
  "arc-swap",
  "serde_json",
@@ -5006,6 +5009,7 @@ dependencies = [
 [[package]]
 name = "telorite-renderer"
 version = "0.1.0"
+source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
 dependencies = [
  "telorite-core",
  "telorite-url",
@@ -5014,6 +5018,7 @@ dependencies = [
 [[package]]
 name = "telorite-storage"
 version = "0.1.0"
+source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
 dependencies = [
  "futures",
  "log",
@@ -5027,6 +5032,7 @@ dependencies = [
 [[package]]
 name = "telorite-url"
 version = "0.1.0"
+source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
 dependencies = [
  "url",
 ]
