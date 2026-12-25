@@ -127,10 +127,24 @@ impl TursoVoiceRepository {
         identity_floor: i64,
         clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
     ) -> Result<Self> {
-        let gate = reader.qualified_writer_gate(chat_id).await?;
+        Self::from_revision_writer_with_clock(
+            &reader.writer_binding(chat_id)?,
+            identity_floor,
+            clock,
+        )
+        .await
+    }
+
+    #[cfg(feature = "search-turso")]
+    pub(crate) async fn from_revision_writer_with_clock(
+        writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
+        identity_floor: i64,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let gate = writer.current_gate().await?;
         Self::from_database_inner(
             gate.database(),
-            &[chat_id],
+            &[writer.scope_chat_id()],
             identity_floor,
             clock,
             Some(gate),

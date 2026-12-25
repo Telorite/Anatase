@@ -37,7 +37,11 @@ async fn select_v5(publisher: &NativeSearchPublisher, clock: Arc<AtomicI64>) -> 
         .await
         .unwrap();
     state.command_usernames = Arc::from(["fixture_bot".into()]);
-    assert!(state.pool.is_closed());
+    assert!(
+        state
+            .fixture_postgres_origin()
+            .is_some_and(|pool| pool.is_closed())
+    );
     assert!(state.native_voice.is_some());
     state
 }
@@ -155,7 +159,10 @@ async fn run() {
     let clock = Arc::new(AtomicI64::new(Utc::now().timestamp()));
     let mut state = select_v5(&publisher, clock.clone()).await;
     let fresh = pg_state().await;
-    let mut pg = AppState::new(fresh.pool.clone(), personal_config());
+    let mut pg = AppState::new(
+        fresh.require_postgres_pool().unwrap().clone(),
+        personal_config(),
+    );
     pg.archive_bot_id = Some(BOT_ID);
     pg.command_usernames = Arc::from(["fixture_bot".into()]);
     let nw = Local::start_for(CHAT).await;
@@ -210,7 +217,7 @@ async fn run() {
         .unwrap()
         .unwrap();
     let p = service::user_stats_report_data(
-        &pg.pool,
+        pg.require_postgres_pool().unwrap(),
         CHAT,
         Some(&target),
         Some(PERSONAL_B),
@@ -244,7 +251,7 @@ async fn run() {
     assert_eq!(n.first_message_id, p.first_message_id);
     assert_eq!(n.last_message_id, p.last_message_id);
     let stable = repo::user_top_words_with_order(
-        &pg.pool,
+        pg.require_postgres_pool().unwrap(),
         CHAT,
         PERSONAL_A,
         &[],

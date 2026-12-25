@@ -3,16 +3,14 @@
 //! establish authority: the caller independently retains and approves the
 //! exact request digest and observed source/control facts before invoking it.
 //! Local cooperating controller/filesystem only; no deployment or owner IO.
-use super::witness_contract::{
-    Binding, GenesisSource, LIMIT, decode_pinned, digest, reserve_from_genesis,
-};
+use super::witness_contract::{LIMIT, decode_pinned, digest};
 use super::witness_control_read::{
     ExpectedReservedControl, ProtectedRoot, check_paths, same_open_file,
     verify_reserved_control_locked,
 };
+use super::witness_control_record::{Request, RootPin, checked_consumed_record};
 use crate::db::private_owner_lock::{PrivateIdentity, StablePrivateOwnerLock};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -21,59 +19,6 @@ use std::{
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
 };
-
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-#[serde(deny_unknown_fields)]
-struct RootPin {
-    path: PathBuf,
-    identity: PrivateIdentity,
-}
-
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-#[serde(deny_unknown_fields)]
-struct Request {
-    format: String,
-    rollout: RootPin,
-    rollout_lock_identity: PrivateIdentity,
-    control: RootPin,
-    control_lock_identity: PrivateIdentity,
-    state_identity: PrivateIdentity,
-    state_sha256: String,
-    state_bytes: u64,
-    protected: [RootPin; 2],
-    binding: Binding,
-    source: GenesisSource,
-    generation: u64,
-    nonce: String,
-    genesis_raw: String,
-    genesis_sha256: String,
-    intent_raw: String,
-    intent_sha256: String,
-    not_before: i64,
-    expires_at: i64,
-}
-
-// Distinct version; existing v1 State/Phase readers refuse this record.
-// No fake sealed state or claimed closure/cursor/owner checkpoint.
-#[derive(Serialize)]
-struct Consumed<'a> {
-    version: u8,
-    format: &'static str,
-    phase: &'static str,
-    request_sha256: &'a str,
-    reserved_sha256: &'a str,
-    genesis_sha256: &'a str,
-    intent_sha256: &'a str,
-    binding: &'a Binding,
-    source: &'a GenesisSource,
-    generation: u64,
-    nonce: &'a str,
-    not_before: i64,
-    expires_at: i64,
-    consumed_at: i64,
-}
 
 fn distinct(a: &RootPin, b: &RootPin) -> Result<()> {
     ensure!(
@@ -175,15 +120,7 @@ fn consume_genesis_with_boundary(
     let control =
         StablePrivateOwnerLock::try_acquire(&req.control.path)?.context("control lock busy")?;
     let now = clock()?;
-    let proposal = reserve_from_genesis(
-        req.genesis_raw.as_bytes(),
-        &req.genesis_sha256,
-        req.intent_raw.as_bytes(),
-        &req.intent_sha256,
-        &req.binding,
-        &req.source,
-        now,
-    )?;
+    let (proposal, bytes) = checked_consumed_record(&req, approved_sha, now, now)?;
     verify_reserved_control_locked(
         &control,
         &req.control.path,
@@ -194,22 +131,6 @@ fn consume_genesis_with_boundary(
         now,
         None,
     )?;
-    let bytes = serde_json::to_vec(&Consumed {
-        version: 2,
-        format: "anatase-consumed-control-v2",
-        phase: "consumed",
-        request_sha256: approved_sha,
-        reserved_sha256: &req.state_sha256,
-        genesis_sha256: &req.genesis_sha256,
-        intent_sha256: &req.intent_sha256,
-        binding: &req.binding,
-        source: &req.source,
-        generation: req.generation,
-        nonce: &req.nonce,
-        not_before: req.not_before,
-        expires_at: req.expires_at,
-        consumed_at: now,
-    })?;
     ensure!(bytes.len() <= LIMIT, "oversized consumed record");
     let mut temp = tempfile::NamedTempFile::new_in(&req.control.path)?;
     temp.write_all(&bytes)?;
@@ -319,6 +240,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::super::witness_contract::{Binding, GenesisSource, reserve_from_genesis};
     use super::*;
     use std::{cell::Cell, os::unix::fs::OpenOptionsExt};
 
@@ -527,6 +449,52 @@ mod tests {
         let result = run_inner(full.clone())?;
         assert_eq!(result, digest(&f.current()?));
         assert!(run_inner(full).is_err());
+        Ok(())
+    }
+    #[test]
+    fn actual_prepare_reader_rechecks_exact_current_consumed_postimage() -> Result<()> {
+        use super::super::witness_control_read::verify_consumed_control_locked;
+        let f = Fixture::new()?;
+        let raw = serde_json::to_vec(&f.req)?;
+        let raw_sha = digest(&raw);
+        let consumed_sha = f.run(|| Ok(100))?;
+        let current = f.current()?;
+        let current_identity =
+            PrivateIdentity::regular(&f.req.control.path.join("checkpoint.json"))?;
+        let expected = ExpectedReservedControl {
+            root_identity: f.req.control.identity,
+            lock_identity: f.req.control_lock_identity,
+            state_identity: current_identity,
+            state_sha256: &consumed_sha,
+            state_bytes: current.len() as u64,
+            binding: &f.req.binding,
+            generation: f.req.generation,
+            nonce: &f.req.nonce,
+            intent_sha256: &f.req.intent_sha256,
+            predecessor_sha256: &f.req.genesis_sha256,
+            not_before: f.req.not_before,
+            expires_at: f.req.expires_at,
+        };
+        let lock = StablePrivateOwnerLock::try_acquire(&f.req.control.path)?.unwrap();
+        let checked = verify_consumed_control_locked(&lock, &raw, &raw_sha, &expected, 101, 100)?;
+        assert_eq!(checked.state_sha256(), consumed_sha);
+        assert_eq!(checked.proposal().genesis_source(), Some(&f.req.source));
+        assert!(
+            verify_consumed_control_locked(&lock, &raw, &raw_sha, &expected, 120, 100).is_err()
+        );
+        assert!(verify_consumed_control_locked(&lock, &raw, &raw_sha, &expected, 101, 99).is_err());
+        let stale = ExpectedReservedControl {
+            state_identity: f.req.state_identity,
+            ..expected
+        };
+        assert!(verify_consumed_control_locked(&lock, &raw, &raw_sha, &stale, 101, 100).is_err());
+        let wrong_sha = "0".repeat(64);
+        let wrong = ExpectedReservedControl {
+            state_sha256: &wrong_sha,
+            ..expected
+        };
+        assert!(verify_consumed_control_locked(&lock, &raw, &raw_sha, &wrong, 101, 100).is_err());
+        assert_eq!(f.current()?, current);
         Ok(())
     }
 }

@@ -193,11 +193,11 @@ impl AuditedProfileProbe {
             composed: None,
         })
     }
-    pub(crate) async fn from_revision_reader(
-        reader: &crate::features::search_turso::readiness::RevisionBoundNativeReader,
-        chat: i64,
+    pub(crate) async fn from_revision_writer(
+        writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
     ) -> anyhow::Result<Self> {
-        let gate = reader.qualified_writer_gate(chat).await?;
+        let gate = writer.current_gate().await?;
+        let chat = writer.scope_chat_id();
         let activation = gate
             .personal_activation()
             .context("missing composed profile owner")?;

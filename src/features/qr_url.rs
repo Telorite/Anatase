@@ -103,6 +103,12 @@ pub async fn handle_qr_command(
         .await?;
         return Ok(());
     }
+    // The enabled command requires a qualified media-freshness repository
+    // before acquiring a download slot or performing any media I/O. The
+    // existing native QR lease kernels are not yet a full command owner.
+    let pool = state.require_postgres_pool().map_err(|_| {
+        teloxide::RequestError::Io(std::io::Error::other("QR backend not qualified").into())
+    })?;
     let Some(target) = command.reply_to_message() else {
         send_qr_status(
             bot,
@@ -157,12 +163,7 @@ pub async fn handle_qr_command(
         send_qr_status(bot, command, "Сканер QR занят. Повторите позже.", audience).await?;
         return Ok(());
     };
-    match tokio::time::timeout(
-        QR_FRESHNESS_TIMEOUT,
-        qr_media_is_current(&state.pool, target),
-    )
-    .await
-    {
+    match tokio::time::timeout(QR_FRESHNESS_TIMEOUT, qr_media_is_current(pool, target)).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
             drop(download_slot);
@@ -239,12 +240,7 @@ pub async fn handle_qr_command(
             return Ok(());
         }
     };
-    match tokio::time::timeout(
-        QR_FRESHNESS_TIMEOUT,
-        qr_media_is_current(&state.pool, target),
-    )
-    .await
-    {
+    match tokio::time::timeout(QR_FRESHNESS_TIMEOUT, qr_media_is_current(pool, target)).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
             drop(download_slot);
@@ -485,7 +481,15 @@ fn is_url_dot(character: char) -> bool {
     )
 }
 
-pub fn spawn_worker(supervisor: &mut WorkerSupervisor, bot: Bot, state: AppState) {
+pub fn spawn_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    state: AppState,
+) -> anyhow::Result<()> {
+    // Fail before registering either worker if an actual native owner with
+    // QR classification and shadow materialization is not available. Never
+    // disguise an enabled but unqualified lane as a successful startup.
+    state.require_postgres_pool()?;
     let shadow_state = state.clone();
     supervisor.spawn(WorkerId::QrEvidence, move |shutdown| async move {
         run_poll_worker(
@@ -515,10 +519,14 @@ pub fn spawn_worker(supervisor: &mut WorkerSupervisor, bot: Bot, state: AppState
         )
         .await;
     });
+    Ok(())
 }
 
 async fn process_next_job(bot: &Bot, state: &AppState) -> Result<bool, &'static str> {
-    let job = claim_next_qr_scan_job(&state.pool)
+    let pool = state
+        .require_postgres_pool()
+        .map_err(|_| "qr_backend_unqualified")?;
+    let job = claim_next_qr_scan_job(pool)
         .await
         .map_err(|_| "claim_failed")?;
     let Some(job) = job else {
@@ -541,7 +549,7 @@ async fn process_next_job(bot: &Bot, state: &AppState) -> Result<bool, &'static 
             );
         }
         Ok(Err(error_kind)) => {
-            finish_qr_scan_job(&state.pool, &job, None, Some(error_kind))
+            finish_qr_scan_job(pool, &job, None, Some(error_kind))
                 .await
                 .map_err(|_| "finish_failed")?;
             tracing::warn!(
@@ -551,7 +559,7 @@ async fn process_next_job(bot: &Bot, state: &AppState) -> Result<bool, &'static 
             );
         }
         Err(_) => {
-            finish_qr_scan_job(&state.pool, &job, None, Some("processing_timeout"))
+            finish_qr_scan_job(pool, &job, None, Some("processing_timeout"))
                 .await
                 .map_err(|_| "finish_failed")?;
             tracing::warn!(job_id = job.id, "QR message evidence scan timed out");
@@ -565,7 +573,9 @@ async fn process_job(
     state: &AppState,
     job: &QrScanJob,
 ) -> Result<Option<usize>, &'static str> {
-    let pool = &state.pool;
+    let pool = state
+        .require_postgres_pool()
+        .map_err(|_| "qr_backend_unqualified")?;
     let payloads = download_and_decode_payloads(bot, &job.file_id)
         .await
         .map_err(QrDownloadError::worker_reason)?;
@@ -633,7 +643,10 @@ where
 }
 
 async fn process_next_shadow_refresh(state: &AppState) -> Result<bool, &'static str> {
-    let job = claim_next_url_shadow_refresh_job(&state.pool, &state.config.community.instance.id)
+    let pool = state
+        .require_postgres_pool()
+        .map_err(|_| "shadow_backend_unqualified")?;
+    let job = claim_next_url_shadow_refresh_job(pool, &state.config.community.instance.id)
         .await
         .map_err(|_| "shadow_claim_failed")?;
     let Some(job) = job else {
@@ -648,8 +661,11 @@ async fn refresh_shadow_for_job(
     job: &UrlShadowRefreshJob,
     url_feed: Option<&crate::features::url_feeds::FeedSnapshot>,
 ) -> Result<bool, &'static str> {
+    let pool = state
+        .require_postgres_pool()
+        .map_err(|_| "shadow_backend_unqualified")?;
     let result = crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
-        &state.pool,
+        pool,
         &state.config,
         job.chat_id,
         job.telegram_user_id,
@@ -658,13 +674,13 @@ async fn refresh_shadow_for_job(
     .await;
     match result {
         Ok(()) => {
-            finish_url_shadow_refresh_job(&state.pool, job, None)
+            finish_url_shadow_refresh_job(pool, job, None)
                 .await
                 .map_err(|_| "shadow_finish_failed")?;
             tracing::debug!(job_id = job.id, "URL shadow refresh completed");
         }
         Err(_) => {
-            finish_url_shadow_refresh_job(&state.pool, job, Some("refresh_failed"))
+            finish_url_shadow_refresh_job(pool, job, Some("refresh_failed"))
                 .await
                 .map_err(|_| "shadow_finish_failed")?;
             tracing::warn!(

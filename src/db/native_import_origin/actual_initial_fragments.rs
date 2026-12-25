@@ -153,15 +153,31 @@ fn lowercase_hex(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Non-authorizing input to the initial bootstrap. No normal constructor is
-/// provided while independent external preintent verification is unqualified.
-/// The test-only constructor binds an explicit rollback epoch, never a real
-/// owner epoch, generation, checkpoint or witness.
+/// Non-authorizing input to the initial bootstrap, constructed either from
+/// the checked current consumed preparation or a rollback-only fixture.
+/// Neither input admits an owner, issues an ACK, or seals a native closure.
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct InitialPreparationBinding {
     context: PreparationContext,
     revision_epoch: String,
     personal_binding: String,
+    actual: Option<(String, String)>,
+}
+
+/// Logical observations of the exact still-unclaimed prepared schema.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PreparedLogicalFacts {
+    source_binding_sha256: String,
+    schema_program_sha256: String,
+    schema_cookie: i64,
+    revision_epoch: String,
+    revision: i64,
+    legacy_rows: usize,
+    legacy_typed_sha256: String,
+    allocator_evidence_sha256: String,
+    materialized_sha256: String,
+    pub(super) backfill_sha256: String,
 }
 
 pub(super) struct InitialAuthoredFragments {
@@ -320,7 +336,15 @@ impl InitialAuthoredFragments {
                 self.binding.bot,
                 self.binding.chat,
             )
-            .await
+            .await?;
+        // Shared canonical revision-program verification; paired with the
+        // separately authored full actual overlay above.
+        crate::features::search_turso::native_revision::verify_actual_initial_revision_program(
+            tx,
+            &self.canonical,
+        )
+        .await?;
+        Ok(())
     }
 
     fn program_sha256(&self) -> Result<String> {
@@ -345,6 +369,35 @@ impl InitialAuthoredFragments {
             program_sha256: self.program_sha256()?,
             approved_lineage_sha256: self.approved_lineage_sha256.clone(),
         })
+    }
+
+    /// Non-authorizing inspection of the exact source-compatible sealed
+    /// preparation program. Only aggregate digests leave this inspection.
+    /// A separate controller must independently approve these facts.
+    #[cfg(unix)]
+    pub(super) fn inspection_digests(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+    ) -> Result<String> {
+        ensure!(
+            evidence.source_compatible(),
+            "actual source preparation blocked"
+        );
+        self.require_binding(evidence)?;
+        let context = self.preparation_context()?;
+        let source_binding_sha256: String = context
+            .source_binding_digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(serde_json::to_string(&serde_json::json!({
+            "format": "anatase-local-preparation-inspection-v1",
+            "source_binding_sha256": source_binding_sha256,
+            "schema_program_sha256": context.program_sha256,
+            "profile_metadata_sha256": context.approved_metadata_sha256,
+            "post_floor_pins_sha256": self.binding.post_floor_pins_sha256,
+            "lineage_sha256": context.approved_lineage_sha256,
+        }))?)
     }
 
     /// Bind the independently expected pure witness to this exact sealed
@@ -430,6 +483,65 @@ impl InitialAuthoredFragments {
         })
     }
 
+    /// Bind the independently matched consumed record to the exact local
+    /// preparation context, not to an owner token. Caller retains control
+    /// and staging locks and must recheck the current evidence before
+    /// committing the initial, still unclaimed transaction.
+    #[cfg(unix)]
+    pub(super) fn consumed_preparation_binding(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+        local: &LocalWitnessContextMatch,
+        consumed: &crate::features::search_turso::witness_control_read::ConsumedControlMatch,
+    ) -> Result<InitialPreparationBinding> {
+        ensure!(
+            evidence.source_compatible(),
+            "actual source preparation blocked"
+        );
+        self.require_binding(evidence)?;
+        local.require_reserved_proposal_shape(consumed.proposal())?;
+        let context = self.preparation_context()?;
+        ensure!(
+            local.0.context == context,
+            "consumed local preparation context mismatch"
+        );
+        let context_sha = local.context_sha256()?;
+        let consumed_sha = consumed.state_sha256().to_owned();
+        let epoch = consumed.proposal().binding().epoch.clone();
+        ExplicitInitialRevisionEpoch::parse(&epoch)?;
+        let personal_binding =
+            Self::actual_binding_digest(&context, &epoch, &context_sha, &consumed_sha)?;
+        Ok(InitialPreparationBinding {
+            context,
+            revision_epoch: epoch,
+            personal_binding,
+            actual: Some((context_sha, consumed_sha)),
+        })
+    }
+
+    fn actual_binding_digest(
+        context: &PreparationContext,
+        epoch: &str,
+        context_sha: &str,
+        consumed_sha: &str,
+    ) -> Result<String> {
+        ensure!(
+            lowercase_hex(context_sha, 64) && lowercase_hex(consumed_sha, 64),
+            "invalid consumed preparation binding"
+        );
+        let bytes = serde_json::to_vec(&(
+            "anatase-consumed-personal-preparation-v1",
+            context,
+            epoch,
+            context_sha,
+            consumed_sha,
+        ))?;
+        Ok(Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+
     fn require_preparation_binding(
         &self,
         preparation: &InitialPreparationBinding,
@@ -439,6 +551,19 @@ impl InitialAuthoredFragments {
             "initial preparation context mismatch"
         );
         let epoch = ExplicitInitialRevisionEpoch::parse(&preparation.revision_epoch)?;
+        if let Some((context_sha, consumed_sha)) = &preparation.actual {
+            ensure!(
+                preparation.personal_binding
+                    == Self::actual_binding_digest(
+                        &preparation.context,
+                        &preparation.revision_epoch,
+                        context_sha,
+                        consumed_sha,
+                    )?,
+                "consumed preparation binding mismatch"
+            );
+            return Ok(epoch);
+        }
         #[cfg(test)]
         {
             ensure!(
@@ -464,8 +589,8 @@ impl InitialAuthoredFragments {
     /// The non-authorizing composed bootstrap for a held initial transaction.
     /// A future actual caller must first qualify external freeze/epoch
     /// preintent, source compatibility and exclusive reserved file identity;
-    /// there is deliberately no such writable entrypoint yet. This kernel
-    /// creates no ingress owner row and returns only the backfill digest.
+    /// the explicit prepared-only entry retains those checks and both locks.
+    /// This kernel creates no ingress owner row and returns only the backfill digest.
     /// No selected fixture plan/SourceIdentity is used to grant authority.
     pub(super) async fn prepare_composed_inner(
         &self,
@@ -493,7 +618,6 @@ impl InitialAuthoredFragments {
         );
         evidence.origin.verify_initial_catalogue_on(tx).await?;
         self.require_pristine_on(evidence, tx).await?;
-        let program = self.program_sha256()?;
         super::actual_receipt_schema::prepare_tables_on(tx).await?;
         super::actual_legacy_guard::prepare(tx).await?;
         let digest = personal::prepare_actual_initial_personal(
@@ -518,6 +642,26 @@ impl InitialAuthoredFragments {
             "synthetic failure between initial composition seals"
         );
         revision::seal_revision_cookie(tx).await?;
+        self.verify_composed_materialized_on(evidence, tx, payload, preparation)
+            .await?;
+        Ok(digest)
+    }
+
+    /// The same initial typed source and materialized schema/epoch checks
+    /// before the bootstrap returns and after a read-only reopen.
+    async fn verify_materialized_on(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+        tx: &Transaction<'_>,
+        payload: &InitialPayloadProof,
+        preparation: &InitialPreparationBinding,
+    ) -> Result<()> {
+        use crate::{
+            db::personal_words as personal, features::search_turso::native_revision as revision,
+        };
+        let revision_epoch = self.require_preparation_binding(preparation)?;
+        let personal_binding = preparation.personal_binding.as_str();
+        let program = self.program_sha256()?;
         self.verify_composed_on(evidence, tx, payload).await?;
         personal::validate_actual_initial_personal(tx, self.binding.chat, personal_binding).await?;
         revision::validate_actual_initial_revision(
@@ -528,6 +672,18 @@ impl InitialAuthoredFragments {
             &program,
         )
         .await?;
+        Ok(())
+    }
+
+    async fn verify_composed_materialized_on(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+        tx: &Transaction<'_>,
+        payload: &InitialPayloadProof,
+        preparation: &InitialPreparationBinding,
+    ) -> Result<()> {
+        self.verify_materialized_on(evidence, tx, payload, preparation)
+            .await?;
         let mut rows = tx
             .query("SELECT count(*) FROM telegram_ingress_owner", ())
             .await?;
@@ -540,12 +696,266 @@ impl InitialAuthoredFragments {
                 && rows.next().await?.is_none(),
             "initial composition unexpectedly claimed an ingress owner"
         );
-        Ok(digest)
+        Ok(())
+    }
+
+    /// Reopen verification uses the exact common source/materialized
+    /// validator again on the held read-only transaction, then captures
+    /// the identical deterministic logical observations.
+    pub(super) async fn verify_closed_prepared_on(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+        tx: &Transaction<'_>,
+        payload: &InitialPayloadProof,
+        preparation: &InitialPreparationBinding,
+        backfill_sha: &str,
+    ) -> Result<PreparedLogicalFacts> {
+        self.verify_composed_materialized_on(evidence, tx, payload, preparation)
+            .await?;
+        self.prepared_logical_facts_on(evidence, tx, preparation, backfill_sha)
+            .await
+    }
+
+    /// Same exact immutable source/materialized validation after the private
+    /// first owner row insertion. Its caller independently verifies the
+    /// sole actual owner row and cursor; this function grants no authority.
+    pub(super) async fn verify_initialized_logical_on(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+        tx: &Transaction<'_>,
+        payload: &InitialPayloadProof,
+        preparation: &InitialPreparationBinding,
+        backfill_sha: &str,
+    ) -> Result<PreparedLogicalFacts> {
+        self.verify_materialized_on(evidence, tx, payload, preparation)
+            .await?;
+        self.prepared_logical_facts_on(evidence, tx, preparation, backfill_sha)
+            .await
+    }
+
+    /// Controller-only continuation on the very same held read-only tx
+    /// after verify_initialized_logical_on and independent runtime intent/
+    /// physical index, current control and owner row checks. The returned
+    /// digest is not a RevisionGate, mutable owner, or serving permission.
+    #[cfg(unix)]
+    pub(super) async fn verify_initialized_revision_gate_on(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+        tx: &Transaction<'_>,
+        preparation: &InitialPreparationBinding,
+        owner_receipt_sha256: &str,
+        verified: &super::staging_reservation::actual_prepare_entry::owner_genesis::VerifiedDiscovery,
+    ) -> Result<String> {
+        ensure!(
+            evidence.source_compatible()
+                && preparation.actual.is_some()
+                && lowercase_hex(owner_receipt_sha256, 64),
+            "actual initialized revision context mismatch"
+        );
+        self.require_binding(evidence)?;
+        self.require_preparation_binding(preparation)?;
+        let (identity, legacy_count, legacy_digest, _, _) = verified.row_facts();
+        let legacy = evidence
+            .origin
+            .legacy_inbox_disposition()
+            .context("missing exact actual terminal legacy proof")?;
+        ensure!(
+            identity.bot == self.binding.bot
+                && identity.chat == self.binding.chat
+                && identity.generation == 1
+                && identity.epoch == preparation.revision_epoch
+                && identity.source_binding_digest == self.source_binding_digest
+                && legacy.matches_scope(identity.bot, identity.chat)
+                && !legacy.requires_reconciliation()
+                && i64::try_from(legacy.total)? == legacy_count
+                && legacy.typed_sha256
+                    == legacy_digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+            "actual initialized revision source/owner mismatch"
+        );
+        // Do not infer this canonical full program from the observed target.
+        // The earlier exact overlay proof is repeated here on the same
+        // connection by the common actual revision verifier for all owned
+        // revision trigger definitions, plus exact hot personal/owner row.
+        let source = super::ActualFull66RevisionSource {
+            snapshot: self.binding.snapshot.clone(),
+            capture: self.binding.capture,
+            bot: self.binding.bot,
+            chat: self.binding.chat,
+            revision_epoch: preparation.revision_epoch.clone(),
+            program_sha256: self.program_sha256()?,
+            source_binding_sha256: self
+                .source_binding_digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            personal_binding: preparation.personal_binding.clone(),
+            owner_receipt_sha256: owner_receipt_sha256.into(),
+            canonical: std::sync::Arc::new(self.canonical.clone()),
+            owner: super::actual_cursor::verified_genesis_facts(verified),
+        };
+        crate::features::search_turso::native_revision::verify_actual_full66_initialized_on(
+            tx, source,
+        )
+        .await
+    }
+
+    /// Compare all materialized cells in deterministic PK order plus exact
+    /// source/allocator/legacy/cookie observations. Only call immediately
+    /// after the common bootstrap/validator succeeded on this same held
+    /// transaction. The bootstrap already verified the full typed source
+    /// and backfill; avoid a redundant second full row scan before commit.
+    pub(super) async fn prepared_logical_facts_on(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+        tx: &Transaction<'_>,
+        preparation: &InitialPreparationBinding,
+        backfill_sha: &str,
+    ) -> Result<PreparedLogicalFacts> {
+        ensure!(
+            evidence.source_compatible()
+                && preparation.actual.is_some()
+                && lowercase_hex(backfill_sha, 64),
+            "prepared logical context mismatch"
+        );
+        self.require_binding(evidence)?;
+        self.require_preparation_binding(preparation)?;
+        let legacy = evidence
+            .origin
+            .legacy_inbox_disposition()
+            .context("missing prepared legacy evidence")?;
+        ensure!(
+            legacy.matches_scope(self.binding.bot, self.binding.chat)
+                && !legacy.requires_reconciliation(),
+            "prepared legacy reconciliation required"
+        );
+        let allocator = serde_json::to_vec(&(
+            "anatase-prepared-allocator-facts-v1",
+            evidence.origin.sequence_manifest_file_sha256(),
+            evidence.origin.floors(),
+            evidence.origin.rag().gemma2_clock,
+        ))?;
+        let allocator_evidence_sha256 = Sha256::digest(allocator)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut rows = tx
+            .query(
+                "SELECT schema_cookie,source_epoch,applied_epoch FROM native_personal_word_state",
+                (),
+            )
+            .await?;
+        let row = rows
+            .next()
+            .await?
+            .context("missing prepared personal state")?;
+        let cookie = row.get::<i64>(0)?;
+        ensure!(
+            cookie >= 0
+                && row.get::<i64>(1)? == 0
+                && row.get::<i64>(2)? == 0
+                && rows.next().await?.is_none(),
+            "prepared personal state mismatch"
+        );
+        drop(rows);
+        let mut rows = tx
+            .query(
+                "SELECT schema_cookie,revision,epoch FROM _anatase_native_search_revision_v1",
+                (),
+            )
+            .await?;
+        let row = rows
+            .next()
+            .await?
+            .context("missing prepared revision state")?;
+        ensure!(
+            row.get::<i64>(0)? == cookie
+                && row.get::<i64>(1)? == 0
+                && row.get::<String>(2)? == preparation.revision_epoch
+                && rows.next().await?.is_none(),
+            "prepared revision state mismatch"
+        );
+        drop(rows);
+        let mut hash = Sha256::new();
+        hash.update(b"anatase-prepared-materialized-rows-v1");
+        // Canonical schema has already been checked. These are all the
+        // derived materialized tables and their state singletons; imported
+        // source/ledger/FKs/allocators were compared by verify_composed_on.
+        for (table, sql) in [
+            (
+                "words",
+                "SELECT * FROM native_personal_word_counts ORDER BY chat_id,user_id,word COLLATE BINARY",
+            ),
+            (
+                "activity",
+                "SELECT * FROM native_personal_activity_days ORDER BY chat_id,user_id,editorial_day",
+            ),
+            (
+                "reactions",
+                "SELECT * FROM native_personal_reaction_totals ORDER BY chat_id,user_id",
+            ),
+            (
+                "personal_state",
+                "SELECT * FROM native_personal_word_state ORDER BY chat_id",
+            ),
+            (
+                "revision_state",
+                "SELECT * FROM _anatase_native_search_revision_v1 ORDER BY singleton",
+            ),
+        ] {
+            hash.update((table.len() as u64).to_be_bytes());
+            hash.update(table.as_bytes());
+            let mut rows = tx.query(sql, ()).await?;
+            let mut count = 0u64;
+            while let Some(row) = rows.next().await? {
+                count = count
+                    .checked_add(1)
+                    .context("prepared materialized count overflow")?;
+                hash.update([0xff]);
+                hash.update((row.column_count() as u64).to_be_bytes());
+                for i in 0..row.column_count() {
+                    match row.get_value(i)? {
+                        turso::Value::Integer(v) => {
+                            hash.update([1]);
+                            hash.update(v.to_be_bytes());
+                        }
+                        turso::Value::Text(v) => {
+                            hash.update([3]);
+                            hash.update((v.len() as u64).to_be_bytes());
+                            hash.update(v.as_bytes());
+                        }
+                        _ => anyhow::bail!("unexpected prepared materialized cell type"),
+                    }
+                }
+            }
+            hash.update([0]);
+            hash.update(count.to_be_bytes());
+        }
+        let materialized_sha256 = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(PreparedLogicalFacts {
+            source_binding_sha256: self
+                .source_binding_digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            schema_program_sha256: self.program_sha256()?,
+            schema_cookie: cookie,
+            revision_epoch: preparation.revision_epoch.clone(),
+            revision: 0,
+            legacy_rows: legacy.total,
+            legacy_typed_sha256: legacy.typed_sha256.clone(),
+            allocator_evidence_sha256,
+            materialized_sha256,
+            backfill_sha256: backfill_sha.into(),
+        })
     }
 
     /// Rollback tests use a domain-separated *preparation* binding and an
     /// explicit test revision epoch. Neither is an actual owner or fake
-    /// externally approved preintent. The real constructor remains absent.
+    /// externally approved preintent. The consumed preparation constructor
+    /// is distinct and never accepts this fixture binding.
     #[cfg(test)]
     pub(super) fn fixture_preparation_binding(
         &self,
@@ -558,6 +968,7 @@ impl InitialAuthoredFragments {
             context,
             revision_epoch: epoch.to_owned(),
             personal_binding,
+            actual: None,
         })
     }
     #[cfg(test)]

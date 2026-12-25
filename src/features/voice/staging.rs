@@ -220,7 +220,8 @@ impl AppState {
         let InboxStore::Turso(inbox) = &self.inbox else {
             anyhow::bail!("native inbox not bound")
         };
-        let gate = reader.qualified_writer_gate(chat_id).await?;
+        let writer = reader.writer_binding(chat_id)?;
+        let gate = writer.current_gate().await?;
         let activation = gate
             .personal_activation()
             .context("missing combined owner")?;
@@ -229,13 +230,9 @@ impl AppState {
             .voice_queue_floor
             .context("native voice floor missing")?;
         validate_active_voice_owner(&gate.database(), &self.config, chat_id).await?;
-        let repo = TursoVoiceRepository::from_revision_reader_with_clock(
-            reader,
-            chat_id,
-            voice_floor,
-            clock,
-        )
-        .await?;
+        let repo =
+            TursoVoiceRepository::from_revision_writer_with_clock(&writer, voice_floor, clock)
+                .await?;
         ensure!(
             repo.supports_file_delivery(),
             "combined owner requires voice v3 document receipt schema"

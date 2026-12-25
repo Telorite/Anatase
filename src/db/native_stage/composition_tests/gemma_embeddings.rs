@@ -442,12 +442,23 @@ async fn run() {
         );
     }
     assert!(local.calls().is_empty());
+    assert!(reader.writer_binding(CHAT - 1).is_err());
+    let writer = reader.writer_binding(CHAT).unwrap();
+    assert_eq!(writer.scope_chat_id(), CHAT);
+    assert!(Arc::ptr_eq(
+        &writer.current_gate().await.unwrap(),
+        &reader.qualified_writer_gate(CHAT).await.unwrap()
+    ));
     let state = fresh_state(configured(&local))
         .await
         .with_staged_native_composed_reports_voice_embeddings_at(&reader, CHAT, Utc::now)
         .await
         .unwrap();
-    assert!(state.pool.is_closed());
+    assert!(
+        state
+            .fixture_postgres_origin()
+            .is_some_and(|pool| pool.is_closed())
+    );
     assert!(state.staged_voice_repo().unwrap().is_some());
     assert!(state.native_topword.is_some());
     let mut bad = state.clone();
@@ -501,6 +512,7 @@ async fn run() {
             && calls.iter().flatten().any(|t| t.ends_with(EDIT_TEXT))
     );
     assert!(reader.qualified_writer_gate(CHAT).await.is_err());
+    assert!(writer.current_gate().await.is_err());
     vector_publisher.refresh().await.unwrap();
     let first_vector = vector_publisher.open_revision_current().await.unwrap();
     first_vector

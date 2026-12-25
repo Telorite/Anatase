@@ -42,7 +42,7 @@ impl GatewayStore {
             "native Ask stage paired with non-native archive"
         );
         Ok(Self::Postgres {
-            pool: state.pool.clone(),
+            pool: state.require_postgres_pool()?.clone(),
             instance: state.config.community.instance.id.clone(),
             chat,
         })

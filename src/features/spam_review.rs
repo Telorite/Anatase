@@ -1140,7 +1140,8 @@ pub fn spawn_delivery_worker(
     supervisor: &mut WorkerSupervisor,
     bot: teloxide::prelude::Bot,
     state: crate::state::AppState,
-) {
+) -> anyhow::Result<()> {
+    let pool = state.require_postgres_pool()?.clone();
     supervisor.spawn(WorkerId::SpamReviewDelivery, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::SpamReviewDelivery, EXTERNAL_ANALYSIS_POLL),
@@ -1148,7 +1149,7 @@ pub fn spawn_delivery_worker(
             || async {
                 match crate::telegram::archive::scope(
                     &state,
-                    process_next_review_delivery(&bot, &state.pool, &state.config),
+                    process_next_review_delivery(&bot, &pool, &state.config),
                 )
                 .await
                 {
@@ -1160,6 +1161,7 @@ pub fn spawn_delivery_worker(
         )
         .await;
     });
+    Ok(())
 }
 
 #[cfg(test)]

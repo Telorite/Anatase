@@ -1790,7 +1790,11 @@ mod topword_dispatch {
             .await
             .unwrap();
         state.command_usernames = Arc::from(["fixture_bot".into()]);
-        assert!(state.pool.is_closed());
+        assert!(
+            state
+                .fixture_postgres_origin()
+                .is_some_and(|pool| pool.is_closed())
+        );
         state
     }
     async fn intent(state: &AppState, id: i64) -> (String, i64, Option<i64>, String) {
@@ -1849,7 +1853,7 @@ mod topword_dispatch {
     async fn compare_rich_archived(native: &AppState, pg: &AppState, chat: i64, id: i64) -> Json {
         let db = native.native_archive_database().unwrap();
         let c = db.connect().unwrap();
-        let pg_row:Json=sqlx::query_scalar("SELECT jsonb_build_array(user_id,text,raw_json,has_links::int) FROM telegram_messages WHERE chat_id=$1 AND message_id=$2").bind(chat).bind(i32::try_from(id).unwrap()).fetch_one(&pg.pool).await.unwrap();
+        let pg_row:Json=sqlx::query_scalar("SELECT jsonb_build_array(user_id,text,raw_json,has_links::int) FROM telegram_messages WHERE chat_id=$1 AND message_id=$2").bind(chat).bind(i32::try_from(id).unwrap()).fetch_one(pg.require_postgres_pool().unwrap()).await.unwrap();
         let row = {
             let mut rs=c.query("SELECT user_id,text,raw_json,has_links FROM telegram_messages WHERE chat_id=? AND message_id=?2",(chat,id)).await.unwrap();
             rs.next().await.unwrap().unwrap()
@@ -1864,7 +1868,7 @@ mod topword_dispatch {
         assert!(actual[2].pointer("/rich_message/blocks/0").is_some());
         assert!(actual[2].get("text").is_none());
         assert_eq!(actual[3], 1);
-        let pg_urls:Json=sqlx::query_scalar("SELECT jsonb_agg(jsonb_build_array(parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive::int) ORDER BY source,item_index) FROM telegram_message_url_evidence WHERE chat_id=$1 AND message_id=$2").bind(chat).bind(i32::try_from(id).unwrap()).fetch_one(&pg.pool).await.unwrap();
+        let pg_urls:Json=sqlx::query_scalar("SELECT jsonb_agg(jsonb_build_array(parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive::int) ORDER BY source,item_index) FROM telegram_message_url_evidence WHERE chat_id=$1 AND message_id=$2").bind(chat).bind(i32::try_from(id).unwrap()).fetch_one(pg.require_postgres_pool().unwrap()).await.unwrap();
         let mut rs=c.query("SELECT parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive FROM telegram_message_url_evidence WHERE chat_id=? AND message_id=?2 ORDER BY source,item_index",(chat,id)).await.unwrap();
         let mut actual_urls = Vec::new();
         while let Some(r) = rs.next().await.unwrap() {
@@ -1901,7 +1905,7 @@ mod topword_dispatch {
             .bind(chat)
             .bind(i32::try_from(id).unwrap())
             .bind(instant)
-            .execute(&pg.pool)
+            .execute(pg.require_postgres_pool().unwrap())
             .await
             .unwrap()
             .rows_affected(),
@@ -1942,7 +1946,7 @@ mod topword_dispatch {
         )
         .bind(chat)
         .bind(i32::try_from(id).unwrap())
-        .fetch_one(&pg.pool)
+        .fetch_one(pg.require_postgres_pool().unwrap())
         .await
         .unwrap();
         assert_eq!(pg_time, instant);
@@ -2002,7 +2006,11 @@ mod topword_dispatch {
             .await
             .unwrap();
         state.command_usernames = Arc::from(["fixture_bot".into()]);
-        assert!(state.pool.is_closed());
+        assert!(
+            state
+                .fixture_postgres_origin()
+                .is_some_and(|pool| pool.is_closed())
+        );
         state
     }
     fn rank_message(id: i64, user: i64, text: &str) -> Json {
@@ -2044,7 +2052,11 @@ mod topword_dispatch {
             .await
             .unwrap();
         state.command_usernames = Arc::from(["fixture_bot".into()]);
-        assert!(state.pool.is_closed());
+        assert!(
+            state
+                .fixture_postgres_origin()
+                .is_some_and(|pool| pool.is_closed())
+        );
         state
     }
     fn personal_command(id: i64, text: &str, reply: Option<i64>) -> Json {
@@ -2299,7 +2311,11 @@ mod topword_dispatch {
             activity_days,
         )
         .await;
-        assert!(state.pool.is_closed());
+        assert!(
+            state
+                .fixture_postgres_origin()
+                .is_some_and(|pool| pool.is_closed())
+        );
         assert!(
             state.config.voice.enabled
                 && state.config.voice.send_full_file
@@ -2537,7 +2553,10 @@ mod topword_dispatch {
         let clock = Arc::new(AtomicI64::new(Utc::now().timestamp()));
         let mut native = personal_selected(&projected, activation.clone(), clock.clone()).await;
         let fresh = pg_state().await;
-        let mut pg = AppState::new(fresh.pool.clone(), personal_config());
+        let mut pg = AppState::new(
+            fresh.require_postgres_pool().unwrap().clone(),
+            personal_config(),
+        );
         pg.archive_bot_id = Some(BOT_ID);
         pg.command_usernames = Arc::from(["fixture_bot".into()]);
         let nw = Local::start_for(CHAT).await;
@@ -2587,7 +2606,7 @@ mod topword_dispatch {
             .unwrap()
             .unwrap();
         let p = service::user_stats_report_data(
-            &pg.pool,
+            pg.require_postgres_pool().unwrap(),
             CHAT,
             Some(&target),
             Some(PERSONAL_B),
@@ -2623,7 +2642,7 @@ mod topword_dispatch {
         assert_eq!(n.first_message_id, p.first_message_id);
         assert_eq!(n.last_message_id, p.last_message_id);
         let stable = repo::user_top_words_with_order(
-            &pg.pool,
+            pg.require_postgres_pool().unwrap(),
             CHAT,
             PERSONAL_A,
             &[],
@@ -2861,7 +2880,10 @@ mod topword_dispatch {
         let clock = Arc::new(AtomicI64::new(Utc::now().timestamp()));
         let mut native = alltime_selected(&projected, plan, clock.clone()).await;
         let fresh = pg_state().await;
-        let mut pg = AppState::new(fresh.pool.clone(), alltime_config());
+        let mut pg = AppState::new(
+            fresh.require_postgres_pool().unwrap().clone(),
+            alltime_config(),
+        );
         pg.archive_bot_id = Some(BOT_ID);
         pg.command_usernames = Arc::from(["fixture_bot".into()]);
         let nw = Local::start_for(RANK_CHAT).await;
@@ -2967,7 +2989,7 @@ mod topword_dispatch {
         // failed lookup unchanged, and future C member state not regressed.
         let db = native.native_archive_database().unwrap();
         let c = db.connect().unwrap();
-        let pg_rows:Vec<(i64,String,Option<String>,Option<String>,Option<bool>)>=sqlx::query_as("SELECT p.telegram_user_id,p.first_name,p.username,s.status,s.is_present FROM telegram_user_profiles p LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=$1 AND s.telegram_user_id=p.telegram_user_id WHERE p.telegram_user_id BETWEEN 998001 AND 998003 ORDER BY p.telegram_user_id").bind(RANK_CHAT).fetch_all(&pg.pool).await.unwrap();
+        let pg_rows:Vec<(i64,String,Option<String>,Option<String>,Option<bool>)>=sqlx::query_as("SELECT p.telegram_user_id,p.first_name,p.username,s.status,s.is_present FROM telegram_user_profiles p LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=$1 AND s.telegram_user_id=p.telegram_user_id WHERE p.telegram_user_id BETWEEN 998001 AND 998003 ORDER BY p.telegram_user_id").bind(RANK_CHAT).fetch_all(pg.require_postgres_pool().unwrap()).await.unwrap();
         let mut rs=c.query("SELECT p.telegram_user_id,p.first_name,p.username,s.status,s.is_present FROM telegram_user_profiles p LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=?1 AND s.telegram_user_id=p.telegram_user_id WHERE p.telegram_user_id BETWEEN 998001 AND 998003 ORDER BY p.telegram_user_id",(RANK_CHAT,)).await.unwrap();
         let mut actual = Vec::new();
         while let Some(r) = rs.next().await.unwrap() {
@@ -2985,7 +3007,7 @@ mod topword_dispatch {
         assert_eq!(actual[2].3.as_deref(), Some("member"));
         assert_eq!(actual[2].4, Some(true));
         drop(rs);
-        let pg_alias:Vec<(String,i64,bool)>=sqlx::query_as("SELECT username_normalized,telegram_peer_id,is_active FROM telegram_username_aliases WHERE telegram_peer_id BETWEEN 998001 AND 998003 ORDER BY telegram_peer_id,username_normalized").fetch_all(&pg.pool).await.unwrap();
+        let pg_alias:Vec<(String,i64,bool)>=sqlx::query_as("SELECT username_normalized,telegram_peer_id,is_active FROM telegram_username_aliases WHERE telegram_peer_id BETWEEN 998001 AND 998003 ORDER BY telegram_peer_id,username_normalized").fetch_all(pg.require_postgres_pool().unwrap()).await.unwrap();
         let mut rs=c.query("SELECT username_normalized,telegram_peer_id,is_active FROM telegram_username_aliases WHERE telegram_peer_id BETWEEN 998001 AND 998003 ORDER BY telegram_peer_id,username_normalized",()).await.unwrap();
         let mut aliases = Vec::new();
         while let Some(r) = rs.next().await.unwrap() {
@@ -3213,7 +3235,10 @@ mod topword_dispatch {
         let clock = Arc::new(AtomicI64::new(Utc::now().timestamp()));
         let mut native = alltime_selected(&projected, plan, clock.clone()).await;
         let fresh = pg_state().await;
-        let mut pg = AppState::new(fresh.pool.clone(), alltime_config());
+        let mut pg = AppState::new(
+            fresh.require_postgres_pool().unwrap().clone(),
+            alltime_config(),
+        );
         pg.archive_bot_id = Some(BOT_ID);
         pg.command_usernames = Arc::from(["fixture_bot".into()]);
         let nw = Local::start_for(RANK_CHAT).await;
@@ -3471,7 +3496,10 @@ mod topword_dispatch {
         let clock = Arc::new(AtomicI64::new(Utc::now().timestamp()));
         let mut native = alltime_selected(&projected, plan, clock.clone()).await;
         let fresh = pg_state().await;
-        let mut pg = AppState::new(fresh.pool.clone(), alltime_config());
+        let mut pg = AppState::new(
+            fresh.require_postgres_pool().unwrap().clone(),
+            alltime_config(),
+        );
         pg.archive_bot_id = Some(BOT_ID);
         pg.command_usernames = Arc::from(["fixture_bot".into()]);
         let nw = Local::start_for(RANK_CHAT).await;
@@ -3538,10 +3566,13 @@ mod topword_dispatch {
                 &crate::features::stats::strings::StatsStrings::russian(),
             )
         };
-        let data =
-            crate::features::stats::service::top_reacted_report_data(&pg.pool, RANK_CHAT, 20)
-                .await
-                .unwrap();
+        let data = crate::features::stats::service::top_reacted_report_data(
+            pg.require_postgres_pool().unwrap(),
+            RANK_CHAT,
+            20,
+        )
+        .await
+        .unwrap();
         let pages = render(&data);
         assert!(pages.len() >= 3, "need true multi-page corpus");
         let offset = nw.count().0;
@@ -3594,7 +3625,7 @@ mod topword_dispatch {
         let c = db.connect().unwrap();
         for row in &rows {
             let id = row.3.unwrap();
-            let pg_fact:Json=sqlx::query_scalar("SELECT jsonb_build_array(user_id,text,raw_json,has_links::int) FROM telegram_messages WHERE chat_id=$1 AND message_id=$2").bind(RANK_CHAT).bind(i32::try_from(id).unwrap()).fetch_one(&pg.pool).await.unwrap();
+            let pg_fact:Json=sqlx::query_scalar("SELECT jsonb_build_array(user_id,text,raw_json,has_links::int) FROM telegram_messages WHERE chat_id=$1 AND message_id=$2").bind(RANK_CHAT).bind(i32::try_from(id).unwrap()).fetch_one(pg.require_postgres_pool().unwrap()).await.unwrap();
             let mut q=c.query("SELECT user_id,text,raw_json,has_links FROM telegram_messages WHERE chat_id=? AND message_id=?2",(RANK_CHAT,id)).await.unwrap();
             let r = q.next().await.unwrap().unwrap();
             let actual = json!([
@@ -3640,9 +3671,13 @@ mod topword_dispatch {
         dispatch_to(&pg, &pw, edit.clone()).await.unwrap();
         dispatch_to(&native, &nw, edit).await.unwrap();
         let current = render(
-            &crate::features::stats::service::top_reacted_report_data(&pg.pool, RANK_CHAT, 20)
-                .await
-                .unwrap(),
+            &crate::features::stats::service::top_reacted_report_data(
+                pg.require_postgres_pool().unwrap(),
+                RANK_CHAT,
+                20,
+            )
+            .await
+            .unwrap(),
         );
         assert_ne!(current, pages);
         drop(native);
@@ -4107,7 +4142,7 @@ mod topword_dispatch {
         sqlx::query("UPDATE telegram_messages SET created_at=$2 WHERE chat_id=$1")
             .bind(CHAT)
             .bind(prior)
-            .execute(&pg.pool)
+            .execute(pg.require_postgres_pool().unwrap())
             .await
             .unwrap();
         {
@@ -4276,7 +4311,7 @@ mod topword_dispatch {
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(CHAT)
                 .bind(prior)
-                .execute(&pg.pool)
+                .execute(pg.require_postgres_pool().unwrap())
                 .await
                 .unwrap();
             let db = native.native_archive_database().unwrap();
@@ -4314,7 +4349,11 @@ mod topword_dispatch {
             )
             .unwrap();
             let oracle = crate::features::stats::service::chat_stats_report_data_at(
-                &pg.pool, CHAT, period, false, window,
+                pg.require_postgres_pool().unwrap(),
+                CHAT,
+                period,
+                false,
+                window,
             )
             .await
             .unwrap();
@@ -4590,10 +4629,14 @@ mod topword_dispatch {
             DateTime::from_timestamp(end, 0).unwrap(),
             0,
         );
-        let oracle =
-            crate::features::stats::repo::top_message_users_in_window(&pg.pool, CHAT, 100, window)
-                .await
-                .unwrap();
+        let oracle = crate::features::stats::repo::top_message_users_in_window(
+            pg.require_postgres_pool().unwrap(),
+            CHAT,
+            100,
+            window,
+        )
+        .await
+        .unwrap();
         let current = stage.ranked_period_rows(CHAT, period, 100).await.unwrap();
         assert_eq!(current, oracle);
         for (id, included) in [

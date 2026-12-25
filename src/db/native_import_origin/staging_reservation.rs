@@ -210,6 +210,41 @@ impl StagingReservation {
         reservation.revalidate()?;
         Ok(reservation)
     }
+    /// Only for an independently pinned, already prepared image. Never accepts
+    /// a changed main/root/lock; the closed WAL identity may have changed at
+    /// the original preparation. Caller compares exact main/WAL content pins.
+    fn acquire_prepared(
+        lineage: VerifiedLineage,
+        original_target: &Path,
+        staging_target: &Path,
+    ) -> Result<Self> {
+        let root = staging_target.parent().context("missing staging root")?;
+        let current = TargetIdentity::inspect(staging_target)?;
+        ensure!(
+            current.root == lineage.value.staging.root
+                && current.main == lineage.value.staging.main
+                && TargetIdentity::inspect(original_target)? == lineage.value.original
+                && PrivateIdentity::regular(&root.join("owner.lock"))?
+                    == lineage.value.staging_owner_lock,
+            "prepared staging identity changed"
+        );
+        let lock = StablePrivateOwnerLock::try_acquire(root)?.context("prepared staging busy")?;
+        let reserved = Self {
+            lineage,
+            original_target: original_target.to_owned(),
+            staging_target: staging_target.to_owned(),
+            lock,
+        };
+        reserved.lock.revalidate()?;
+        ensure!(
+            reserved.lock.root_identity() == reserved.lineage.value.staging.root
+                && reserved.lock.lock_identity() == reserved.lineage.value.staging_owner_lock
+                && TargetIdentity::inspect(staging_target)? == current
+                && TargetIdentity::inspect(original_target)? == reserved.lineage.value.original,
+            "prepared staging identity changed under lock"
+        );
+        Ok(reserved)
+    }
     fn revalidate(&self) -> Result<()> {
         self.lock.revalidate()?;
         ensure!(
@@ -924,4 +959,43 @@ mod tests {
         assert!(StagingReservation::acquire(approved(&l)?, &f.original, &f.stage).is_err());
         Ok(())
     }
+}
+
+#[path = "actual_prepare_entry.rs"]
+pub(super) mod actual_prepare_entry;
+
+pub(super) async fn prepare_consumed_initial_from_file(
+    request: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    actual_prepare_entry::prepare_from_file(request, approved_sha).await
+}
+
+pub(super) async fn inspect_initial_context_from_file(
+    request: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    actual_prepare_entry::inspect_from_file(request, approved_sha).await
+}
+
+pub(super) async fn build_prepared_index_from_file(
+    request: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    actual_prepare_entry::index_from_file(request, approved_sha).await
+}
+
+/// Private local owner initialization; no runtime owner capability returned.
+pub(super) async fn admit_prepared_genesis_from_file(
+    request: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    actual_prepare_entry::owner_genesis::admit_from_file(request, approved_sha).await
+}
+
+pub(super) async fn verify_initialized_owner_from_file(
+    request: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    actual_prepare_entry::verify_initialized_owner_from_file(request, approved_sha).await
 }

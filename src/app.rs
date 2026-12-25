@@ -183,7 +183,10 @@ where
     use crate::{features::user_profiles::enrichment, telegram::archive::HealthArchive};
     prevalidate_selected_local_workers(state)?;
     anyhow::ensure!(
-        workers.selected_registration_fresh() && state.pool.is_closed(),
+        workers.selected_registration_fresh()
+            && state
+                .fixture_postgres_origin()
+                .is_some_and(|pool| pool.is_closed()),
         "selected registration needs fresh supervisor and closed PG"
     );
     state
@@ -248,9 +251,11 @@ pub(crate) fn validate_selected_prepared_workers(
     state: &AppState,
     queue: &crate::features::user_profiles::enrichment::ProfileRefreshQueue,
 ) -> anyhow::Result<()> {
-    use crate::features::jobs::worker::WorkerId;
     anyhow::ensure!(
-        state.archive_ingress.is_native() && state.pool.is_closed(),
+        state.archive_ingress.is_native()
+            && state
+                .fixture_postgres_origin()
+                .is_some_and(|pool| pool.is_closed()),
         "selected startup requires native owner and closed PG"
     );
     state
@@ -263,38 +268,10 @@ pub(crate) fn validate_selected_prepared_workers(
             && queue.selected_startup_live(),
         "selected startup requires live owner profile queue"
     );
-    for id in [
-        WorkerId::HealthArchive,
-        WorkerId::PollInbox,
-        WorkerId::PostHistory,
-        WorkerId::ChatRetrievalEmbedding,
-        WorkerId::ProfileRefreshReconciler,
-    ] {
-        anyhow::ensure!(
-            workers.registered_count(id) == 1,
-            "selected startup missing or duplicate lane {}",
-            id.as_str()
-        );
-    }
-    anyhow::ensure!(
-        cfg!(feature = "voice")
-            && state.config.voice.enabled
-            && workers.registered_count(WorkerId::VoiceTranscription) == 1,
-        "selected startup requires voice lane"
-    );
-    anyhow::ensure!(
-        workers.registered_count(WorkerId::ProfileRefresh)
-            == state.config.profile_refresh_concurrency
-            && state.config.profile_refresh_concurrency > 0
-            && workers.registered_count(WorkerId::UpdateInboxPrune) == 0,
-        "selected startup profile worker count or retention mismatch"
-    );
-    anyhow::ensure!(
-        state.config.profile_refresh_concurrency.checked_add(6)
-            == Some(workers.selected_registered_total()),
-        "selected startup has unrelated worker lanes"
-    );
-    Ok(())
+    workers.require_cursed_native_worker_census(
+        state.config.voice.enabled,
+        state.config.profile_refresh_concurrency,
+    )
 }
 
 /// The ordinary startup registry still constructs PostgreSQL-only worker
@@ -321,6 +298,7 @@ async fn register_workers(
     crate::features::user_profiles::enrichment::ProfileRefreshQueue,
 )> {
     require_postgres_worker_registration(&state)?;
+    let pg_pool = state.require_postgres_pool()?.clone();
     #[cfg(feature = "moderation")]
     if state.config.community.moderation.url_feed_enabled {
         features::url_feeds::spawn_worker(
@@ -335,7 +313,7 @@ async fn register_workers(
         None => state,
     };
     #[cfg(feature = "ask")]
-    features::ask::conversation_memory::spawn_memory_expiry_worker(workers, state.pool.clone());
+    features::ask::conversation_memory::spawn_memory_expiry_worker(workers, pg_pool.clone());
     #[cfg(feature = "spam-sync")]
     let state = match spam_reputation_store {
         Some(store) => state.with_spam_reputation(store),
@@ -345,24 +323,24 @@ async fn register_workers(
     features::spam_reputation::spawn_sync_worker(
         workers,
         state.spam_reputation.clone(),
-        state.pool.clone(),
+        pg_pool.clone(),
         Arc::clone(&state.config),
     );
     #[cfg(feature = "moderation")]
     if state.config.community.moderation.qr_evidence_enabled {
-        features::qr_url::spawn_worker(workers, bot.inner().clone(), state.clone());
+        features::qr_url::spawn_worker(workers, bot.inner().clone(), state.clone())?;
     }
     #[cfg(feature = "moderation")]
     features::decision_audit::service::spawn_worker(
         workers,
         bot.inner().clone(),
-        state.pool.clone(),
+        pg_pool.clone(),
         Arc::clone(&state.config),
     )?;
     let profile_refresh_queue = spawn_profile_refresh_workers(
         workers,
         bot.inner().clone(),
-        state.pool.clone(),
+        pg_pool.clone(),
         Arc::clone(&state.config),
         #[cfg(feature = "moderation")]
         state.url_feed_snapshot.clone(),
@@ -371,7 +349,7 @@ async fn register_workers(
     if state.config.new_user_audit_enabled {
         spawn_profile_refresh_intent_reconciler(
             workers,
-            state.pool.clone(),
+            pg_pool.clone(),
             Arc::clone(&state.config),
             state.url_feed_snapshot.clone(),
         );
@@ -379,13 +357,13 @@ async fn register_workers(
     features::spammer_avatar_embeddings::spawn_worker(
         workers,
         bot.inner().clone(),
-        state.pool.clone(),
+        pg_pool.clone(),
         Arc::clone(&state.config),
     );
     features::sticker_embeddings::spawn_worker(
         workers,
         bot.inner().clone(),
-        state.pool.clone(),
+        pg_pool.clone(),
         Arc::clone(&state.config),
     );
     #[cfg(feature = "moderation")]
@@ -393,7 +371,7 @@ async fn register_workers(
         features::new_user_audit::service::spawn_worker(
             workers,
             bot.inner().clone(),
-            state.pool.clone(),
+            pg_pool.clone(),
             Arc::clone(&state.config),
         );
     }
@@ -404,7 +382,7 @@ async fn register_workers(
         features::risk_captcha::spawn_worker(
             workers,
             bot.inner().clone(),
-            state.pool.clone(),
+            pg_pool.clone(),
             Arc::clone(&state.config),
         );
     }
@@ -412,7 +390,7 @@ async fn register_workers(
     if state.config.new_user_audit_enabled
         || review_delivery_enabled(&state.config.community.moderation)
     {
-        features::spam_review::spawn_delivery_worker(workers, bot.inner().clone(), state.clone());
+        features::spam_review::spawn_delivery_worker(workers, bot.inner().clone(), state.clone())?;
     }
     #[cfg(feature = "moderation")]
     if state
@@ -422,15 +400,15 @@ async fn register_workers(
         .values()
         .any(|chat| chat.reports)
     {
-        features::reports::spawn_delivery_worker(workers, bot.inner().clone(), state.pool.clone());
+        features::reports::spawn_delivery_worker(workers, bot.inner().clone(), pg_pool.clone());
     }
     #[cfg(feature = "auto-comment")]
     if state.config.community.first_comment.enabled {
-        features::first_comment::pipeline::spawn_worker(workers, bot.clone(), state.clone());
+        features::first_comment::pipeline::spawn_worker(workers, bot.clone(), state.clone())?;
     }
     features::memory::service::spawn_post_history_worker(
         workers,
-        state.pool.clone(),
+        pg_pool.clone(),
         Arc::clone(&state.config),
     );
     features::chat_retrieval::spawn_selected_embedding_worker(workers, state.clone())?;
@@ -522,6 +500,25 @@ type PreparedDispatcherBuilder = DispatcherBuilder<
     DefaultKey,
 >;
 
+/// Replay and dispatch are selected together. The only generic inbox mode
+/// in a non-test build is PostgreSQL; old local fixture replay is explicitly
+/// distinct from the receipt-backed selected V12 mode. A future actual
+/// owner must provide its own validated receipt-backed mode, not reuse the
+/// synthetic variants or select generic replay on missing intake.
+enum PreparedInboxMode {
+    Postgres,
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    SelectedLocalLegacy,
+    #[cfg(all(
+        test,
+        feature = "turso-ops",
+        feature = "search-turso",
+        feature = "voice",
+        feature = "ask"
+    ))]
+    SelectedV12(telegram::router::selected_plan::SelectedV12Intake),
+}
+
 /// Shared tail of startup, after the backend-specific owner and domain
 /// workers have been admitted and the health lane is installed. Preserve
 /// replay-before-intake and retention-after-replay, and construct the
@@ -566,16 +563,20 @@ async fn prepare_dispatcher(
             .archive_ingress
             .check_binding(&state.inbox, state.archive_bot_id)?;
         state.archive_ingress.check_staged_profile(&state.config)?;
-        #[cfg(not(all(test, feature = "turso-ops", feature = "search-turso")))]
-        require_postgres_worker_registration(&state)?;
         #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
         if state.archive_ingress.is_native() {
             validate_selected_prepared_workers(workers, &state, &profile_refresh_queue)?;
+            #[cfg(all(feature = "voice", feature = "ask"))]
+            if let Some(intake) = selected_v12 {
+                return Ok((verified_id, PreparedInboxMode::SelectedV12(intake)));
+            }
+            return Ok((verified_id, PreparedInboxMode::SelectedLocalLegacy));
         }
-        Ok::<i64, anyhow::Error>(verified_id)
+        require_postgres_worker_registration(&state)?;
+        Ok::<_, anyhow::Error>((verified_id, PreparedInboxMode::Postgres))
     })();
-    let verified_id = match validated {
-        Ok(id) => id,
+    let (verified_id, inbox_mode) = match validated {
+        Ok(prepared) => prepared,
         Err(err) => {
             workers.shutdown_and_drain().await;
             return Err(err);
@@ -588,7 +589,29 @@ async fn prepare_dispatcher(
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect();
-    let replay = async {
+    let replay_result = match &inbox_mode {
+        PreparedInboxMode::Postgres => {
+            telegram::updates::replay_pending_inbox(
+                bot.clone(),
+                state.clone(),
+                profile_refresh_queue.clone(),
+                #[cfg(feature = "ask")]
+                me.clone(),
+            )
+            .await
+        }
+        #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+        PreparedInboxMode::SelectedLocalLegacy => {
+            workers
+                .supervise_selected_phase(telegram::updates::replay_pending_inbox(
+                    bot.clone(),
+                    state.clone(),
+                    profile_refresh_queue.clone(),
+                    #[cfg(feature = "ask")]
+                    me.clone(),
+                ))
+                .await?
+        }
         #[cfg(all(
             test,
             feature = "turso-ops",
@@ -596,29 +619,17 @@ async fn prepare_dispatcher(
             feature = "voice",
             feature = "ask"
         ))]
-        if let Some(intake) = &selected_v12 {
-            return intake
-                .replay_startup(&bot, &state, &profile_refresh_queue, me)
-                .await;
+        PreparedInboxMode::SelectedV12(intake) => {
+            workers
+                .supervise_selected_phase(intake.replay_startup(
+                    &bot,
+                    &state,
+                    &profile_refresh_queue,
+                    me,
+                ))
+                .await?
         }
-        telegram::updates::replay_pending_inbox(
-            bot.clone(),
-            state.clone(),
-            profile_refresh_queue.clone(),
-            #[cfg(feature = "ask")]
-            me.clone(),
-        )
-        .await
     };
-    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
-    let replay_result = if state.archive_ingress.is_native() {
-        // Observe exits during actual replay; a fatal phase owns its drain.
-        workers.supervise_selected_phase(replay).await?
-    } else {
-        replay.await
-    };
-    #[cfg(not(all(test, feature = "turso-ops", feature = "search-turso")))]
-    let replay_result = replay.await;
     let replayed = match replay_result {
         Ok(count) => count,
         Err(err) => {
@@ -629,81 +640,73 @@ async fn prepare_dispatcher(
     if replayed > 0 {
         tracing::info!(replayed, "replayed pending inbox updates at startup");
     }
-    #[cfg(all(
-        test,
-        feature = "turso-ops",
-        feature = "search-turso",
-        feature = "voice",
-        feature = "ask"
-    ))]
-    let selected = selected_v12.is_some();
-    #[cfg(not(all(
-        test,
-        feature = "turso-ops",
-        feature = "search-turso",
-        feature = "voice",
-        feature = "ask"
-    )))]
-    let selected = false;
-    // V12 deliberately refuses the older generic inbox prune path.
-    if !selected {
-        spawn_inbox_retention(workers, state.inbox.clone());
-    }
-    let handler = production_update_router();
-    #[cfg(all(
-        test,
-        feature = "turso-ops",
-        feature = "search-turso",
-        feature = "voice",
-        feature = "ask"
-    ))]
-    let handler = if selected {
-        selected_v12_router_boundary(handler)
-    } else {
-        handler
-    };
-    // Telorite fetches getMe again when starting the real dispatcher. The
-    // selected local guard refuses any mismatched injected actor before
-    // all existing message/poll/member routes. No public admission change.
-    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
-    let handler = if state.archive_ingress.is_native() && !selected {
-        dptree::entry()
-            .branch(
-                dptree::filter(move |current: BotFullInfo| {
-                    AppState::verified_bot_id(current.id.0).ok() != Some(verified_id)
-                })
-                .endpoint(|| async {
-                    Err(teloxide::RequestError::Io(
-                        std::io::Error::other("prepared dispatcher identity changed").into(),
-                    ))
-                }),
-            )
-            .branch(handler)
-    } else {
-        handler
-    };
+    // The chosen mode owns both replay and its resulting graph/retention.
+    // There is no implicit fall-through from receipt-backed replay to the
+    // generic inbox graph or prune worker.
+    let builder = finish_prepared_dispatcher(
+        workers,
+        bot,
+        state,
+        profile_refresh_queue,
+        verified_id,
+        inbox_mode,
+    );
+    Ok((builder, replayed))
+}
+
+/// Shared graph/dependency construction after successful, owner-appropriate
+/// replay. This only prepares the builder; it opens no listener.
+fn finish_prepared_dispatcher(
+    workers: &mut WorkerSupervisor,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    state: AppState,
+    profile_refresh_queue: crate::features::user_profiles::enrichment::ProfileRefreshQueue,
+    verified_id: i64,
+    inbox_mode: PreparedInboxMode,
+) -> PreparedDispatcherBuilder {
     let _ = verified_id;
-    #[cfg(all(
-        test,
-        feature = "turso-ops",
-        feature = "search-turso",
-        feature = "voice",
-        feature = "ask"
-    ))]
-    if let Some(intake) = selected_v12 {
-        return Ok((
+    match inbox_mode {
+        PreparedInboxMode::Postgres => {
+            spawn_inbox_retention(workers, state.inbox.clone());
+            Dispatcher::builder(bot, production_update_router())
+                .dependencies(dptree::deps![state, profile_refresh_queue])
+        }
+        #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+        PreparedInboxMode::SelectedLocalLegacy => {
+            spawn_inbox_retention(workers, state.inbox.clone());
+            // Legacy selected fixture only. Retain the identity fence before
+            // its old generic routes. The actual owner cannot use this mode.
+            let handler = dptree::entry()
+                .branch(
+                    dptree::filter(move |current: BotFullInfo| {
+                        AppState::verified_bot_id(current.id.0).ok() != Some(verified_id)
+                    })
+                    .endpoint(|| async {
+                        Err(teloxide::RequestError::Io(
+                            std::io::Error::other("prepared dispatcher identity changed").into(),
+                        ))
+                    }),
+                )
+                .branch(production_update_router());
+            Dispatcher::builder(bot, handler)
+                .dependencies(dptree::deps![state, profile_refresh_queue])
+        }
+        #[cfg(all(
+            test,
+            feature = "turso-ops",
+            feature = "search-turso",
+            feature = "voice",
+            feature = "ask"
+        ))]
+        PreparedInboxMode::SelectedV12(intake) => {
+            let handler = selected_v12_router_boundary(production_update_router());
             Dispatcher::builder(bot, handler).dependencies(dptree::deps![
                 state,
                 profile_refresh_queue,
                 intake
-            ]),
-            replayed,
-        ));
+            ])
+        }
     }
-    Ok((
-        Dispatcher::builder(bot, handler).dependencies(dptree::deps![state, profile_refresh_queue]),
-        replayed,
-    ))
 }
 
 /// Local use of the shared startup tail. The caller supplies its strictly
@@ -987,7 +990,11 @@ pub async fn run() -> anyhow::Result<()> {
         .map(str::to_owned)
         .collect();
     state.archive_bot_id = Some(verified_id);
-    crate::db::polls::spawn(&mut workers, state.pool.clone(), state.config.clone());
+    crate::db::polls::spawn(
+        &mut workers,
+        state.require_postgres_pool()?.clone(),
+        state.config.clone(),
+    );
     let (mut state, profile_refresh_queue) = register_workers(
         &mut workers,
         &bot,
@@ -1001,7 +1008,7 @@ pub async fn run() -> anyhow::Result<()> {
 
     state.health_archive = Some(telegram::archive::HealthArchive::spawn(
         &mut workers,
-        state.pool.clone(),
+        state.require_postgres_pool()?.clone(),
         Arc::clone(&state.config),
     ));
 

@@ -671,7 +671,12 @@ async fn dispatch_run() {
     // Refuse mismatched bound inbox or unsupported provider, before
     // running any worker or issuing Telegram requests.
     let mut mismatch = state.clone();
-    mismatch.inbox = InboxStore::Postgres(mismatch.pool.clone());
+    mismatch.inbox = InboxStore::Postgres(
+        mismatch
+            .fixture_postgres_origin()
+            .expect("closed fixture PostgreSQL origin")
+            .clone(),
+    );
     assert!(
         process_next_selected_voice_job_with_execution(&local.bot(), &mismatch, &local.execution())
             .await

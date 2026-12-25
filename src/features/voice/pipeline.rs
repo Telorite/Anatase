@@ -60,7 +60,7 @@ pub async fn maybe_transcribe_voice(
         );
         return Ok(VoiceEnqueueOutcome::NotTriggered);
     }
-    maybe_transcribe_voice_with_repo(msg, state, &state.pool).await
+    maybe_transcribe_voice_with_repo(msg, state, state.require_postgres_pool()?).await
 }
 async fn maybe_transcribe_voice_with_repo(
     msg: &Message,
@@ -262,7 +262,7 @@ async fn transcribe_media_message(
     msg: &Message,
     state: &AppState,
 ) -> anyhow::Result<VoiceEnqueueOutcome> {
-    enqueue_media_message(msg, &state.pool).await
+    enqueue_media_message(msg, state.require_postgres_pool()?).await
 }
 
 async fn enqueue_media_message(
@@ -294,7 +294,8 @@ async fn process_next_selected_voice_job_with_execution(
         }
         anyhow::bail!("native voice worker not bound");
     }
-    process_next_voice_job_with_execution(bot, state, &state.pool, execution).await
+    process_next_voice_job_with_execution(bot, state, state.require_postgres_pool()?, execution)
+        .await
 }
 async fn process_next_voice_job_with_execution<R: VoiceJobRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,

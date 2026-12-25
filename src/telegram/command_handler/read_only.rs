@@ -85,7 +85,7 @@ async fn dispatch_utility(
         }
         Command::Db => {
             let _: (i64,) = sqlx::query_as("select 1::bigint")
-                .fetch_one(&state.pool)
+                .fetch_one(super::command_postgres_pool(state)?)
                 .await
                 .map_err(|err| {
                     tracing::error!(%err, "database check failed");
@@ -96,7 +96,13 @@ async fn dispatch_utility(
             send_command_html(bot, msg, state, "База отвечает.").await?;
         }
         Command::Memory => {
-            send_memory_notes(bot, msg.chat.id, &state.pool, command_audience(msg, state)).await?;
+            send_memory_notes(
+                bot,
+                msg.chat.id,
+                super::command_postgres_pool(state)?,
+                command_audience(msg, state),
+            )
+            .await?;
         }
         _ => unreachable!("only utility commands are routed here"),
     }

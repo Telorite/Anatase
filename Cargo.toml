@@ -186,3 +186,8 @@ required-features = ["search-turso"]
 name = "turso_cutover_control"
 path = "src/bin/turso_cutover_control.rs"
 required-features = ["turso-origin-audit"]
+
+[[bin]]
+name = "turso_actual_prepare"
+path = "src/bin/turso_actual_prepare.rs"
+required-features = ["turso-origin-audit"]

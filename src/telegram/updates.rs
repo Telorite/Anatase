@@ -685,10 +685,16 @@ async fn handle_edited_message_inner(msg: Message, state: AppState) -> ResponseR
     match saved {
         result if !result.applied => return Ok(()),
         _ => {
+            #[cfg(any(feature = "flood", feature = "moderation"))]
+            let pool = state.require_postgres_pool().map_err(|_| {
+                teloxide::RequestError::Io(
+                    std::io::Error::other("edited message PostgreSQL backend unavailable").into(),
+                )
+            })?;
             #[cfg(feature = "flood")]
             if state.config.flood_shadow_enabled
                 && let Err(error) = crate::features::conversation_window::WINDOWS
-                    .observe(&state.pool, &msg)
+                    .observe(pool, &msg)
                     .await
             {
                 tracing::warn!(
@@ -707,7 +713,7 @@ async fn handle_edited_message_inner(msg: Message, state: AppState) -> ResponseR
                 let url_feed = state.url_feed_snapshot.read().await.clone();
                 if let Err(error) =
                     crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
-                        &state.pool,
+                        pool,
                         &state.config,
                         msg.chat.id.0,
                         user.id.0 as i64,
@@ -1022,13 +1028,24 @@ mod tests {
             #[cfg(feature = "turso-ops")]
             _ => panic!("expected PostgreSQL inbox"),
         };
-        assert!(!state.pool.is_closed());
+        assert!(
+            !state
+                .fixture_postgres_origin()
+                .expect("constructed fixture pool")
+                .is_closed()
+        );
         assert!(!archive_pool.is_closed());
         assert!(!inbox_pool.is_closed());
         // Closing any clone closes the same pool without contacting a server.
         archive_pool.close().await;
-        assert!(state.pool.is_closed());
+        assert!(
+            state
+                .fixture_postgres_origin()
+                .expect("constructed fixture pool")
+                .is_closed()
+        );
         assert!(inbox_pool.is_closed());
+        assert!(state.require_postgres_pool().unwrap().is_closed());
     }
 
     fn reaction_update(chat_id: i64) -> Update {

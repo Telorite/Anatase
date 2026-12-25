@@ -103,7 +103,11 @@ async fn run() {
     let mut state =
         crate::features::voice::pipeline::exercise_cursed_local_voice(cfg, &reader, CHAT, BOT_ID)
             .await;
-    assert!(state.pool.is_closed());
+    assert!(
+        state
+            .fixture_postgres_origin()
+            .is_some_and(|pool| pool.is_closed())
+    );
     assert!(
         state.config.voice.send_full_file
             && !state.config.voice.auto_transcribe
@@ -315,7 +319,11 @@ async fn run() {
         .await
         .unwrap();
     restarted.command_usernames = Arc::from(["fixture_bot".into()]);
-    assert!(restarted.pool.is_closed());
+    assert!(
+        restarted
+            .fixture_postgres_origin()
+            .is_some_and(|pool| pool.is_closed())
+    );
     let before = personal_io(&nw);
     let (bot, me) = nw.bot();
     let (queue, _rx) = crate::features::user_profiles::enrichment::ProfileRefreshQueue::new(8);
@@ -1086,6 +1094,10 @@ async fn exercise_selected_local_health(state: &mut AppState, native: &turso::Da
         .await,
         0
     );
-    assert!(state.pool.is_closed());
+    assert!(
+        state
+            .fixture_postgres_origin()
+            .is_some_and(|pool| pool.is_closed())
+    );
     server.abort();
 }

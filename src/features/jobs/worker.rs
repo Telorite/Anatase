@@ -201,12 +201,12 @@ impl WorkerSupervisor {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Selected-local fixture lifecycle phase. Observe an already-ready
-    /// worker exit before starting/restarting intake. Keep successful phases
-    /// alive for the next phase; on refusal release the owned future before
-    /// signalling/draining siblings. This is not a physical process or ACK
-    /// fence, and does not change ordinary production supervision.
-    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    /// Native owner lifecycle phase. Observe an already-ready worker exit
+    /// before starting/restarting intake. Keep successful phases alive for
+    /// the next phase; on refusal release the owned future before signalling
+    /// and draining siblings. This is not a physical process or ACK fence,
+    /// and does not change ordinary production supervision.
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
     pub(crate) async fn supervise_selected_phase<F, T>(&mut self, future: F) -> anyhow::Result<T>
     where
         F: Future<Output = T>,
@@ -294,17 +294,12 @@ impl WorkerSupervisor {
         }
     }
 
-    #[cfg(all(
-        test,
-        feature = "turso-ops",
-        feature = "search-turso",
-        feature = "voice"
-    ))]
+    #[cfg(all(feature = "turso-ops", feature = "search-turso", feature = "voice"))]
     pub(crate) fn selected_registration_fresh(&self) -> bool {
         self.worker_ids.is_empty() && self.tasks.is_empty() && !*self.shutdown.borrow()
     }
 
-    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
     pub(crate) fn selected_registered_total(&self) -> usize {
         self.worker_ids.len()
     }
@@ -316,12 +311,54 @@ impl WorkerSupervisor {
             && self.tasks.is_empty()
             && self.selected_abnormal_exits == 0
     }
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "turso-ops", feature = "search-turso")))]
     pub(crate) fn registered_count(&self, id: WorkerId) -> usize {
         self.worker_ids
             .values()
             .filter(|&&worker| worker == id)
             .count()
+    }
+
+    /// Exact worker census for the existing Cursed native composition.
+    /// This validates registrations only: its caller must independently
+    /// validate the current owner, immutable profile and live queue identities.
+    /// In particular it cannot authorize an actual source or listener.
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) fn require_cursed_native_worker_census(
+        &self,
+        voice_enabled: bool,
+        profile_refresh_concurrency: usize,
+    ) -> anyhow::Result<()> {
+        for id in [
+            WorkerId::HealthArchive,
+            WorkerId::PollInbox,
+            WorkerId::PostHistory,
+            WorkerId::ChatRetrievalEmbedding,
+            WorkerId::ProfileRefreshReconciler,
+        ] {
+            anyhow::ensure!(
+                self.registered_count(id) == 1,
+                "selected startup missing or duplicate lane {}",
+                id.as_str()
+            );
+        }
+        anyhow::ensure!(
+            cfg!(feature = "voice")
+                && voice_enabled
+                && self.registered_count(WorkerId::VoiceTranscription) == 1,
+            "selected startup requires voice lane"
+        );
+        anyhow::ensure!(
+            self.registered_count(WorkerId::ProfileRefresh) == profile_refresh_concurrency
+                && profile_refresh_concurrency > 0
+                && self.registered_count(WorkerId::UpdateInboxPrune) == 0,
+            "selected startup profile worker count or retention mismatch"
+        );
+        anyhow::ensure!(
+            profile_refresh_concurrency.checked_add(6) == Some(self.selected_registered_total()),
+            "selected startup has unrelated worker lanes"
+        );
+        Ok(())
     }
 
     #[cfg(test)]
@@ -783,6 +820,82 @@ mod tests {
                 .is_err()
         );
         assert!(!started.load(Ordering::SeqCst) && supervisor.tasks.is_empty());
+    }
+
+    #[cfg(all(feature = "turso-ops", feature = "search-turso", feature = "voice"))]
+    #[tokio::test]
+    async fn cursed_native_worker_census_refuses_partial_duplicate_and_unrelated_lanes() {
+        async fn wait_for_shutdown(mut stop: tokio::sync::watch::Receiver<bool>) {
+            if !*stop.borrow() {
+                let _ = stop.changed().await;
+            }
+        }
+        let mut supervisor = WorkerSupervisor::new();
+        assert!(supervisor.selected_registration_fresh());
+        assert!(
+            supervisor
+                .require_cursed_native_worker_census(true, 2)
+                .is_err()
+        );
+        for id in [
+            WorkerId::HealthArchive,
+            WorkerId::PollInbox,
+            WorkerId::PostHistory,
+            WorkerId::ChatRetrievalEmbedding,
+            WorkerId::ProfileRefreshReconciler,
+            WorkerId::VoiceTranscription,
+            WorkerId::ProfileRefresh,
+            WorkerId::ProfileRefresh,
+        ] {
+            supervisor.spawn(id, wait_for_shutdown);
+        }
+        assert!(!supervisor.selected_registration_fresh());
+        assert!(
+            supervisor
+                .require_cursed_native_worker_census(true, 2)
+                .is_ok()
+        );
+        assert!(
+            supervisor
+                .require_cursed_native_worker_census(false, 2)
+                .is_err()
+        );
+        assert!(
+            supervisor
+                .require_cursed_native_worker_census(true, 1)
+                .is_err()
+        );
+        supervisor.spawn(WorkerId::PollInbox, wait_for_shutdown);
+        assert!(
+            supervisor
+                .require_cursed_native_worker_census(true, 2)
+                .is_err()
+        );
+        supervisor.shutdown_and_drain().await;
+        assert!(supervisor.selected_drained_cleanly());
+
+        for extra in [WorkerId::UpdateInboxPrune, WorkerId::QrEvidence] {
+            let mut supervisor = WorkerSupervisor::new();
+            for id in [
+                WorkerId::HealthArchive,
+                WorkerId::PollInbox,
+                WorkerId::PostHistory,
+                WorkerId::ChatRetrievalEmbedding,
+                WorkerId::ProfileRefreshReconciler,
+                WorkerId::VoiceTranscription,
+                WorkerId::ProfileRefresh,
+                extra,
+            ] {
+                supervisor.spawn(id, wait_for_shutdown);
+            }
+            assert!(
+                supervisor
+                    .require_cursed_native_worker_census(true, 1)
+                    .is_err()
+            );
+            supervisor.shutdown_and_drain().await;
+            assert!(supervisor.selected_drained_cleanly());
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 //! Non-authorizing cursor facts in the actual-only owner singleton.
-//! No cursor/owner initialization, mutation, lease, poller or ACK here.
+//! Only the explicit verified local genesis entry may initialize an owner.
+//! No runtime cursor mutation, lease, poller or ACK here.
 //! The future receipt transaction must supply independently verified current
 //! control/freeze and receive-order evidence, not infer either from these rows.
 use anyhow::{Context, Result, ensure};
@@ -118,7 +119,7 @@ impl CursorState {
 /// Read the exact current bound owner in the caller's held immediate
 /// transaction. The old unbound owner shape is deliberately refused, not
 /// interpreted as offset zero. No write handle is returned.
-async fn read_on(tx: &Transaction<'_>) -> Result<CursorState> {
+async fn read_on(tx: &turso::Connection) -> Result<CursorState> {
     let mut rows = tx.query("SELECT bot_id,scope_chat,generation,profile_digest,source_binding_digest,cursor_domain,cursor_epoch,cursor_freeze,cursor_next_offset,cursor_serial,cursor_observed_at FROM telegram_ingress_owner LIMIT 2", ()).await?;
     let row = rows.next().await?.context("actual cursor owner missing")?;
     let state = CursorState {
@@ -142,6 +143,192 @@ async fn read_on(tx: &Transaction<'_>) -> Result<CursorState> {
     );
     state.validate()?;
     Ok(state)
+}
+
+/// Row-level inputs only, deliberately private to this module. The future
+/// actual admission entry must obtain these from the independently approved
+/// current control/freeze/domain, exact scoped full66 Prepared+index proof,
+/// and immutable terminal legacy evidence under the same retained locks.
+/// Offline receipts alone cannot create this; the explicit locked local
+/// initializer is the only non-test caller.
+#[derive(Clone)]
+pub(super) struct GenesisOwnerFacts {
+    identity: CursorIdentity,
+    legacy_count: i64,
+    legacy_digest: [u8; 32],
+    started_at: chrono::DateTime<chrono::Utc>,
+    expected_cursor_sha256: [u8; 32],
+}
+
+/// Private row kernel for first-native genesis only. The future reviewed
+/// outer initializer must re-verify the complete prepared logical/source/
+/// allocator/index pins and independently current stopped-poller fence in
+/// this same held immediate transaction before calling it, then commit,
+/// close and independently qualify the resulting image. This function does
+/// not acquire a lock, start a transaction, commit or authorize any request.
+async fn insert_discovery_owner_on(
+    tx: &Transaction<'_>,
+    facts: &GenesisOwnerFacts,
+) -> Result<[u8; 32]> {
+    let id = &facts.identity;
+    let initial = CursorState {
+        identity: id.clone(),
+        next_offset: 0,
+        serial: 0,
+        observed_at: None,
+    };
+    let digest = initial.digest()?;
+    ensure!(
+        id.generation == 1
+            && facts.legacy_count >= 0
+            && facts.started_at.timestamp() > 0
+            && digest == facts.expected_cursor_sha256,
+        "actual genesis initial facts mismatch"
+    );
+    let started_at = crate::db::turso_time::canonical_pg_timestamp(facts.started_at)?;
+    ensure!(
+        crate::db::turso_time::parse_canonical_timestamp(&started_at).is_some(),
+        "actual genesis timestamp mismatch"
+    );
+    // Independently rendered schema, never an old selected-v12 layout or
+    // observed self-pinned table definition. Full imported schema and all
+    // materialized objects are additionally verified by the outer caller.
+    let canonical = super::actual_receipt_schema::canonical_objects().await?;
+    for ((kind, name), (table, sql)) in canonical {
+        let mut rows = tx
+            .query(
+                "SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?",
+                (name.as_str(),),
+            )
+            .await?;
+        let row = rows
+            .next()
+            .await?
+            .context("actual genesis schema missing")?;
+        ensure!(
+            row.get::<String>(0)? == kind
+                && row.get::<String>(1)? == table
+                && crate::db::turso_native::norm_ddl(&row.get::<String>(2)?)
+                    == crate::db::turso_native::norm_ddl(&sql)
+                && rows.next().await?.is_none(),
+            "actual genesis schema mismatch"
+        );
+    }
+    let guard = super::actual_legacy_guard::canonical_objects().await?;
+    super::actual_legacy_guard::validate(tx, &guard).await?;
+    // The full canonical overlay forbids all unrelated triggers. Also
+    // explicitly deny an owner trigger here before the single insert.
+    let mut triggers = tx.query("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='telegram_ingress_owner' LIMIT 1", ()).await?;
+    ensure!(
+        triggers.next().await?.is_none(),
+        "actual genesis owner trigger mismatch"
+    );
+    drop(triggers);
+    for table in [
+        "telegram_ingress_owner",
+        "telegram_ingress_receipt",
+        "native_topword_reply_intents",
+        "native_stats_reply_batches",
+        "native_stats_reply_pages",
+    ] {
+        let mut rows = tx
+            .query(&format!("SELECT count(*) FROM {table}"), ())
+            .await?;
+        ensure!(
+            rows.next()
+                .await?
+                .context("actual genesis census missing")?
+                .get::<i64>(0)?
+                == 0
+                && rows.next().await?.is_none(),
+            "actual genesis owner/receipt state not pristine"
+        );
+    }
+    // A cold typed digest comparison against borrowed scoped source proof
+    // is required outside this row kernel. This extra census is only a
+    // check that no pending/orphan was introduced before initialization.
+    let mut rows = tx.query("SELECT count(*), count(CASE WHEN status IN ('done','dead') THEN 1 END) FROM telegram_update_inbox", ()).await?;
+    let row = rows
+        .next()
+        .await?
+        .context("actual genesis legacy census missing")?;
+    ensure!(
+        row.get::<i64>(0)? == facts.legacy_count
+            && row.get::<i64>(1)? == facts.legacy_count
+            && rows.next().await?.is_none(),
+        "actual genesis legacy census mismatch"
+    );
+    drop(rows);
+    ensure!(tx.execute("INSERT INTO telegram_ingress_owner(bot_id,generation,profile_digest,parser_version,admission_version,started_at,scope_chat,source_binding_digest,legacy_count,legacy_digest,cursor_domain,cursor_epoch,cursor_freeze,cursor_next_offset,cursor_serial,cursor_observed_at) VALUES(?,?,?,1,12,?,?,?,?,?,?,?,?,0,0,NULL)",turso::params![id.bot,id.generation,id.profile_digest.to_vec(),started_at.as_str(),id.chat,id.source_binding_digest.to_vec(),facts.legacy_count,facts.legacy_digest.to_vec(),id.domain.to_vec(),id.epoch.as_str(),id.freeze.to_vec()]).await? == 1,"actual genesis owner insert lost");
+    verify_discovery_owner_on(tx, facts).await
+}
+
+pub(super) async fn verify_discovery_owner_on(
+    tx: &turso::Connection,
+    facts: &GenesisOwnerFacts,
+) -> Result<[u8; 32]> {
+    let initial = CursorState {
+        identity: facts.identity.clone(),
+        next_offset: 0,
+        serial: 0,
+        observed_at: None,
+    };
+    let digest = initial.digest()?;
+    ensure!(
+        digest == facts.expected_cursor_sha256 && facts.identity.generation == 1,
+        "actual genesis expected cursor mismatch"
+    );
+    let started_at = crate::db::turso_time::canonical_pg_timestamp(facts.started_at)?;
+    ensure!(
+        read_on(tx).await? == initial,
+        "actual genesis cursor readback mismatch"
+    );
+    let mut rows = tx.query("SELECT parser_version,admission_version,started_at,legacy_count,legacy_digest FROM telegram_ingress_owner", ()).await?;
+    let row = rows
+        .next()
+        .await?
+        .context("actual genesis owner readback missing")?;
+    ensure!(
+        row.get::<i64>(0)? == 1
+            && row.get::<i64>(1)? == 12
+            && row.get::<String>(2)? == started_at
+            && row.get::<i64>(3)? == facts.legacy_count
+            && blob32(row.get_value(4)?)? == facts.legacy_digest
+            && rows.next().await?.is_none(),
+        "actual genesis owner readback mismatch"
+    );
+    Ok(digest)
+}
+
+// The only non-test bridge to the row kernel consumes a private verified
+// input made by the locked actual admission entry, not by Prepared/index.
+#[cfg(unix)]
+pub(super) fn verified_genesis_facts(
+    verified: &super::staging_reservation::actual_prepare_entry::owner_genesis::VerifiedDiscovery,
+) -> GenesisOwnerFacts {
+    let (identity, legacy_count, legacy_digest, started_at, expected_cursor_sha256) =
+        verified.row_facts();
+    GenesisOwnerFacts {
+        identity,
+        legacy_count,
+        legacy_digest,
+        started_at,
+        expected_cursor_sha256,
+    }
+}
+#[cfg(unix)]
+pub(super) async fn initialize_verified_discovery_on(
+    tx: &Transaction<'_>,
+    verified: &super::staging_reservation::actual_prepare_entry::owner_genesis::VerifiedDiscovery,
+) -> Result<[u8; 32]> {
+    insert_discovery_owner_on(tx, &verified_genesis_facts(verified)).await
+}
+#[cfg(unix)]
+pub(super) async fn verify_initialized_discovery_on(
+    tx: &Transaction<'_>,
+    verified: &super::staging_reservation::actual_prepare_entry::owner_genesis::VerifiedDiscovery,
+) -> Result<[u8; 32]> {
+    verify_discovery_owner_on(tx, &verified_genesis_facts(verified)).await
 }
 
 /// Exact offset and bounded time comparison before a future local guarded
@@ -495,6 +682,146 @@ mod tests {
             not_before: 100,
             expires_at: 1000,
         })
+    }
+
+    #[tokio::test]
+    async fn private_first_native_genesis_inserts_discovery_once_and_rolls_back() -> Result<()> {
+        let db = turso::Builder::new_local(":memory:").build().await?;
+        let mut conn = db.connect()?;
+        conn.execute("PRAGMA foreign_keys=ON", ()).await?;
+        super::super::actual_receipt_schema::create_reference_schema(&conn).await?;
+        for ddl in [
+            include_str!("../../features/stats/native_topword_schema.sql"),
+            include_str!("../../features/stats/native_topword_page_batch.sql"),
+            include_str!("../../features/stats/native_topword_pages.sql"),
+        ] {
+            conn.execute(ddl, ()).await?;
+        }
+        // Two independent terminal composite keys, including the numeric
+        // maximum. Neither historical ID can select the discovery offset.
+        for (bot, update, status) in [(1i64, MAX_OFFSET - 1, "done"), (2, 7, "dead")] {
+            conn.execute("INSERT INTO telegram_update_inbox VALUES(?,?,'message','opaque',?,0,NULL,'fixture','fixture')", (bot,update,status)).await?;
+        }
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            super::super::actual_legacy_guard::prepare(&tx).await?;
+            tx.commit().await?;
+        }
+        let id = identity();
+        let initial = CursorState {
+            identity: id.clone(),
+            next_offset: 0,
+            serial: 0,
+            observed_at: None,
+        };
+        // Scratch-only supplied facts exercise the row kernel, NOT an
+        // externally witnessed owner, full66 proof or index receipt.
+        let mut facts = GenesisOwnerFacts {
+            identity: id.clone(),
+            legacy_count: 2,
+            legacy_digest: [6; 32],
+            started_at: chrono::DateTime::from_timestamp(100, 0).unwrap(),
+            expected_cursor_sha256: initial.digest()?,
+        };
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            facts.expected_cursor_sha256 = [0; 32];
+            assert!(insert_discovery_owner_on(&tx, &facts).await.is_err());
+            facts.expected_cursor_sha256 = initial.digest()?;
+            facts.identity.generation = 2;
+            facts.expected_cursor_sha256 = CursorState {
+                identity: facts.identity.clone(),
+                ..initial.clone()
+            }
+            .digest()?;
+            assert!(insert_discovery_owner_on(&tx, &facts).await.is_err());
+            facts.identity = id.clone();
+            facts.expected_cursor_sha256 = initial.digest()?;
+            facts.legacy_count = 1;
+            assert!(insert_discovery_owner_on(&tx, &facts).await.is_err());
+            facts.legacy_count = 2;
+            assert!(read_on(&tx).await.is_err());
+            tx.rollback().await?;
+        }
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            tx.execute("DROP TRIGGER native_actual_ingress_inbox_delete", ())
+                .await?;
+            assert!(insert_discovery_owner_on(&tx, &facts).await.is_err());
+            assert!(read_on(&tx).await.is_err());
+            tx.rollback().await?;
+        }
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            tx.execute("INSERT INTO telegram_update_inbox VALUES(1,8,'message','opaque','pending',0,NULL,'fixture',NULL)", ()).await?;
+            facts.legacy_count = 3;
+            assert!(insert_discovery_owner_on(&tx, &facts).await.is_err());
+            facts.legacy_count = 2;
+            assert!(read_on(&tx).await.is_err());
+            tx.rollback().await?;
+        }
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            tx.execute("INSERT INTO native_topword_reply_intents(bot_id,update_id,chat_id,message_id,requester_user_id,request_sha256,state,attempts,next_attempt_at) VALUES(1,?,-100,1,2,?,'prepared',0,'fixture')", (MAX_OFFSET-1, "a".repeat(64))).await?;
+            assert!(insert_discovery_owner_on(&tx, &facts).await.is_err());
+            assert!(read_on(&tx).await.is_err());
+            tx.rollback().await?;
+        }
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            assert_eq!(
+                insert_discovery_owner_on(&tx, &facts).await?,
+                initial.digest()?
+            );
+            assert_eq!(read_on(&tx).await?, initial);
+            // No override even for an equivalent retry; caller must use an
+            // independently qualified future reopen protocol, not genesis.
+            assert!(insert_discovery_owner_on(&tx, &facts).await.is_err());
+            assert_eq!(read_on(&tx).await?, initial);
+            tx.rollback().await?;
+        }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        assert!(read_on(&tx).await.is_err());
+        let mut rows = tx
+            .query(
+                "SELECT bot_id,update_id,status,payload FROM telegram_update_inbox ORDER BY bot_id",
+                (),
+            )
+            .await?;
+        for (bot, update, status) in [(1i64, MAX_OFFSET - 1, "done"), (2, 7, "dead")] {
+            let row = rows.next().await?.context("legacy row lost")?;
+            assert_eq!(
+                (
+                    row.get::<i64>(0)?,
+                    row.get::<i64>(1)?,
+                    row.get::<String>(2)?,
+                    row.get::<String>(3)?
+                ),
+                (bot, update, status.to_owned(), "opaque".to_owned())
+            );
+        }
+        assert!(rows.next().await?.is_none());
+        drop(rows);
+        assert_eq!(
+            insert_discovery_owner_on(&tx, &facts).await?,
+            initial.digest()?
+        );
+        tx.rollback().await?;
+        Ok(())
     }
 
     #[test]

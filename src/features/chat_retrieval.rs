@@ -852,7 +852,7 @@ pub(crate) async fn process_next_selected_embedding_batch(
         #[cfg(not(all(test, feature = "turso-ops", feature = "search-turso")))]
         anyhow::bail!("native embedding worker not qualified");
     }
-    process_next_embedding_batch(&state.pool, &state.config).await
+    process_next_embedding_batch(state.require_postgres_pool()?, &state.config).await
 }
 
 /// Existing public PG worker entry retained unchanged. A staged combined
@@ -895,7 +895,7 @@ pub(crate) fn spawn_selected_embedding_worker(
     if !state.archive_ingress.is_native() {
         spawn_embedding_worker(
             supervisor,
-            state.pool.clone(),
+            state.require_postgres_pool()?.clone(),
             std::sync::Arc::clone(&state.config),
         );
         return Ok(());

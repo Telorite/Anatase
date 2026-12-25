@@ -38,7 +38,10 @@ use crate::telegram::{
 };
 
 pub async fn maybe_comment_post(msg: &Message, state: &AppState) -> anyhow::Result<()> {
-    maybe_comment_post_with_repo(msg, state, &state.pool)
+    if !state.config.community.first_comment.enabled {
+        return Ok(());
+    }
+    maybe_comment_post_with_repo(msg, state, state.require_postgres_pool()?)
         .await
         .map(|_| ())
 }
@@ -136,7 +139,13 @@ pub async fn process_next_post_comment_job(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
 ) -> anyhow::Result<bool> {
-    process_next_comment_with_repo(bot, state, &state.pool, PreparationMode::Postgres).await
+    process_next_comment_with_repo(
+        bot,
+        state,
+        state.require_postgres_pool()?,
+        PreparationMode::Postgres,
+    )
+    .await
 }
 
 #[derive(Clone, Copy)]
@@ -197,7 +206,14 @@ pub async fn process_claimed_post_comment_job(
     state: &AppState,
     job: &PostCommentJob,
 ) -> anyhow::Result<()> {
-    process_claimed_comment_with_repo(bot, state, &state.pool, job, PreparationMode::Postgres).await
+    process_claimed_comment_with_repo(
+        bot,
+        state,
+        state.require_postgres_pool()?,
+        job,
+        PreparationMode::Postgres,
+    )
+    .await
 }
 
 async fn process_claimed_comment_with_repo<R: CommentDeliveryRepository>(
@@ -307,7 +323,13 @@ async fn collect_postgres_comment_context<R: CommentDeliveryRepository>(
     repo: &R,
     job: &PostCommentJob,
 ) -> Result<CommentPreparation, CommentFailure> {
-    let pool = &state.pool;
+    let pool = state.require_postgres_pool().map_err(|error| {
+        CommentFailure::new(
+            CommentErrorKind::Configuration,
+            "comment_context_backend",
+            error,
+        )
+    })?;
     let config = &state.config;
     let image_base64 = match tokio::time::timeout(
         std::time::Duration::from_secs(60),
@@ -624,8 +646,15 @@ async fn prepare_comment_from_context(
     };
     match mode {
         PreparationMode::Postgres => {
+            let pool = state.require_postgres_pool().map_err(|error| {
+                CommentFailure::new(
+                    CommentErrorKind::Configuration,
+                    "comment_evidence_backend",
+                    error,
+                )
+            })?;
             if let Err(err) = save_chat_evidence_outcome(
-                &state.pool,
+                pool,
                 job.id,
                 &draft.used_chat_message_ids,
                 evidence_rejection_reason,
@@ -948,7 +977,10 @@ pub fn spawn_worker(
     supervisor: &mut WorkerSupervisor,
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     state: AppState,
-) {
+) -> anyhow::Result<()> {
+    // Native no-context test delivery is not the full configured comment
+    // worker. Do not silently register a PG fallback for it.
+    state.require_postgres_pool()?;
     supervisor.spawn(WorkerId::FirstComment, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::FirstComment, WorkerPollPolicy::new(2, 2)),
@@ -963,6 +995,7 @@ pub fn spawn_worker(
         )
         .await;
     });
+    Ok(())
 }
 
 #[cfg(test)]

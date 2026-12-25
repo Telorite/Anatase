@@ -29,6 +29,168 @@ use turso::Value;
 const CHAT: i64 = -1002;
 const BOT_ID: i64 = 123456;
 
+#[cfg(feature = "moderation")]
+#[tokio::test]
+async fn native_qr_and_callback_need_qualified_backend_before_registration_or_wire() {
+    use crate::features::jobs::worker::{WorkerId, WorkerSupervisor};
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = Staged::prepare(&tmp.path().join("qr-callback-unqualified.db")).await;
+    let state = stage.state().await;
+    let bot =
+        Bot::new("123456:fixture").set_api_url(url::Url::parse("http://127.0.0.1:1/").unwrap());
+    let mut workers = WorkerSupervisor::new();
+    let error = crate::features::qr_url::spawn_worker(&mut workers, bot.clone(), state.clone())
+        .expect_err("native QR registration cannot fall back to PG");
+    assert!(
+        error
+            .to_string()
+            .contains("PostgreSQL operation requires selected PostgreSQL backend")
+    );
+    assert_eq!(workers.registered_count(WorkerId::QrEvidence), 0);
+    assert_eq!(workers.registered_count(WorkerId::QrShadowRefresh), 0);
+    let mut enabled = state.clone();
+    std::sync::Arc::make_mut(&mut enabled.config)
+        .community
+        .moderation
+        .qr_evidence_enabled = true;
+    let command = serde_json::from_value(json!({
+        "message_id":17,"date":1700000000,"chat":{"id":CHAT,"type":"supergroup"},
+        "from":{"id":42,"is_bot":false,"first_name":"fixture"},"text":"/qr"
+    }))
+    .unwrap();
+    let error = crate::features::qr_url::handle_qr_command(
+        &bot.clone().parse_mode(ParseMode::Html),
+        &command,
+        &enabled,
+        Some(crate::telegram::service_messages::MessageAudience::Public),
+    )
+    .await
+    .expect_err("native manual QR requires qualified receipt owner");
+    assert!(error.to_string().contains("QR backend not qualified"));
+    for data in [
+        "spam_review:1:spam",
+        "report:1:accept",
+        "rc:fixture",
+        "fixture-unknown-callback",
+    ] {
+        let query = serde_json::from_value(json!({
+            "id":"fixture-query","chat_instance":"fixture","from":{"id":42,"is_bot":false,"first_name":"fixture"},
+            "message":{"message_id":17,"date":1700000000,"chat":{"id":CHAT,"type":"supergroup"},"text":"fixture"},
+            "data":data
+        })).unwrap();
+        let error = crate::telegram::callbacks::handle_callback_query(
+            bot.clone().parse_mode(ParseMode::Html),
+            query,
+            state.clone(),
+        )
+        .await
+        .expect_err("native callback requires qualified receipt owner");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported staged archive route")
+        );
+    }
+    workers.shutdown_and_drain().await;
+}
+
+#[cfg(any(
+    feature = "auto-comment",
+    feature = "moderation",
+    feature = "manual-moderation"
+))]
+#[tokio::test]
+async fn remaining_postgres_only_workers_and_moderation_refuse_native_fallback() {
+    #[cfg(any(feature = "auto-comment", feature = "moderation"))]
+    use crate::features::jobs::worker::WorkerId;
+    use crate::features::jobs::worker::WorkerSupervisor;
+    let tmp = tempfile::tempdir().unwrap();
+    let stage = Staged::prepare(&tmp.path().join("remaining-pg-lanes-unqualified.db")).await;
+    let state = stage.state().await;
+    let bot = Bot::new("123456:fixture")
+        .set_api_url(url::Url::parse("http://127.0.0.1:1/").unwrap())
+        .parse_mode(ParseMode::Html);
+    let mut workers = WorkerSupervisor::new();
+    #[cfg(any(feature = "auto-comment", feature = "manual-moderation"))]
+    let msg: Message = serde_json::from_value(json!({
+        "message_id":17,"date":1700000000,"chat":{"id":CHAT,"type":"supergroup"},
+        "from":{"id":42,"is_bot":false,"first_name":"fixture"},"text":"fixture"
+    }))
+    .unwrap();
+    #[cfg(feature = "auto-comment")]
+    {
+        let mut selected = state.clone();
+        std::sync::Arc::make_mut(&mut selected.config)
+            .community
+            .first_comment
+            .enabled = false;
+        crate::features::first_comment::pipeline::maybe_comment_post(&msg, &selected)
+            .await
+            .unwrap();
+        std::sync::Arc::make_mut(&mut selected.config)
+            .community
+            .first_comment
+            .enabled = true;
+        assert!(
+            crate::features::first_comment::pipeline::maybe_comment_post(&msg, &selected)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("PostgreSQL operation requires selected PostgreSQL backend")
+        );
+        assert!(
+            crate::features::first_comment::pipeline::spawn_worker(
+                &mut workers,
+                bot.clone(),
+                selected
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("PostgreSQL operation requires selected PostgreSQL backend")
+        );
+        assert_eq!(workers.registered_count(WorkerId::FirstComment), 0);
+    }
+    #[cfg(feature = "moderation")]
+    {
+        assert!(
+            crate::features::spam_review::spawn_delivery_worker(
+                &mut workers,
+                bot.inner().clone(),
+                state.clone()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("PostgreSQL operation requires selected PostgreSQL backend")
+        );
+        assert_eq!(workers.registered_count(WorkerId::SpamReviewDelivery), 0);
+    }
+    #[cfg(feature = "manual-moderation")]
+    {
+        use crate::features::manual_moderation::types::CommandKind;
+        assert!(
+            crate::telegram::manual_moderation::handle(
+                &bot,
+                &msg,
+                &state,
+                CommandKind::Warns,
+                "42"
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported staged archive route")
+        );
+        assert!(
+            crate::telegram::manual_sender_chat::handle_reconcile(&bot, &msg, &state, "list")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported staged archive route")
+        );
+    }
+    workers.shutdown_and_drain().await;
+}
+
 #[tokio::test]
 async fn staged_archive_preadmission_commits_exact_text_without_claim_or_effect() {
     use crate::db::inbox::Preadmission;
@@ -4617,6 +4779,7 @@ async fn staged_native_voice_media_archive_requires_explicit_route_and_valid_ide
     let stage = Staged::prepare(&tmp.path().join("voice-admission.db")).await;
     let state = stage.state().await;
     assert!(state.archive_ingress.postgres_pool().is_none());
+    assert!(state.require_postgres_pool().is_err());
     let mut cfg = config();
     cfg.community.chats.get_mut("main").unwrap().voice = true;
     let base = json!({"message_id":810,"date":1700000000,"chat":{"id":CHAT,"type":"supergroup","title":"fixture"},"from":{"id":7002,"first_name":"fixture user","is_bot":false}});

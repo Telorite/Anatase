@@ -5,6 +5,14 @@ pub mod inbox;
 pub mod membership;
 #[cfg(feature = "turso-origin-audit")]
 mod native_import_origin;
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) use native_import_origin::ActualFull66RevisionSource;
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub use native_import_origin::{
+    admit_prepared_genesis_from_file, build_prepared_index_from_file,
+    inspect_initial_context_from_file, prepare_consumed_initial_from_file,
+    verify_initialized_owner_from_file,
+};
 #[cfg(feature = "turso-ops")]
 pub mod native_stage;
 #[cfg(feature = "turso-ops")]

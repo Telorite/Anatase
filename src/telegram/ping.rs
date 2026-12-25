@@ -305,9 +305,9 @@ where
             {
                 tracing::warn!("best-effort native /ping ingestion unavailable");
             }
-        } else {
+        } else if let Some(pool) = state.archive_ingress.postgres_pool() {
             let recorded_message = (*msg).clone();
-            let pool = state.pool.clone();
+            let pool = pool.clone();
             let config = state.config.clone();
             tokio::spawn(async move {
                 let result = tokio::time::timeout(
@@ -328,8 +328,8 @@ where
         if health.refresh_selected_staged(state).is_err() {
             tracing::warn!("native /ping selected health probe unavailable");
         }
-    } else {
-        health.refresh(state.pool.clone(), state.config.clone());
+    } else if let Some(pool) = state.archive_ingress.postgres_pool() {
+        health.refresh(pool.clone(), state.config.clone());
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

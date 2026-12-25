@@ -17,10 +17,11 @@ use crate::features::spam_reputation::SpamReputationStore;
 #[derive(Clone)]
 pub struct AppState {
     pub health: Arc<HealthRegistry>,
-    /// Legacy PostgreSQL callers still use this handle. Construct a new state
-    /// to select another pool: replacing this field directly does not replace
-    /// the repositories already bound to the original pool.
-    pub pool: PgPool,
+    // Historical staged fixtures deliberately started with a closed PG pool.
+    // Keep that independent witness only in unit tests; production state owns
+    // its database through the actual selected archive and inbox repositories.
+    #[cfg(test)]
+    fixture_postgres_origin: Option<PgPool>,
     pub(crate) inbox: crate::db::inbox::InboxStore,
     pub(crate) archive_ingress: crate::db::telegram::ingress_store::ArchiveIngressStore,
     #[cfg(all(feature = "voice", feature = "turso-ops"))]
@@ -50,23 +51,44 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(pool: PgPool, config: Config) -> Self {
+        let state = Self::from_bound_repositories(
+            config,
+            crate::db::inbox::InboxStore::Postgres(pool.clone()),
+            crate::db::telegram::ingress_store::ArchiveIngressStore::Postgres(pool.clone()),
+        );
+        #[cfg(test)]
+        let state = Self {
+            fixture_postgres_origin: Some(pool),
+            ..state
+        };
+        state
+    }
+
+    // Common state initialization, not an actual native admission boundary.
+    // A future native owner factory must supply independently qualified same-
+    // owner archive/inbox handles and bind all configured domain services
+    // before startup. This private core creates no database or authority.
+    fn from_bound_repositories(
+        config: Config,
+        inbox: crate::db::inbox::InboxStore,
+        archive_ingress: crate::db::telegram::ingress_store::ArchiveIngressStore,
+    ) -> Self {
         let ask_concurrency = config.ask_max_concurrency;
         let time_context = TimeContext::from_name(&config.render_timezone)
             .expect("render_timezone must pass Config::validate_runtime_secrets");
         let time_context = Arc::new(time_context);
         Self {
             health: Arc::new(HealthRegistry::new()),
-            inbox: crate::db::inbox::InboxStore::Postgres(pool.clone()),
-            archive_ingress: crate::db::telegram::ingress_store::ArchiveIngressStore::Postgres(
-                pool.clone(),
-            ),
+            #[cfg(test)]
+            fixture_postgres_origin: None,
+            inbox,
+            archive_ingress,
             #[cfg(all(feature = "voice", feature = "turso-ops"))]
             native_voice: None,
             #[cfg(feature = "turso-ops")]
             native_topword: None,
             #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
             native_ask: None,
-            pool,
             config: Arc::new(config),
             render_time: Arc::clone(&time_context),
             llm_formatter: Arc::new(LlmMarkdownFormatter::new()),
@@ -84,6 +106,19 @@ impl AppState {
             #[cfg(feature = "spam-sync")]
             spam_reputation: None,
         }
+    }
+
+    /// PG-only callers must select the real PG repository. Native state has
+    /// no PostgreSQL fallback.
+    pub(crate) fn require_postgres_pool(&self) -> anyhow::Result<&PgPool> {
+        self.archive_ingress.postgres_pool().ok_or_else(|| {
+            anyhow::anyhow!("PostgreSQL operation requires selected PostgreSQL backend")
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_postgres_origin(&self) -> Option<&PgPool> {
+        self.fixture_postgres_origin.as_ref()
     }
 
     /// Local revision selector; never loaded from process configuration.

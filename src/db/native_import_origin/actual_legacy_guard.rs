@@ -110,7 +110,7 @@ pub(super) async fn prepare(tx: &Transaction<'_>) -> Result<()> {
 
 /// Standalone exact fragment validation; full catalogue membership, receipt
 /// closure and immutable source census still belong to the owning program.
-async fn validate(conn: &Connection, expected: &Objects) -> Result<()> {
+pub(super) async fn validate(conn: &Connection, expected: &Objects) -> Result<()> {
     let mut rows = conn.query("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('telegram_update_inbox','telegram_ingress_receipt') ORDER BY name", ()).await?;
     let mut got = Objects::new();
     while let Some(row) = rows.next().await? {

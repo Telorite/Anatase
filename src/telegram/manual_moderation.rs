@@ -44,6 +44,14 @@ pub struct AuthorizedActor {
     pub(super) user_id: UserId,
 }
 
+pub(super) fn moderation_postgres_pool(
+    state: &AppState,
+) -> Result<&PgPool, teloxide::RequestError> {
+    state.require_postgres_pool().map_err(|_| {
+        teloxide::RequestError::Io(std::io::Error::other("unsupported staged archive route").into())
+    })
+}
+
 pub async fn handle(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     msg: &Message,
@@ -51,6 +59,9 @@ pub async fn handle(
     kind: CommandKind,
     args: &str,
 ) -> ResponseResult<()> {
+    // The existing command graph refuses native moderation without an
+    // admitted effect/undo owner. Check before any live permission lookup.
+    let pool = moderation_postgres_pool(state)?;
     let mut parsed = match parse_command(kind, args) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -78,7 +89,7 @@ pub async fn handle(
     match super::manual_sender_chat::target(msg, &parsed) {
         Ok(Some((action, sender))) => {
             if !matches!(
-                manual_moderation::find_batch(&state.pool, msg.chat.id.0, msg.id.0).await,
+                manual_moderation::find_batch(pool, msg.chat.id.0, msg.id.0).await,
                 Ok(None)
             ) {
                 send_reply(bot,msg,state,"Эта команда уже зарегистрирована для пользователя; отправь новую команду канала.").await?;
@@ -94,7 +105,7 @@ pub async fn handle(
             }
             let result = super::manual_sender_chat::execute(
                 bot,
-                &state.pool,
+                pool,
                 msg,
                 actor.user_id,
                 action,
@@ -117,12 +128,8 @@ pub async fn handle(
             return Ok(());
         }
         Ok(None) => {
-            match manual_moderation::sender_chat::command_exists(
-                &state.pool,
-                msg.chat.id.0,
-                msg.id.0,
-            )
-            .await
+            match manual_moderation::sender_chat::command_exists(pool, msg.chat.id.0, msg.id.0)
+                .await
             {
                 Ok(false) => {}
                 _ => {
@@ -134,7 +141,7 @@ pub async fn handle(
     }
 
     if matches!(kind, CommandKind::Warns | CommandKind::Modlog) {
-        let targets = match resolve_target_ids(&state.pool, msg, &parsed).await {
+        let targets = match resolve_target_ids(pool, msg, &parsed).await {
             Ok(targets) => targets,
             Err(error) => {
                 send_reply(bot, msg, state, &error.to_string()).await?;
@@ -142,9 +149,9 @@ pub async fn handle(
             }
         };
         let result = if kind == CommandKind::Warns {
-            render_warnings(&state.pool, msg.chat.id.0, &targets).await
+            render_warnings(pool, msg.chat.id.0, &targets).await
         } else {
-            render_modlog(&state.pool, msg.chat.id.0, &targets, parsed.limit).await
+            render_modlog(pool, msg.chat.id.0, &targets, parsed.limit).await
         };
         match result {
             Ok(text) => {
@@ -158,7 +165,7 @@ pub async fn handle(
         return Ok(());
     }
 
-    let existing = match manual_moderation::find_batch(&state.pool, msg.chat.id.0, msg.id.0).await {
+    let existing = match manual_moderation::find_batch(pool, msg.chat.id.0, msg.id.0).await {
         Ok(batch) => batch,
         Err(error) => {
             tracing::error!(%error, "failed to read moderation batch");
@@ -218,9 +225,7 @@ pub async fn handle(
             .await?;
             return Ok(());
         }
-        if let Err(error) =
-            manual_moderation::recover_expired_batch_actions(&state.pool, batch.id).await
-        {
+        if let Err(error) = manual_moderation::recover_expired_batch_actions(pool, batch.id).await {
             tracing::error!(%error, batch_id = batch.id, "failed to recover stale moderation operations");
             send_reply(
                 bot,
@@ -240,9 +245,7 @@ pub async fn handle(
             }
         };
         let targets =
-            match maybe_check_targets(bot, &state.pool, msg.chat.id, kind, ids, Some(batch.id))
-                .await
-            {
+            match maybe_check_targets(bot, pool, msg.chat.id, kind, ids, Some(batch.id)).await {
                 Ok(targets) => targets,
                 Err(error) => {
                     send_reply(bot, msg, state, &error.to_string()).await?;
@@ -251,7 +254,7 @@ pub async fn handle(
             };
         (targets, batch)
     } else {
-        let ids = match resolve_target_ids(&state.pool, msg, &parsed).await {
+        let ids = match resolve_target_ids(pool, msg, &parsed).await {
             Ok(ids) => ids,
             Err(error) => {
                 send_reply(bot, msg, state, &error.to_string()).await?;
@@ -273,17 +276,16 @@ pub async fn handle(
             .await?;
             return Ok(());
         }
-        let targets =
-            match maybe_check_targets(bot, &state.pool, msg.chat.id, kind, ids, None).await {
-                Ok(targets) => targets,
-                Err(error) => {
-                    send_reply(bot, msg, state, &error.to_string()).await?;
-                    return Ok(());
-                }
-            };
+        let targets = match maybe_check_targets(bot, pool, msg.chat.id, kind, ids, None).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                send_reply(bot, msg, state, &error.to_string()).await?;
+                return Ok(());
+            }
+        };
         let request = BatchRequestSnapshot::from_parsed(&parsed, targets.clone());
         let batch = match manual_moderation::create_batch_with_request(
-            &state.pool,
+            pool,
             msg.chat.id.0,
             actor_id,
             msg.id.0,
@@ -308,7 +310,7 @@ pub async fn handle(
         (targets, batch)
     };
 
-    match manual_moderation::claim_batch(&state.pool, batch.id).await {
+    match manual_moderation::claim_batch(pool, batch.id).await {
         Ok(manual_moderation::BatchClaim::Claimed) => {}
         Ok(manual_moderation::BatchClaim::Busy) => {
             send_reply(
@@ -346,7 +348,7 @@ pub async fn handle(
     }
     let context = BatchContext {
         bot,
-        pool: &state.pool,
+        pool: pool,
         batch_id: batch.id,
         chat_id: msg.chat.id,
         actor_id,
@@ -390,7 +392,7 @@ pub async fn handle(
         }
         CommandKind::Unwarn => {
             revoke_warning_batch(
-                &state.pool,
+                pool,
                 batch.id,
                 msg.chat.id.0,
                 actor_id,
@@ -406,19 +408,14 @@ pub async fn handle(
             )
             .await
         }
-        CommandKind::Warns => render_warnings(&state.pool, msg.chat.id.0, &targets).await,
-        CommandKind::Modlog => {
-            render_modlog(&state.pool, msg.chat.id.0, &targets, parsed.limit).await
-        }
-        CommandKind::Undo => {
-            undo_latest_batch(bot, &state.pool, batch.id, msg.chat.id, actor_id).await
-        }
+        CommandKind::Warns => render_warnings(pool, msg.chat.id.0, &targets).await,
+        CommandKind::Modlog => render_modlog(pool, msg.chat.id.0, &targets, parsed.limit).await,
+        CommandKind::Undo => undo_latest_batch(bot, pool, batch.id, msg.chat.id, actor_id).await,
     };
 
     match result {
         Ok(text) => {
-            if let Err(error) = manual_moderation::finish_batch(&state.pool, batch.id, &text).await
-            {
+            if let Err(error) = manual_moderation::finish_batch(pool, batch.id, &text).await {
                 tracing::error!(%error, batch_id = batch.id, "failed to save moderation batch result");
                 send_reply(bot, msg, state, "Команда выполнена частично, но результат не удалось сохранить; проверь /modlog и Telegram.").await?;
                 return Ok(());
@@ -428,7 +425,7 @@ pub async fn handle(
                 kind,
                 CommandKind::Mute | CommandKind::Ban | CommandKind::Warn
             ) {
-                match manual_moderation::actions_in_batch(&state.pool, batch.id).await {
+                match manual_moderation::actions_in_batch(pool, batch.id).await {
                     Ok(actions) if should_delete_moderation_messages(kind, &actions) => {
                         delete_configured_messages(bot, msg, state).await;
                     }

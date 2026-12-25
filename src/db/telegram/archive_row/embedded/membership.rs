@@ -53,17 +53,22 @@ impl TursoMembershipRepository {
     }
 
     #[cfg(all(test, feature = "search-turso"))]
-    pub(crate) async fn from_revision_reader(
-        reader: &crate::features::search_turso::readiness::RevisionBoundNativeReader,
-        chat_id: i64,
+    pub(crate) async fn from_revision_writer(
+        writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
         event_id_floor: i64,
     ) -> anyhow::Result<Self> {
-        let gate = reader.qualified_writer_gate(chat_id).await?;
+        let gate = writer.current_gate().await?;
         anyhow::ensure!(
             gate.personal_activation().is_some(),
             "combined owner required"
         );
-        Self::from_database_inner(gate.database(), chat_id, event_id_floor, Some(gate)).await
+        Self::from_database_inner(
+            gate.database(),
+            writer.scope_chat_id(),
+            event_id_floor,
+            Some(gate),
+        )
+        .await
     }
 
     async fn from_database_inner(

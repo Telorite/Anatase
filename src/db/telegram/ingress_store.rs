@@ -2588,7 +2588,8 @@ impl ArchiveIngressStore {
         };
         crate::features::voice::staging::validate_composed_voice_config(config, chat_id)?;
         anyhow::ensure!(bot_id > 0, "native archive requires verified bot identity");
-        let gate = reader.qualified_writer_gate(chat_id).await?;
+        let writer = reader.writer_binding(chat_id)?;
+        let gate = writer.current_gate().await?;
         let activation = gate
             .personal_activation()
             .context("missing combined owner")?;
@@ -2612,12 +2613,12 @@ impl ArchiveIngressStore {
         );
         let cursed_rag = if cursed {
             let floors = plan.rag.context("missing Cursed local history floors")?;
-            let repo = Arc::new(crate::features::memory::service::native_history::TursoHistoryRepository::from_revision_reader_with_clock(reader, chat_id, floors.parent, floors.history, move || clock()).await?);
+            let repo = Arc::new(crate::features::memory::service::native_history::TursoHistoryRepository::from_revision_writer_with_clock(&writer, floors.parent, floors.history, move || clock()).await?);
             repo.require_selected_config(config)?;
             let profile = if mode.profile() {
                 Some(Arc::new(
-                    super::profile_refresh_native::AuditedProfileProbe::from_revision_reader(
-                        reader, chat_id,
+                    super::profile_refresh_native::AuditedProfileProbe::from_revision_writer(
+                        &writer,
                     )
                     .await?,
                 ))
@@ -2762,16 +2763,14 @@ impl ArchiveIngressStore {
         let (archive, reaction, member) = {
             #[cfg(all(test, feature = "search-turso"))]
             let composed = if let Some(reader) = reader {
+                let writer = reader.writer_binding(chat_id)?;
                 let reaction =
-                    TursoReactionRepository::from_revision_reader(reader, chat_id, floors.reaction)
-                        .await?;
+                    TursoReactionRepository::from_revision_writer(&writer, floors.reaction).await?;
                 let member =
-                    TursoMembershipRepository::from_revision_reader(reader, chat_id, floors.member)
-                        .await?;
+                    TursoMembershipRepository::from_revision_writer(&writer, floors.member).await?;
                 let archive = if projection.is_some_and(|p| p.full_cursed_fixture()) {
-                    TursoArchiveRepository::from_revision_reader_with_shadow_retention_for_test(
-                        reader,
-                        chat_id,
+                    TursoArchiveRepository::from_revision_writer_with_shadow_retention_for_test(
+                        &writer,
                         &cursed_rag
                             .as_ref()
                             .context("missing full synthetic RAG binding")?
@@ -2779,9 +2778,8 @@ impl ArchiveIngressStore {
                     )
                     .await?
                 } else {
-                    TursoArchiveRepository::from_revision_reader_with_gemma2_worker(
-                        reader,
-                        chat_id,
+                    TursoArchiveRepository::from_revision_writer_with_gemma2_worker(
+                        &writer,
                         floors.message,
                         floors.edit,
                         qr_floor.context("combined owner requires QR floor")?,

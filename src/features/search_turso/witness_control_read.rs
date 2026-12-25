@@ -187,6 +187,34 @@ pub(super) fn verify_reserved_control_locked(
     temporary: Option<&Path>,
 ) -> Result<ReservedControlMatch> {
     check_expected(proposal, expected, now)?;
+    let bytes = read_control_locked(lock, root, state_path, expected, protected, temporary)?;
+    let state: State = decode_pinned(&bytes, expected.state_sha256)?;
+    ensure!(
+        state.version == 1
+            && state.phase == Phase::Reserved
+            && state.closure_sha256.is_none()
+            && &state.binding == expected.binding
+            && state.generation == expected.generation
+            && state.nonce == expected.nonce
+            && state.intent_sha256 == expected.intent_sha256
+            && bytes == serde_json::to_vec(proposal)?,
+        "persisted reservation differs from checked proposal"
+    );
+    Ok(ReservedControlMatch {
+        state_sha256: expected.state_sha256.into(),
+        checked_at: now,
+    })
+}
+
+/// Shared exact identity/byte read, retaining the supplied stable lock.
+fn read_control_locked(
+    lock: &StablePrivateOwnerLock,
+    root: &Path,
+    state_path: &Path,
+    expected: &ExpectedReservedControl<'_>,
+    protected: [ProtectedRoot<'_>; 2],
+    temporary: Option<&Path>,
+) -> Result<Vec<u8>> {
     let check_locked = || -> Result<()> {
         lock.revalidate()?;
         ensure!(
@@ -215,18 +243,6 @@ pub(super) fn verify_reserved_control_locked(
         "control file identity or length changed"
     );
     check_locked()?;
-    let state: State = decode_pinned(&bytes, expected.state_sha256)?;
-    ensure!(
-        state.version == 1
-            && state.phase == Phase::Reserved
-            && state.closure_sha256.is_none()
-            && &state.binding == expected.binding
-            && state.generation == expected.generation
-            && state.nonce == expected.nonce
-            && state.intent_sha256 == expected.intent_sha256
-            && bytes == serde_json::to_vec(proposal)?,
-        "persisted reservation differs from checked proposal"
-    );
     // Repeat the bounded byte read through the same FD while still holding
     // the cooperating lock. A size/identity match alone would not detect a
     // same-size rewrite. This does not claim defense against a noncooperating
@@ -243,9 +259,69 @@ pub(super) fn verify_reserved_control_locked(
         "control file changed during comparison"
     );
     check_locked()?;
-    Ok(ReservedControlMatch {
+    Ok(bytes)
+}
+
+/// Point-in-time matched consumed metadata, never an owner capability.
+/// The caller retains the control lock and must revalidate before commit.
+pub(crate) struct ConsumedControlMatch {
+    proposal: ProposedState,
+    state_sha256: String,
+}
+impl ConsumedControlMatch {
+    pub(crate) fn proposal(&self) -> &ProposedState {
+        &self.proposal
+    }
+    pub(crate) fn state_sha256(&self) -> &str {
+        &self.state_sha256
+    }
+}
+
+/// Match the exact independently pinned v2 postimage against the original
+/// approved reservation request. No owner, authority or publication.
+pub(crate) fn verify_consumed_control_locked(
+    lock: &StablePrivateOwnerLock,
+    request_raw: &[u8],
+    request_sha256: &str,
+    expected: &ExpectedReservedControl<'_>,
+    now: i64,
+    consumed_at: i64,
+) -> Result<ConsumedControlMatch> {
+    use super::witness_contract::digest;
+    use super::witness_control_record::{Request, checked_consumed_record};
+    let req: Request = decode_pinned(request_raw, request_sha256)?;
+    let (proposal, canonical) = checked_consumed_record(&req, request_sha256, now, consumed_at)?;
+    ensure!(
+        expected.root_identity == req.control.identity
+            && expected.lock_identity == req.control_lock_identity
+            && expected.state_identity != req.state_identity
+            && expected.binding == &req.binding
+            && expected.generation == req.generation
+            && expected.nonce == req.nonce
+            && expected.intent_sha256 == req.intent_sha256
+            && expected.predecessor_sha256 == req.genesis_sha256
+            && expected.not_before == req.not_before
+            && expected.expires_at == req.expires_at
+            && expected.state_bytes == canonical.len() as u64
+            && expected.state_sha256 == digest(&canonical),
+        "independently expected consumed control mismatch"
+    );
+    let protected = req.protected.each_ref().map(|p| ProtectedRoot {
+        path: &p.path,
+        identity: p.identity,
+    });
+    let bytes = read_control_locked(
+        lock,
+        &req.control.path,
+        &req.control.path.join("checkpoint.json"),
+        expected,
+        protected,
+        None,
+    )?;
+    ensure!(bytes == canonical, "persisted consumed control mismatch");
+    Ok(ConsumedControlMatch {
+        proposal,
         state_sha256: expected.state_sha256.into(),
-        checked_at: now,
     })
 }
 

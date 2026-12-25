@@ -338,13 +338,20 @@ async fn native_command_work(
     Ok(())
 }
 
+fn command_postgres_pool(state: &AppState) -> Result<&sqlx::PgPool, teloxide::RequestError> {
+    state.require_postgres_pool().map_err(|_| {
+        teloxide::RequestError::Io(
+            std::io::Error::other("PostgreSQL command backend unavailable").into(),
+        )
+    })
+}
+
 async fn handle_command_scoped(
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     msg: Message,
     cmd: Command,
     state: AppState,
 ) -> ResponseResult<()> {
-    let pool = &state.pool;
     let config = &state.config;
     if !msg.chat.is_private() && !is_managed_chat(config, msg.chat.id.0) {
         tracing::debug!(chat_id = msg.chat.id.0, "ignored command from unknown chat");
@@ -355,6 +362,7 @@ async fn handle_command_scoped(
     if let Command::Ping(args) = &cmd {
         return crate::telegram::ping::handle(&bot, &msg, &state, args).await;
     }
+    let pool = command_postgres_pool(&state)?;
     #[cfg(feature = "manual-moderation")]
     if is_manual_moderation_command(&cmd)
         && !config.manual_moderation_enabled_for_chat(msg.chat.id.0)
@@ -676,46 +684,49 @@ async fn handle_report_command(
         return Ok(());
     };
 
-    let admin_ids = match reports::resolve_admin_ids(bot.inner(), &state.pool, &state.config).await
-    {
-        Ok(admin_ids) => admin_ids,
-        Err(err) => {
-            tracing::error!(%err, "failed to resolve report admins");
-            send_command_reply_html(
-                bot,
-                msg,
-                state,
-                "Не удалось подготовить доставку репорта администраторам. Попробуй позже.",
-            )
-            .await?;
-            return Ok(());
-        }
-    };
+    let admin_ids =
+        match reports::resolve_admin_ids(bot.inner(), command_postgres_pool(state)?, &state.config)
+            .await
+        {
+            Ok(admin_ids) => admin_ids,
+            Err(err) => {
+                tracing::error!(%err, "failed to resolve report admins");
+                send_command_reply_html(
+                    bot,
+                    msg,
+                    state,
+                    "Не удалось подготовить доставку репорта администраторам. Попробуй позже.",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
 
-    let creation = match reports::create_report(&state.pool, &target, &admin_ids).await {
-        Ok(ReportCreation::RateLimited) => {
-            send_command_reply_html(
-                bot,
-                msg,
-                state,
-                "Ты уже отправлял репорт в последние 10 минут. Повтори позже.",
-            )
-            .await?;
-            return Ok(());
-        }
-        Ok(creation) => creation,
-        Err(err) => {
-            tracing::error!(%err, "failed to save report");
-            send_command_reply_html(
-                bot,
-                msg,
-                state,
-                "Не удалось сохранить репорт. Попробуй позже.",
-            )
-            .await?;
-            return Ok(());
-        }
-    };
+    let creation =
+        match reports::create_report(command_postgres_pool(state)?, &target, &admin_ids).await {
+            Ok(ReportCreation::RateLimited) => {
+                send_command_reply_html(
+                    bot,
+                    msg,
+                    state,
+                    "Ты уже отправлял репорт в последние 10 минут. Повтори позже.",
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(creation) => creation,
+            Err(err) => {
+                tracing::error!(%err, "failed to save report");
+                send_command_reply_html(
+                    bot,
+                    msg,
+                    state,
+                    "Не удалось сохранить репорт. Попробуй позже.",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
 
     let text = match creation {
         ReportCreation::Created(_) if admin_ids.is_empty() => {
@@ -822,7 +833,7 @@ async fn handle_notspam_command(
         format!("Reviewer rejected spam suspicion: {}", reason.trim())
     };
     if let Err(err) = labels::record_not_spam(
-        &state.pool,
+        command_postgres_pool(state)?,
         target.chat_id,
         target.reported_user_id,
         &note,
@@ -866,7 +877,7 @@ async fn handle_note_command(
     let result = match target_user_id {
         Some(target_user_id) => {
             add_user_note(
-                &state.pool,
+                command_postgres_pool(state)?,
                 msg.chat.id.0,
                 target_user_id,
                 author.id.0 as i64,
@@ -874,7 +885,15 @@ async fn handle_note_command(
             )
             .await
         }
-        None => add_chat_note(&state.pool, msg.chat.id.0, author.id.0 as i64, note).await,
+        None => {
+            add_chat_note(
+                command_postgres_pool(state)?,
+                msg.chat.id.0,
+                author.id.0 as i64,
+                note,
+            )
+            .await
+        }
     };
     match result {
         Ok(()) => send_command_html(bot, msg, state, "Заметка сохранена.")
@@ -932,11 +951,24 @@ async fn handle_ask_command(
     };
     #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
     let store = match native_request.as_ref() {
-        Some(request) => AskStore::Native(request),
-        None => AskStore::Postgres(&state.pool),
+        Some(request) => Ok(AskStore::Native(request)),
+        None => state.require_postgres_pool().map(AskStore::Postgres),
     };
     #[cfg(not(all(feature = "turso-ops", feature = "search-turso")))]
-    let store = AskStore::Postgres(&state.pool);
+    let store = state.require_postgres_pool().map(AskStore::Postgres);
+    let store = match store {
+        Ok(store) => store,
+        Err(_) => {
+            // Preserve the existing durable retry contract even if the
+            // gateway and data backend are unexpectedly inconsistent.
+            if gateway.release(msg.id.0, claim_token).await.is_err() {
+                tracing::warn!("Ask backend mismatch claim release failed");
+            }
+            return Err(teloxide::RequestError::Io(
+                std::io::Error::other("Ask storage backend unavailable").into(),
+            ));
+        }
+    };
     // Explicit staged epoch only. Bind to the exact admitted actor and same
     // archive/gateway DB before a preview can be enqueued. No PG fallback.
     let delivery = if state.staged_ask_delivery_fence {
@@ -973,7 +1005,7 @@ async fn handle_ask_command(
                 !state.archive_ingress.is_native(),
                 "native delivery cannot fall back to PG"
             );
-            Session::postgres(&state.pool, key).await
+            Session::postgres(state.require_postgres_pool()?, key).await
         }
         .await;
         match selected {
@@ -2624,7 +2656,7 @@ pub(crate) fn report_ask_inner_future_layout(
     state: &AppState,
 ) -> anyhow::Result<()> {
     let gateway = GatewayStore::for_state(state, msg.chat.id.0)?;
-    let store = AskStore::Postgres(&state.pool);
+    let store = AskStore::Postgres(state.require_postgres_pool()?);
     let service = AskService::new_selected(
         store,
         &state.config,

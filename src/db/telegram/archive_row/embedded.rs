@@ -404,10 +404,28 @@ impl TursoArchiveRepository {
         qr_floor: i64,
         generation_floor: i64,
     ) -> anyhow::Result<Self> {
-        let gate = reader.qualified_writer_gate(chat_id).await?;
+        Self::from_revision_writer_with_gemma2_worker(
+            &reader.writer_binding(chat_id)?,
+            message_id_floor,
+            edit_id_floor,
+            qr_floor,
+            generation_floor,
+        )
+        .await
+    }
+
+    #[cfg(feature = "search-turso")]
+    pub(crate) async fn from_revision_writer_with_gemma2_worker(
+        writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
+        message_id_floor: i64,
+        edit_id_floor: i64,
+        qr_floor: i64,
+        generation_floor: i64,
+    ) -> anyhow::Result<Self> {
+        let gate = writer.current_gate().await?;
         Self::from_database_inner(
             gate.database(),
-            chat_id,
+            writer.scope_chat_id(),
             message_id_floor,
             edit_id_floor,
             Some(derived::DerivedRevisionEffects::with_gemma2_generation(
@@ -497,7 +515,20 @@ impl TursoArchiveRepository {
         chat_id: i64,
         config: &Config,
     ) -> anyhow::Result<Self> {
-        let gate = reader.qualified_writer_gate(chat_id).await?;
+        Self::from_revision_writer_with_shadow_retention_for_test(
+            &reader.writer_binding(chat_id)?,
+            config,
+        )
+        .await
+    }
+
+    #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
+    pub(crate) async fn from_revision_writer_with_shadow_retention_for_test(
+        writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
+        config: &Config,
+    ) -> anyhow::Result<Self> {
+        let gate = writer.current_gate().await?;
+        let chat_id = writer.scope_chat_id();
         let plan = gate.audited_shadow_plan_for_test()?;
         plan.require_shadow_retention_profile(config, chat_id)?;
         Self::from_database_inner(

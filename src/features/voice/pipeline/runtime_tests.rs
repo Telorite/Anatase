@@ -586,9 +586,13 @@ async fn archived_text(pool: &sqlx::PgPool, id: i32) -> String {
 }
 async fn enqueue(state: &AppState, message: i32, duration: u32) -> i64 {
     let msg = audio_message(message, duration);
-    crate::db::telegram::save_telegram_message(&state.pool, &msg, &state.config)
-        .await
-        .unwrap();
+    crate::db::telegram::save_telegram_message(
+        state.require_postgres_pool().unwrap(),
+        &msg,
+        &state.config,
+    )
+    .await
+    .unwrap();
     let VoiceEnqueueOutcome::Enqueued { job_id } =
         maybe_transcribe_voice(&msg, state).await.unwrap()
     else {

@@ -319,6 +319,76 @@ impl ReadOnlyCursedStartupEvidence {
     }
 }
 
+/// Distinct full66 source identity for the same held, verified, read-only
+/// owner-initialized transaction. Only the exact private controller can
+/// construct it from retained source/personal context and verified discovery.
+/// No Database, lock, mutable owner or admission capability is carried here.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct ActualFull66RevisionSource {
+    snapshot: String,
+    capture: i64,
+    bot: i64,
+    chat: i64,
+    revision_epoch: String,
+    program_sha256: String,
+    source_binding_sha256: String,
+    personal_binding: String,
+    owner_receipt_sha256: String,
+    canonical: std::sync::Arc<crate::db::personal_words::Objects>,
+    owner: actual_cursor::GenesisOwnerFacts,
+}
+#[cfg(unix)]
+impl ActualFull66RevisionSource {
+    pub(crate) fn matches_origin(&self, snapshot: &str, capture: i64) -> bool {
+        self.snapshot == snapshot && self.capture == capture
+    }
+    pub(crate) fn scope_chat(&self) -> i64 {
+        self.chat
+    }
+    pub(crate) fn revision_epoch(&self) -> &str {
+        &self.revision_epoch
+    }
+    pub(crate) fn program_sha256(&self) -> &str {
+        &self.program_sha256
+    }
+    pub(crate) fn canonical_objects(&self) -> &crate::db::personal_words::Objects {
+        &self.canonical
+    }
+    /// Cold actual verification compares the already verified discovery row
+    /// again plus the exact source/applied personal epoch. This read-only
+    /// source variant does not pretend to support live cursor advancement.
+    pub(crate) async fn verify_initialized_owner_on(&self, conn: &turso::Connection) -> Result<()> {
+        actual_cursor::verify_discovery_owner_on(conn, &self.owner).await?;
+        ensure!(
+            crate::db::personal_words::require_actual_shared_personal_epoch(
+                conn,
+                self.chat,
+                &self.personal_binding
+            )
+            .await?
+                == 0,
+            "actual initialized personal epoch changed"
+        );
+        Ok(())
+    }
+    pub(crate) fn verification_digest(
+        &self,
+        token: &crate::features::search_turso::native_revision::RevisionToken,
+    ) -> Result<String> {
+        // Separate actual receipt provenance without relabeling it as a
+        // partial-projection receipt or changing old RevisionToken bytes.
+        Ok(sha(&serde_json::to_vec(&(
+            "anatase-actual-full66-revision-verified-v1",
+            self.bot,
+            self.chat,
+            &self.source_binding_sha256,
+            &self.owner_receipt_sha256,
+            token,
+        ))?))
+    }
+}
+
 fn require_origin_binding(
     origin: &VerifiedCursedReadOnlyOrigin,
     metadata: &ApprovedMetadata,
@@ -925,7 +995,56 @@ pub(crate) mod tests {
             reviewed::verify()?;
         }
         #[cfg(unix)]
-        staging_reservation::exercise_initial_synthetic_transaction(startup, &target, terminal.then_some(snapshot.as_path())).await?;
+        staging_reservation::exercise_initial_synthetic_transaction(
+            startup,
+            &target,
+            terminal.then_some(snapshot.as_path()),
+        )
+        .await?;
         Ok(())
     }
+}
+
+/// Explicit feature-gated local preparation command; no listener or owner
+/// is created and ordinary startup remains PostgreSQL-only.
+#[cfg(unix)]
+pub async fn prepare_consumed_initial_from_file(
+    request: &std::path::Path,
+    approved_sha: &str,
+) -> Result<String> {
+    staging_reservation::prepare_consumed_initial_from_file(request, approved_sha).await
+}
+
+/// Explicit read-only inspection; aggregates only, no approval or owner.
+#[cfg(unix)]
+pub async fn inspect_initial_context_from_file(
+    request: &std::path::Path,
+    approved_sha: &str,
+) -> Result<String> {
+    staging_reservation::inspect_initial_context_from_file(request, approved_sha).await
+}
+
+/// Explicit offline prepared-index generation; no owner or runtime manifest.
+#[cfg(unix)]
+pub async fn build_prepared_index_from_file(
+    request: &std::path::Path,
+    approved_sha: &str,
+) -> Result<String> {
+    staging_reservation::build_prepared_index_from_file(request, approved_sha).await
+}
+
+/// Explicit local initialized-not-serving genesis; no runtime owner or ACK.
+#[cfg(unix)]
+pub async fn admit_prepared_genesis_from_file(
+    request: &std::path::Path,
+    approved_sha: &str,
+) -> Result<String> {
+    staging_reservation::admit_prepared_genesis_from_file(request, approved_sha).await
+}
+
+
+/// Explicit read-only initialized owner verification, not runtime admission.
+#[cfg(unix)]
+pub async fn verify_initialized_owner_from_file(request:&std::path::Path,approved_sha:&str)->Result<String>{
+    staging_reservation::verify_initialized_owner_from_file(request,approved_sha).await
 }

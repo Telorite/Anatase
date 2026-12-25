@@ -231,6 +231,10 @@ impl VerifiedCursedReadOnlyOrigin {
     pub fn native_manifest_file_sha256(&self) -> &str {
         &self.origin.pins.native_manifest.sha256
     }
+    /// Exact sequence artifact digest already checked by the sealed audit.
+    pub fn sequence_manifest_file_sha256(&self) -> &str {
+        &self.origin.pins.sequences.sha256
+    }
     /// Borrow the already verified schema-only manifest; no target handle,
     /// row data, writable capability, or new receipt escapes.
     pub fn native_manifest(&self) -> &NativeSchemaManifest {

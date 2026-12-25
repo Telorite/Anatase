@@ -270,7 +270,7 @@ impl State {
     }
 }
 
-pub(super) fn decode_pinned<T: serde::de::DeserializeOwned>(
+pub(crate) fn decode_pinned<T: serde::de::DeserializeOwned>(
     raw: &[u8],
     approved: &str,
 ) -> anyhow::Result<T> {

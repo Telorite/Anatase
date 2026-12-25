@@ -31,6 +31,11 @@ pub(super) enum SourceIdentity {
         proof: crate::db::native_stage::AuditedProjectionProof,
         activation: crate::db::personal_words::Activation,
     },
+    /// Real full66 imported-source verification, distinct from partial
+    /// audited fixture plans. This variant is cold/read-only until a real
+    /// runtime owner with independent retained lock/cursor is qualified.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ActualFull66ReadOnly(crate::db::ActualFull66RevisionSource),
 }
 
 impl SourceIdentity {
@@ -42,6 +47,14 @@ impl SourceIdentity {
     ) -> anyhow::Result<()> {
         match self {
             Self::Imported => identity(conn, snapshot, capture).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualFull66ReadOnly(source) => {
+                ensure!(
+                    source.matches_origin(snapshot, capture),
+                    "actual full66 revision origin mismatch"
+                );
+                identity(conn, snapshot, capture).await
+            }
             #[cfg(all(test, feature = "turso-ops"))]
             Self::AuditedProjection(proof) | Self::AuditedPersonal { proof, .. } => {
                 ensure!(
@@ -59,6 +72,10 @@ impl SourceIdentity {
         capture: i64,
     ) -> anyhow::Result<()> {
         self.verify_origin(conn, snapshot, capture).await?;
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        if let Self::ActualFull66ReadOnly(source) = self {
+            source.verify_initialized_owner_on(conn).await?;
+        }
         // Both readers and writers refuse after a raw source mutation which
         // advanced the personal epoch without a matching aggregate delta.
         #[cfg(all(test, feature = "turso-ops"))]
@@ -70,6 +87,8 @@ impl SourceIdentity {
     pub(super) fn receipt_sha256(&self) -> Option<&str> {
         match self {
             Self::Imported => None,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualFull66ReadOnly(_) => None,
             #[cfg(all(test, feature = "turso-ops"))]
             Self::AuditedProjection(proof) | Self::AuditedPersonal { proof, .. } => {
                 Some(proof.receipt_sha256())
@@ -79,6 +98,8 @@ impl SourceIdentity {
     pub(super) fn matches_scope(&self, scope: i64) -> bool {
         match self {
             Self::Imported => true,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualFull66ReadOnly(source) => source.scope_chat() == scope,
             #[cfg(all(test, feature = "turso-ops"))]
             Self::AuditedProjection(proof) | Self::AuditedPersonal { proof, .. } => {
                 proof.scope() == scope
@@ -326,29 +347,56 @@ pub(crate) async fn canonical_objects() -> anyhow::Result<crate::db::personal_wo
         .map(|obj| ((obj.kind.to_owned(), obj.name), (obj.table, obj.sql)))
         .collect())
 }
+#[cfg(any(all(test, feature = "turso-ops"), feature = "turso-origin-audit"))]
+fn authored_trigger_names(
+    objects: &crate::db::personal_words::Objects,
+    table: &str,
+) -> BTreeSet<String> {
+    objects
+        .iter()
+        .filter_map(|((kind, name), (target, _))| {
+            (kind == "trigger" && target == table).then(|| name.clone())
+        })
+        .collect()
+}
+
+fn extra_source_trigger_names(source: &SourceIdentity, table: &str) -> BTreeSet<String> {
+    #[cfg(all(test, feature = "turso-ops"))]
+    if let SourceIdentity::AuditedPersonal { activation, .. } = source {
+        return authored_trigger_names(activation.composed_objects(), table);
+    }
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    if let SourceIdentity::ActualFull66ReadOnly(actual) = source {
+        return authored_trigger_names(actual.canonical_objects(), table);
+    }
+    let _ = (source, table);
+    BTreeSet::new()
+}
+
 async fn require_program_triggers(
     conn: &Connection,
     tables: &[&str],
     source: &SourceIdentity,
 ) -> anyhow::Result<()> {
-    #[cfg(not(all(test, feature = "turso-ops")))]
-    let _ = source;
+    require_program_triggers_with(conn, tables, |table| {
+        extra_source_trigger_names(source, table)
+    })
+    .await
+}
+
+async fn require_program_triggers_with(
+    conn: &Connection,
+    tables: &[&str],
+    authored_extra: impl Fn(&str) -> BTreeSet<String>,
+) -> anyhow::Result<()> {
     let objects = program();
     for &table in tables {
-        #[allow(unused_mut)]
         let mut expected = objects
             .iter()
             .filter(|o| o.kind == "trigger" && o.table == table)
             .map(|o| o.name.clone())
             .collect::<BTreeSet<_>>();
-        #[cfg(all(test, feature = "turso-ops"))]
-        if let SourceIdentity::AuditedPersonal { activation, .. } = source {
-            expected.extend(activation.composed_objects().iter().filter_map(
-                |((kind, name), (target, _))| {
-                    (kind == "trigger" && target == table).then(|| name.clone())
-                },
-            ));
-        }
+        expected.extend(authored_extra(table));
         let mut rows = conn
             .query(
                 "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name=?1",
@@ -370,9 +418,12 @@ async fn require_program_triggers(
     Ok(())
 }
 
-async fn verify_program(conn: &Connection, source: &SourceIdentity) -> anyhow::Result<String> {
+async fn verify_revision_program(
+    conn: &Connection,
+    authored_extra: impl Fn(&str) -> BTreeSet<String>,
+) -> anyhow::Result<Sha256> {
     let objects = canonical_program().await?;
-    require_program_triggers(conn, SOURCES, source).await?;
+    require_program_triggers_with(conn, SOURCES, authored_extra).await?;
     let expected = objects
         .iter()
         .map(|obj| obj.name.clone())
@@ -404,6 +455,21 @@ async fn verify_program(conn: &Connection, source: &SourceIdentity) -> anyhow::R
             hash.update(value.as_bytes());
         }
     }
+    Ok(hash)
+}
+
+async fn verify_program(conn: &Connection, source: &SourceIdentity) -> anyhow::Result<String> {
+    #[allow(unused_mut)]
+    let mut hash =
+        verify_revision_program(conn, |table| extra_source_trigger_names(source, table)).await?;
+    // Actual full66 preparation has already bound the independently
+    // authored *full* canonical map. Its exact program digest is distinct
+    // from old import/partial modes; the above common revision verifier
+    // independently checks every revision object and expected triggers.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    if let SourceIdentity::ActualFull66ReadOnly(actual) = source {
+        return Ok(actual.program_sha256().to_owned());
+    }
     // Bind the combined generation to the distinct personal owner and
     // exact extra program. Leave the old single-program digest byte-stable.
     #[cfg(all(test, feature = "turso-ops"))]
@@ -426,6 +492,19 @@ async fn verify_program(conn: &Connection, source: &SourceIdentity) -> anyhow::R
     }
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
+/// Verify the same exact revision program used by a reopened gate, against
+/// independently generated actual full-overlay trigger expectations. The
+/// caller still verifies the complete canonical overlay and actual program
+/// digest. No RevisionToken/RevisionGate or owner capability is returned.
+#[cfg(feature = "turso-origin-audit")]
+pub(crate) async fn verify_actual_initial_revision_program(
+    conn: &turso::transaction::Transaction<'_>,
+    canonical: &crate::db::personal_words::Objects,
+) -> anyhow::Result<()> {
+    verify_revision_program(conn, |table| authored_trigger_names(canonical, table)).await?;
+    Ok(())
+}
+
 async fn read_revision_token(
     conn: &Connection,
     program_sha256: &str,
@@ -502,6 +581,11 @@ async fn install(
     initial_revision: i64, // test-only injection for overflow qualification
     source: SourceIdentity,
 ) -> anyhow::Result<RevisionGate> {
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ensure!(
+        !matches!(&source, SourceIdentity::ActualFull66ReadOnly(_)),
+        "actual readonly initialized source cannot install revision program"
+    );
     ensure!(initial_revision >= 0, "invalid initial revision");
     let conn = native.connect()?;
     conn.execute("BEGIN IMMEDIATE", ()).await?;
@@ -648,6 +732,33 @@ pub(crate) async fn validate_actual_initial_revision(
     verify_revision_environment(tx, &token).await
 }
 
+/// Verify the initialized actual full66 source using the same program and
+/// token machinery as a reopened gate, on the caller's exact held read-only
+/// transaction. The caller has already checked the complete canonical
+/// full66 overlay/source/materialized state and independently pinned current
+/// owner/index/control. No RevisionGate or Database capability escapes.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn verify_actual_full66_initialized_on(
+    tx: &turso::transaction::Transaction<'_>,
+    actual: crate::db::ActualFull66RevisionSource,
+) -> anyhow::Result<String> {
+    let source = SourceIdentity::ActualFull66ReadOnly(actual);
+    let program = verify_program(tx, &source).await?;
+    let token = token_on(tx, &program, &source).await?;
+    let SourceIdentity::ActualFull66ReadOnly(actual) = source else {
+        unreachable!()
+    };
+    ensure!(
+        token.epoch == actual.revision_epoch()
+            && token.revision == 0
+            && source_schema(tx).await? == token.source_schema_sha256
+            && token.program_sha256 == actual.program_sha256()
+            && token.projection_receipt_sha256.is_none(),
+        "actual initialized revision token mismatch"
+    );
+    actual.verification_digest(&token)
+}
+
 /// Constant-size token reads bound to an exact checked schema. Normal DDL
 /// changes schema_version; refusal requires explicit reopen/full program
 /// validation. Privileged writable_schema or a forged metadata DB is not a
@@ -675,6 +786,11 @@ impl RevisionGate {
         capture: i64,
         source: SourceIdentity,
     ) -> anyhow::Result<Self> {
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        ensure!(
+            !matches!(&source, SourceIdentity::ActualFull66ReadOnly(_)),
+            "actual readonly initialized source cannot open a live revision gate"
+        );
         let conn = native.connect()?;
         conn.execute("BEGIN", ()).await?;
         let attempted = async {

@@ -440,7 +440,11 @@ async fn run_with_forward_copy(
             .await
             .unwrap()
     };
-    assert!(state.pool.is_closed());
+    assert!(
+        state
+            .fixture_postgres_origin()
+            .is_some_and(|pool| pool.is_closed())
+    );
     let repo = state
         .archive_ingress
         .staged_profile_worker(&state.inbox, state.archive_bot_id, &state.config)
@@ -2849,7 +2853,11 @@ async fn exercise_grouped_workers(
         crate::features::health::HealthRegistry::global().unwrap(),
         &health
     ));
-    assert!(state.pool.is_closed());
+    assert!(
+        state
+            .fixture_postgres_origin()
+            .is_some_and(|pool| pool.is_closed())
+    );
     assert!(
         state.config.voice.enabled
             && state.config.voice.send_full_file

@@ -30,6 +30,8 @@ pub mod readiness;
 pub(crate) mod witness_contract;
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub(crate) mod witness_control_read;
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) mod witness_control_record;
 use turso::{Builder, Connection, Value, params_from_iter};
 
 use crate::features::chat_read_api::types::{
@@ -1823,6 +1825,58 @@ mod tests {
         let native = Builder::new_local(source_path.to_str().context("test path")?)
             .build()
             .await?;
+        #[cfg(feature = "turso-origin-audit")]
+        {
+            // Actual offline builder followed by repeated read-only reopen
+            // on the same closed index. Metadata is never inserted again.
+            let out = tmp.path().join("prepared-index");
+            std::fs::create_dir(&out)?;
+            let generation = readiness::build_checked_prepared_index(&native, &out, &pin).await?;
+            let digest = generation
+                .native_content_digest
+                .as_deref()
+                .context("missing test content digest")?;
+            let closed = || -> anyhow::Result<_> {
+                let mut files = std::collections::BTreeMap::new();
+                let parent = generation
+                    .index_path
+                    .parent()
+                    .context("missing index parent")?;
+                for entry in std::fs::read_dir(parent)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    anyhow::ensure!(
+                        name == "search.db" || name == "search.db-wal",
+                        "unexpected closed index sidecar"
+                    );
+                    let bytes = std::fs::read(entry.path())?;
+                    files.insert(name, bytes);
+                }
+                anyhow::ensure!(
+                    files.contains_key(std::ffi::OsStr::new("search.db")),
+                    "missing closed index"
+                );
+                Ok(files)
+            };
+            let before = closed()?;
+            readiness::verify_checked_prepared_index(&native, &generation.index_path, &pin, digest)
+                .await?;
+            assert_eq!(closed()?, before);
+            readiness::verify_checked_prepared_index(&native, &generation.index_path, &pin, digest)
+                .await?;
+            assert_eq!(closed()?, before);
+            assert!(
+                readiness::verify_checked_prepared_index(
+                    &native,
+                    &generation.index_path,
+                    &pin,
+                    &"0".repeat(64)
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(closed()?, before);
+        }
         let model =
             readiness::open_native_manifest(&manifest, "native-fixture", scope, &native).await?;
         let req = request("метка", MessageMatch::Literal);

@@ -1310,6 +1310,28 @@ pub(crate) struct RevisionBoundNativeReader {
     gate: Arc<RevisionGate>,
     token: RevisionToken,
 }
+/// The exact scope and token already bound by a verified revision reader.
+/// Each repository constructor rechecks freshness before obtaining the sole
+/// gate; retaining this handle does not confer authority across revisions.
+pub(crate) struct RevisionWriterBinding {
+    gate: Arc<RevisionGate>,
+    token: RevisionToken,
+    scope_chat_id: i64,
+}
+impl RevisionWriterBinding {
+    pub(crate) fn scope_chat_id(&self) -> i64 {
+        self.scope_chat_id
+    }
+
+    pub(crate) async fn current_gate(&self) -> anyhow::Result<Arc<RevisionGate>> {
+        ensure!(
+            self.gate.current().await? == self.token,
+            "stale revision writer admission"
+        );
+        Ok(self.gate.clone())
+    }
+}
+
 impl RevisionBoundNativeReader {
     /// Staged public surface is exactly the manifest's discussion instance;
     /// there is no grant for a source channel or caller-supplied scope.
@@ -1341,19 +1363,23 @@ impl RevisionBoundNativeReader {
     /// Explicit staged writer admission starts only from the same immutable
     /// manifest/index proof and exact current source token. Derive its sole
     /// Database and scope from the verified reader; no separate path/handle.
-    pub(crate) async fn qualified_writer_gate(
-        &self,
-        chat_id: i64,
-    ) -> anyhow::Result<Arc<RevisionGate>> {
+    pub(crate) fn writer_binding(&self, chat_id: i64) -> anyhow::Result<RevisionWriterBinding> {
         ensure!(
             self.model.scope_chat_id == chat_id,
             "revision writer scope mismatch"
         );
-        ensure!(
-            self.gate.current().await? == self.token,
-            "stale revision writer admission"
-        );
-        Ok(self.gate.clone())
+        Ok(RevisionWriterBinding {
+            gate: self.gate.clone(),
+            token: self.token.clone(),
+            scope_chat_id: chat_id,
+        })
+    }
+
+    pub(crate) async fn qualified_writer_gate(
+        &self,
+        chat_id: i64,
+    ) -> anyhow::Result<Arc<RevisionGate>> {
+        self.writer_binding(chat_id)?.current_gate().await
     }
 
     #[cfg(all(test, feature = "turso-ops", feature = "public-mcp"))]
@@ -1945,6 +1971,75 @@ impl NativeSearchPublisher {
         fs::File::open(manifest_parent)?.sync_all()?;
         Ok(receipt)
     }
+}
+
+/// Build and independently compare a closed offline candidate generation.
+/// No Ready manifest, revision gate, or runtime publication is created.
+#[cfg(feature = "turso-origin-audit")]
+pub(crate) async fn build_checked_prepared_index(
+    native: &turso::Database,
+    output_parent: &Path,
+    pin: &ShadowPin,
+) -> anyhow::Result<super::projection::ShadowGeneration> {
+    validate_pin(pin, &mut BTreeSet::new())?;
+    let generation =
+        super::projection::build_native_generation(native, output_parent, pin, None).await?;
+    let mut unpublished = UnpublishedGeneration(Some(
+        generation
+            .index_path
+            .parent()
+            .context("missing generation parent")?
+            .to_owned(),
+    ));
+    // A generation receives its metadata exactly once, while unpublished.
+    bind_generation(&ReadyEntry {
+        pin: pin.clone(),
+        index_file: generation.index_path.clone(),
+    })
+    .await?;
+    verify_checked_prepared_index(
+        native,
+        &generation.index_path,
+        pin,
+        generation
+            .native_content_digest
+            .as_deref()
+            .context("missing offline native digest")?,
+    )
+    .await?;
+    // Ownership transfers to the local caller; absence of its separate
+    // durable receipt means this is an unpublished/incomplete artifact.
+    unpublished.0 = None;
+    Ok(generation)
+}
+
+/// Reopen an independently pinned offline candidate and compare its full
+/// source; no new generation, runtime Ready manifest or revision gate.
+#[cfg(feature = "turso-origin-audit")]
+pub(crate) async fn verify_checked_prepared_index(
+    native: &turso::Database,
+    index_path: &Path,
+    pin: &ShadowPin,
+    expected_digest: &str,
+) -> anyhow::Result<()> {
+    validate_pin(pin, &mut BTreeSet::new())?;
+    let entry = ReadyEntry {
+        pin: pin.clone(),
+        index_file: index_path.to_owned(),
+    };
+    let read = open_entry(entry).await?;
+    ensure!(
+        super::projection::stored_native_digest(&read.conn)
+            .await?
+            .as_deref()
+            == Some(expected_digest)
+            && super::projection::stored_native_revision(&read.conn)
+                .await?
+                .is_none(),
+        "offline index content/revision differs"
+    );
+    read.verify_native_source(native).await?;
+    Ok(())
 }
 
 struct UnpublishedGeneration(Option<PathBuf>);

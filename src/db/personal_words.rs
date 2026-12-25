@@ -772,6 +772,23 @@ pub(crate) async fn validate_actual_initial_personal(
     Ok(())
 }
 
+/// Actual full66 owner read-only epoch verification uses exactly the same
+/// persisted shared-lexical policy and binding as the initial bootstrap.
+/// No projection plan, activation/writer capability, or new aggregate policy.
+#[cfg(feature = "turso-origin-audit")]
+pub(crate) async fn require_actual_shared_personal_epoch(
+    conn: &Connection,
+    chat: i64,
+    binding: &str,
+) -> anyhow::Result<i64> {
+    let (source, applied) = personal_epochs(conn, chat, shared::POLICY, binding).await?;
+    ensure!(
+        source == applied,
+        "stale actual personal word aggregate; explicit rebuild required"
+    );
+    Ok(source)
+}
+
 /// Separate opt-in plan; unchanged old NativeProjectionPlan witness encoding.
 /// Scope and receipt are caller-pinned from independent corrective v3 proof.
 #[derive(Clone)]

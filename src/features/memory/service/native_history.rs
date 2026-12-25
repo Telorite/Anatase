@@ -103,7 +103,24 @@ impl TursoHistoryRepository {
         history_floor: i64,
         clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
     ) -> anyhow::Result<Self> {
-        let gate = reader.qualified_writer_gate(chat_id).await?;
+        Self::from_revision_writer_with_clock(
+            &reader.writer_binding(chat_id)?,
+            jobs_floor,
+            history_floor,
+            clock,
+        )
+        .await
+    }
+
+    #[cfg(feature = "search-turso")]
+    pub(crate) async fn from_revision_writer_with_clock(
+        writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
+        jobs_floor: i64,
+        history_floor: i64,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let gate = writer.current_gate().await?;
+        let chat_id = writer.scope_chat_id();
         ensure!(
             gate.personal_activation().is_some_and(|activation| {
                 activation.is_composed()

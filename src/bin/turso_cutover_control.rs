@@ -22,6 +22,9 @@ mod witness_control_consume;
 #[cfg(unix)]
 #[path = "../features/search_turso/witness_control_read.rs"]
 pub(crate) mod witness_control_read;
+#[cfg(unix)]
+#[path = "../features/search_turso/witness_control_record.rs"]
+mod witness_control_record;
 
 // Keep module-owned test imports identical to the app namespace. The
 // runtime binary includes the same source modules, not copied algorithms.
