@@ -1792,15 +1792,31 @@ async fn assert_voice_transcription_job_lifecycle(pool: &PgPool) {
             .expect("crash-only claims must not exhaust retries"),
         VoiceTransition::RetryScheduled
     );
-    query("update voice_transcription_jobs set failure_count = 5 where id = $1")
+    assert_eq!(
+        mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "stale retry claim")
+            .await
+            .expect("stale voice claim must refuse transition"),
+        VoiceTransition::LeaseLost
+    );
+    let previous_attempt = terminal_job.attempts;
+    let updated = query("update voice_transcription_jobs set failure_count = 5, next_attempt_at = now() where id = $1 and status = 'retry_wait'")
         .bind(terminal_id)
         .execute(pool)
         .await
-        .expect("terminal retry fixture must update failure_count");
-    terminal_job.failure_count = 5;
-    mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "retry budget exhausted")
+        .expect("terminal retry fixture must make the exhausted retry due");
+    assert_eq!(updated.rows_affected(), 1);
+    let terminal_job = claim_voice_job(pool, terminal_id)
         .await
-        .expect("exhausted voice retry budget must be finalized");
+        .expect("exhausted retry must be claimable")
+        .expect("exhausted retry claim must be present");
+    assert_eq!(terminal_job.attempts, previous_attempt + 1);
+    assert_eq!(terminal_job.failure_count, 5);
+    assert_eq!(
+        mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "retry budget exhausted")
+            .await
+            .expect("exhausted voice retry budget must be finalized"),
+        VoiceTransition::TerminalFailed
+    );
     let terminal_status: String =
         query_scalar("select status from voice_transcription_jobs where id = $1")
             .bind(terminal_id)
