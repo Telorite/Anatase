@@ -967,10 +967,12 @@ async fn audit_exact_post_floor(
         &pins,
         i.target,
         OfflineOverlay::None,
-        rag,
-        vectors,
-        scope_chat_id,
-        legacy_selection,
+        AuditDetailSelection {
+            rag,
+            vectors,
+            scope_chat_id,
+            legacy_selection,
+        },
     )
     .await;
     validate_components(i, &pins)
@@ -998,14 +1000,23 @@ async fn verify_target(
         pins,
         target,
         overlay,
-        false,
-        false,
-        None,
-        LegacyAuditSelection::None,
+        AuditDetailSelection {
+            rag: false,
+            vectors: false,
+            scope_chat_id: None,
+            legacy_selection: LegacyAuditSelection::None,
+        },
     )
     .await?
     .0
     .storage)
+}
+
+struct AuditDetailSelection {
+    rag: bool,
+    vectors: bool,
+    scope_chat_id: Option<i64>,
+    legacy_selection: LegacyAuditSelection,
 }
 
 async fn verify_target_detail(
@@ -1013,15 +1024,18 @@ async fn verify_target_detail(
     pins: &PostFloorPins,
     target: &Path,
     overlay: OfflineOverlay,
-    rag: bool,
-    vectors: bool,
-    scope_chat_id: Option<i64>,
-    legacy_selection: LegacyAuditSelection,
+    selection: AuditDetailSelection,
 ) -> Result<(
     ReconciledImport,
     Option<RagStorageDetail>,
     Option<VectorProjectionDetail>,
 )> {
+    let AuditDetailSelection {
+        rag,
+        vectors,
+        scope_chat_id,
+        legacy_selection,
+    } = selection;
     let manifest = native_schema::read_native_schema_manifest(utf8(i.native_manifest)?)
         .map_err(|_| anyhow::anyhow!("post-floor native manifest rejected"))?;
     let sequences = crate::sequences::read_sequence_manifest(utf8(i.sequences)?)

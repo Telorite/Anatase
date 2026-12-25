@@ -1543,6 +1543,43 @@ fn validate_research_storage_row(row: &SnapshotRow, table: &TableSchema) -> Resu
     Ok(())
 }
 
+fn validate_unified_row(row: &SnapshotRow, table: &TableSchema) -> Result<()> {
+    let name = row.table.as_str();
+    match name {
+        "voice_transcription_jobs" => validate_voice_v2_legacy_row(row),
+        "manual_moderation_actions"
+        | "manual_moderation_batches"
+        | "manual_moderation_events"
+        | "manual_moderation_operations"
+        | "manual_sender_chat_operations" => validate_manual_moderation(row),
+        "spam_label_events" => validate_spam_label_row(row),
+        "telegram_messages"
+        | "telegram_user_profiles"
+        | "telegram_chat_users"
+        | "telegram_chat_member_events"
+        | "telegram_chat_member_snapshots"
+        | "telegram_message_edits"
+        | "telegram_message_reaction_counts"
+        | "telegram_message_reactions"
+        | "telegram_poll_answers"
+        | "telegram_poll_inbox"
+        | "telegram_poll_option_events"
+        | "telegram_profile_refresh_intents"
+        | "telegram_update_inbox"
+        | "telegram_username_aliases" => validate_combined_archive_row(row, table),
+        _ if AUDIT_ACTION_NAMES.contains(&name) => validate_audit_action_row(row, table),
+        _ if DERIVED_STORAGE_TABLES.contains(&name) => validate_derived_storage_row(row, table),
+        _ if DECISION_AVATAR_ADDITIONS.contains(&name) => validate_avatar_storage_row(row, table),
+        _ if DECISION_REVIEW_ADDITIONS.contains(&name) => {
+            validate_moderation_reports_row(row, table)
+        }
+        _ if RESEARCH_NAMES.contains(&name) => validate_research_storage_row(row, table),
+        _ if ASK_STORAGE_NAMES.contains(&name) => validate_ask_storage_row(row, table),
+        _ if CORE_IDENTITY_NAMES.contains(&name) => validate_core_identity_row(row, table),
+        _ => bail!("unclassified unified source logical row domain"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1633,42 +1670,5 @@ mod tests {
         ] {
             assert!(timestamp(s).is_err(), "{s}");
         }
-    }
-}
-
-fn validate_unified_row(row: &SnapshotRow, table: &TableSchema) -> Result<()> {
-    let name = row.table.as_str();
-    match name {
-        "voice_transcription_jobs" => validate_voice_v2_legacy_row(row),
-        "manual_moderation_actions"
-        | "manual_moderation_batches"
-        | "manual_moderation_events"
-        | "manual_moderation_operations"
-        | "manual_sender_chat_operations" => validate_manual_moderation(row),
-        "spam_label_events" => validate_spam_label_row(row),
-        "telegram_messages"
-        | "telegram_user_profiles"
-        | "telegram_chat_users"
-        | "telegram_chat_member_events"
-        | "telegram_chat_member_snapshots"
-        | "telegram_message_edits"
-        | "telegram_message_reaction_counts"
-        | "telegram_message_reactions"
-        | "telegram_poll_answers"
-        | "telegram_poll_inbox"
-        | "telegram_poll_option_events"
-        | "telegram_profile_refresh_intents"
-        | "telegram_update_inbox"
-        | "telegram_username_aliases" => validate_combined_archive_row(row, table),
-        _ if AUDIT_ACTION_NAMES.contains(&name) => validate_audit_action_row(row, table),
-        _ if DERIVED_STORAGE_TABLES.contains(&name) => validate_derived_storage_row(row, table),
-        _ if DECISION_AVATAR_ADDITIONS.contains(&name) => validate_avatar_storage_row(row, table),
-        _ if DECISION_REVIEW_ADDITIONS.contains(&name) => {
-            validate_moderation_reports_row(row, table)
-        }
-        _ if RESEARCH_NAMES.contains(&name) => validate_research_storage_row(row, table),
-        _ if ASK_STORAGE_NAMES.contains(&name) => validate_ask_storage_row(row, table),
-        _ if CORE_IDENTITY_NAMES.contains(&name) => validate_core_identity_row(row, table),
-        _ => bail!("unclassified unified source logical row domain"),
     }
 }

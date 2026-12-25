@@ -89,12 +89,12 @@ struct Scan {
 }
 
 #[derive(Clone, Copy)]
-enum Envelope {
-    SelectedUncertain,
-    ForeignUncertain,
-    MalformedUncertain,
+enum UncertainEnvelope {
+    Selected,
+    Foreign,
+    Malformed,
     #[cfg(test)]
-    UnscopedUncertain,
+    Unscoped,
 }
 
 fn pending_envelope(
@@ -103,21 +103,21 @@ fn pending_envelope(
     kind: &str,
     payload: &str,
     report: &LegacyInboxDisposition,
-) -> Envelope {
+) -> UncertainEnvelope {
     if matches!(report.scope, Scope::Selected { bot: selected_bot, .. } if bot != selected_bot) {
         // Foreign owner remains pending even if its opaque body is malformed.
-        return Envelope::ForeignUncertain;
+        return UncertainEnvelope::Foreign;
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
-        return Envelope::MalformedUncertain;
+        return UncertainEnvelope::Malformed;
     };
     let Some(value) = value.as_object() else {
-        return Envelope::MalformedUncertain;
+        return UncertainEnvelope::Malformed;
     };
     // Only the envelope, never a reconstructed Update or a source-effect
     // decision. Reject conflicting identity and additional top-level shapes.
     if value.len() != 2 || value.get("update_id").and_then(|v| v.as_i64()) != Some(update_id) {
-        return Envelope::MalformedUncertain;
+        return UncertainEnvelope::Malformed;
     }
     let Some(chat) = value
         .get(kind)
@@ -125,16 +125,16 @@ fn pending_envelope(
         .and_then(|v| v.get("id"))
         .and_then(|v| v.as_i64())
     else {
-        return Envelope::MalformedUncertain;
+        return UncertainEnvelope::Malformed;
     };
     match report.scope {
         Scope::Selected {
             chat: selected_chat,
             ..
-        } if chat != selected_chat => Envelope::ForeignUncertain,
-        Scope::Selected { .. } => Envelope::SelectedUncertain,
+        } if chat != selected_chat => UncertainEnvelope::Foreign,
+        Scope::Selected { .. } => UncertainEnvelope::Selected,
         #[cfg(test)]
-        Scope::Unscoped => Envelope::UnscopedUncertain,
+        Scope::Unscoped => UncertainEnvelope::Unscoped,
     }
 }
 
@@ -205,15 +205,15 @@ impl Scan {
             "pending" => {
                 self.report.pending += 1;
                 match pending_envelope(*bot, *update, kind, payload, &self.report) {
-                    Envelope::SelectedUncertain => {
+                    UncertainEnvelope::Selected => {
                         self.report.pending_selected_envelope_uncertain += 1
                     }
-                    Envelope::ForeignUncertain => self.report.pending_foreign_scope_uncertain += 1,
+                    UncertainEnvelope::Foreign => self.report.pending_foreign_scope_uncertain += 1,
                     #[cfg(test)]
-                    Envelope::UnscopedUncertain => {
+                    UncertainEnvelope::Unscoped => {
                         self.report.pending_unscoped_envelope_uncertain += 1
                     }
-                    Envelope::MalformedUncertain => {
+                    UncertainEnvelope::Malformed => {
                         self.report.pending_malformed_envelope_uncertain += 1
                     }
                 }

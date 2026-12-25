@@ -489,10 +489,7 @@ async fn require_native_set(conn: &Connection, post: bool) -> Result<()> {
         required.insert(internal.clone());
         let mut internal_rows = conn
             .query(
-                &format!(
-                    "SELECT value,is_called,start,inc,min,max,cycle FROM {}",
-                    format!("\"{internal}\"")
-                ),
+                &format!("SELECT value,is_called,start,inc,min,max,cycle FROM \"{internal}\""),
                 (),
             )
             .await?;
