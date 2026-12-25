@@ -14,7 +14,8 @@ use anatase_turso_migration::turso::post_floor::InitialPayloadProof;
 use serde::Serialize;
 
 #[path = "actual_runtime_entry.rs"]
-pub(super) mod runtime_verify;
+pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) mod runtime_verify;
+pub(crate) use runtime_verify::MockRuntimeAdmission;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -228,6 +229,8 @@ pub(in crate::db::native_import_origin) async fn admit_from_file(
         Some((&index, &admit.index_request_sha256)),
         Some((&admit, approved_sha)),
         None,
+        None,
+        None,
     )
     .await
 }
@@ -297,6 +300,11 @@ fn verified_discovery(
     })
 }
 
+pub(super) enum OwnerOperationOutcome {
+    Initialized(String),
+    Verified(runtime_verify::VerifiedRuntimeOwnerContext),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn admit_locked(
     admit: &AdmitGenesisRequest,
@@ -314,7 +322,7 @@ pub(super) async fn admit_locked(
         i64,
     )>,
     runtime: Option<(&runtime_verify::RuntimeVerificationRequest, &str)>,
-) -> Result<String> {
+) -> Result<OwnerOperationOutcome> {
     let raw = read_receipt(index, admit)?;
     let record: IndexReceipt = decode_pinned(&raw, &admit.index_receipt_sha256)?;
     let origin = &reserved.evidence.origin;
@@ -519,7 +527,8 @@ pub(super) async fn admit_locked(
             &check_inputs,
             compare_control,
         )
-        .await;
+        .await
+        .map(OwnerOperationOutcome::Verified);
     }
     let dest = dest.context("missing owner receipt output")?;
     dest.require_empty()?;
@@ -613,6 +622,7 @@ pub(super) async fn admit_locked(
     }.await;
     published
         .context("indeterminate initialized owner receipt; independently reconcile before retry")
+        .map(OwnerOperationOutcome::Initialized)
 }
 
 #[cfg(test)]

@@ -2480,7 +2480,7 @@ impl ArchiveIngressStore {
             activation.supports_user_reports() && activation.chat() == chat_id,
             "native personal report activation mismatch"
         );
-        let plan = activation.base_plan();
+        let plan = activation.base_plan()?;
         Self::open_native_mode(
             path,
             chat_id,
@@ -2597,7 +2597,7 @@ impl ArchiveIngressStore {
             activation.is_composed() && activation.supports_user_reports(),
             "combined owner lacks personal reporting"
         );
-        let plan = activation.base_plan();
+        let plan = activation.base_plan()?;
         anyhow::ensure!(
             plan.voice_epoch == crate::db::native_stage::NativeVoiceProjectionEpoch::DocumentV3
                 && mode.valid_source(plan)
@@ -2682,7 +2682,7 @@ impl ArchiveIngressStore {
             let conn = db.connect()?;
             if let Some(activation) = personal.as_ref() {
                 anyhow::ensure!(
-                    projection == Some(activation.base_plan()) && activation.chat() == chat_id,
+                    projection == Some(activation.base_plan()?) && activation.chat() == chat_id,
                     "native personal projection plan mismatch"
                 );
                 activation.validate(&conn).await?;
@@ -2703,7 +2703,9 @@ impl ArchiveIngressStore {
                     let plan = gate.audited_shadow_plan_for_test()?;
                     anyhow::ensure!(
                         projection == Some(plan)
-                            && personal.as_ref().is_some_and(|a| a.base_plan() == plan),
+                            && personal
+                                .as_ref()
+                                .is_some_and(|a| a.base_plan().is_ok_and(|base| base == plan)),
                         "full synthetic owner plan mismatch"
                     );
                     plan.require_shadow_retention_profile(

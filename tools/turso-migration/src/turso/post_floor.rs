@@ -642,6 +642,21 @@ async fn verify_post_floor_schema(
 ) -> Result<()> {
     verify_post_floor_schema_with_actual(conn, manifest, overlay, None).await
 }
+/// Cold schema-only comparison for the independently approved full66
+/// actual owner. Uses the exact existing imported manifest, authored overlay,
+/// ledger schema and implicit-index checks. This confers no owner or write
+/// authority and deliberately does not require the frozen original row counts
+/// after legitimate runtime transactions. Caller must retain the actual
+/// owner lock and separately verify current source/receipt/cursor closure.
+pub async fn verify_actual_runtime_schema_on(
+    conn: &Connection,
+    manifest: &NativeSchemaManifest,
+    overlay: &ActualInitialOverlay,
+) -> Result<()> {
+    require_target_fk(conn).await?;
+    verify_post_floor_schema_with_actual(conn, manifest, OfflineOverlay::None, Some(overlay)).await
+}
+
 async fn verify_post_floor_schema_with_actual(
     conn: &Connection,
     manifest: &NativeSchemaManifest,

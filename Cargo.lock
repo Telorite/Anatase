@@ -5109,9 +5109,8 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "telorite"
-version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b1fc314ad799c2b2c708ecb39c071f6e94a941f7dd8016a9ba718d63434d347"
+version = "0.21.1"
+source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
 dependencies = [
  "either",
  "futures",
@@ -5134,9 +5133,8 @@ dependencies = [
 
 [[package]]
 name = "telorite-core"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41e1639b66006884de8efc017a6dbe9e5687ed75cb6ecfc6b55cc9181e411acf"
+version = "0.17.1"
+source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
 dependencies = [
  "bitflags",
  "bytes",
@@ -5167,15 +5165,14 @@ dependencies = [
 
 [[package]]
 name = "telorite-dptree"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ff7d9952e4710756ca5c09d718105e5de5bac68e12b099d1b83a406d532a4fd"
+checksum = "ebdd6fd889b9cd1939cb867f62c82d23365ef45cd6a48a57c8b7e11975c28ad2"
 
 [[package]]
 name = "telorite-macros"
 version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e504fad0f860e53f4ed4e98e6a35d055e48f1fc9938f7ee96e903ab205782534"
+source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -5186,9 +5183,8 @@ dependencies = [
 
 [[package]]
 name = "telorite-renderer"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5367bbb9c6315f8f7283bfbd4f9a366a319bd5ee5634616d0fb2b71a4d2bf7a"
+version = "0.1.1"
+source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
 dependencies = [
  "telorite-core",
  "telorite-url",
@@ -5197,8 +5193,7 @@ dependencies = [
 [[package]]
 name = "telorite-statistics"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "585ddb7170da23ed6cb46af106df2dd9d04ec0f5f3d4207fd4aca907ed4aa027"
+source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
 dependencies = [
  "anyhow",
  "serde",
@@ -5208,9 +5203,8 @@ dependencies = [
 
 [[package]]
 name = "telorite-storage"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a79486d1679e6d60e7a2b9fbe903508d315edf7ee3c740d3fb5efd4460b48ff3"
+version = "0.1.1"
+source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
 dependencies = [
  "futures",
  "log",
@@ -5224,8 +5218,7 @@ dependencies = [
 [[package]]
 name = "telorite-url"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aa87dce7edaeb716bf16547d5be9177c17a46f55433cb17fd38ffd026dcac8c"
+source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
 dependencies = [
  "url",
 ]

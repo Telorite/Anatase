@@ -201,7 +201,7 @@ impl AuditedProfileProbe {
         let activation = gate
             .personal_activation()
             .context("missing composed profile owner")?;
-        let plan = activation.base_plan();
+        let plan = activation.base_plan()?;
         ensure!(
             activation.is_composed() && plan.profile_observation_floor == Some(51),
             "missing distinct composed profile observation plan"

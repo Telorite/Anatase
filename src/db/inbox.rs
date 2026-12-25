@@ -27,6 +27,17 @@ pub(crate) enum Preadmission {
     ExistingTerminal,
 }
 
+/// Shared canonical wire serialization for native durable intake. Preserve
+/// serde's existing typed Update -> Value -> compact JSON representation.
+#[cfg(feature = "turso-ops")]
+pub(crate) fn canonical_inbox_update(
+    update: &teloxide::types::Update,
+) -> anyhow::Result<(serde_json::Value, String)> {
+    let canonical = serde_json::to_value(update)?;
+    let payload = serde_json::to_string(&canonical)?;
+    Ok((canonical, payload))
+}
+
 pub async fn record_update(
     pool: &PgPool,
     bot_id: i64,

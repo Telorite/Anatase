@@ -278,11 +278,22 @@ pub(super) async fn verify_discovery_owner_on(
         digest == facts.expected_cursor_sha256 && facts.identity.generation == 1,
         "actual genesis expected cursor mismatch"
     );
-    let started_at = crate::db::turso_time::canonical_pg_timestamp(facts.started_at)?;
     ensure!(
         read_on(tx).await? == initial,
         "actual genesis cursor readback mismatch"
     );
+    verify_immutable_genesis_owner_on(tx, facts).await?;
+    Ok(digest)
+}
+async fn verify_immutable_genesis_owner_on(
+    tx: &turso::Connection,
+    facts: &GenesisOwnerFacts,
+) -> Result<()> {
+    ensure!(
+        read_on(tx).await?.identity == facts.identity,
+        "actual owner identity changed"
+    );
+    let started_at = crate::db::turso_time::canonical_pg_timestamp(facts.started_at)?;
     let mut rows = tx.query("SELECT parser_version,admission_version,started_at,legacy_count,legacy_digest FROM telegram_ingress_owner", ()).await?;
     let row = rows
         .next()
@@ -297,7 +308,7 @@ pub(super) async fn verify_discovery_owner_on(
             && rows.next().await?.is_none(),
         "actual genesis owner readback mismatch"
     );
-    Ok(digest)
+    Ok(())
 }
 
 // The only non-test bridge to the row kernel consumes a private verified
@@ -1344,3 +1355,8 @@ mod tests {
         Ok(())
     }
 }
+
+#[path = "actual_plain_text_intake.rs"]
+mod plain_text_intake;
+#[cfg(unix)]
+pub(super) use plain_text_intake::{CommittedPlainText, apply_mock_plain_text};

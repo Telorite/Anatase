@@ -28,6 +28,8 @@ mod full_catalogue;
 
 #[cfg(unix)]
 mod staging_reservation;
+#[cfg(unix)]
+pub(crate) use staging_reservation::MockRuntimeAdmission;
 
 const METADATA_FORMAT: &str = "anatase-cursed-readonly-profile-metadata-v1";
 
@@ -334,14 +336,54 @@ pub(crate) struct ActualFull66RevisionSource {
     program_sha256: String,
     source_binding_sha256: String,
     personal_binding: String,
+    lexical_profile: crate::features::lexical_profile::PgLexicalProfile,
     owner_receipt_sha256: String,
     canonical: std::sync::Arc<crate::db::personal_words::Objects>,
+    native_manifest: anatase_turso_migration::native_schema::NativeSchemaManifest,
     owner: actual_cursor::GenesisOwnerFacts,
 }
 #[cfg(unix)]
 impl ActualFull66RevisionSource {
     pub(crate) fn matches_origin(&self, snapshot: &str, capture: i64) -> bool {
         self.snapshot == snapshot && self.capture == capture
+    }
+    pub(crate) fn snapshot(&self) -> &str {
+        &self.snapshot
+    }
+    pub(crate) fn capture(&self) -> i64 {
+        self.capture
+    }
+    /// Cold actual schema verification uses the exact independently sealed
+    /// full source manifest and authored runtime overlay, not observed DDL.
+    pub(crate) async fn verify_cold_schema_on(&self, conn: &turso::Connection) -> Result<()> {
+        let overlay = anatase_turso_migration::turso::post_floor::ActualInitialOverlay::from_authored_objects(&self.canonical)?;
+        anatase_turso_migration::turso::post_floor::verify_actual_runtime_schema_on(
+            conn,
+            &self.native_manifest,
+            &overlay,
+        )
+        .await
+    }
+    /// Mock-only gate: source/applied personal epochs must agree. Polling is
+    /// still not qualified, so the exact discovery owner/cursor stays fixed.
+    pub(crate) async fn verify_mock_owner_on(&self, conn: &turso::Connection) -> Result<()> {
+        actual_cursor::verify_discovery_owner_on(conn, &self.owner).await?;
+        crate::db::personal_words::require_actual_shared_personal_epoch(
+            conn,
+            self.chat,
+            &self.personal_binding,
+        )
+        .await?;
+        Ok(())
+    }
+    pub(crate) fn personal_context(
+        &self,
+    ) -> (
+        i64,
+        crate::features::lexical_profile::PgLexicalProfile,
+        &str,
+    ) {
+        (self.chat, self.lexical_profile, &self.personal_binding)
     }
     pub(crate) fn scope_chat(&self) -> i64 {
         self.chat
@@ -1042,9 +1084,107 @@ pub async fn admit_prepared_genesis_from_file(
     staging_reservation::admit_prepared_genesis_from_file(request, approved_sha).await
 }
 
-
 /// Explicit read-only initialized owner verification, not runtime admission.
 #[cfg(unix)]
-pub async fn verify_initialized_owner_from_file(request:&std::path::Path,approved_sha:&str)->Result<String>{
-    staging_reservation::verify_initialized_owner_from_file(request,approved_sha).await
+pub async fn verify_initialized_owner_from_file(
+    request: &std::path::Path,
+    approved_sha: &str,
+) -> Result<String> {
+    staging_reservation::verify_initialized_owner_from_file(request, approved_sha).await
+}
+
+/// Static diagnostic categories only for the already authored mock plain
+/// command. Never retain or expose underlying errors, request data, or SQL.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MockPlainStage {
+    Preflight,
+    LocalSetup,
+    RequestObservation,
+    WireShape,
+    Observation,
+    Activation,
+    Revision,
+    HeldReceipt,
+    HeldArchive,
+    HeldClosure,
+    Commit,
+    Readback,
+    FinalNoAck,
+    Publication,
+}
+#[cfg(unix)]
+impl std::fmt::Display for MockPlainStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Preflight => "preflight_or_control",
+            Self::LocalSetup => "local_setup",
+            Self::RequestObservation => "request_observation",
+            Self::WireShape => "wire_shape",
+            Self::Observation => "response_observation",
+            Self::Activation => "same_owner_activation",
+            Self::Revision => "same_owner_revision",
+            Self::HeldReceipt => "held_receipt",
+            Self::HeldArchive => "held_archive",
+            Self::HeldClosure => "held_terminal_cursor",
+            Self::Commit => "commit",
+            Self::Readback => "receipt_readback",
+            Self::FinalNoAck => "final_no_ack",
+            Self::Publication => "effect_receipt_publication",
+        })
+    }
+}
+#[cfg(unix)]
+impl std::error::Error for MockPlainStage {}
+#[cfg(unix)]
+impl MockPlainStage {
+    fn from_error(error: &anyhow::Error, default: Self) -> Self {
+        error.downcast_ref::<Self>().copied().unwrap_or(default)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod mock_plain_diagnostic_tests {
+    use super::*;
+    #[test]
+    fn synthetic_stage_diagnostics_never_preserve_underlying_payload() {
+        let raw = anyhow::anyhow!("synthetic private diagnostic marker")
+            .context(MockPlainStage::HeldArchive)
+            .context("nested wrapper");
+        let sanitized =
+            anyhow::Error::new(MockPlainStage::from_error(&raw, MockPlainStage::Preflight));
+        assert_eq!(sanitized.to_string(), "held_archive");
+        assert_eq!(sanitized.chain().count(), 1);
+        assert_eq!(
+            MockPlainStage::from_error(
+                &anyhow::anyhow!("unclassified marker"),
+                MockPlainStage::Preflight
+            ),
+            MockPlainStage::Preflight
+        );
+    }
+}
+
+/// Test-only authored synthetic mock runtime admission; no production startup.
+#[cfg(unix)]
+pub async fn mock_runtime_admit_from_file(
+    request: &std::path::Path,
+    approved_sha: &str,
+) -> Result<String> {
+    staging_reservation::mock_runtime_admit_from_file(request, approved_sha).await
+}
+
+#[cfg(unix)]
+pub async fn mock_runtime_plain_from_file(
+    request: &std::path::Path,
+    approved_sha: &str,
+) -> Result<String> {
+    staging_reservation::mock_runtime_plain_from_file(request, approved_sha)
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(MockPlainStage::from_error(
+                &error,
+                MockPlainStage::Preflight,
+            ))
+        })
 }

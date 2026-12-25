@@ -21,6 +21,8 @@ pub(crate) mod ingress_store;
 pub(crate) mod linked_refresh_native;
 #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
 pub(crate) mod profile_refresh_native;
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) use archive_row::embedded::enable_archive_fk;
 #[cfg(feature = "turso-ops")]
 pub use archive_row::embedded::{
     NATIVE_CHAT_USERS_DDL, NATIVE_EDITS_DDL, NATIVE_MEMBER_EVENTS_DDL, NATIVE_MEMBER_SNAPSHOTS_DDL,

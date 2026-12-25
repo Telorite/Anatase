@@ -792,8 +792,17 @@ pub(crate) async fn require_actual_shared_personal_epoch(
 /// Separate opt-in plan; unchanged old NativeProjectionPlan witness encoding.
 /// Scope and receipt are caller-pinned from independent corrective v3 proof.
 #[derive(Clone)]
+enum ActivationSource {
+    Projection(NativeProjectionPlan),
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ActualFull66Mock {
+        admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+        source: crate::db::ActualFull66RevisionSource,
+    },
+}
+#[derive(Clone)]
 pub(crate) struct Activation {
-    base: NativeProjectionPlan,
+    base: ActivationSource,
     chat: i64,
     profile: PgLexicalProfile,
     binding: String,
@@ -801,9 +810,9 @@ pub(crate) struct Activation {
     user_reports: bool,
     activity_zone: Option<teloxide::utils::time::TimeContext>,
     reaction_totals: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     shared_lexical: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     unified_stats: bool,
     #[cfg(all(test, feature = "search-turso"))]
     actor_index: bool,
@@ -838,7 +847,7 @@ impl Activation {
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
         Ok(Self {
-            base,
+            base: ActivationSource::Projection(base),
             chat,
             profile,
             binding,
@@ -846,9 +855,9 @@ impl Activation {
             user_reports: false,
             activity_zone: None,
             reaction_totals: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "turso-origin-audit"))]
             shared_lexical: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "turso-origin-audit"))]
             unified_stats: false,
             #[cfg(all(test, feature = "search-turso"))]
             actor_index: false,
@@ -984,11 +993,11 @@ impl Activation {
         reactions::read_fast(conn, self.chat, user).await
     }
     pub(crate) fn supports_shared_lexical(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "turso-origin-audit"))]
         {
             self.shared_lexical
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "turso-origin-audit")))]
         {
             false
         }
@@ -998,17 +1007,17 @@ impl Activation {
         self.actor_index
     }
     pub(crate) fn supports_unified_stats(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "turso-origin-audit"))]
         {
             self.unified_stats
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "turso-origin-audit")))]
         {
             false
         }
     }
     fn policy(&self) -> &'static str {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "turso-origin-audit"))]
         if self.supports_shared_lexical() {
             return shared::POLICY;
         }
@@ -1220,8 +1229,65 @@ impl Activation {
     pub(crate) fn supports_user_reports(&self) -> bool {
         self.user_reports
     }
-    pub(crate) fn base_plan(&self) -> NativeProjectionPlan {
-        self.base
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn matches_actual_mock(
+        &self,
+        expected: &std::sync::Arc<crate::db::MockRuntimeAdmission>,
+    ) -> bool {
+        matches!(&self.base, ActivationSource::ActualFull66Mock { admission, .. } if std::sync::Arc::ptr_eq(admission, expected))
+    }
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn is_actual_mock(&self) -> bool {
+        matches!(&self.base, ActivationSource::ActualFull66Mock { .. })
+    }
+    pub(crate) fn base_plan(&self) -> anyhow::Result<NativeProjectionPlan> {
+        match &self.base {
+            ActivationSource::Projection(plan) => Ok(*plan),
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            ActivationSource::ActualFull66Mock { .. } => {
+                anyhow::bail!("actual full66 personal owner has no synthetic projection plan")
+            }
+        }
+    }
+    /// A retained mock owner only; never derives a projection plan or
+    /// initializes/backfills a new program. The caller operates on the
+    /// admission's same database in its held effect transaction.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn from_actual_mock(
+        admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+    ) -> anyhow::Result<Self> {
+        let source = admission.revision_source()?;
+        let (chat, profile, binding) = source.personal_context();
+        let binding = binding.to_owned();
+        let canonical = std::sync::Arc::new(source.canonical_objects().clone());
+        let activity_zone = Some(teloxide::utils::time::TimeContext::from_name(
+            "Europe/Moscow",
+        )?);
+        let activation = Self {
+            base: ActivationSource::ActualFull66Mock {
+                admission: admission.clone(),
+                source,
+            },
+            chat,
+            profile,
+            binding,
+            canonical,
+            user_reports: true,
+            activity_zone,
+            reaction_totals: true,
+            shared_lexical: true,
+            unified_stats: true,
+            #[cfg(all(test, feature = "search-turso"))]
+            actor_index: false,
+            #[cfg(all(test, feature = "search-turso"))]
+            composed: false,
+        };
+        // Always independently validate the same retained DB and exact
+        // initialized owner before handing the narrow archive reducer a binding.
+        let conn = admission.db().connect()?;
+        crate::db::telegram::enable_archive_fk(&conn).await?;
+        activation.validate(&conn).await?;
+        Ok(activation)
     }
     pub(crate) fn lexical_profile(&self) -> PgLexicalProfile {
         self.profile
@@ -1230,9 +1296,18 @@ impl Activation {
         self.chat
     }
     pub(crate) async fn validate(&self, conn: &Connection) -> anyhow::Result<i64> {
-        self.base
-            .validate_exact_objects(conn, self.canonical.as_ref().clone())
-            .await?;
+        match &self.base {
+            ActivationSource::Projection(plan) => {
+                plan.validate_exact_objects(conn, self.canonical.as_ref().clone())
+                    .await?
+            }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            ActivationSource::ActualFull66Mock { admission, source } => {
+                admission.revalidate()?;
+                source.verify_cold_schema_on(conn).await?;
+                source.verify_mock_owner_on(conn).await?;
+            }
+        }
         validate_materialized_scope(
             conn,
             self.chat,
@@ -1261,10 +1336,10 @@ impl Activation {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         ensure!(
-            !self.is_composed() && self.base.rag.is_none(),
+            !self.is_composed() && self.base_plan()?.rag.is_none(),
             "combined activation requires joint bootstrap"
         );
-        self.base.validate_relations(&tx).await?;
+        self.base_plan()?.validate_relations(&tx).await?;
         let digest = self.prepare(&tx).await?;
         self.seal(&tx).await?;
         tx.commit().await?;
@@ -1276,6 +1351,7 @@ impl Activation {
         &self,
         tx: &turso::transaction::Transaction<'_>,
     ) -> anyhow::Result<String> {
+        self.base_plan()?;
         PersonalBootstrap {
             chat: self.chat,
             profile: self.profile,
@@ -1296,6 +1372,7 @@ impl Activation {
         &self,
         tx: &turso::transaction::Transaction<'_>,
     ) -> anyhow::Result<()> {
+        self.base_plan()?;
         seal_personal_cookie(tx).await?;
         self.validate(tx).await?;
         Ok(())
@@ -1347,7 +1424,7 @@ impl Activation {
         while let Some(row) = rows.next().await? {
             let word = row.get::<String>(0)?;
             let count = row.get::<i64>(1)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "turso-origin-audit"))]
             if self.supports_shared_lexical() {
                 ensure!(
                     shared::eligibility(&word) == 1,
@@ -1424,7 +1501,7 @@ impl Activation {
         while let Some(row) = rows.next().await? {
             let n = row.get::<i64>(1)?;
             let word = row.get::<String>(0)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "turso-origin-audit"))]
             if self.supports_shared_lexical() {
                 ensure!(
                     shared::eligibility(&word) == 1,
@@ -1518,6 +1595,154 @@ fn add_tokens(
         Ok(())
     })
 }
+/// Exact affected aggregate keys in the initial plain-text effect. Capture
+/// expected deltas from the real shared lexical profile and ordinary activity
+/// day before the archive write, then compare them both before and after commit.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) struct ActualMockPersonalEffect {
+    chat: i64,
+    actor: i64,
+    words: BTreeMap<String, (i64, i64)>,
+    day: i64,
+    day_counts: [i64; 5],
+    chat_messages: i64,
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualMockPersonalEffect {
+    pub(crate) async fn capture(
+        conn: &Connection,
+        activation: &Activation,
+        actor: i64,
+        text: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Self> {
+        use chrono::Datelike;
+        ensure!(
+            activation.is_actual_mock() && actor > 0 && actor != TELEGRAM_SERVICE_USER_ID,
+            "actual plain text actor not eligible for shared activity"
+        );
+        let chat = activation.chat;
+        let mut counts = BTreeMap::<String, i64>::new();
+        visit_message_words(text, activation.profile, |word| {
+            let n = counts.entry(word.to_owned()).or_default();
+            *n = n.checked_add(1).context("actual lexical count overflow")?;
+            Ok(())
+        })?;
+        let mut words = BTreeMap::new();
+        for (word, n) in counts {
+            let (occ, messages) = Self::word_on(conn, chat, actor, &word).await?;
+            words.insert(
+                word,
+                (
+                    occ.checked_add(n)
+                        .context("actual lexical occurrence overflow")?,
+                    messages
+                        .checked_add(1)
+                        .context("actual lexical message overflow")?,
+                ),
+            );
+        }
+        let day = i64::from(
+            crate::features::stats::turso::editorial_day(
+                activation
+                    .activity_zone
+                    .as_ref()
+                    .context("missing actual activity zone")?,
+                now,
+            )?
+            .num_days_from_ce(),
+        );
+        let mut day_counts = Self::day_on(conn, chat, actor, day).await?;
+        day_counts[0] = day_counts[0]
+            .checked_add(1)
+            .context("actual activity overflow")?;
+        let chat_messages = Self::chat_messages_on(conn, chat, actor)
+            .await?
+            .checked_add(1)
+            .context("actual chat messages overflow")?;
+        Ok(Self {
+            chat,
+            actor,
+            words,
+            day,
+            day_counts,
+            chat_messages,
+        })
+    }
+    async fn word_on(
+        conn: &Connection,
+        chat: i64,
+        actor: i64,
+        word: &str,
+    ) -> anyhow::Result<(i64, i64)> {
+        let mut rows=conn.query("SELECT occurrences,messages,personal_eligible FROM native_personal_word_counts WHERE chat_id=? AND user_id=? AND word=?",(chat,actor,word)).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok((0, 0));
+        };
+        let occ = row.get::<i64>(0)?;
+        let count = row.get::<i64>(1)?;
+        ensure!(
+            occ >= count
+                && count > 0
+                && row.get::<i64>(2)? == shared::eligibility(word)
+                && rows.next().await?.is_none(),
+            "actual shared word readback malformed"
+        );
+        Ok((occ, count))
+    }
+    async fn day_on(
+        conn: &Connection,
+        chat: i64,
+        actor: i64,
+        day: i64,
+    ) -> anyhow::Result<[i64; 5]> {
+        let mut rows=conn.query("SELECT messages,replies,links,media,voices FROM native_personal_activity_days WHERE chat_id=? AND user_id=? AND editorial_day=?",(chat,actor,day)).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok([0; 5]);
+        };
+        let value = [
+            row.get::<i64>(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+        ];
+        ensure!(
+            value[0] > 0
+                && value[1..].iter().all(|n| (0..=value[0]).contains(n))
+                && rows.next().await?.is_none(),
+            "actual activity day readback malformed"
+        );
+        Ok(value)
+    }
+    async fn chat_messages_on(conn: &Connection, chat: i64, actor: i64) -> anyhow::Result<i64> {
+        let mut rows=conn.query("SELECT message_count FROM telegram_chat_users WHERE chat_id=? AND telegram_user_id=?",(chat,actor)).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(0);
+        };
+        let count = row.get::<i64>(0)?;
+        ensure!(
+            count >= 0 && rows.next().await?.is_none(),
+            "actual chat activity readback malformed"
+        );
+        Ok(count)
+    }
+    pub(crate) async fn verify_on(&self, conn: &Connection) -> anyhow::Result<()> {
+        for (word, expected) in &self.words {
+            ensure!(
+                Self::word_on(conn, self.chat, self.actor, word).await? == *expected,
+                "actual shared lexical effect differs"
+            );
+        }
+        ensure!(
+            Self::day_on(conn, self.chat, self.actor, self.day).await? == self.day_counts
+                && Self::chat_messages_on(conn, self.chat, self.actor).await? == self.chat_messages,
+            "actual activity effect differs"
+        );
+        Ok(())
+    }
+}
+
 /// Final fence for every qualified owner transaction. A later unported
 /// mutation (including a nested poll leaf) cannot commit a stale projection.
 pub(crate) async fn ensure_current(
@@ -1599,7 +1824,7 @@ pub(crate) async fn after(
     if !differs {
         return Ok(());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     if change.activation.supports_shared_lexical() {
         shared::apply_delta(
             conn,
@@ -1800,6 +2025,26 @@ async fn validate_aggregate_scope(conn: &Connection, scope: i64) -> anyhow::Resu
             "foreign scope in personal word aggregate"
         );
     }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "turso-origin-audit", unix))]
+#[tokio::test]
+async fn actual_mock_personal_connection_enables_checked_foreign_keys() -> anyhow::Result<()> {
+    let db = turso::Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("PRAGMA foreign_keys=OFF", ()).await?;
+    crate::db::telegram::enable_archive_fk(&conn).await?;
+    let mut rows = conn.query("PRAGMA foreign_keys", ()).await?;
+    ensure!(
+        rows.next()
+            .await?
+            .context("missing actual personal FK mode")?
+            .get::<i64>(0)?
+            == 1
+            && rows.next().await?.is_none(),
+        "actual personal FK enforcement missing"
+    );
     Ok(())
 }
 

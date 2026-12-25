@@ -530,8 +530,8 @@ impl AppState {
                 && activation.supports_shared_lexical() == mode.shared_lexical()
                 && activation.supports_unified_stats() == mode.unified_stats()
                 && activation.supports_actor_index() == mode.actor_index()
-                && mode.valid_source(activation.base_plan())
-                && (activation.base_plan().rag.is_none() || mode.cursed()),
+                && mode.valid_source(activation.base_plan()?)
+                && (activation.base_plan()?.rag.is_none() || mode.cursed()),
             "combined personal report owner/program required"
         );
         let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(clock);
@@ -564,7 +564,7 @@ impl AppState {
             Arc<crate::features::search_turso::native_revision::RevisionGate>,
         >,
     ) -> Result<Self> {
-        let plan = activation.base_plan();
+        let plan = activation.base_plan()?;
         let profile = activation.lexical_profile();
         let db = self
             .native_archive_database()

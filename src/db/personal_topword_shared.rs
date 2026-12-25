@@ -1,4 +1,4 @@
-//! Shared lexical aggregate bootstrap; live delta remains test-owner-only. No postings/FK or phrase
+//! Shared lexical aggregate bootstrap; live delta is scoped to selected test or retained actual mock owner. No postings/FK or phrase
 //! accelerator in this first stage: all phrases retain the source scan.
 use super::{
     topword_facts_gate::{self as lexical, Dual},
@@ -104,7 +104,7 @@ pub(super) async fn verify_backfill(
 // No posting fact table and no separate owner; old/new source rows are
 // obtained by existing writer, not a second connection. Prepared once
 // per actual source transition (transaction-lifetime, not global cache).
-#[cfg(test)]
+#[cfg(any(test, feature = "turso-origin-audit"))]
 pub(super) async fn apply_delta(
     tx: &turso::transaction::Transaction<'_>,
     chat: i64,

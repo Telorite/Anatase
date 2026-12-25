@@ -20,6 +20,7 @@ use prepared_receipt::{ClosedFiles, PreparedReceipt, ReceiptDestination, pin_clo
 
 #[path = "actual_admit_entry.rs"]
 pub(in crate::db::native_import_origin) mod owner_genesis;
+pub(crate) use owner_genesis::MockRuntimeAdmission;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,7 +294,7 @@ fn require_live_stage(
 }
 
 pub(super) async fn prepare_from_file(request_path: &Path, approved_sha: &str) -> Result<String> {
-    prepare_or_index(request_path, approved_sha, None, None, None).await
+    prepare_or_index(request_path, approved_sha, None, None, None, None, None).await
 }
 
 pub(super) async fn verify_initialized_owner_from_file(
@@ -301,6 +302,13 @@ pub(super) async fn verify_initialized_owner_from_file(
     approved_sha: &str,
 ) -> Result<String> {
     owner_genesis::runtime_verify::verify_from_file(request_path, approved_sha).await
+}
+
+pub(super) async fn mock_runtime_admit_from_file(
+    request_path: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    owner_genesis::runtime_verify::mock_admission::admit_from_file(request_path, approved_sha).await
 }
 
 pub(super) async fn index_from_file(request_path: &Path, approved_sha: &str) -> Result<String> {
@@ -318,6 +326,8 @@ pub(super) async fn index_from_file(request_path: &Path, approved_sha: &str) -> 
         Some((&req, approved_sha)),
         None,
         None,
+        None,
+        None,
     )
     .await
 }
@@ -331,9 +341,20 @@ async fn prepare_or_index(
         &owner_genesis::runtime_verify::RuntimeVerificationRequest,
         &str,
     )>,
+    mock: Option<(
+        &owner_genesis::runtime_verify::mock_admission::MockRuntimeAdmissionRequest,
+        &str,
+    )>,
+    plain: Option<(
+        &owner_genesis::runtime_verify::mock_admission::observed_plain::MockPlainGenesisRequest,
+        &str,
+    )>,
 ) -> Result<String> {
     ensure!(
-        (admission.is_none() || index.is_some()) && (runtime.is_none() || admission.is_some()),
+        (admission.is_none() || index.is_some())
+            && (runtime.is_none() || admission.is_some())
+            && (mock.is_none() || runtime.is_some())
+            && (plain.is_none() || mock.is_some()),
         "owner initialization requires pinned offline index"
     );
     let raw = read_private_bounded(request_path, 16_384)?;
@@ -575,7 +596,7 @@ async fn prepare_or_index(
             "prepared original content mismatch"
         );
         if let Some((admission, admission_sha)) = admission {
-            return owner_genesis::admit_locked(
+            let outcome = owner_genesis::admit_locked(
                 admission,
                 admission_sha,
                 index,
@@ -589,7 +610,50 @@ async fn prepare_or_index(
                 &mut compare_control,
                 runtime,
             )
-            .await;
+            .await?;
+            return match outcome {
+                owner_genesis::OwnerOperationOutcome::Initialized(digest) => {
+                    ensure!(
+                        mock.is_none(),
+                        "mock admission requires verified initialized owner"
+                    );
+                    Ok(digest)
+                }
+                owner_genesis::OwnerOperationOutcome::Verified(checked) => {
+                    if let Some((mock, mock_sha)) = mock {
+                        let (runtime, _) =
+                            runtime.context("mock admission requires verified runtime context")?;
+                        let (_, fresh_now) = compare_control()?;
+                        drop(compare_control);
+                        let admission =
+                            owner_genesis::runtime_verify::mock_admission::consume_verified(
+                                mock,
+                                mock_sha,
+                                runtime,
+                                admission,
+                                index,
+                                req,
+                                prior,
+                                reserved,
+                                preparation,
+                                checked,
+                                rollout,
+                                control,
+                                fresh_now,
+                                plain,
+                            )
+                            .await?;
+                        let admission = std::sync::Arc::new(admission);
+                        if plain.is_some() {
+                            owner_genesis::runtime_verify::mock_admission::observed_plain::run_observed(admission).await.context("indeterminate synthetic observed effect; independently reconcile before retry")
+                        } else {
+                            crate::features::search_turso::native_revision::verify_mock_runtime_gate(admission).await.context("indeterminate mock runtime handoff; independently reconcile before retry")
+                        }
+                    } else {
+                        checked.comparison_digest()
+                    }
+                }
+            };
         }
         return build_index_locked(
             index,
@@ -1213,4 +1277,16 @@ mod tests {
         assert_eq!(value.as_object().unwrap().len(), 6);
         Ok(())
     }
+}
+
+#[cfg(unix)]
+pub(super) async fn mock_runtime_plain_from_file(
+    request: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    owner_genesis::runtime_verify::mock_admission::observed_plain::run_from_file(
+        request,
+        approved_sha,
+    )
+    .await
 }

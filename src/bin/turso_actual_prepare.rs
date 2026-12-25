@@ -18,7 +18,9 @@ async fn main() -> std::process::ExitCode {
         && command != OsStr::new("inspect-genesis")
         && command != OsStr::new("index-genesis")
         && command != OsStr::new("admit-genesis")
-        && command != OsStr::new("verify-owner-genesis"))
+        && command != OsStr::new("verify-owner-genesis")
+        && command != OsStr::new("mock-runtime-admit-genesis")
+        && command != OsStr::new("mock-runtime-plain-genesis"))
         || request_flag != OsStr::new("--request")
         || pin_flag != OsStr::new("--approved-sha256")
     {
@@ -55,6 +57,40 @@ async fn main() -> std::process::ExitCode {
             Err(_) => {
                 eprintln!(
                     "Offline index build refused or indeterminate; independently reconcile before retry."
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if command == OsStr::new("mock-runtime-plain-genesis") {
+        return match tg_ai_bot_teloxide::db::mock_runtime_plain_from_file(Path::new(request), pin)
+            .await
+        {
+            Ok(sha) => {
+                println!("mock_plain_effect_not_acked_sha256={sha}");
+                ExitCode::SUCCESS
+            }
+            Err(stage) => {
+                // The exact synthetic entry sanitizes this to a fixed enum
+                // label; never print any underlying provider/SQL error.
+                eprintln!(
+                    "Synthetic observed plain effect refused or indeterminate at {stage}; independently reconcile before retry."
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if command == OsStr::new("mock-runtime-admit-genesis") {
+        return match tg_ai_bot_teloxide::db::mock_runtime_admit_from_file(Path::new(request), pin)
+            .await
+        {
+            Ok(sha) => {
+                println!("mock_runtime_gate_verified_not_serving_sha256={sha}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!(
+                    "Mock runtime admission refused or indeterminate; independently reconcile before retry."
                 );
                 ExitCode::FAILURE
             }

@@ -38,7 +38,7 @@ flood = ["teloxide-antispam/flood"]
 turso-ops = ["dep:turso"]
 search-turso = ["dep:turso", "turso/fts"]
 # Explicit immutable origin evidence only; not a runtime backend choice.
-turso-origin-audit = ["turso-ops", "search-turso", "dep:anatase-turso-migration"]
+turso-origin-audit = ["turso-ops", "search-turso", "dep:anatase-turso-migration", "dep:futures-util"]
 
 [[bin]]
 name = "chat_db_mcp"
@@ -144,8 +144,8 @@ icu_segmenter = { version = "=2.4.0", optional = true, default-features = false,
 ipnet = "2"
 teloxide-moderation = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "04e326a6f21cc0d08bffcbcabb41377c8ee4f4a6", optional = true }
 teloxide-antispam = { git = "https://github.com/Mar2ianen/teloxide-antispam", rev = "ebbbe5d", default-features = false, features = ["scoring", "classifier", "embedding", "cas", "url"] }
-teloxide-url = { version = "=0.1.0", package = "telorite-url", default-features = false }
-teloxide-statistics = { version = "=0.2.0", package = "telorite-statistics", default-features = false, features = ["sentiment", "engagement", "reputation"] }
+teloxide-url = { git = "https://github.com/Telorite/telorite", rev = "cec6566ae8b10a57cd8133a7fa282d2229d19b2f", version = "=0.1.0", package = "telorite-url", default-features = false }
+teloxide-statistics = { git = "https://github.com/Telorite/telorite", rev = "cec6566ae8b10a57cd8133a7fa282d2229d19b2f", version = "=0.2.0", package = "telorite-statistics", default-features = false, features = ["sentiment", "engagement", "reputation"] }
 genai = { version = "=0.7.7", default-features = false, features = ["rustls-tls"] }
 decision-rs = { version = "=0.8.1", default-features = false, features = ["rustls-tls"] }
 # Gemini ASR through speechkit's Gemini backend (upstream PR pending:
@@ -161,7 +161,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite", "chrono", "uuid", "macros", "migrate", "json"] }
-teloxide = { version = "=0.21.0", package = "telorite", default-features = false, features = ["ctrlc_handler", "rustls-native-roots", "macros", "drafter", "rich-text", "time-rendering"] }
+teloxide = { git = "https://github.com/Telorite/telorite", rev = "cec6566ae8b10a57cd8133a7fa282d2229d19b2f", version = "=0.21.1", package = "telorite", default-features = false, features = ["ctrlc_handler", "rustls-native-roots", "macros", "drafter", "rich-text", "time-rendering"] }
 tempfile = "3"
 unicode-segmentation = { version = "=1.14.0", optional = true, default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-std", "io-util", "process", "signal", "sync", "time", "test-util"] }
@@ -171,6 +171,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
+
+# Observed local synthetic audit listener; reuse exact existing dev/locked identity.
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 # Finite in-memory UpdateListener fixture; reuse already locked identity.

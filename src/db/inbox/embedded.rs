@@ -106,6 +106,42 @@ async fn validate_existing_schema(conn: &turso::Connection) -> anyhow::Result<()
     Ok(())
 }
 
+/// The independently authored actual ingress program owns receipt/cursor
+/// transitions, not this generic inbox. Recognize reserved actual objects
+/// even in a non-audit build, including an incomplete/partial program.
+/// Old fixture owner layouts do not contain these actual-only columns.
+/// No fallback/repair and no inference from the numeric admission version.
+async fn refuse_actual_generic(conn: &turso::Connection) -> anyhow::Result<()> {
+    let mut rows = conn.query("SELECT 1 FROM sqlite_schema WHERE name IN ('native_actual_ingress_inbox_insert','native_actual_ingress_inbox_delete','native_actual_ingress_inbox_update','native_actual_ingress_marker_insert','native_actual_ingress_marker_delete','native_actual_ingress_marker_update') LIMIT 1", ()).await?;
+    anyhow::ensure!(
+        rows.next().await?.is_none(),
+        "actual ingress program refuses generic inbox mutation/replay/prune"
+    );
+    drop(rows);
+    // Any actual-only owner field is enough to refuse. This handles partial
+    // setup or removed guards without treating old selected V1–12 as actual.
+    let mut rows = conn
+        .query("PRAGMA table_info(telegram_ingress_owner)", ())
+        .await?;
+    while let Some(row) = rows.next().await? {
+        let name = row.get::<String>(1)?;
+        anyhow::ensure!(
+            !matches!(
+                name.as_str(),
+                "source_binding_digest"
+                    | "cursor_domain"
+                    | "cursor_epoch"
+                    | "cursor_freeze"
+                    | "cursor_next_offset"
+                    | "cursor_serial"
+                    | "cursor_observed_at"
+            ),
+            "actual ingress owner refuses generic inbox mutation/replay/prune"
+        );
+    }
+    Ok(())
+}
+
 impl TursoInbox {
     pub async fn open(path: &Path) -> anyhow::Result<Arc<Self>> {
         let path = path.to_str().context("non-UTF8 inbox path")?;
@@ -122,6 +158,7 @@ impl TursoInbox {
             gate: Mutex::new(()),
         });
         let conn = store.connect()?;
+        refuse_actual_generic(&conn).await?;
         validate_existing_schema(&conn).await?;
         let mut mode = conn.query("PRAGMA journal_mode = WAL", ()).await?;
         let row = mode.next().await?.context("missing journal mode")?;
@@ -196,8 +233,7 @@ impl TursoInbox {
         kind: PreadmitKind,
     ) -> anyhow::Result<super::Preadmission> {
         let id = i64::from(update.id.0);
-        let canonical = serde_json::to_value(update)?;
-        let payload = serde_json::to_string(&canonical)?;
+        let (canonical, payload) = super::canonical_inbox_update(update)?;
         let _guard = self.gate.lock().await;
         let mut conn = self.connect()?;
         #[cfg(test)]
@@ -234,6 +270,9 @@ impl TursoInbox {
         payload: String,
     ) -> anyhow::Result<super::Preadmission> {
         use super::Preadmission;
+        // Insert-first ON CONFLICT cannot be used by the actual immutable
+        // guard (which forbids any existing-key INSERT before REPLACE).
+        refuse_actual_generic(conn).await?;
         let inserted = conn.execute(
             "INSERT INTO telegram_update_inbox(bot_id,update_id,kind,payload,received_at,status,attempts)
              VALUES (?,?,?,?,?,'pending',0) ON CONFLICT(bot_id,update_id) DO NOTHING",
@@ -287,6 +326,7 @@ impl TursoInbox {
     ) -> anyhow::Result<InboxDecision> {
         let _guard = self.gate.lock().await;
         let conn = self.connect()?;
+        refuse_actual_generic(&conn).await?;
         #[cfg(test)]
         self.refuse_v12_generic(&conn).await?;
         anyhow::ensure!(
@@ -330,6 +370,7 @@ impl TursoInbox {
     pub async fn mark_done(&self, bot: i64, update: i64) -> anyhow::Result<()> {
         let _guard = self.gate.lock().await;
         let conn = self.connect()?;
+        refuse_actual_generic(&conn).await?;
         #[cfg(test)]
         self.refuse_v12_generic(&conn).await?;
         conn.execute(
@@ -349,6 +390,7 @@ impl TursoInbox {
     ) -> anyhow::Result<()> {
         let _guard = self.gate.lock().await;
         let conn = self.connect()?;
+        refuse_actual_generic(&conn).await?;
         #[cfg(test)]
         self.refuse_v12_generic(&conn).await?;
         conn.execute(
@@ -369,6 +411,7 @@ impl TursoInbox {
         anyhow::ensure!(limit >= 0, "negative inbox limit");
         let _guard = self.gate.lock().await;
         let conn = self.connect()?;
+        refuse_actual_generic(&conn).await?;
         #[cfg(test)]
         self.refuse_v12_generic(&conn).await?;
         let mut rows = conn
@@ -400,6 +443,7 @@ impl TursoInbox {
             )
         };
         let conn = self.connect()?;
+        refuse_actual_generic(&conn).await?;
         #[cfg(test)]
         self.refuse_v12_generic(&conn).await?;
         // Explicit typed command-intent rows reference the inbox; retention

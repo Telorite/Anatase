@@ -128,6 +128,22 @@ impl DerivedRevisionEffects {
             passive_historical_fixture: false,
         }
     }
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(super) fn with_actual_mock_floors(
+        qr_floor: i64,
+        shadow_floor: i64,
+        generation_floor: i64,
+    ) -> Self {
+        Self {
+            qr_floor,
+            shadow_floor: Some(shadow_floor),
+            gemma_generation_floor: Some(generation_floor),
+            #[cfg(test)]
+            shadow_observation_fixture: false,
+            #[cfg(test)]
+            passive_historical_fixture: false,
+        }
+    }
     /// One synthetic owner with both existing queue floors. This uses the
     /// existing independent worker guards; no observation or reader gate.
     #[cfg(test)]

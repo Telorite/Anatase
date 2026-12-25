@@ -207,7 +207,7 @@ pub(super) fn verify_reserved_control_locked(
 }
 
 /// Shared exact identity/byte read, retaining the supplied stable lock.
-fn read_control_locked(
+pub(crate) fn read_control_locked(
     lock: &StablePrivateOwnerLock,
     root: &Path,
     state_path: &Path,
@@ -287,6 +287,28 @@ pub(crate) fn verify_consumed_control_locked(
     now: i64,
     consumed_at: i64,
 ) -> Result<ConsumedControlMatch> {
+    verify_consumed_control_locked_with_temp(
+        lock,
+        request_raw,
+        request_sha256,
+        expected,
+        now,
+        consumed_at,
+        None,
+    )
+}
+
+/// The exact same v2 comparison, only the separately held CAS temporary is
+/// permitted during a controller replacement. Old callers still pass None.
+pub(crate) fn verify_consumed_control_locked_with_temp(
+    lock: &StablePrivateOwnerLock,
+    request_raw: &[u8],
+    request_sha256: &str,
+    expected: &ExpectedReservedControl<'_>,
+    now: i64,
+    consumed_at: i64,
+    temporary: Option<&Path>,
+) -> Result<ConsumedControlMatch> {
     use super::witness_contract::digest;
     use super::witness_control_record::{Request, checked_consumed_record};
     let req: Request = decode_pinned(request_raw, request_sha256)?;
@@ -316,7 +338,7 @@ pub(crate) fn verify_consumed_control_locked(
         &req.control.path.join("checkpoint.json"),
         expected,
         protected,
-        None,
+        temporary,
     )?;
     ensure!(bytes == canonical, "persisted consumed control mismatch");
     Ok(ConsumedControlMatch {

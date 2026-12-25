@@ -87,7 +87,7 @@ async fn run() {
     assert!(
         activation.supports_activity_days()
             && activation.supports_reaction_totals()
-            && activation.base_plan().rag.is_some()
+            && activation.base_plan().unwrap().rag.is_some()
     );
     let rag = CursedRagFixture::start().await;
     let gemma = CursedGemmaFixture::start().await;

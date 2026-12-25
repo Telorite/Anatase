@@ -125,11 +125,13 @@ impl TursoHistoryRepository {
             gate.personal_activation().is_some_and(|activation| {
                 activation.is_composed()
                     && activation.supports_activity_days()
-                    && activation.base_plan().rag
-                        == Some(crate::db::native_stage::NativeRagFloors {
-                            parent: jobs_floor,
-                            history: history_floor,
-                        })
+                    && activation.base_plan().is_ok_and(|plan| {
+                        plan.rag
+                            == Some(crate::db::native_stage::NativeRagFloors {
+                                parent: jobs_floor,
+                                history: history_floor,
+                            })
+                    })
             }),
             "native history requires exact composed RAG owner/floors"
         );

@@ -92,6 +92,79 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn actual_receipt_program_refuses_every_generic_inbox_path_before_effect() -> Result<()> {
+        use crate::db::inbox::TursoInbox;
+        use turso::transaction::TransactionBehavior;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("generic-inbox.db");
+        let db = turso::Builder::new_local(path.to_str().context("fixture path")?)
+            .experimental_multiprocess_wal(false)
+            .build()
+            .await?;
+        let generic = TursoInbox::from_database(db.clone()).await?;
+        // This is a stale generic handle in the scratch-only test, not a
+        // supported concurrent owner transition. Author the actual layout
+        // through its real independent kernel; no actual owner row.
+        let mut conn = db.connect()?;
+        conn.execute("PRAGMA foreign_keys=ON", ()).await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        prepare_tables_on(&tx).await?;
+        tx.commit().await?;
+        assert!(TursoInbox::from_database(db.clone()).await.is_err());
+        assert!(
+            generic
+                .record_update(1, 7, "message", serde_json::json!({"fixture":true}))
+                .await
+                .is_err()
+        );
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        super::super::actual_legacy_guard::prepare(&tx).await?;
+        tx.commit().await?;
+        let update: teloxide::types::Update = serde_json::from_value(
+            serde_json::json!({"update_id":7,"message":{"message_id":1,"date":1767225600,"chat":{"id":-100,"type":"supergroup","title":"fixture"},"text":"fixture"}}),
+        )?;
+        assert!(generic.preadmit_text_message(1, &update).await.is_err());
+        assert!(
+            generic
+                .record_update(1, 7, "message", serde_json::to_value(&update)?)
+                .await
+                .is_err()
+        );
+        assert!(generic.mark_done(1, 7).await.is_err());
+        assert!(generic.record_failure(1, 7, "fixture").await.is_err());
+        assert!(generic.pending_updates(1, 10).await.is_err());
+        assert!(generic.prune_done(7).await.is_err());
+        assert!(TursoInbox::from_database(db.clone()).await.is_err());
+        for table in [
+            "telegram_update_inbox",
+            "telegram_ingress_owner",
+            "telegram_ingress_receipt",
+        ] {
+            let mut rows = conn
+                .query(&format!("SELECT count(*) FROM {table}"), ())
+                .await?;
+            assert_eq!(
+                rows.next()
+                    .await?
+                    .context("fixture row count")?
+                    .get::<i64>(0)?,
+                0
+            );
+            assert!(rows.next().await?.is_none());
+        }
+        super::super::actual_legacy_guard::validate(
+            &conn,
+            &super::super::actual_legacy_guard::canonical_objects().await?,
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn actual_owner_schema_is_distinct_shared_receipt_row_ddl_is_unchanged() -> Result<()> {
         let canonical = canonical_objects().await?;
         let legacy = crate::db::inbox::selected_v12_objects();

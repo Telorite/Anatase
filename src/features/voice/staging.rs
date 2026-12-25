@@ -225,7 +225,7 @@ impl AppState {
         let activation = gate
             .personal_activation()
             .context("missing combined owner")?;
-        let plan = activation.base_plan();
+        let plan = activation.base_plan()?;
         let voice_floor = plan
             .voice_queue_floor
             .context("native voice floor missing")?;

@@ -746,6 +746,24 @@ impl InitialAuthoredFragments {
         owner_receipt_sha256: &str,
         verified: &super::staging_reservation::actual_prepare_entry::owner_genesis::VerifiedDiscovery,
     ) -> Result<String> {
+        let source =
+            self.actual_initialized_source(evidence, preparation, owner_receipt_sha256, verified)?;
+        crate::features::search_turso::native_revision::verify_actual_full66_initialized_on(
+            tx, source,
+        )
+        .await
+    }
+
+    /// Retain the exact source identity for a separately admitted mock-only
+    /// runtime. This scalar/canonical context alone is not write authority.
+    #[cfg(unix)]
+    pub(super) fn actual_initialized_source(
+        &self,
+        evidence: &ReadOnlyCursedStartupEvidence,
+        preparation: &InitialPreparationBinding,
+        owner_receipt_sha256: &str,
+        verified: &super::staging_reservation::actual_prepare_entry::owner_genesis::VerifiedDiscovery,
+    ) -> Result<super::ActualFull66RevisionSource> {
         ensure!(
             evidence.source_compatible()
                 && preparation.actual.is_some()
@@ -779,7 +797,7 @@ impl InitialAuthoredFragments {
         // The earlier exact overlay proof is repeated here on the same
         // connection by the common actual revision verifier for all owned
         // revision trigger definitions, plus exact hot personal/owner row.
-        let source = super::ActualFull66RevisionSource {
+        Ok(super::ActualFull66RevisionSource {
             snapshot: self.binding.snapshot.clone(),
             capture: self.binding.capture,
             bot: self.binding.bot,
@@ -792,14 +810,12 @@ impl InitialAuthoredFragments {
                 .map(|b| format!("{b:02x}"))
                 .collect(),
             personal_binding: preparation.personal_binding.clone(),
+            lexical_profile: evidence.metadata.lexical.lexical(),
             owner_receipt_sha256: owner_receipt_sha256.into(),
             canonical: std::sync::Arc::new(self.canonical.clone()),
+            native_manifest: evidence.origin.native_manifest().clone(),
             owner: super::actual_cursor::verified_genesis_facts(verified),
-        };
-        crate::features::search_turso::native_revision::verify_actual_full66_initialized_on(
-            tx, source,
-        )
-        .await
+        })
     }
 
     /// Compare all materialized cells in deterministic PK order plus exact

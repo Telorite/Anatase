@@ -238,7 +238,7 @@ impl AppState {
         chat_id: i64,
         activation: crate::db::personal_words::Activation,
     ) -> anyhow::Result<Self> {
-        let plan = activation.base_plan();
+        let plan = activation.base_plan()?;
         self.with_staged_archive_mode_inner(
             path,
             chat_id,

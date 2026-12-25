@@ -239,7 +239,7 @@ async fn old_row(conn: &Connection, chat: i64, id: i32) -> anyhow::Result<Option
     }))
 }
 
-async fn enable_archive_fk(conn: &Connection) -> anyhow::Result<()> {
+pub(crate) async fn enable_archive_fk(conn: &Connection) -> anyhow::Result<()> {
     conn.execute("PRAGMA foreign_keys=ON", ()).await?;
     let mut fk = conn.query("PRAGMA foreign_keys", ()).await?;
     ensure!(
@@ -728,7 +728,25 @@ impl TursoArchiveRepository {
             .is_some_and(|d| d.is_passive_historical_fixture());
         #[cfg(not(all(test, feature = "search-turso", feature = "turso-ops")))]
         let passive_historical_fixture = false;
-        if passive_historical_fixture {
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        let actual_mock = self
+            .personal_words
+            .as_ref()
+            .is_some_and(|p| p.is_actual_mock());
+        #[cfg(not(all(feature = "turso-origin-audit", unix)))]
+        let actual_mock = false;
+        if actual_mock {
+            // require_archive_triggers above revalidates the full source-bound
+            // canonical program and exact personal/owner state. No synthetic
+            // selected-retention map or generic worker mode can represent it.
+            #[cfg(feature = "search-turso")]
+            ensure!(
+                self.search_revision.is_some(),
+                "actual mock archive requires retained revision gate"
+            );
+            #[cfg(not(feature = "search-turso"))]
+            anyhow::bail!("actual mock archive requires search revision feature");
+        } else if passive_historical_fixture {
             #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
             {
                 let gate = self
@@ -1447,13 +1465,19 @@ impl TursoArchiveRepository {
         msg: &Message,
         allow_url: bool,
     ) -> anyhow::Result<()> {
+        Self::require_first_text_shape(msg, allow_url)
+    }
+    /// Existing exact standalone text shape, reused by actual receipt-only
+    /// intake. This predicate does not admit a route or perform any effect.
+    #[cfg(any(test, feature = "turso-origin-audit"))]
+    pub(crate) fn require_first_text_shape(msg: &Message, allow_url: bool) -> anyhow::Result<()> {
         ensure!(
             msg.edit_date().is_none(),
             "unsupported first text effect shape"
         );
         Self::require_standalone_text_shape_fixture(msg, allow_url)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     fn require_standalone_text_shape_fixture(msg: &Message, allow_url: bool) -> anyhow::Result<()> {
         ensure!(
             msg.id.0 > 0
@@ -1589,7 +1613,7 @@ impl TursoArchiveRepository {
                 && self
                     .personal_words
                     .as_ref()
-                    .is_some_and(|p| p.base_plan() == plan)
+                    .is_some_and(|p| p.base_plan().is_ok_and(|base| base == plan))
                 && self.url_evidence
                 && self
                     .derived
@@ -1986,11 +2010,144 @@ impl TursoArchiveRepository {
                 "first text effect refuses Decision closure"
             );
         }
+        Self::require_first_text_absent_on(tx, self.chat_id, msg.id.0).await
+    }
+
+    /// Same exact archive identity lookup as the selected first-text effect,
+    /// no scan of historical inbox payloads. Scope and full owner layout
+    /// must already have been independently checked by the caller.
+    #[cfg(any(test, feature = "turso-origin-audit"))]
+    pub(crate) async fn require_first_text_absent_on(
+        conn: &Connection,
+        chat: i64,
+        message: i32,
+    ) -> anyhow::Result<()> {
         ensure!(
-            old_row(tx, self.chat_id, msg.id.0).await?.is_none(),
+            old_row(conn, chat, message).await?.is_none(),
             "first text effect refuses existing message identity"
         );
         Ok(())
+    }
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn verify_actual_mock_first_text_on(
+        conn: &Connection,
+        update: &teloxide::types::Update,
+    ) -> anyhow::Result<()> {
+        let teloxide::types::UpdateKind::Message(msg) = &update.kind else {
+            anyhow::bail!("actual committed archive update kind differs")
+        };
+        let p = project_archive_message(msg, None)?;
+        let old = old_row(conn, msg.chat.id.0, msg.id.0)
+            .await?
+            .context("actual committed archive row absent")?;
+        ensure!(
+            old.user_id == p.user_id
+                && old.text == p.text
+                && old.raw == p.raw_json
+                && old.edited.is_none()
+                && old.poll_update_id.is_none(),
+            "actual committed archive row differs"
+        );
+        let mut rows = conn.query("SELECT status,attempts,embedding,embedding_model FROM telegram_message_embeddings_gemma2 WHERE chat_id=? AND message_id=?",(msg.chat.id.0,i64::from(msg.id.0))).await?;
+        let row = rows
+            .next()
+            .await?
+            .context("actual committed Gemma row absent")?;
+        ensure!(
+            row.get::<String>(0)? == "pending"
+                && row.get::<i64>(1)? == 0
+                && matches!(row.get_value(2)?, Value::Null)
+                && matches!(row.get_value(3)?, Value::Null)
+                && rows.next().await?.is_none(),
+            "actual committed Gemma pending differs"
+        );
+        Ok(())
+    }
+    /// Ephemeral archive binding for the single retained mock effect. Do not
+    /// return a general repository or invoke any initializer/DDL.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn apply_actual_mock_first_text_on(
+        admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+        personal: crate::db::personal_words::Activation,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        update: &teloxide::types::Update,
+        config: &Config,
+    ) -> anyhow::Result<crate::db::personal_words::ActualMockPersonalEffect> {
+        let (chat, message_floor, edit_floor, qr, shadow, gemma) =
+            admission.require_plain_text_archive_config(config)?;
+        ensure!(
+            personal.matches_actual_mock(&admission)
+                && revision.matches_actual_mock(&admission)
+                && personal.chat() == chat,
+            "actual personal/revision owner mismatch"
+        );
+        let teloxide::types::UpdateKind::Message(msg) = &update.kind else {
+            anyhow::bail!("actual mock first text requires message")
+        };
+        Self::require_first_text_shape(msg, false)?;
+        Self::require_first_text_absent_on(tx, chat, msg.id.0).await?;
+        let repo = Self {
+            db: admission.db().clone(),
+            gate: Mutex::new(()),
+            chat_id: chat,
+            message_id_floor: message_floor,
+            edit_id_floor: edit_floor,
+            url_evidence: true,
+            derived: Some(derived::DerivedRevisionEffects::with_actual_mock_floors(
+                qr, shadow, gemma,
+            )),
+            personal_words: Some(personal),
+            search_revision: Some(revision),
+        };
+        crate::db::url_evidence::embedded::validate_foreign_keys(tx).await?;
+        repo.derived
+            .as_ref()
+            .context("missing actual derived effects")?
+            .validate_foreign_keys(tx)
+            .await?;
+        let prepared = repo.prepare_archive_write(
+            msg,
+            config,
+            ArchiveInput::Incoming {
+                update: Some(i64::from(update.id.0)),
+            },
+        )?;
+        ensure!(
+            !prepared.p.has_links
+                && !prepared.p.has_photo
+                && !prepared.p.has_video
+                && !prepared.p.has_document
+                && !prepared.p.has_audio
+                && !prepared.p.has_voice
+                && !prepared.p.has_sticker
+                && !prepared.p.has_animation
+                && prepared.p.source_channel_id.is_none(),
+            "actual plain text projected non-text effect"
+        );
+        let expected = crate::db::personal_words::ActualMockPersonalEffect::capture(
+            tx,
+            repo.personal_words
+                .as_ref()
+                .context("missing actual personal owner")?,
+            prepared.p.user_id.context("missing actual actor")?,
+            prepared
+                .p
+                .text
+                .as_deref()
+                .context("missing actual projected text")?,
+            prepared.now,
+        )
+        .await?;
+        let outcome = repo
+            .persist_prepared_archive_write(tx, msg, config, prepared)
+            .await?;
+        ensure!(
+            outcome.inserted && outcome.applied,
+            "actual mock text must insert exact archive row"
+        );
+        expected.verify_on(tx).await?;
+        Ok(expected)
     }
     #[cfg(test)]
     pub(crate) async fn apply_first_text_effect_fixture(

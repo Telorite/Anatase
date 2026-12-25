@@ -6,12 +6,12 @@ pub mod membership;
 #[cfg(feature = "turso-origin-audit")]
 mod native_import_origin;
 #[cfg(all(feature = "turso-origin-audit", unix))]
-pub(crate) use native_import_origin::ActualFull66RevisionSource;
+pub(crate) use native_import_origin::{ActualFull66RevisionSource, MockRuntimeAdmission};
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub use native_import_origin::{
     admit_prepared_genesis_from_file, build_prepared_index_from_file,
-    inspect_initial_context_from_file, prepare_consumed_initial_from_file,
-    verify_initialized_owner_from_file,
+    inspect_initial_context_from_file, mock_runtime_admit_from_file, mock_runtime_plain_from_file,
+    prepare_consumed_initial_from_file, verify_initialized_owner_from_file,
 };
 #[cfg(feature = "turso-ops")]
 pub mod native_stage;

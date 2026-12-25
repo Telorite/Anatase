@@ -61,7 +61,7 @@ impl Dual {
 }
 // Borrow token strings from OLD/NEW rather than duplicating tokens. Group
 // only one source transition, never across independent pending epochs.
-#[cfg(test)]
+#[cfg(any(test, feature = "turso-origin-audit"))]
 pub(super) fn author_deltas<'a>(
     old: &'a Facts,
     new: &'a Facts,

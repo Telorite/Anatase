@@ -36,6 +36,16 @@ pub(super) enum SourceIdentity {
     /// runtime owner with independent retained lock/cursor is qualified.
     #[cfg(all(feature = "turso-origin-audit", unix))]
     ActualFull66ReadOnly(crate::db::ActualFull66RevisionSource),
+    /// A separately consumed, retained, synthetic-only actual owner. The
+    /// owned controller keeps the exact rollout/control/staging locks and
+    /// the only same-handle local database through the lifetime of the gate.
+    /// This currently qualifies opening/checking the gate, not serving or
+    /// polling, and has no ordinary app::run selector.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ActualFull66MockOwner {
+        source: crate::db::ActualFull66RevisionSource,
+        admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+    },
 }
 
 impl SourceIdentity {
@@ -52,6 +62,15 @@ impl SourceIdentity {
                 ensure!(
                     source.matches_origin(snapshot, capture),
                     "actual full66 revision origin mismatch"
+                );
+                identity(conn, snapshot, capture).await
+            }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualFull66MockOwner { source, admission } => {
+                admission.revalidate()?;
+                ensure!(
+                    source.matches_origin(snapshot, capture),
+                    "actual mock full66 revision origin mismatch"
                 );
                 identity(conn, snapshot, capture).await
             }
@@ -76,6 +95,10 @@ impl SourceIdentity {
         if let Self::ActualFull66ReadOnly(source) = self {
             source.verify_initialized_owner_on(conn).await?;
         }
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        if let Self::ActualFull66MockOwner { source, .. } = self {
+            source.verify_mock_owner_on(conn).await?;
+        }
         // Both readers and writers refuse after a raw source mutation which
         // advanced the personal epoch without a matching aggregate delta.
         #[cfg(all(test, feature = "turso-ops"))]
@@ -88,7 +111,7 @@ impl SourceIdentity {
         match self {
             Self::Imported => None,
             #[cfg(all(feature = "turso-origin-audit", unix))]
-            Self::ActualFull66ReadOnly(_) => None,
+            Self::ActualFull66ReadOnly(_) | Self::ActualFull66MockOwner { .. } => None,
             #[cfg(all(test, feature = "turso-ops"))]
             Self::AuditedProjection(proof) | Self::AuditedPersonal { proof, .. } => {
                 Some(proof.receipt_sha256())
@@ -99,7 +122,9 @@ impl SourceIdentity {
         match self {
             Self::Imported => true,
             #[cfg(all(feature = "turso-origin-audit", unix))]
-            Self::ActualFull66ReadOnly(source) => source.scope_chat() == scope,
+            Self::ActualFull66ReadOnly(source) | Self::ActualFull66MockOwner { source, .. } => {
+                source.scope_chat() == scope
+            }
             #[cfg(all(test, feature = "turso-ops"))]
             Self::AuditedProjection(proof) | Self::AuditedPersonal { proof, .. } => {
                 proof.scope() == scope
@@ -366,7 +391,9 @@ fn extra_source_trigger_names(source: &SourceIdentity, table: &str) -> BTreeSet<
         return authored_trigger_names(activation.composed_objects(), table);
     }
     #[cfg(all(feature = "turso-origin-audit", unix))]
-    if let SourceIdentity::ActualFull66ReadOnly(actual) = source {
+    if let SourceIdentity::ActualFull66ReadOnly(actual)
+    | SourceIdentity::ActualFull66MockOwner { source: actual, .. } = source
+    {
         return authored_trigger_names(actual.canonical_objects(), table);
     }
     let _ = (source, table);
@@ -467,16 +494,18 @@ async fn verify_program(conn: &Connection, source: &SourceIdentity) -> anyhow::R
     // from old import/partial modes; the above common revision verifier
     // independently checks every revision object and expected triggers.
     #[cfg(all(feature = "turso-origin-audit", unix))]
-    if let SourceIdentity::ActualFull66ReadOnly(actual) = source {
+    if let SourceIdentity::ActualFull66ReadOnly(actual)
+    | SourceIdentity::ActualFull66MockOwner { source: actual, .. } = source
+    {
         return Ok(actual.program_sha256().to_owned());
     }
     // Bind the combined generation to the distinct personal owner and
     // exact extra program. Leave the old single-program digest byte-stable.
     #[cfg(all(test, feature = "turso-ops"))]
     if let SourceIdentity::AuditedPersonal { activation, .. } = source {
-        if activation.base_plan().rag.is_some() && activation.supports_reaction_totals() {
+        if activation.base_plan()?.rag.is_some() && activation.supports_reaction_totals() {
             hash.update(b"anatase-native-search-personal-composed-cursed-local-reactions-rag-v1");
-        } else if activation.base_plan().rag.is_some() {
+        } else if activation.base_plan()?.rag.is_some() {
             hash.update(b"anatase-native-search-personal-composed-rag-activity-v1");
         } else if activation.supports_reaction_totals() {
             hash.update(b"anatase-native-search-personal-composed-v3-reaction-totals-v1");
@@ -583,8 +612,11 @@ async fn install(
 ) -> anyhow::Result<RevisionGate> {
     #[cfg(all(feature = "turso-origin-audit", unix))]
     ensure!(
-        !matches!(&source, SourceIdentity::ActualFull66ReadOnly(_)),
-        "actual readonly initialized source cannot install revision program"
+        !matches!(
+            &source,
+            SourceIdentity::ActualFull66ReadOnly(_) | SourceIdentity::ActualFull66MockOwner { .. }
+        ),
+        "actual initialized source cannot install revision program"
     );
     ensure!(initial_revision >= 0, "invalid initial revision");
     let conn = native.connect()?;
@@ -792,8 +824,23 @@ impl RevisionGate {
             "actual readonly initialized source cannot open a live revision gate"
         );
         let conn = native.connect()?;
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        if let SourceIdentity::ActualFull66MockOwner { admission, .. } = &source {
+            admission.revalidate()?;
+            conn.execute("PRAGMA foreign_keys=ON", ()).await?;
+        }
         conn.execute("BEGIN", ()).await?;
         let attempted = async {
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            if let SourceIdentity::ActualFull66MockOwner {
+                source: actual,
+                admission,
+            } = &source
+            {
+                admission.revalidate()?;
+                actual.verify_cold_schema_on(&conn).await?;
+                actual.verify_initialized_owner_on(&conn).await?;
+            }
             let program_sha256 = verify_program(&conn, &source).await?;
             #[cfg(all(test, feature = "turso-ops"))]
             if let SourceIdentity::AuditedProjection(proof) = &source {
@@ -818,6 +865,20 @@ impl RevisionGate {
                     && source_schema(&conn).await? == token.source_schema_sha256,
                 "native revision source schema/import pin mismatch"
             );
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            if let SourceIdentity::ActualFull66MockOwner {
+                source: actual,
+                admission,
+            } = &source
+            {
+                ensure!(
+                    token.epoch == actual.revision_epoch()
+                        && token.revision == 0
+                        && token.program_sha256 == actual.program_sha256(),
+                    "actual mock initial revision mismatch"
+                );
+                admission.revalidate()?;
+            }
             let cookie = schema_cookie(&conn).await?;
             anyhow::Ok((token, cookie))
         }
@@ -843,6 +904,51 @@ impl RevisionGate {
         })
     }
 
+    /// Open the exact mutable local handle retained by an independently
+    /// consumed mock-only owner context. No raw database/path constructor,
+    /// verify-only receipt, old projection or ordinary startup can enter.
+    /// Only the local verification entry currently uses this private gate.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn open_actual_mock_owner(
+        admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+    ) -> anyhow::Result<Self> {
+        admission.revalidate()?;
+        let source = admission.revision_source()?;
+        let native = admission.db().clone();
+        let snapshot = source.snapshot().to_owned();
+        let capture = source.capture();
+        Self::open_bound(
+            native,
+            &snapshot,
+            capture,
+            SourceIdentity::ActualFull66MockOwner { source, admission },
+        )
+        .await
+    }
+
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn matches_actual_mock(
+        &self,
+        expected: &std::sync::Arc<crate::db::MockRuntimeAdmission>,
+    ) -> bool {
+        matches!(&self.source, SourceIdentity::ActualFull66MockOwner { admission, .. } if std::sync::Arc::ptr_eq(admission, expected))
+    }
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn actual_mock_effect_revision_on(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<RevisionToken> {
+        ensure!(
+            matches!(&self.source, SourceIdentity::ActualFull66MockOwner { .. }),
+            "actual effect requires retained mock gate"
+        );
+        let token = self.in_snapshot(conn).await?;
+        ensure!(
+            token.revision > self.initial.revision,
+            "actual mock archive revision did not advance"
+        );
+        Ok(token)
+    }
     /// Installation is callable only through the staged readiness activation
     /// path, which performs initial full comparison before and after the
     /// atomic trigger install. Runtime starts never call it automatically.
@@ -972,7 +1078,9 @@ impl RevisionGate {
             SourceIdentity::AuditedPersonal { proof, activation }
                 if proof.plan().full_cursed_fixture()
                     && activation.supports_unified_stats()
-                    && activation.base_plan() == proof.plan() =>
+                    && activation
+                        .base_plan()
+                        .is_ok_and(|base| base == proof.plan()) =>
             {
                 proof
             }
@@ -1063,6 +1171,61 @@ impl RevisionGate {
         finish?;
         Ok(token)
     }
+}
+
+/// Readback of independently retained precommit token only. The caller also
+/// verifies exact source program, receipt, actual owner and cursor; no gate
+/// can be opened or search generation declared current from this function.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn verify_actual_mock_committed_revision_on(
+    conn: &Connection,
+    expected: &RevisionToken,
+) -> anyhow::Result<()> {
+    let actual = read_revision_token(
+        conn,
+        &expected.program_sha256,
+        expected.projection_receipt_sha256.as_deref(),
+    )
+    .await?;
+    ensure!(
+        &actual == expected,
+        "actual committed revision token differs"
+    );
+    verify_revision_environment(conn, &actual).await
+}
+/// The consumed mock-only local entry exercises the actual same-handle
+/// gate and drops it before returning a comparison digest. This is not a
+/// serving owner, an update admission decision, a listener or a polling
+/// permit. The consumed context remains the only source of writable handle.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn verify_mock_runtime_gate(
+    admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+) -> anyhow::Result<String> {
+    let gate = RevisionGate::open_actual_mock_owner(admission.clone()).await?;
+    let SourceIdentity::ActualFull66MockOwner { source, .. } = gate.source() else {
+        anyhow::bail!("wrong actual mock source")
+    };
+    let current = gate.current().await?;
+    ensure!(
+        current == gate.initial && current.revision == 0,
+        "actual mock gate changed before check"
+    );
+    let control = admission.control_state_sha256();
+    ensure!(
+        valid_hex(control, 64),
+        "actual mock consumed control digest malformed"
+    );
+    let digest = Sha256::digest(serde_json::to_vec(&(
+        "anatase-actual-full66-mock-gate-verified-v1",
+        control,
+        source.verification_digest(&current)?,
+    ))?)
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect();
+    drop(gate);
+    admission.revalidate()?;
+    Ok(digest)
 }
 
 #[cfg(all(test, feature = "turso-ops", unix))]

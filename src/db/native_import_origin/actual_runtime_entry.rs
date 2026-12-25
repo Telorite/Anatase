@@ -4,6 +4,10 @@
 //! runtime admission/owner factory remains a distinct future controller gate.
 use super::*;
 
+#[path = "actual_mock_admission.rs"]
+pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) mod mock_admission;
+pub(crate) use mock_admission::MockRuntimeAdmission;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) struct RuntimeVerificationRequest
@@ -244,6 +248,12 @@ pub(in crate::db::native_import_origin) struct VerifiedRuntimeOwnerContext {
     runtime_intent_sha256: String,
     verification_request_sha256: String,
     revision_sha256: String,
+    verified: VerifiedDiscovery,
+    stage_identity: TargetIdentity,
+    stage_files: ClosedFiles,
+    index_identity: TargetIdentity,
+    index_path: PathBuf,
+    index_files: ClosedFiles,
 }
 impl VerifiedRuntimeOwnerContext {
     pub(in crate::db::native_import_origin) fn cursor_identity(&self) -> &CursorIdentity {
@@ -252,7 +262,9 @@ impl VerifiedRuntimeOwnerContext {
     pub(in crate::db::native_import_origin) fn cursor_sha256(&self) -> &[u8; 32] {
         &self.cursor_sha256
     }
-    fn comparison_digest(&self) -> Result<String> {
+    pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) fn comparison_digest(
+        &self,
+    ) -> Result<String> {
         Ok(sha(&serde_json::to_vec(&(
             "anatase-runtime-owner-verified-not-admitted-v1",
             &self.owner_receipt_sha256,
@@ -294,6 +306,8 @@ pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entr
         Some((&index, &admit.index_request_sha256)),
         Some((&admit, &request.admission_request_sha256)),
         Some((&request, approved_sha)),
+        None,
+        None,
     )
     .await
 }
@@ -319,7 +333,7 @@ pub(super) async fn verify_locked(
         crate::features::search_turso::witness_control_read::ConsumedControlMatch,
         i64,
     )>,
-) -> Result<String> {
+) -> Result<VerifiedRuntimeOwnerContext> {
     check_inputs()?;
     let (_, now) = compare_control()?;
     let receipt = runtime.read_owner(admit)?;
@@ -432,6 +446,11 @@ pub(super) async fn verify_locked(
         "initialized stage or owner receipt changed during verification"
     );
     compare_control()?;
+    let (index_identity, index_files) = pin_closed(&record.index_path)?;
+    ensure!(
+        index_files == record.index,
+        "offline index changed during final runtime verification"
+    );
     let context = VerifiedRuntimeOwnerContext {
         cursor_identity: identity,
         cursor_sha256: cursor,
@@ -439,8 +458,16 @@ pub(super) async fn verify_locked(
         runtime_intent_sha256: runtime.runtime_intent_sha256.clone(),
         verification_request_sha256: verification_request_sha.to_owned(),
         revision_sha256,
+        verified,
+        stage_identity: current_id,
+        stage_files: current_files,
+        index_path: record.index_path.clone(),
+        index_identity,
+        index_files,
     };
-    context.comparison_digest()
+    // Last physical index hash follows the previous compare; check time again.
+    compare_control()?;
+    Ok(context)
 }
 
 #[cfg(test)]
