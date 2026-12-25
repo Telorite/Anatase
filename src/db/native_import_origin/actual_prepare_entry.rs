@@ -14,6 +14,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "actual_runtime_checkpoint.rs"]
+pub(in crate::db::native_import_origin) mod runtime_checkpoint;
+pub(crate) use runtime_checkpoint::{InitializedRuntimeOwner as ActualSyntheticRuntimeOwner, ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation, ActualProfileOperation, RetainedSyntheticRequest};
+
 #[path = "actual_prepared_receipt.rs"]
 mod prepared_receipt;
 use prepared_receipt::{ClosedFiles, PreparedReceipt, ReceiptDestination, pin_closed};
@@ -21,6 +25,48 @@ use prepared_receipt::{ClosedFiles, PreparedReceipt, ReceiptDestination, pin_clo
 #[path = "actual_admit_entry.rs"]
 pub(in crate::db::native_import_origin) mod owner_genesis;
 pub(crate) use owner_genesis::MockRuntimeAdmission;
+
+/// The exact storage objects acquired and checked together by the existing
+/// retained owner constructor. The handle is never reopened from a path and
+/// the locks and stage reservation have the same owning lifetime as the DB.
+/// Storage identity alone is not runtime admission or a v4 genesis permit.
+struct RetainedOwnerStorage {
+    db: turso::Database,
+    rollout: StablePrivateOwnerLock,
+    control: StablePrivateOwnerLock,
+    reserved: ReservedReadOnlyCursedEvidence,
+    req: PrepareRequest,
+    prior: ConsumeRequest,
+    checked: owner_genesis::runtime_verify::VerifiedRuntimeOwnerContext,
+    index_receipt_sha256: String,
+    index_output_root: crate::features::search_turso::witness_control_record::RootPin,
+}
+
+fn require_retained_plain_text_archive_config(
+    storage: &RetainedOwnerStorage,
+    config: &crate::config::Config,
+) -> Result<(i64, i64, i64, i64, i64, i64)> {
+    let meta = &storage.reserved.evidence.metadata.value;
+    let floors = &storage.reserved.evidence.floors;
+    ensure!(
+        config.community.instance.id == meta.instance_id
+            && config.managed_chat_ids().eq([meta.scope_chat_id])
+            && config.chat_allows(meta.scope_chat_id, |c| c.ingest)
+            && !config.chat_allows(meta.scope_chat_id, |c| c.moderation)
+            && !config.new_user_audit_enabled
+            && !config.community.moderation.qr_evidence_enabled
+            && config.chat_retrieval_embeddings_enabled,
+        "actual plain text archive config differs from sealed effect profile"
+    );
+    Ok((
+        meta.scope_chat_id,
+        floors.message,
+        floors.edit,
+        floors.retained_qr,
+        floors.retained_shadow,
+        floors.gemma2_generation,
+    ))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -332,6 +378,24 @@ pub(super) async fn index_from_file(request_path: &Path, approved_sha: &str) -> 
     .await
 }
 
+enum LocalPreparationOutcome {
+    Digest(String),
+    Genesis(runtime_checkpoint::InitializedRuntimeOwner),
+}
+impl LocalPreparationOutcome {
+    fn into_digest(self) -> Result<String> {
+        match self {
+            Self::Digest(digest) => Ok(digest),
+            Self::Genesis(_) => anyhow::bail!("synthetic genesis cannot return digest authority"),
+        }
+    }
+    fn into_genesis(self) -> Result<runtime_checkpoint::InitializedRuntimeOwner> {
+        match self {
+            Self::Genesis(owner) => Ok(owner),
+            Self::Digest(_) => anyhow::bail!("synthetic genesis requires retained owner"),
+        }
+    }
+}
 async fn prepare_or_index(
     request_path: &Path,
     approved_sha: &str,
@@ -350,11 +414,37 @@ async fn prepare_or_index(
         &str,
     )>,
 ) -> Result<String> {
+    prepare_or_index_inner(request_path, approved_sha, index, admission, runtime, mock, plain,
+        owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionWire::MockV3)
+        .await?.into_digest()
+}
+
+async fn prepare_or_index_inner(
+    request_path: &Path,
+    approved_sha: &str,
+    index: Option<(&IndexRequest, &str)>,
+    admission: Option<(&owner_genesis::AdmitGenesisRequest, &str)>,
+    runtime: Option<(
+        &owner_genesis::runtime_verify::RuntimeVerificationRequest,
+        &str,
+    )>,
+    mock: Option<(
+        &owner_genesis::runtime_verify::mock_admission::MockRuntimeAdmissionRequest,
+        &str,
+    )>,
+    plain: Option<(
+        &owner_genesis::runtime_verify::mock_admission::observed_plain::MockPlainGenesisRequest,
+        &str,
+    )>,
+    wire: owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionWire,
+) -> Result<LocalPreparationOutcome> {
     ensure!(
         (admission.is_none() || index.is_some())
             && (runtime.is_none() || admission.is_some())
             && (mock.is_none() || runtime.is_some())
-            && (plain.is_none() || mock.is_some()),
+            && (plain.is_none() || mock.is_some())
+            && (wire == owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionWire::MockV3
+                || (mock.is_some() && plain.is_none())),
         "owner initialization requires pinned offline index"
     );
     let raw = read_private_bounded(request_path, 16_384)?;
@@ -363,6 +453,10 @@ async fn prepare_or_index(
         req.consume_request_raw.as_bytes(),
         &req.consume_request_sha256,
     )?;
+    if wire.is_genesis() {
+        owner_genesis::runtime_verify::mock_admission::require_mock_network_none()?;
+        wire.require_authored(&prior)?;
+    }
     let mut last_time = time_now()?;
     require_external_observation(&req, &prior, last_time)?;
     let receipt_destination = if index.is_none() {
@@ -617,7 +711,7 @@ async fn prepare_or_index(
                         mock.is_none(),
                         "mock admission requires verified initialized owner"
                     );
-                    Ok(digest)
+                    Ok(LocalPreparationOutcome::Digest(digest))
                 }
                 owner_genesis::OwnerOperationOutcome::Verified(checked) => {
                     if let Some((mock, mock_sha)) = mock {
@@ -641,16 +735,22 @@ async fn prepare_or_index(
                                 control,
                                 fresh_now,
                                 plain,
+                                wire,
                             )
                             .await?;
+                        let admission = match admission {
+                            owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionOutcome::Mock(admission) => admission,
+                            owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionOutcome::Genesis(owner) =>
+                                return Ok(LocalPreparationOutcome::Genesis(owner)),
+                        };
                         let admission = std::sync::Arc::new(admission);
                         if plain.is_some() {
-                            owner_genesis::runtime_verify::mock_admission::observed_plain::run_observed(admission).await.context("indeterminate synthetic observed effect; independently reconcile before retry")
+                            owner_genesis::runtime_verify::mock_admission::observed_plain::run_observed(admission).await.context("indeterminate synthetic observed effect; independently reconcile before retry").map(LocalPreparationOutcome::Digest)
                         } else {
-                            crate::features::search_turso::native_revision::verify_mock_runtime_gate(admission).await.context("indeterminate mock runtime handoff; independently reconcile before retry")
+                            crate::features::search_turso::native_revision::verify_mock_runtime_gate(admission).await.context("indeterminate mock runtime handoff; independently reconcile before retry").map(LocalPreparationOutcome::Digest)
                         }
                     } else {
-                        checked.comparison_digest()
+                        checked.comparison_digest().map(LocalPreparationOutcome::Digest)
                     }
                 }
             };
@@ -666,7 +766,7 @@ async fn prepare_or_index(
             &receipt,
             &mut compare_control,
         )
-        .await;
+        .await.map(LocalPreparationOutcome::Digest);
     }
     let receipt_destination =
         receipt_destination.context("missing preparation receipt destination")?;
@@ -829,7 +929,7 @@ async fn prepare_or_index(
         Ok::<_, anyhow::Error>(receipt_sha)
     }
     .await;
-    published.context("indeterminate prepared commit or receipt publication; independently reconcile before retry")
+    published.context("indeterminate prepared commit or receipt publication; independently reconcile before retry").map(LocalPreparationOutcome::Digest)
 }
 
 fn read_index_receipt(req: &PrepareRequest, index: &IndexRequest) -> Result<Vec<u8>> {
@@ -1285,6 +1385,18 @@ pub(super) async fn mock_runtime_plain_from_file(
     approved_sha: &str,
 ) -> Result<String> {
     owner_genesis::runtime_verify::mock_admission::observed_plain::run_from_file(
+        request,
+        approved_sha,
+    )
+    .await
+}
+
+#[cfg(unix)]
+pub(super) async fn mock_runtime_plain_final_from_file(
+    request: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    owner_genesis::runtime_verify::mock_admission::observed_plain::run_final_from_file(
         request,
         approved_sha,
     )

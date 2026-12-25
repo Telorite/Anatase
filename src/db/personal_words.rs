@@ -789,6 +789,92 @@ pub(crate) async fn require_actual_shared_personal_epoch(
     Ok(source)
 }
 
+/// Exact selected personal word ordering and eligibility kernel. Callers
+/// must verify the source/scope/current aggregate epoch before entering.
+async fn ranked_top_words_on(
+    conn:&Connection,chat:i64,shared_lexical:bool,user:i64,stop_words:&[&str],
+    limit:usize,order:PersonalWordOrder,
+)->anyhow::Result<Vec<(String,i64)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let sql = if shared_lexical {
+        "SELECT word,occurrences FROM native_personal_word_counts INDEXED BY native_personal_word_rank WHERE chat_id=?1 AND user_id=?2 AND personal_eligible=1 AND ?2<>?3 AND coalesce((SELECT is_bot FROM telegram_user_profiles WHERE telegram_user_id=?2),0)=0 ORDER BY occurrences DESC,word COLLATE BINARY ASC"
+    } else {
+        "SELECT word,occurrences FROM native_personal_word_counts WHERE chat_id=?1 AND user_id=?2 AND ?2<>?3 AND coalesce((SELECT is_bot FROM telegram_user_profiles WHERE telegram_user_id=?2),0)=0 ORDER BY occurrences DESC,word COLLATE BINARY ASC"
+    };
+    let mut rows = conn
+        .query(sql, (chat, user, TELEGRAM_SERVICE_USER_ID))
+        .await?;
+    let mut selected: Vec<(String, i64)> = Vec::with_capacity(limit.min(64));
+    while let Some(row) = rows.next().await? {
+        let word = row.get::<String>(0)?;
+        let count = row.get::<i64>(1)?;
+        #[cfg(any(test, feature = "turso-origin-audit"))]
+        if shared_lexical {
+            ensure!(
+                shared::eligibility(&word) == 1,
+                "invalid shared personal eligibility"
+            );
+        }
+        ensure!(count > 0, "invalid personal word count");
+        if stop_words.contains(&word.as_str()) {
+            continue;
+        }
+        if let Some(previous) = selected.last() {
+            ensure!(previous.1 >= count, "personal word count order mismatch");
+            if previous.1 == count {
+                ensure!(
+                    order == PersonalWordOrder::StableUtf8V1,
+                    "personal word rank needs exact qualified locale tie comparator"
+                );
+                ensure!(
+                    previous.0.as_bytes() < word.as_bytes(),
+                    "personal word stable UTF8 order mismatch"
+                );
+            }
+        }
+        // Examine the first eligible item outside the requested prefix
+        // to reject a count tie even if it would otherwise be truncated.
+        if selected.len() == limit {
+            break;
+        }
+        selected.push((word, count));
+    }
+    Ok(selected)
+}
+
+/// Full current materialized activity, falling back only when the exact
+/// historical reaction reducer cannot represent a valid legacy source fact.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn actual_personal_report_inputs_on(
+    conn:&Connection,
+    source:&crate::db::ActualFull66RevisionSource,
+    user:i64,
+    stop_words:&[&str],
+    limit:usize,
+)->anyhow::Result<(Option<crate::features::stats::repo::UserActivitySummary>,Vec<(String,i64)>)> {
+    use crate::features::stats::repo::{UserActivityExtras,UserActivitySummary};
+    let (chat,_,binding)=source.personal_context();
+    ensure!(user>0,"actual personal report user identity invalid");
+    source.verify_cold_schema_on(conn).await?;
+    validate_materialized_scope(conn,chat,true,true).await?;
+    require_actual_shared_personal_epoch(conn,chat,binding).await?;
+    let (mut activity,active_days)=activity::totals(conn,chat,user).await?;
+    let summary=match reactions::read_fast(conn,chat,user).await? {
+        Some((received,given))=>{
+            activity.reactions_received=received;
+            Some(UserActivitySummary {
+                activity,
+                extras:UserActivityExtras {active_days,reactions_given:given,replies_to_bot:0,post_comments:0},
+            })
+        }
+        None=>None,
+    };
+    let top_words=ranked_top_words_on(conn,chat,true,user,stop_words,limit,PersonalWordOrder::StableUtf8V1).await?;
+    Ok((summary,top_words))
+}
+
 /// Separate opt-in plan; unchanged old NativeProjectionPlan witness encoding.
 /// Scope and receipt are caller-pinned from independent corrective v3 proof.
 #[derive(Clone)]
@@ -797,6 +883,11 @@ enum ActivationSource {
     #[cfg(all(feature = "turso-origin-audit", unix))]
     ActualFull66Mock {
         admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+        source: crate::db::ActualFull66RevisionSource,
+    },
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ActualFull66V4 {
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
         source: crate::db::ActualFull66RevisionSource,
     },
 }
@@ -1240,11 +1331,25 @@ impl Activation {
     pub(crate) fn is_actual_mock(&self) -> bool {
         matches!(&self.base, ActivationSource::ActualFull66Mock { .. })
     }
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn matches_actual_v4(
+        &self,
+        expected: &std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    ) -> bool {
+        matches!(&self.base, ActivationSource::ActualFull66V4 { owner, .. } if std::sync::Arc::ptr_eq(owner, expected))
+    }
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn is_actual_full66_plain(&self) -> bool {
+        matches!(
+            &self.base,
+            ActivationSource::ActualFull66Mock { .. } | ActivationSource::ActualFull66V4 { .. }
+        )
+    }
     pub(crate) fn base_plan(&self) -> anyhow::Result<NativeProjectionPlan> {
         match &self.base {
             ActivationSource::Projection(plan) => Ok(*plan),
             #[cfg(all(feature = "turso-origin-audit", unix))]
-            ActivationSource::ActualFull66Mock { .. } => {
+            ActivationSource::ActualFull66Mock { .. } | ActivationSource::ActualFull66V4 { .. } => {
                 anyhow::bail!("actual full66 personal owner has no synthetic projection plan")
             }
         }
@@ -1257,17 +1362,53 @@ impl Activation {
         admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
     ) -> anyhow::Result<Self> {
         let source = admission.revision_source()?;
+        let activation = Self::actual_plain_activation(
+            ActivationSource::ActualFull66Mock {
+                admission: admission.clone(),
+                source: source.clone(),
+            },
+            &source,
+        )?;
+        let conn = admission.db().connect()?;
+        crate::db::telegram::enable_archive_fk(&conn).await?;
+        activation.validate(&conn).await?;
+        Ok(activation)
+    }
+
+    /// The v4 owner has already entered the exact in-flight predecessor.
+    /// No selected projection or DDL initialization can enter this binding.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn from_actual_v4(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    ) -> anyhow::Result<Self> {
+        owner.revalidate_inflight()?;
+        let source = owner.revision_source()?;
+        let activation = Self::actual_plain_activation(
+            ActivationSource::ActualFull66V4 {
+                owner: owner.clone(),
+                source: source.clone(),
+            },
+            &source,
+        )?;
+        let conn = owner.db().connect()?;
+        crate::db::telegram::enable_archive_fk(&conn).await?;
+        activation.validate(&conn).await?;
+        Ok(activation)
+    }
+
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    fn actual_plain_activation(
+        base: ActivationSource,
+        source: &crate::db::ActualFull66RevisionSource,
+    ) -> anyhow::Result<Self> {
         let (chat, profile, binding) = source.personal_context();
         let binding = binding.to_owned();
         let canonical = std::sync::Arc::new(source.canonical_objects().clone());
         let activity_zone = Some(teloxide::utils::time::TimeContext::from_name(
             "Europe/Moscow",
         )?);
-        let activation = Self {
-            base: ActivationSource::ActualFull66Mock {
-                admission: admission.clone(),
-                source,
-            },
+        Ok(Self {
+            base,
             chat,
             profile,
             binding,
@@ -1281,13 +1422,7 @@ impl Activation {
             actor_index: false,
             #[cfg(all(test, feature = "search-turso"))]
             composed: false,
-        };
-        // Always independently validate the same retained DB and exact
-        // initialized owner before handing the narrow archive reducer a binding.
-        let conn = admission.db().connect()?;
-        crate::db::telegram::enable_archive_fk(&conn).await?;
-        activation.validate(&conn).await?;
-        Ok(activation)
+        })
     }
     pub(crate) fn lexical_profile(&self) -> PgLexicalProfile {
         self.profile
@@ -1306,6 +1441,12 @@ impl Activation {
                 admission.revalidate()?;
                 source.verify_cold_schema_on(conn).await?;
                 source.verify_mock_owner_on(conn).await?;
+            }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            ActivationSource::ActualFull66V4 { owner, source } => {
+                owner.revalidate_inflight()?;
+                source.verify_cold_schema_on(conn).await?;
+                owner.verify_expected_owner_on(conn).await?;
             }
         }
         validate_materialized_scope(
@@ -1409,53 +1550,7 @@ impl Activation {
         order: PersonalWordOrder,
     ) -> anyhow::Result<Vec<(String, i64)>> {
         self.validate(conn).await?;
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let sql = if self.supports_shared_lexical() {
-            "SELECT word,occurrences FROM native_personal_word_counts INDEXED BY native_personal_word_rank WHERE chat_id=?1 AND user_id=?2 AND personal_eligible=1 AND ?2<>?3 AND coalesce((SELECT is_bot FROM telegram_user_profiles WHERE telegram_user_id=?2),0)=0 ORDER BY occurrences DESC,word COLLATE BINARY ASC"
-        } else {
-            "SELECT word,occurrences FROM native_personal_word_counts WHERE chat_id=?1 AND user_id=?2 AND ?2<>?3 AND coalesce((SELECT is_bot FROM telegram_user_profiles WHERE telegram_user_id=?2),0)=0 ORDER BY occurrences DESC,word COLLATE BINARY ASC"
-        };
-        let mut rows = conn
-            .query(sql, (self.chat, user, TELEGRAM_SERVICE_USER_ID))
-            .await?;
-        let mut selected: Vec<(String, i64)> = Vec::with_capacity(limit.min(64));
-        while let Some(row) = rows.next().await? {
-            let word = row.get::<String>(0)?;
-            let count = row.get::<i64>(1)?;
-            #[cfg(any(test, feature = "turso-origin-audit"))]
-            if self.supports_shared_lexical() {
-                ensure!(
-                    shared::eligibility(&word) == 1,
-                    "invalid shared personal eligibility"
-                );
-            }
-            ensure!(count > 0, "invalid personal word count");
-            if stop_words.contains(&word.as_str()) {
-                continue;
-            }
-            if let Some(previous) = selected.last() {
-                ensure!(previous.1 >= count, "personal word count order mismatch");
-                if previous.1 == count {
-                    ensure!(
-                        order == PersonalWordOrder::StableUtf8V1,
-                        "personal word rank needs exact qualified locale tie comparator"
-                    );
-                    ensure!(
-                        previous.0.as_bytes() < word.as_bytes(),
-                        "personal word stable UTF8 order mismatch"
-                    );
-                }
-            }
-            // Examine the first eligible item outside the requested prefix
-            // to reject a count tie even if it would otherwise be truncated.
-            if selected.len() == limit {
-                break;
-            }
-            selected.push((word, count));
-        }
-        Ok(selected)
+        ranked_top_words_on(conn,self.chat,self.supports_shared_lexical(),user,stop_words,limit,order).await
     }
 
     #[cfg(all(test, feature = "search-turso"))]
@@ -1616,9 +1711,22 @@ impl ActualMockPersonalEffect {
         text: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Self> {
+        Self::capture_insert(conn, activation, actor, text, now, true).await
+    }
+
+    // Incoming human and outgoing bot inserts share the exact lexical/day
+    // projection. Only the ordinary first-activity counter differs.
+    async fn capture_insert(
+        conn: &Connection,
+        activation: &Activation,
+        actor: i64,
+        text: &str,
+        created_at: chrono::DateTime<chrono::Utc>,
+        count_chat_message: bool,
+    ) -> anyhow::Result<Self> {
         use chrono::Datelike;
         ensure!(
-            activation.is_actual_mock() && actor > 0 && actor != TELEGRAM_SERVICE_USER_ID,
+            activation.is_actual_full66_plain() && actor > 0 && actor != TELEGRAM_SERVICE_USER_ID,
             "actual plain text actor not eligible for shared activity"
         );
         let chat = activation.chat;
@@ -1648,7 +1756,7 @@ impl ActualMockPersonalEffect {
                     .activity_zone
                     .as_ref()
                     .context("missing actual activity zone")?,
-                now,
+                created_at,
             )?
             .num_days_from_ce(),
         );
@@ -1658,7 +1766,7 @@ impl ActualMockPersonalEffect {
             .context("actual activity overflow")?;
         let chat_messages = Self::chat_messages_on(conn, chat, actor)
             .await?
-            .checked_add(1)
+            .checked_add(i64::from(count_chat_message))
             .context("actual chat messages overflow")?;
         Ok(Self {
             chat,
@@ -1738,6 +1846,71 @@ impl ActualMockPersonalEffect {
             Self::day_on(conn, self.chat, self.actor, self.day).await? == self.day_counts
                 && Self::chat_messages_on(conn, self.chat, self.actor).await? == self.chat_messages,
             "actual activity effect differs"
+        );
+        Ok(())
+    }
+}
+
+/// Distinct held proof of one fresh, plain confirmed outgoing health row.
+/// The materialized lexical/day source includes bots, with bot eligibility
+/// evaluated on read. The separate first-activity chat-user writer excludes
+/// bots; retain the complete prior bot chat-user row and require equality.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) struct ActualHealthPersonalEffect {
+    inner: ActualMockPersonalEffect,
+    prior_chat_user: Option<Vec<turso::Value>>,
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualHealthPersonalEffect {
+    pub(crate) async fn capture(
+        conn: &Connection,
+        activation: &Activation,
+        actor: i64,
+        text: &str,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Self> {
+        let inner = ActualMockPersonalEffect::capture_insert(
+            conn, activation, actor, text, created_at, false,
+        )
+        .await?;
+        let prior_chat_user = Self::chat_user_on(conn, inner.chat, actor).await?;
+        Ok(Self {
+            inner,
+            prior_chat_user,
+        })
+    }
+
+    async fn chat_user_on(
+        conn: &Connection,
+        chat: i64,
+        actor: i64,
+    ) -> anyhow::Result<Option<Vec<turso::Value>>> {
+        let mut rows = conn
+            .query(
+                "SELECT * FROM telegram_chat_users WHERE chat_id=? AND telegram_user_id=?",
+                (chat, actor),
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let cells = (0..row.column_count())
+            .map(|column| row.get_value(column))
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure!(
+            rows.next().await?.is_none(),
+            "nonunique actual health chat user"
+        );
+        Ok(Some(cells))
+    }
+
+    pub(crate) async fn verify_on(&self, conn: &Connection) -> anyhow::Result<()> {
+        self.inner.verify_on(conn).await?;
+        ensure!(
+            Self::chat_user_on(conn, self.inner.chat, self.inner.actor).await?
+                == self.prior_chat_user,
+            "actual health bot chat-user activity changed"
         );
         Ok(())
     }

@@ -328,8 +328,26 @@ async fn persist(target: &ArchiveWriteTarget<'_>, pending: &Pending) -> anyhow::
 const HEALTH_ARCHIVE_CAPACITY: usize = 32;
 const HEALTH_ARCHIVE_WRITE_BUDGET: Duration = Duration::from_secs(2);
 
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) struct ActualHealthConfirmation {
+    // Constructor is restricted to this module's confirmed local wire
+    // path, using the original Pending capture/eligibility predicate.
+    request: crate::db::ActualHealthArchiveRequest,
+    pending: Pending,
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualHealthConfirmation {
+    pub(crate) fn into_parts(self) -> (crate::db::ActualHealthArchiveRequest, Box<Message>) {
+        (self.request, self.pending.sent.clone())
+    }
+}
 enum HealthWrite {
     Confirmation(Pending),
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ActualConfirmation {
+        confirmation: ActualHealthConfirmation,
+        completed: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
     #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
     NativeCommand(Box<Message>),
 }
@@ -338,6 +356,8 @@ impl HealthWrite {
     fn into_test_confirmation(self) -> Pending {
         match self {
             Self::Confirmation(pending) => pending,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualConfirmation{..} => panic!("expected ordinary health confirmation"),
             #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
             Self::NativeCommand(_) => panic!("expected health confirmation"),
         }
@@ -350,6 +370,8 @@ enum HealthSink {
     },
     #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
     Native(Box<AppState>),
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ActualSynthetic(Box<AppState>),
 }
 #[derive(Clone)]
 pub(crate) struct HealthArchive {
@@ -495,9 +517,57 @@ impl HealthArchive {
     }
 }
 
+/// Actual owner lane is private and deliberately not installed in ordinary
+/// AppState, listener or public /ping. It uses the real bounded HealthArchive
+/// worker/sink and caller-controlled fixed loopback authored fixture only.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) struct ActualSyntheticHealthArchive {
+    lane: HealthArchive,
+    owner: Arc<crate::db::ActualSyntheticRuntimeOwner>,
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualSyntheticHealthArchive {
+    pub(crate) fn spawn(workers:&mut WorkerSupervisor,state:&AppState)->anyhow::Result<Self>{
+        let owner=state.actual_receipt_owner()?.clone();
+        let identity=owner.verify_state_binding(&state.config)?;
+        anyhow::ensure!(identity==(123456,-1004242)&&state.health_archive.is_none()
+            &&workers.registered_count(WorkerId::HealthArchive)==0,
+            "actual synthetic health archive binding differs");
+        Ok(Self{lane:HealthArchive::spawn_sink(workers,HealthSink::ActualSynthetic(Box::new(state.clone()))),owner})
+    }
+    /// No arbitrary request future or API URL can supply a confirmation.
+    /// The ticket owns the actual pre-send checkpoint and is consumed by
+    /// the real queue or poisoned by Drop on uncertain send, failed enqueue
+    /// or canceled write. The completion signal is local bookkeeping only.
+    pub(crate) async fn send_fixture(&self,state:&AppState,port:u16,wire_date:i64)->anyhow::Result<()>{
+        use teloxide::{payloads::SendMessageSetters,prelude::Requester};
+        anyhow::ensure!(Arc::ptr_eq(state.actual_receipt_owner()?,&self.owner)&&port>0&&!self.lane.tx.is_closed(),
+            "actual synthetic health sender binding differs");
+        let request=self.owner.prepare_actual_health_archive(&state.config,wire_date).await?;
+        let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).build()?;
+        let bot=teloxide::Bot::with_client("123456:offline",client)
+            .set_api_url(format!("http://127.0.0.1:{port}/").parse()?);
+        let sent=bot.send_message("synthetic health archive confirmation").chat_id(ChatId(-1004242)).await?;
+        request.require_matching_confirmation(&sent)?;
+        let mut pending=capture_public_health(state,ChatId(-1004242),&sent)
+            .ok_or_else(||anyhow::anyhow!("actual synthetic health response not public confirmed"))?;
+        anyhow::ensure!(pending.reply.is_none(),"actual synthetic health confirmation has reply metadata");
+        pending.report_outgoing=false;
+        let (completed,wait)=tokio::sync::oneshot::channel();
+        self.lane.tx.try_send(HealthWrite::ActualConfirmation{
+            confirmation:ActualHealthConfirmation{request,pending},completed,
+        }).map_err(|_|anyhow::anyhow!("actual synthetic confirmed health queue unavailable"))?;
+        wait.await.map_err(|_|anyhow::anyhow!("actual synthetic confirmed health worker canceled or timed out"))?
+
+    }
+}
+
 async fn store_health(sink: &HealthSink, write: HealthWrite) {
     let ids = match &write {
         HealthWrite::Confirmation(pending) => (pending.sent.chat.id.0, pending.sent.id.0),
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        HealthWrite::ActualConfirmation{confirmation,..} => (confirmation.pending.sent.chat.id.0,confirmation.pending.sent.id.0),
         #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
         HealthWrite::NativeCommand(message) => (message.chat.id.0, message.id.0),
     };
@@ -507,6 +577,18 @@ async fn store_health(sink: &HealthSink, write: HealthWrite) {
             (HealthSink::Postgres { pool, config }, HealthWrite::Confirmation(pending)) => {
                 store_pending(ArchiveWriteTarget::Postgres { pool, config }, pending).await
             }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            (HealthSink::ActualSynthetic(state),HealthWrite::ActualConfirmation{confirmation,completed})=>{
+                let result=match state.actual_receipt_owner(){
+                    Ok(owner)=>owner.commit_actual_health_confirmation(confirmation,&state.config).await,
+                    Err(_)=>Err(anyhow::anyhow!("actual synthetic health queue owner differs")),
+                };
+                let ok=result.is_ok();
+                let _=completed.send(result);
+                ok
+            }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            (_,HealthWrite::ActualConfirmation{..})|(HealthSink::ActualSynthetic(_),HealthWrite::Confirmation(_))=>false,
             #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
             (HealthSink::Native(state), HealthWrite::Confirmation(pending)) => {
                 store_pending(ArchiveWriteTarget::State(state), pending).await
@@ -543,6 +625,17 @@ async fn store_health(sink: &HealthSink, write: HealthWrite) {
     health::worker_polled(WorkerId::HealthArchive.as_str(), outcome, started.elapsed());
 }
 
+/// The original public-health capture gate is shared with the strictly
+/// separate authored local confirmation path; neither can accept a private
+/// or unverified sent message.
+fn capture_public_health(state:&AppState,chat:ChatId,sent:&Message)->Option<Pending>{
+    if state.config.chat_allows(chat.0, |c| c.ingest) {
+        Pending::capture(sent,chat,state.archive_bot_id,MessageAudience::Public)
+    }else{
+        None
+    }
+}
+
 /// Same privacy/identity filter as ordinary delivery, but never waits on Pg.
 pub(crate) async fn public_health<E>(
     state: &AppState,
@@ -550,10 +643,7 @@ pub(crate) async fn public_health<E>(
     request: impl Future<Output = Result<Message, E>>,
 ) -> Result<Message, E> {
     let sent = request.await?;
-    if state.config.chat_allows(chat.0, |c| c.ingest)
-        && let Some(pending) =
-            Pending::capture(&sent, chat, state.archive_bot_id, MessageAudience::Public)
-    {
+    if let Some(pending)=capture_public_health(state,chat,&sent) {
         if let Some(archive) = &state.health_archive {
             archive.enqueue(pending);
         } else {

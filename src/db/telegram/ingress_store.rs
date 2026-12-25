@@ -18,6 +18,8 @@ pub(crate) enum ArchiveIngressStore {
     Postgres(PgPool),
     #[cfg(feature = "turso-ops")]
     Native(Arc<NativeArchiveIngress>),
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    Actual(crate::db::inbox::ActualReceiptInboxBinding),
 }
 
 #[cfg(feature = "turso-ops")]
@@ -60,11 +62,26 @@ pub(crate) struct NativeArchiveIngress {
 }
 
 impl ArchiveIngressStore {
+    /// One owner determines its matching inbox binding. A separate caller
+    /// cannot choose a different database, or select generic inbox methods
+    /// for a future actual receipt-aware owner through this constructor.
+    pub(crate) fn bound_inbox(&self) -> InboxStore {
+        match self {
+            Self::Postgres(pool) => InboxStore::Postgres(pool.clone()),
+            #[cfg(feature = "turso-ops")]
+            Self::Native(store) => InboxStore::Turso(Arc::clone(&store.inbox)),
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(binding) => InboxStore::ActualReceipt(binding.clone()),
+        }
+    }
+
     pub(crate) fn postgres_pool(&self) -> Option<&PgPool> {
         match self {
             Self::Postgres(pool) => Some(pool),
             #[cfg(feature = "turso-ops")]
             Self::Native(_) => None,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => None,
         }
     }
 
@@ -73,7 +90,32 @@ impl ArchiveIngressStore {
             Self::Postgres(_) => false,
             #[cfg(feature = "turso-ops")]
             Self::Native(_) => true,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => true,
         }
+    }
+
+    pub(crate) fn is_actual(&self) -> bool {
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        if let Self::Actual(_) = self {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn actual_receipt_owner(
+        &self,
+        inbox: &InboxStore,
+        bot: Option<i64>,
+        config: &Config,
+    ) -> anyhow::Result<&Arc<crate::db::ActualSyntheticRuntimeOwner>> {
+        self.check_binding(inbox, bot)?;
+        let Self::Actual(binding) = self else {
+            anyhow::bail!("actual receipt owner not bound");
+        };
+        binding.require_config(config)?;
+        Ok(binding.owner())
     }
 
     #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
@@ -122,6 +164,8 @@ impl ArchiveIngressStore {
         match self {
             Self::Postgres(_) => None,
             Self::Native(store) => Some(store.db.clone()),
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => None,
         }
     }
 
@@ -149,6 +193,10 @@ impl ArchiveIngressStore {
     /// One immutable original staged config for every V8 dispatcher/worker
     /// entry. Older selectors are deliberately unaffected.
     pub(crate) fn check_staged_profile(&self, _config: &Config) -> anyhow::Result<()> {
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        if let Self::Actual(binding) = self {
+            return binding.require_config(_config);
+        }
         #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
         if let Self::Native(store) = self {
             if let Some(binding) = &store.cursed_rag {
@@ -245,6 +293,20 @@ impl ArchiveIngressStore {
         _inbox: &InboxStore,
         _bot_id: Option<i64>,
     ) -> anyhow::Result<()> {
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        {
+            if let Self::Actual(binding) = self {
+                anyhow::ensure!(
+                    matches!(_inbox, InboxStore::ActualReceipt(other) if binding.matches(other, _bot_id)),
+                    "actual archive/inbox repository or bot identity mismatch"
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(
+                !matches!(_inbox, InboxStore::ActualReceipt(_)),
+                "actual receipt inbox cannot bind an ordinary or selected archive"
+            );
+        }
         #[cfg(feature = "turso-ops")]
         if let Self::Native(store) = self {
             anyhow::ensure!(
@@ -266,6 +328,10 @@ impl ArchiveIngressStore {
             Self::Postgres(_) => Ok(None),
             #[cfg(feature = "turso-ops")]
             Self::Native(store) => Ok(Some(store.gate.clone().lock_owned().await)),
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => {
+                anyhow::bail!("actual receipt owner refuses generic archive delivery")
+            }
         }
     }
 
@@ -2064,6 +2130,10 @@ impl ArchiveIngressStore {
     ) -> anyhow::Result<IngressOutcome> {
         match self {
             Self::Postgres(pool) => ingest_update_message(pool, msg, config, update).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => {
+                anyhow::bail!("actual receipt owner requires observed held transaction")
+            }
             #[cfg(feature = "turso-ops")]
             Self::Native(store) => {
                 store.admit_message(msg, config)?;
@@ -2111,6 +2181,10 @@ impl ArchiveIngressStore {
     ) -> anyhow::Result<MessagePersistenceOutcome> {
         match self {
             Self::Postgres(pool) => save_edited_telegram_message(pool, msg, config).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => {
+                anyhow::bail!("actual receipt owner requires observed held transaction")
+            }
             #[cfg(feature = "turso-ops")]
             Self::Native(store) => {
                 store.admit_edited_message(msg, config)?;
@@ -2128,6 +2202,10 @@ impl ArchiveIngressStore {
     ) -> anyhow::Result<()> {
         match self {
             Self::Postgres(pool) => save_message_reaction(pool, event).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => {
+                anyhow::bail!("actual receipt owner requires observed held transaction")
+            }
             #[cfg(feature = "turso-ops")]
             Self::Native(store) => store.reaction.save_message_reaction(event, _config).await,
         }
@@ -2139,6 +2217,10 @@ impl ArchiveIngressStore {
     ) -> anyhow::Result<()> {
         match self {
             Self::Postgres(pool) => save_message_reaction_count(pool, event).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => {
+                anyhow::bail!("actual receipt owner requires observed held transaction")
+            }
             #[cfg(feature = "turso-ops")]
             Self::Native(store) => {
                 store
@@ -2155,6 +2237,10 @@ impl ArchiveIngressStore {
     ) -> anyhow::Result<()> {
         match self {
             Self::Postgres(pool) => save_chat_member_event(pool, event).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => {
+                anyhow::bail!("actual receipt owner requires observed held transaction")
+            }
             #[cfg(feature = "turso-ops")]
             Self::Native(store) => store.member.save_chat_member_event(event, _config).await,
         }
@@ -2246,6 +2332,10 @@ impl ArchiveIngressStore {
         users: anyhow::Result<Vec<i64>>,
         config: &Config,
     ) {
+        if self.is_actual() {
+            tracing::warn!("actual receipt owner does not admit generic ranked member refresh");
+            return;
+        }
         let Self::Native(store) = self else { return };
         let users = match users {
             Ok(users)
@@ -2354,6 +2444,10 @@ impl ArchiveIngressStore {
                 })
                 .await
             }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => {
+                anyhow::bail!("actual receipt owner requires observed held transaction")
+            }
             #[cfg(feature = "turso-ops")]
             Self::Native(store) => {
                 anyhow::ensure!(bot == store.bot_id, "native poll bot scope mismatch");
@@ -2367,6 +2461,8 @@ impl ArchiveIngressStore {
     pub(crate) fn rejects_update(&self, _update: &Update) -> bool {
         match self {
             Self::Postgres(_) => false,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::Actual(_) => true,
             #[cfg(feature = "turso-ops")]
             Self::Native(_) => match &_update.kind {
                 teloxide::types::UpdateKind::Message(msg) => {
@@ -2860,7 +2956,7 @@ impl ArchiveIngressStore {
             db,
             chat_id,
             bot_id,
-            inbox: Arc::clone(&inbox),
+            inbox,
             archive,
             reaction,
             member,
@@ -2876,7 +2972,9 @@ impl ArchiveIngressStore {
             cursed_rag,
             gate: Arc::new(tokio::sync::Mutex::new(())),
         };
-        Ok((Self::Native(Arc::new(store)), InboxStore::Turso(inbox)))
+        let archive = Self::Native(Arc::new(store));
+        let inbox = archive.bound_inbox();
+        Ok((archive, inbox))
     }
 }
 #[cfg(feature = "turso-ops")]

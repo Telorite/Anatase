@@ -54,7 +54,7 @@ pub(crate) struct Binding {
     pub(crate) epoch: String,
 }
 impl Binding {
-    fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         ensure!(
             self.instance == "cursed"
                 && self.bot > 0
@@ -369,7 +369,7 @@ fn canonical_lsn(value: &str) -> bool {
     })
 }
 impl GenesisSource {
-    fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         ensure!(
             self.source_database == "tg_ai_bot_cursedchat"
                 && (1..=i64::from(u32::MAX)).contains(&self.source_database_oid)

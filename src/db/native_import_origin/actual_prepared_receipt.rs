@@ -167,6 +167,38 @@ impl ReceiptDestination {
         Ok(())
     }
 
+    /// Re-read the exact already published private record. The caller must
+    /// retain the independently observed inode and exact in-memory bytes.
+    pub(super) fn require_published_exact(&self, bytes: &[u8]) -> Result<PrivateIdentity> {
+        let parent = self.parent()?;
+        let mut entries = fs::read_dir(parent)?;
+        ensure!(
+            entries
+                .next()
+                .transpose()?
+                .is_some_and(|entry| entry.file_name() == self.name)
+                && entries.next().is_none(),
+            "published private receipt membership changed"
+        );
+        let before = PrivateIdentity::regular(&self.path)?;
+        ensure!(
+            super::read_private_bounded(&self.path, 16_384)? == bytes
+                && PrivateIdentity::regular(&self.path)? == before
+                && self.parent()? == parent,
+            "published private receipt changed"
+        );
+        let mut entries = fs::read_dir(self.parent()?)?;
+        ensure!(
+            entries
+                .next()
+                .transpose()?
+                .is_some_and(|entry| entry.file_name() == self.name)
+                && entries.next().is_none(),
+            "published private receipt membership changed"
+        );
+        Ok(before)
+    }
+
     /// The output path is distinct from the current control root. This is
     /// merely a local durable record; no write to checkpoint.json or owner.
     pub(super) fn publish(&self, bytes: &[u8]) -> Result<String> {

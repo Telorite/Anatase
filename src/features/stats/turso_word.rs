@@ -26,7 +26,7 @@ impl Needle {
         })
     }
 
-    #[cfg(all(test, feature = "search-turso"))]
+    #[cfg(any(all(test, feature = "search-turso"), all(feature = "turso-origin-audit", unix)))]
     pub(super) fn single_token(&self) -> Option<&str> {
         (self.tokens.len() == 1).then(|| self.tokens[0].as_str())
     }

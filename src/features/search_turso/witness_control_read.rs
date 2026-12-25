@@ -144,7 +144,7 @@ pub(super) fn check_paths(
     Ok(())
 }
 
-pub(super) fn same_open_file(a: &Metadata, b: &Metadata) -> bool {
+pub(crate) fn same_open_file(a: &Metadata, b: &Metadata) -> bool {
     a.file_type().is_file()
         && b.file_type().is_file()
         && (a.dev(), a.ino(), a.uid(), a.nlink(), a.mode(), a.len())

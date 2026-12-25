@@ -26,6 +26,18 @@ impl PrivateIdentity {
             uid: m.uid(),
         }
     }
+    /// Bind an already independently checked inode without serializing raw
+    /// device/inode/UID data in the runtime checkpoint wire record.
+    #[cfg(feature = "turso-origin-audit")]
+    pub(crate) fn checkpoint_fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"anatase-control-inode-v1");
+        h.update(self.dev.to_le_bytes());
+        h.update(self.ino.to_le_bytes());
+        h.update(self.uid.to_le_bytes());
+        h.finalize().into()
+    }
     pub(crate) fn directory(path: &Path) -> Result<Self> {
         let m = fs::symlink_metadata(path)?;
         ensure!(

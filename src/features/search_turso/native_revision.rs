@@ -46,6 +46,13 @@ pub(super) enum SourceIdentity {
         source: crate::db::ActualFull66RevisionSource,
         admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
     },
+    /// Repeated authored synthetic owner only. Its exact current checkpoint
+    /// and in-flight phase are independently retained by the real controller.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ActualFull66V4Owner {
+        source: crate::db::ActualFull66RevisionSource,
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    },
 }
 
 impl SourceIdentity {
@@ -74,6 +81,15 @@ impl SourceIdentity {
                 );
                 identity(conn, snapshot, capture).await
             }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualFull66V4Owner { source, owner } => {
+                owner.revalidate_inflight()?;
+                ensure!(
+                    source.matches_origin(snapshot, capture),
+                    "actual v4 full66 revision origin mismatch"
+                );
+                identity(conn, snapshot, capture).await
+            }
             #[cfg(all(test, feature = "turso-ops"))]
             Self::AuditedProjection(proof) | Self::AuditedPersonal { proof, .. } => {
                 ensure!(
@@ -99,6 +115,10 @@ impl SourceIdentity {
         if let Self::ActualFull66MockOwner { source, .. } = self {
             source.verify_mock_owner_on(conn).await?;
         }
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        if let Self::ActualFull66V4Owner { owner, .. } = self {
+            owner.verify_expected_owner_on(conn).await?;
+        }
         // Both readers and writers refuse after a raw source mutation which
         // advanced the personal epoch without a matching aggregate delta.
         #[cfg(all(test, feature = "turso-ops"))]
@@ -111,7 +131,9 @@ impl SourceIdentity {
         match self {
             Self::Imported => None,
             #[cfg(all(feature = "turso-origin-audit", unix))]
-            Self::ActualFull66ReadOnly(_) | Self::ActualFull66MockOwner { .. } => None,
+            Self::ActualFull66ReadOnly(_)
+            | Self::ActualFull66MockOwner { .. }
+            | Self::ActualFull66V4Owner { .. } => None,
             #[cfg(all(test, feature = "turso-ops"))]
             Self::AuditedProjection(proof) | Self::AuditedPersonal { proof, .. } => {
                 Some(proof.receipt_sha256())
@@ -122,9 +144,9 @@ impl SourceIdentity {
         match self {
             Self::Imported => true,
             #[cfg(all(feature = "turso-origin-audit", unix))]
-            Self::ActualFull66ReadOnly(source) | Self::ActualFull66MockOwner { source, .. } => {
-                source.scope_chat() == scope
-            }
+            Self::ActualFull66ReadOnly(source)
+            | Self::ActualFull66MockOwner { source, .. }
+            | Self::ActualFull66V4Owner { source, .. } => source.scope_chat() == scope,
             #[cfg(all(test, feature = "turso-ops"))]
             Self::AuditedProjection(proof) | Self::AuditedPersonal { proof, .. } => {
                 proof.scope() == scope
@@ -155,6 +177,58 @@ impl RevisionToken {
         let mut expected = activation.clone();
         expected.revision = self.revision;
         self == &expected && self.revision >= activation.revision
+    }
+
+    /// Match the independent actual full66 origin, never a partial
+    /// projection token. The exact initial token must additionally be
+    /// independently pinned, including its source schema and environment.
+    #[cfg(feature = "turso-origin-audit")]
+    pub(crate) fn matches_actual_full66_origin(
+        &self,
+        epoch: &str,
+        snapshot: &str,
+        capture: i64,
+        program: &str,
+    ) -> bool {
+        self.epoch == epoch
+            && self.snapshot_id == snapshot
+            && self.capture_seq == capture
+            && self.program_sha256 == program
+            && valid_hex(epoch, 32)
+            && valid_hex(snapshot, 64)
+            && valid_hex(program, 64)
+            && valid_hex(&self.source_schema_sha256, 64)
+            && self.capture_seq >= 0
+            && self.schema_cookie >= 0
+            && self.mode == "wal"
+            && self.projection_receipt_sha256.is_none()
+            && self.revision >= 0
+    }
+
+    /// Same exact source/program/schema/epoch identity, nonregressing
+    /// revision; the independent initial token includes cookie and mode.
+    #[cfg(feature = "turso-origin-audit")]
+    pub(crate) fn preserves_exact_epoch(&self, prior: &Self) -> bool {
+        let mut expected = prior.clone();
+        expected.revision = self.revision;
+        self == &expected && self.revision >= prior.revision
+    }
+
+    /// One source transaction may bump multiple triggers, but cannot
+    /// change its reviewed lineage or leave the revision unchanged.
+    #[cfg(feature = "turso-origin-audit")]
+    pub(crate) fn advances_exact_epoch(&self, prior: &Self) -> bool {
+        self.preserves_exact_epoch(prior) && self.revision > prior.revision
+    }
+
+    /// Compute the exact expected successor for a single source-row
+    /// mutation; caller must independently verify it against the retained
+    /// actual held transaction. This is not a readback or owner capability.
+    #[cfg(feature = "turso-origin-audit")]
+    pub(crate) fn expected_single_source_advance(&self) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        next.revision = next.revision.checked_add(1).context("source revision exhausted")?;
+        Ok(next)
     }
 
     pub(crate) const fn revision(&self) -> i64 {
@@ -392,7 +466,8 @@ fn extra_source_trigger_names(source: &SourceIdentity, table: &str) -> BTreeSet<
     }
     #[cfg(all(feature = "turso-origin-audit", unix))]
     if let SourceIdentity::ActualFull66ReadOnly(actual)
-    | SourceIdentity::ActualFull66MockOwner { source: actual, .. } = source
+    | SourceIdentity::ActualFull66MockOwner { source: actual, .. }
+    | SourceIdentity::ActualFull66V4Owner { source: actual, .. } = source
     {
         return authored_trigger_names(actual.canonical_objects(), table);
     }
@@ -495,7 +570,8 @@ async fn verify_program(conn: &Connection, source: &SourceIdentity) -> anyhow::R
     // independently checks every revision object and expected triggers.
     #[cfg(all(feature = "turso-origin-audit", unix))]
     if let SourceIdentity::ActualFull66ReadOnly(actual)
-    | SourceIdentity::ActualFull66MockOwner { source: actual, .. } = source
+    | SourceIdentity::ActualFull66MockOwner { source: actual, .. }
+    | SourceIdentity::ActualFull66V4Owner { source: actual, .. } = source
     {
         return Ok(actual.program_sha256().to_owned());
     }
@@ -614,7 +690,9 @@ async fn install(
     ensure!(
         !matches!(
             &source,
-            SourceIdentity::ActualFull66ReadOnly(_) | SourceIdentity::ActualFull66MockOwner { .. }
+            SourceIdentity::ActualFull66ReadOnly(_)
+                | SourceIdentity::ActualFull66MockOwner { .. }
+                | SourceIdentity::ActualFull66V4Owner { .. }
         ),
         "actual initialized source cannot install revision program"
     );
@@ -773,7 +851,7 @@ pub(crate) async fn validate_actual_initial_revision(
 pub(crate) async fn verify_actual_full66_initialized_on(
     tx: &turso::transaction::Transaction<'_>,
     actual: crate::db::ActualFull66RevisionSource,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, RevisionToken)> {
     let source = SourceIdentity::ActualFull66ReadOnly(actual);
     let program = verify_program(tx, &source).await?;
     let token = token_on(tx, &program, &source).await?;
@@ -788,7 +866,7 @@ pub(crate) async fn verify_actual_full66_initialized_on(
             && token.projection_receipt_sha256.is_none(),
         "actual initialized revision token mismatch"
     );
-    actual.verification_digest(&token)
+    Ok((actual.verification_digest(&token)?, token))
 }
 
 /// Constant-size token reads bound to an exact checked schema. Normal DDL
@@ -829,6 +907,11 @@ impl RevisionGate {
             admission.revalidate()?;
             conn.execute("PRAGMA foreign_keys=ON", ()).await?;
         }
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        if let SourceIdentity::ActualFull66V4Owner { owner, .. } = &source {
+            owner.revalidate_inflight()?;
+            conn.execute("PRAGMA foreign_keys=ON", ()).await?;
+        }
         conn.execute("BEGIN", ()).await?;
         let attempted = async {
             #[cfg(all(feature = "turso-origin-audit", unix))]
@@ -840,6 +923,16 @@ impl RevisionGate {
                 admission.revalidate()?;
                 actual.verify_cold_schema_on(&conn).await?;
                 actual.verify_initialized_owner_on(&conn).await?;
+            }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            if let SourceIdentity::ActualFull66V4Owner {
+                source: actual,
+                owner,
+            } = &source
+            {
+                owner.revalidate_inflight()?;
+                actual.verify_cold_schema_on(&conn).await?;
+                owner.verify_expected_owner_on(&conn).await?;
             }
             let program_sha256 = verify_program(&conn, &source).await?;
             #[cfg(all(test, feature = "turso-ops"))]
@@ -878,6 +971,24 @@ impl RevisionGate {
                     "actual mock initial revision mismatch"
                 );
                 admission.revalidate()?;
+            }
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            if let SourceIdentity::ActualFull66V4Owner {
+                source: actual,
+                owner,
+            } = &source
+            {
+                ensure!(
+                    token == owner.expected_revision()?
+                        && token.matches_actual_full66_origin(
+                            actual.revision_epoch(),
+                            snapshot,
+                            capture,
+                            actual.program_sha256()
+                        ),
+                    "actual v4 current revision mismatch"
+                );
+                owner.revalidate_inflight()?;
             }
             let cookie = schema_cookie(&conn).await?;
             anyhow::Ok((token, cookie))
@@ -933,6 +1044,26 @@ impl RevisionGate {
     ) -> bool {
         matches!(&self.source, SourceIdentity::ActualFull66MockOwner { admission, .. } if std::sync::Arc::ptr_eq(admission, expected))
     }
+    /// Recheck the retained initial token inside the same actual receipt
+    /// transaction before any mutation. A repeated owner must later supply
+    /// its separately qualified current token, never reset to this one.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn require_actual_mock_initial_revision_on(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<RevisionToken> {
+        ensure!(
+            matches!(&self.source, SourceIdentity::ActualFull66MockOwner { .. }),
+            "actual receipt requires retained mock gate"
+        );
+        let token = self.in_snapshot(conn).await?;
+        ensure!(
+            token == self.initial,
+            "actual receipt initial revision changed"
+        );
+        Ok(token)
+    }
+
     #[cfg(all(feature = "turso-origin-audit", unix))]
     pub(crate) async fn actual_mock_effect_revision_on(
         &self,
@@ -949,6 +1080,85 @@ impl RevisionGate {
         );
         Ok(token)
     }
+    /// The caller already owns an active exact v4 in-flight operation.
+    /// No path, initial reseal, old mock state, or arbitrary token can open
+    /// this gate; it is not a general serving/search readiness capability.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn open_actual_v4_owner(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    ) -> anyhow::Result<Self> {
+        owner.revalidate_inflight()?;
+        let source = owner.revision_source()?;
+        let native = owner.db().clone();
+        let snapshot = source.snapshot().to_owned();
+        let capture = source.capture();
+        Self::open_bound(
+            native,
+            &snapshot,
+            capture,
+            SourceIdentity::ActualFull66V4Owner { source, owner },
+        )
+        .await
+    }
+
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn matches_actual_v4(
+        &self,
+        expected: &std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    ) -> bool {
+        matches!(&self.source, SourceIdentity::ActualFull66V4Owner { owner, .. } if std::sync::Arc::ptr_eq(owner, expected))
+    }
+
+    /// The pre-effect token must equal the independently retained current
+    /// checkpoint, including revision, not merely the original genesis.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn require_actual_v4_revision_on(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<RevisionToken> {
+        let SourceIdentity::ActualFull66V4Owner { owner, .. } = &self.source else {
+            anyhow::bail!("actual receipt requires retained v4 gate");
+        };
+        let token = self.in_snapshot(conn).await?;
+        ensure!(
+            token == self.initial && token == owner.expected_revision()?,
+            "actual v4 predecessor revision changed"
+        );
+        Ok(token)
+    }
+
+    /// After the real archive effect but before cursor CAS, the held
+    /// transaction has advanced personal/revision state. Do not call the
+    /// predecessor-personal checker here or adopt a database-derived prior.
+    /// The receipt transaction separately verifies exact personal delta,
+    /// terminal receipt and cursor CAS before conclusive commit.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn actual_v4_effect_revision_on(
+        &self,
+        conn: &Connection,
+    ) -> anyhow::Result<RevisionToken> {
+        let SourceIdentity::ActualFull66V4Owner { owner, .. } = &self.source else {
+            anyhow::bail!("actual effect requires retained v4 gate");
+        };
+        owner.revalidate_inflight()?;
+        let prior = owner.expected_revision()?;
+        ensure!(
+            prior == self.initial && schema_cookie(conn).await? == self.schema_cookie,
+            "actual v4 effect predecessor changed"
+        );
+        let token = read_revision_token(conn, &self.initial.program_sha256, None).await?;
+        self.source
+            .verify_origin(conn, &token.snapshot_id, token.capture_seq)
+            .await?;
+        verify_revision_environment(conn, &token).await?;
+        ensure!(
+            token.advances_exact_epoch(&prior),
+            "actual v4 archive revision did not advance exact lineage"
+        );
+        owner.revalidate_inflight()?;
+        Ok(token)
+    }
+
     /// Installation is callable only through the staged readiness activation
     /// path, which performs initial full comparison before and after the
     /// atomic trigger install. Runtime starts never call it automatically.
@@ -1133,6 +1343,13 @@ impl RevisionGate {
                 && token.revision >= self.initial.revision,
             "native revision epoch/pin regressed"
         );
+        #[cfg(all(feature = "turso-origin-audit", unix))]
+        if let SourceIdentity::ActualFull66V4Owner { owner, .. } = &self.source {
+            ensure!(
+                token == self.initial && token == owner.expected_revision()?,
+                "actual v4 current revision differs from retained predecessor"
+            );
+        }
         Ok(token)
     }
     /// Live personal/statistics reads use the source's same SQL snapshot,

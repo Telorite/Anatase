@@ -3188,6 +3188,20 @@ async fn mock_archive_pg_and_staged_turso() {
         .await
         .is_err()
     );
+    // The state installation and newly derived inbox are the exact same
+    // selected Arc, not a separately opened handle or merely the same file.
+    let derived = rejected_state.archive_ingress.bound_inbox();
+    let (InboxStore::Turso(bound), InboxStore::Turso(derived)) = (&rejected_state.inbox, &derived)
+    else {
+        panic!("expected selected native inbox pair");
+    };
+    assert!(std::sync::Arc::ptr_eq(bound, derived));
+    assert!(
+        rejected_state
+            .archive_ingress
+            .check_binding(&rejected_state.inbox, rejected_state.archive_bot_id)
+            .is_ok()
+    );
     // Native archive/inbox identities cannot be changed independently.
     let mut mismatch = rejected_state.clone();
     mismatch.inbox = InboxStore::Postgres(closed_pool());

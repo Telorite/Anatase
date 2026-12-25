@@ -19,7 +19,10 @@ mod archive_row;
 pub(crate) mod ingress_store;
 #[cfg(all(test, feature = "turso-ops"))]
 pub(crate) mod linked_refresh_native;
-#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 pub(crate) mod profile_refresh_native;
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub(crate) use archive_row::embedded::enable_archive_fk;

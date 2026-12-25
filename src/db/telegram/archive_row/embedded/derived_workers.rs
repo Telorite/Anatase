@@ -722,6 +722,23 @@ impl TursoArchiveRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         self.require_layout(&tx).await?;
+        let (jobs, _) = self
+            .claim_gemma2_matching_on(&tx, batch_size, expired)
+            .await?;
+        tx.commit().await?;
+        Ok(jobs)
+    }
+
+    /// The exact existing selection/update kernel under a caller-held
+    /// immediate writer transaction. The selected wrapper keeps its old
+    /// commit (including ignored rows) and separate expired fallback.
+    /// Count all changed candidates, not only returned eligible jobs.
+    async fn claim_gemma2_matching_on(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        batch_size: usize,
+        expired: bool,
+    ) -> anyhow::Result<(Vec<EmbeddingJob>, usize)> {
         let now = now_micros()?;
         let timestamp = time_text(now);
         // Same pending-first / expired fallback and batch clamp as source.
@@ -758,11 +775,11 @@ impl TursoArchiveRepository {
             });
         }
         drop(rows);
+        let selected = candidates.len();
         if candidates.is_empty() {
-            tx.commit().await?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), selected));
         }
-        let count = i64::try_from(candidates.len())?;
+        let count = i64::try_from(selected)?;
         let changed=tx.execute("UPDATE telegram_gemma2_claim_clock SET generation=generation+?1 WHERE singleton=1 AND generation<=9223372036854775807-?1",(count,)).await?;
         ensure!(changed == 1, "native Gemma2 clock missing or exhausted");
         let mut clock = tx
@@ -828,8 +845,7 @@ impl TursoArchiveRepository {
                 });
             }
         }
-        tx.commit().await?;
-        Ok(jobs)
+        Ok((jobs, selected))
     }
 
     pub(crate) async fn mark_gemma2_ready(
@@ -872,12 +888,32 @@ impl TursoArchiveRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         self.require_layout(&tx).await?;
+        let result = self
+            .finalize_gemma2_on(&tx, job, embedding, model, failure)
+            .await?;
+        if result == CasResult::LeaseLost {
+            tx.rollback().await?;
+        } else {
+            tx.commit().await?;
+        }
+        Ok(result)
+    }
+
+    /// The same claim-generation/attempt/parent revision CAS, with the
+    /// surrounding immediate transaction and commit owned by the caller.
+    async fn finalize_gemma2_on(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        job: &EmbeddingJob,
+        embedding: Option<String>,
+        model: Option<&str>,
+        failure: Option<&str>,
+    ) -> anyhow::Result<CasResult> {
         let now = now_micros()?;
         let timestamp = time_text(now);
         let mut owned=tx.query("SELECT 1 FROM telegram_message_embeddings_gemma2 WHERE chat_id=? AND message_id=? AND status='processing' AND attempts=? AND claim_generation=?",(job.chat_id,i64::from(job.message_id),i64::from(job.attempts),job.claim_generation)).await?;
         if owned.next().await?.is_none() {
             drop(owned);
-            tx.rollback().await?;
             return Ok(CasResult::LeaseLost);
         }
         ensure!(
@@ -922,11 +958,101 @@ impl TursoArchiveRepository {
             changed == 1,
             "native Gemma2 generation unexpectedly lost inside writer transaction"
         );
-        tx.commit().await?;
         Ok(if current {
             CasResult::Applied
         } else {
             CasResult::Stale
         })
+    }
+
+    /// Create exactly the same ephemeral full66 repository for one real
+    /// synthetic worker transition. The controller owns the active worker
+    /// phase, the same DB's immediate transaction, and subsequent conclusive
+    /// checkpoint. No generic worker repository or provider escapes.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    async fn actual_v4_gemma_repository_on(
+        owner: &std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        personal: crate::db::personal_words::Activation,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        config: &Config,
+    ) -> anyhow::Result<Self> {
+        owner.require_worker_transition()?;
+        let floors = owner.require_plain_text_archive_config(config)?;
+        ensure!(
+            personal.matches_actual_v4(owner)
+                && revision.matches_actual_v4(owner)
+                && personal.chat() == floors.0
+                && config.chat_retrieval_embedding_model
+                    == crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID,
+            "actual v4 Gemma2 worker owner/model mismatch"
+        );
+        let repo = Self::actual_full66_ephemeral_repository(owner.db(), floors, personal, revision);
+        repo.require_gemma2_worker()?;
+        repo.require_layout(tx).await?;
+        Ok(repo)
+    }
+
+    /// Exactly one eligible actual synthetic claim, using existing pending
+    /// then expired ordering. The actual first worker transition cannot
+    /// publish an ignored-row mutation as an eligible job or silently skip
+    /// an earlier candidate. If selected is ineligible, caller rolls back.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn claim_actual_v4_gemma_on(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        personal: crate::db::personal_words::Activation,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        config: &Config,
+    ) -> anyhow::Result<Vec<EmbeddingJob>> {
+        let repo =
+            Self::actual_v4_gemma_repository_on(&owner, personal, revision, tx, config).await?;
+        let (mut jobs, mut selected) = repo.claim_gemma2_matching_on(tx, 1, false).await?;
+        if selected == 0 {
+            (jobs, selected) = repo.claim_gemma2_matching_on(tx, 1, true).await?;
+        }
+        ensure!(
+            selected == 1 && jobs.len() == 1,
+            "actual v4 Gemma2 claim requires one eligible existing queue candidate"
+        );
+        owner.require_worker_transition()?;
+        Ok(jobs)
+    }
+
+    /// Deterministic vector preparation occurs outside this writer
+    /// transaction after the separately published claim. The caller retains
+    /// the exact opaque claim token and validates ready outcome/readback;
+    /// this adapter never creates a provider or publishes a checkpoint.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn finalize_actual_v4_gemma_on(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        personal: crate::db::personal_words::Activation,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        config: &Config,
+        job: &EmbeddingJob,
+        values: &[f32],
+        model: &str,
+    ) -> anyhow::Result<CasResult> {
+        ensure!(
+            model == crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID
+                && config.chat_retrieval_embedding_model == model,
+            "actual v4 Gemma2 ready model mismatch"
+        );
+        let embedding = pgvector_literal_for_dimensions(values, CHAT_EMBEDDING_DIMENSIONS)?;
+        let repo =
+            Self::actual_v4_gemma_repository_on(&owner, personal, revision, tx, config).await?;
+        ensure!(
+            job.chat_id == repo.chat_id,
+            "foreign native Gemma2 lease scope"
+        );
+        if job.claim_generation <= 0 {
+            return Ok(CasResult::LeaseLost);
+        }
+        let result = repo
+            .finalize_gemma2_on(tx, job, Some(embedding), Some(model), None)
+            .await?;
+        owner.require_worker_transition()?;
+        Ok(result)
     }
 }

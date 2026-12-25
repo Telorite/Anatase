@@ -6,8 +6,8 @@ use super::{
         ERROR_ADDRESS_MISSING, ERROR_REJECTED, ERROR_RETRY_EXHAUSTED, ERROR_UNKNOWN, StatsKeyFacts,
         check_intent_key, command_digest, text_digest, validate_intent_state, verify_payload_facts,
     },
-    repo::{TopMessage, TopWordUserRow, rolling_ranking_window_at},
-    turso::{editorial_day, ranked_message_users_current, top_word_users_current},
+    repo::{TopMessage, TopWordUserRow},
+    turso::{ranked_message_users_current, ranked_period_window_at, top_word_users_current},
     types::RankingLookback,
 };
 use crate::{
@@ -535,7 +535,7 @@ impl AppState {
             "combined personal report owner/program required"
         );
         let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(clock);
-        let (archive, inbox) =
+        let (archive, _) =
             crate::db::telegram::ingress_store::ArchiveIngressStore::open_native_composed_reader(
                 reader,
                 &self.config,
@@ -546,8 +546,7 @@ impl AppState {
                 clock.clone(),
             )
             .await?;
-        self.archive_ingress = archive;
-        self.inbox = inbox;
+        self.replace_bound_repositories(archive)?;
         let voice_clock = clock.clone();
         self.bind_staged_composed_voice(reader, chat, move || voice_clock())
             .await?;
@@ -1205,11 +1204,7 @@ impl NativeTopWordStage {
         conn.execute("BEGIN", ()).await?;
         self.validate_projection(&conn).await?;
         let end = (self.clock)();
-        let zone = teloxide::utils::time::TimeContext::from_name("Europe/Moscow")?;
-        let day = editorial_day(&zone, end)?;
-        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        let window =
-            rolling_ranking_window_at(end, day.signed_duration_since(epoch).num_days(), period)?;
+        let window = ranked_period_window_at(end, period)?;
         let rows = ranked_message_users_current(&conn, chat, limit, false, Some(window)).await?;
         conn.execute("COMMIT", ()).await?;
         Ok(rows)

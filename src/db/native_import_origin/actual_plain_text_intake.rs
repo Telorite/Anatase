@@ -1,13 +1,13 @@
-//! Narrow actual initial mock intake transaction. No production constructor
-//! for the ordered observation exists until the exact Telorite observed
-//! response/guarded adapter and independent request-time cursor are linked.
-//! No handler effect, terminal resolution, request permit or wire ACK here.
+//! Actual receipt-aware plain-text storage transaction. The current caller
+//! is the independently admitted initial synthetic owner, using genuine
+//! Telorite response observations. No generic inbox, production startup,
+//! request permission or wire ACK comes from this storage interface.
 use super::*;
 
-/// Private retained response facts. A future adapter must derive these only
-/// from the actually received validated response, exact request-time pinned
-/// cursor and its retained ordinal; never reconstruct from numeric IDs or
-/// current inbox rows. Until then only the isolated test creates it.
+/// Private retained response facts. The actual adapter derives them from the
+/// validated observed response and the independently expected request cursor,
+/// never numerical IDs or current inbox rows. A later multi-update owner must
+/// retain the request-time cursor separately from its advancing current one.
 struct OrderedPlainTextObservation<'a> {
     request_identity: &'a CursorIdentity,
     request_offset: i64,
@@ -24,7 +24,72 @@ enum Position {
     Fresh,
     EquivalentReplay,
 }
-impl OrderedPlainTextObservation<'_> {
+#[cfg(unix)]
+fn require_initial_observation_descriptor(
+    request: teloxide::update_listeners::DurablePollRequest,
+    ordinal: usize,
+    count: usize,
+) -> Result<()> {
+    ensure!(
+        request.offset == 0
+            && !request.final_ack
+            && request.timeout == Some(0)
+            && ordinal == 0
+            && count == 1,
+        "actual initial mock observation descriptor mismatch"
+    );
+    Ok(())
+}
+
+impl<'a> OrderedPlainTextObservation<'a> {
+    /// A genuine Telorite response object is privately constructed by its
+    /// polling stream, not by this storage caller. Current genesis lane is
+    /// intentionally one response/one ordinal. The caller has separately
+    /// checked this exact descriptor against the request permit ledger.
+    #[cfg(unix)]
+    fn initial(
+        expected: &ExpectedCursor<'a>,
+        observation: &'a teloxide::update_listeners::DurablePollObservation,
+        received_at: i64,
+    ) -> Result<Self> {
+        let request = observation.request();
+        require_initial_observation_descriptor(
+            request,
+            observation.ordinal(),
+            observation.ordered_update_ids().len(),
+        )?;
+        Ok(Self {
+            request_identity: expected.identity,
+            request_offset: request.offset,
+            request_serial: 0,
+            request_checkpoint: expected.checkpoint_sha256,
+            ordered_ids: observation.ordered_update_ids(),
+            ordinal: observation.ordinal(),
+            update: observation.update(),
+            received_at,
+        })
+    }
+
+    /// One genuine singleton response from the exact pre-request v4
+    /// checkpoint. No numeric ordering or reconstructed batch authority.
+    #[cfg(unix)]
+    fn retained_singleton(
+        expected: &ExpectedCursor<'a>, request_offset: i64, request_serial: i64,
+        observation: &'a teloxide::update_listeners::DurablePollObservation,
+        received_at: i64,
+    ) -> Result<Self> {
+        let request = observation.request();
+        ensure!(request.offset == request_offset && !request.final_ack && request.timeout == Some(0)
+            && observation.ordinal() == 0 && observation.ordered_update_ids().len() == 1,
+            "actual retained synthetic singleton descriptor mismatch");
+        Ok(Self {
+            request_identity: expected.identity, request_offset, request_serial,
+            request_checkpoint: expected.checkpoint_sha256,
+            ordered_ids: observation.ordered_update_ids(), ordinal: observation.ordinal(),
+            update: observation.update(), received_at,
+        })
+    }
+
     fn current_position(
         &self,
         current: &CursorState,
@@ -281,10 +346,22 @@ async fn apply_cursor_on(
     Ok(())
 }
 
-/// Conclusive same-transaction plain-text commit; no wire permit and no
-/// retained admission/DB capability (avoids a controller reference cycle).
+/// Readback facts produced under the actual held transaction. They are
+/// deliberately not a committed receipt and cannot escape to the owner.
 #[cfg(unix)]
-pub(in crate::db::native_import_origin) struct CommittedPlainText {
+enum RetainedProofOwner {
+    MockV3(std::sync::Weak<crate::db::MockRuntimeAdmission>),
+    SyntheticV4(std::sync::Weak<crate::db::ActualSyntheticRuntimeOwner>),
+}
+#[cfg(unix)]
+struct PlainTextProof {
+    retained_owner: RetainedProofOwner,
+    index_receipt_sha256: String,
+    identity: CursorIdentity,
+    predecessor_control_sha256: String,
+    previous_revision: crate::features::search_turso::native_revision::RevisionToken,
+    previous_personal_epoch: i64,
+    terminal_digest_sha256: [u8; 32],
     advance: CursorAdvance,
     source: crate::db::ActualFull66RevisionSource,
     update: Update,
@@ -293,14 +370,92 @@ pub(in crate::db::native_import_origin) struct CommittedPlainText {
     personal_epoch: i64,
     personal_effect: crate::db::personal_words::ActualMockPersonalEffect,
 }
+/// Opaque proof of conclusive same-held-transaction commit; no request
+/// permit and no retained admission/DB capability. The only constructor is
+/// the successful commit below; precommit readback cannot produce this type.
+#[cfg(unix)]
+pub(in crate::db::native_import_origin) struct CommittedPlainText(PlainTextProof);
 #[cfg(unix)]
 impl CommittedPlainText {
     pub(in crate::db::native_import_origin) fn cursor_advance(&self) -> &CursorAdvance {
-        &self.advance
+        &self.0.advance
+    }
+    /// Same live retained owner field, not reopened DB path or clone.
+    /// Weak avoids a cycle because the admission retains this proof.
+    pub(in crate::db::native_import_origin) fn same_retained_db(
+        &self,
+        db: &turso::Database,
+    ) -> bool {
+        match &self.0.retained_owner {
+            RetainedProofOwner::MockV3(owner) =>
+                owner.upgrade().is_some_and(|owner| std::ptr::eq(owner.db(), db)),
+            RetainedProofOwner::SyntheticV4(owner) =>
+                owner.upgrade().is_some_and(|owner| std::ptr::eq(owner.db(), db)),
+        }
+    }
+    pub(in crate::db::native_import_origin) fn require_retained_index(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        match &self.0.retained_owner {
+            RetainedProofOwner::MockV3(owner) =>
+                owner.upgrade().context("actual committed owner no longer retained")?.require_retained_index(path),
+            RetainedProofOwner::SyntheticV4(owner) =>
+                owner.upgrade().context("actual committed owner no longer retained")?.require_retained_index(path),
+        }
+    }
+    pub(in crate::db::native_import_origin) fn owner_receipt_sha256(&self) -> &str {
+        &self.0.source.owner_receipt_sha256
+    }
+    pub(in crate::db::native_import_origin) fn index_receipt_sha256(&self) -> &str {
+        &self.0.index_receipt_sha256
+    }
+    pub(in crate::db::native_import_origin) fn identity(&self) -> &CursorIdentity {
+        &self.0.identity
+    }
+    pub(in crate::db::native_import_origin) fn predecessor_control_sha256(&self) -> &str {
+        &self.0.predecessor_control_sha256
+    }
+    pub(in crate::db::native_import_origin) fn previous_revision(
+        &self,
+    ) -> &crate::features::search_turso::native_revision::RevisionToken {
+        &self.0.previous_revision
+    }
+    pub(in crate::db::native_import_origin) fn revision(
+        &self,
+    ) -> &crate::features::search_turso::native_revision::RevisionToken {
+        &self.0.revision
+    }
+    pub(in crate::db::native_import_origin) fn previous_personal_epoch(&self) -> i64 {
+        self.0.previous_personal_epoch
+    }
+    pub(in crate::db::native_import_origin) fn personal_epoch(&self) -> i64 {
+        self.0.personal_epoch
+    }
+    pub(in crate::db::native_import_origin) fn update_id(&self) -> u32 {
+        self.0.update.id.0
+    }
+    pub(in crate::db::native_import_origin) fn matches_update(&self, update: &Update) -> Result<bool> {
+        Ok(serde_json::to_value(&self.0.update)? == serde_json::to_value(update)?)
+    }
+    pub(in crate::db::native_import_origin) fn terminal_digest_sha256(&self) -> [u8; 32] {
+        self.0.terminal_digest_sha256
     }
     pub(in crate::db::native_import_origin) fn effect_receipt_summary(
         &self,
     ) -> Result<serde_json::Value> {
+        self.0.effect_receipt_summary()
+    }
+    pub(in crate::db::native_import_origin) async fn verify_committed_on(
+        &self,
+        conn: &turso::Connection,
+    ) -> Result<()> {
+        self.0.verify_on(conn).await
+    }
+}
+#[cfg(unix)]
+impl PlainTextProof {
+    fn effect_receipt_summary(&self) -> Result<serde_json::Value> {
         Ok(serde_json::json!({
             "old_cursor_sha256":self.advance.old_checkpoint_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>(),
             "old_offset":self.advance.old_offset,
@@ -314,17 +469,20 @@ impl CommittedPlainText {
             "personal_epoch":self.personal_epoch
         }))
     }
-    pub(in crate::db::native_import_origin) async fn verify_committed_on(
-        &self,
-        conn: &turso::Connection,
-    ) -> Result<()> {
+    async fn verify_on(&self, conn: &turso::Connection) -> Result<()> {
         verify_immutable_genesis_owner_on(conn, &self.source.owner).await?;
         let current = read_on(conn).await?;
         ensure!(
-            current.digest()? == self.advance.next_checkpoint_sha256,
+            current.identity == self.identity
+                && current.digest()? == self.advance.next_checkpoint_sha256,
             "actual committed cursor differs"
         );
         verify_terminal_on(conn, &current.identity, &self.update, &self.completed).await?;
+        ensure!(
+            terminal_digest_sha256(&current.identity, &self.update, &self.completed)?
+                == self.terminal_digest_sha256,
+            "actual terminal digest differs"
+        );
         crate::db::telegram::TursoArchiveRepository::verify_actual_mock_first_text_on(
             conn,
             &self.update,
@@ -349,6 +507,37 @@ impl CommittedPlainText {
         .await?;
         Ok(())
     }
+}
+
+/// Digest of the exact scoped canonical payload and terminal state already
+/// checked by verify_terminal_on, not an independently supplied receipt.
+/// The tuple has fixed order and binds the whole owner identity (including
+/// source/profile/epoch), claim state, completion and inbox terminal state.
+fn terminal_digest_sha256(
+    id: &CursorIdentity,
+    update: &Update,
+    completed: &str,
+) -> Result<[u8; 32]> {
+    let (_, payload) = crate::db::inbox::canonical_inbox_update(update)?;
+    let mut hash = Sha256::new();
+    hash.update(b"anatase-actual-terminal-plain-text-v1");
+    hash.update(serde_json::to_vec(&(
+        id,
+        update.id.0,
+        payload,
+        completed,
+        (
+            "message",
+            "inbox",
+            "applied",
+            1_i64,
+            id.generation,
+            1_i64,
+            0_i64,
+        ),
+        ("message", "done", 0_i64, Option::<String>::None),
+    ))?);
+    Ok(hash.finalize().into())
 }
 
 async fn verify_terminal_on(
@@ -386,90 +575,294 @@ async fn verify_terminal_on(
     Ok(())
 }
 
-/// Explicit initial mock lane. The caller must pass the retained actual
-/// synthetic observation from the independently controlled fixture (not a
-/// reconstructed inbox row). No production observer or request permit.
+/// The actual receipt inbox binds the existing retained owner and its real
+/// archive/personal/revision repositories. It deliberately is not an
+/// InboxStore::Turso and exposes no generic record/done/failure/replay/prune
+/// API. A future runtime state can bind this receipt path only after a real
+/// repeated owner checkpoint contract is independently qualified.
 #[cfg(unix)]
-pub(in crate::db::native_import_origin) async fn apply_mock_plain_text(
-    admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
-    config: &crate::config::Config,
-    update: &Update,
-    ordered_ids: &[UpdateId],
-    received_at: i64,
-) -> Result<()> {
-    use super::super::MockPlainStage as Stage;
-    use crate::features::search_turso::native_revision::RevisionGate;
-    let now = chrono::Utc::now().timestamp();
-    let source = admission.revision_source().context(Stage::Activation)?;
-    let personal = crate::db::personal_words::Activation::from_actual_mock(admission.clone())
-        .await
-        .context(Stage::Activation)?;
-    let revision = std::sync::Arc::new(
-        RevisionGate::open_actual_mock_owner(admission.clone())
+enum ActualReceiptOwner {
+    MockV3(std::sync::Arc<crate::db::MockRuntimeAdmission>),
+    SyntheticV4(std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>),
+}
+#[cfg(unix)]
+impl ActualReceiptOwner {
+    fn db(&self) -> &turso::Database {
+        match self { Self::MockV3(owner) => owner.db(), Self::SyntheticV4(owner) => owner.db() }
+    }
+    fn weak(&self) -> RetainedProofOwner {
+        match self {
+            Self::MockV3(owner) => RetainedProofOwner::MockV3(std::sync::Arc::downgrade(owner)),
+            Self::SyntheticV4(owner) => RetainedProofOwner::SyntheticV4(std::sync::Arc::downgrade(owner)),
+        }
+    }
+    fn index_receipt_sha256(&self) -> &str {
+        match self { Self::MockV3(owner) => owner.index_receipt_sha256(), Self::SyntheticV4(owner) => owner.index_receipt_sha256() }
+    }
+    fn revalidate_for_commit(&self) -> Result<()> {
+        match self { Self::MockV3(owner) => owner.revalidate(), Self::SyntheticV4(owner) => owner.require_observed_transition() }
+    }
+}
+#[cfg(unix)]
+struct ActualReceiptInbox {
+    owner: ActualReceiptOwner,
+    source: crate::db::ActualFull66RevisionSource,
+    personal: crate::db::personal_words::Activation,
+    revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+}
+
+/// The preceding cursor and personal epoch are independent owner facts, not
+/// regenerated from the observed database. Only the initial controller
+/// currently supplies these. Later sequential owners need an externally
+/// retained current checkpoint and writer gate, not a local reset.
+#[cfg(unix)]
+struct PlainTextPredecessor<'a> {
+    cursor: ExpectedCursor<'a>,
+    control_sha256: &'a str,
+    personal_epoch: i64,
+    expected_revision: Option<&'a crate::features::search_turso::native_revision::RevisionToken>,
+}
+
+#[cfg(unix)]
+impl ActualReceiptInbox {
+    async fn open_initial(
+        admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+    ) -> Result<Self> {
+        use super::super::MockPlainStage as Stage;
+        use crate::features::search_turso::native_revision::RevisionGate;
+        let source = admission.revision_source().context(Stage::Activation)?;
+        let personal = crate::db::personal_words::Activation::from_actual_mock(admission.clone())
             .await
-            .context(Stage::Revision)?,
-    );
-    let guard = admission
-        .begin_plain_text_effect()
-        .await
-        .context(Stage::HeldReceipt)?;
-    let expected = guard.expected_cursor();
-    let observation = OrderedPlainTextObservation {
-        request_identity: expected.identity,
-        request_offset: 0,
-        request_serial: 0,
-        request_checkpoint: expected.checkpoint_sha256,
-        ordered_ids,
-        ordinal: 0,
-        update,
-        received_at,
-    };
-    let mut conn = admission.db().connect().context(Stage::HeldReceipt)?;
-    conn.execute("PRAGMA foreign_keys=ON", ())
-        .await
-        .context(Stage::HeldReceipt)?;
-    let tx = conn
-        .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
-        .await
-        .context(Stage::HeldReceipt)?;
-    let proof = async {
+            .context(Stage::Activation)?;
+        let revision = std::sync::Arc::new(
+            RevisionGate::open_actual_mock_owner(admission.clone())
+                .await
+                .context(Stage::Revision)?,
+        );
+        Ok(Self {
+            owner: ActualReceiptOwner::MockV3(admission),
+            source, personal, revision,
+        })
+    }
+
+    async fn open_v4(admission: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>) -> Result<Self> {
+        use super::super::MockPlainStage as Stage;
+        use crate::features::search_turso::native_revision::RevisionGate;
+        let source = admission.revision_source().context(Stage::Activation)?;
+        let personal = crate::db::personal_words::Activation::from_actual_v4(admission.clone()).await.context(Stage::Activation)?;
+        let revision = std::sync::Arc::new(RevisionGate::open_actual_v4_owner(admission.clone()).await.context(Stage::Revision)?);
+        Ok(Self { owner: ActualReceiptOwner::SyntheticV4(admission), source, personal, revision })
+    }
+
+    async fn commit_initial_observation(
+        &self,
+        config: &crate::config::Config,
+        observed: &teloxide::update_listeners::DurablePollObservation,
+        received_at: i64,
+        now: i64,
+    ) -> Result<()> {
+        use super::super::MockPlainStage as Stage;
+        // Independent, one-use retained owner still controls the entire
+        // write lifetime. Unknown/failed commit poisons via guard drop.
+        let ActualReceiptOwner::MockV3(admission) = &self.owner else {
+            anyhow::bail!("actual initial observation requires v3 mock owner")
+        };
+        let guard = admission.begin_plain_text_effect().await.context(Stage::HeldReceipt)?;
+        let predecessor = PlainTextPredecessor {
+            cursor: guard.expected_cursor(),
+            control_sha256: admission.control_state_sha256(),
+            personal_epoch: 0,
+            expected_revision: None,
+        };
+        let observation =
+            OrderedPlainTextObservation::initial(&predecessor.cursor, observed, received_at)
+                .context(Stage::Observation)?;
+        let committed = self
+            .write_held(&predecessor, &observation, config, now)
+            .await?;
+        guard
+            .finish_committed_plain_text(committed)
+            .await
+            .context(Stage::Readback)
+    }
+
+    /// Shared actual repository effect transaction: admit/claim, real archive,
+    /// terminalize, and CAS cursor LAST. Only this method commits and constructs
+    /// CommittedPlainText. A postcommit owner must separately qualify that
+    /// proof before a request permit; this method cannot ACK or serve.
+    async fn write_held(
+        &self,
+        predecessor: &PlainTextPredecessor<'_>,
+        observation: &OrderedPlainTextObservation<'_>,
+        config: &crate::config::Config,
+        now: i64,
+    ) -> Result<CommittedPlainText> {
+        use super::super::MockPlainStage as Stage;
+        let update = observation.update;
+        // Refuse the wrong operation phase before any receipt/inbox write,
+        // not only at the final commit boundary.
+        self.owner.revalidate_for_commit().context(Stage::HeldReceipt)?;
+        let mut conn = self.owner.db().connect().context(Stage::HeldReceipt)?;
+        crate::db::telegram::enable_archive_fk(&conn)
+            .await
+            .context(Stage::HeldReceipt)?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await
+            .context(Stage::HeldReceipt)?;
+        let proof = async {
         let prior = read_on(&tx).await.context(Stage::HeldReceipt)?;
-        let stored = preadmit_plain_text_inner(&tx, &expected, now, &observation, false).await.context(Stage::HeldReceipt)?;
+        prior.require_current(&predecessor.cursor, now).context(Stage::HeldReceipt)?;
+        let previous_revision = match &self.owner {
+            ActualReceiptOwner::MockV3(_) => self.revision.require_actual_mock_initial_revision_on(&tx).await,
+            ActualReceiptOwner::SyntheticV4(_) => self.revision.require_actual_v4_revision_on(&tx).await,
+        }.context(Stage::HeldReceipt)?;
+        ensure!(predecessor.expected_revision.is_none_or(|expected| expected == &previous_revision),
+            "actual retained predecessor revision differs");
+        let personal_before = crate::db::personal_words::require_actual_shared_personal_epoch(&tx, prior.identity.chat, &self.source.personal_binding).await.context(Stage::HeldReceipt)?;
+        ensure!(personal_before == predecessor.personal_epoch, "actual plain text independently expected personal epoch differs");
+        let stored = preadmit_plain_text_inner(&tx, &predecessor.cursor, now, observation, false).await.context(Stage::HeldReceipt)?;
         ensure!(stored.preadmission == Preadmission::InsertedPending, "mock effect requires genuine same-tx new pending receipt");
         let advance = stored.cursor_advance.context("mock effect missing proposed cursor")?;
         let id = i64::from(update.id.0);
         let bot = prior.identity.bot;
         ensure!(tx.execute("UPDATE telegram_ingress_receipt SET first_claimed=1,claim_generation=?,claim_serial=1,claim_open=1,phase='claimed' WHERE bot_id=? AND update_id=? AND phase='admitted' AND claim_serial=0", (prior.identity.generation,bot,id)).await? == 1, "actual mock initial claim CAS lost");
-        let personal_effect = crate::db::telegram::TursoArchiveRepository::apply_actual_mock_first_text_on(admission.clone(), personal, revision.clone(), &tx, update, config).await.context(Stage::HeldArchive)?;
+        let personal_effect = match &self.owner {
+            ActualReceiptOwner::MockV3(admission) =>
+                crate::db::telegram::TursoArchiveRepository::apply_actual_mock_first_text_on(admission.clone(), self.personal.clone(), self.revision.clone(), &tx, update, config).await,
+            ActualReceiptOwner::SyntheticV4(admission) =>
+                crate::db::telegram::TursoArchiveRepository::apply_actual_v4_first_text_on(admission.clone(), self.personal.clone(), self.revision.clone(), &tx, update, config).await,
+        }.context(Stage::HeldArchive)?;
         let completed = crate::db::turso_time::canonical_pg_timestamp(chrono::DateTime::from_timestamp(now,0).context("invalid mock completion timestamp")?)?;
         ensure!(tx.execute("UPDATE telegram_update_inbox SET status='done',processed_at=?,last_error=NULL WHERE bot_id=? AND update_id=? AND status='pending' AND attempts=0", (completed.as_str(),bot,id)).await? == 1, "actual mock inbox terminal CAS lost");
         ensure!(tx.execute("UPDATE telegram_ingress_receipt SET claim_open=0,phase='applied',completed_at=? WHERE bot_id=? AND update_id=? AND phase='claimed' AND claim_generation=? AND claim_serial=1 AND claim_open=1", (completed.as_str(),bot,id,prior.identity.generation)).await? == 1, "actual mock terminal receipt CAS lost");
         verify_terminal_on(&tx, &prior.identity, update, &completed).await.context(Stage::HeldClosure)?;
-        let token = revision.actual_mock_effect_revision_on(&tx).await.context(Stage::HeldClosure)?;
-        let personal_epoch = crate::db::personal_words::require_actual_shared_personal_epoch(&tx, prior.identity.chat, &source.personal_binding).await.context(Stage::HeldClosure)?;
-        ensure!(personal_epoch == 1, "actual mock first archive must advance shared epoch exactly once");
+        let token = match &self.owner {
+            ActualReceiptOwner::MockV3(_) => self.revision.actual_mock_effect_revision_on(&tx).await,
+            ActualReceiptOwner::SyntheticV4(_) => self.revision.actual_v4_effect_revision_on(&tx).await,
+        }.context(Stage::HeldClosure)?;
+        let personal_epoch = crate::db::personal_words::require_actual_shared_personal_epoch(&tx, prior.identity.chat, &self.source.personal_binding).await.context(Stage::HeldClosure)?;
+        ensure!(personal_epoch == predecessor.personal_epoch.checked_add(1).context("actual personal epoch overflow")?, "actual archive must advance independently expected shared epoch exactly once");
         apply_cursor_on(&tx, &prior, &advance).await.context(Stage::HeldClosure)?;
-        let proof = CommittedPlainText { advance, source, update: update.clone(), completed, revision: token, personal_epoch, personal_effect };
-        proof.verify_committed_on(&tx).await.context(Stage::Readback)?;
-        admission.revalidate()?;
+        ensure!(token.advances_exact_epoch(&previous_revision), "actual revision lineage did not strictly advance");
+        let terminal_digest_sha256 = terminal_digest_sha256(&prior.identity, update, &completed)?;
+        let proof = PlainTextProof { retained_owner: self.owner.weak(), index_receipt_sha256: self.owner.index_receipt_sha256().to_owned(), identity: prior.identity.clone(), predecessor_control_sha256: predecessor.control_sha256.to_owned(), previous_revision, previous_personal_epoch: personal_before, terminal_digest_sha256, advance, source: self.source.clone(), update: update.clone(), completed, revision: token, personal_epoch, personal_effect };
+        proof.verify_on(&tx).await.context(Stage::Readback)?;
+        self.owner.revalidate_for_commit()?;
         Ok::<_, anyhow::Error>(proof)
     }.await;
-    let proof = match proof {
-        Ok(proof) => proof,
-        Err(error) => {
-            tx.rollback().await.context(Stage::HeldClosure)?;
-            return Err(anyhow::Error::new(Stage::from_error(
-                &error,
-                Stage::HeldClosure,
-            )));
-        }
-    };
-    tx.commit().await.context(Stage::Commit)?;
-    drop(conn);
-    guard
-        .finish_committed_plain_text(proof)
+        let proof = match proof {
+            Ok(proof) => proof,
+            Err(error) => {
+                tx.rollback().await.context(Stage::HeldClosure)?;
+                return Err(anyhow::Error::new(Stage::from_error(
+                    &error,
+                    Stage::HeldClosure,
+                )));
+            }
+        };
+        tx.commit().await.context(Stage::Commit)?;
+        drop(conn);
+        Ok(CommittedPlainText(proof))
+    }
+}
+
+/// Current actual initial synthetic caller. It must pass the genuine
+/// retained response object after the checked request descriptor; no raw
+/// update/ordered-ID reconstruction is accepted at this entry.
+#[cfg(unix)]
+pub(in crate::db::native_import_origin) async fn apply_mock_plain_text(
+    admission: std::sync::Arc<crate::db::MockRuntimeAdmission>,
+    config: &crate::config::Config,
+    observation: &teloxide::update_listeners::DurablePollObservation,
+    received_at: i64,
+) -> Result<()> {
+    let now = chrono::Utc::now().timestamp();
+    ActualReceiptInbox::open_initial(admission)
+        .await?
+        .commit_initial_observation(config, observation, received_at, now)
         .await
-        .context(Stage::Readback)
+}
+
+/// Two distinct authored singleton updates only. No arbitrary user input or
+/// real endpoint can enter this provisional synthetic repeated-owner lane.
+#[cfg(unix)]
+pub(in crate::db::native_import_origin) fn authored_v4_plain_update(serial: i64) -> Result<serde_json::Value> {
+    let (id, message, text) = match serial {
+        0 => (990003_u32, 900001_i32, "синтетический архив проверка"),
+        1 => (990017_u32, 900002_i32, "синтетический архив продолжение"),
+        _ => anyhow::bail!("synthetic repeated effect budget exhausted"),
+    };
+    Ok(serde_json::json!({"update_id":id,"message":{"message_id":message,"date":1767225600,
+        "chat":{"id":-1004242_i64,"type":"supergroup","title":"synthetic archive fixture"},
+        "from":{"id":7105,"is_bot":false,"first_name":"synthetic archive fixture"},"text":text}}))
+}
+
+/// Actual same-process repeated v4 effect. The request snapshot belongs to
+/// this exact owner, genuine observation descriptor/ordinal is checked, and
+/// only a terminal held commit followed by exact control CAS can move Ready.
+#[cfg(unix)]
+pub(crate) async fn apply_v4_plain_text(
+    admission: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    request: super::super::staging_reservation::actual_prepare_entry::runtime_checkpoint::RetainedSyntheticRequest,
+    config: &crate::config::Config,
+    observed: &teloxide::update_listeners::DurablePollObservation,
+    received_at: i64,
+) -> Result<super::super::staging_reservation::actual_prepare_entry::runtime_checkpoint::ActualCommittedDispatch> {
+    use super::super::MockPlainStage as Stage;
+    let guard = admission.begin_synthetic_effect(request, observed).context(Stage::Observation)?;
+    let expected: Update = serde_json::from_value(authored_v4_plain_update(guard.serial())?)?;
+    ensure!(serde_json::to_value(&expected)? == serde_json::to_value(observed.update())?,
+        "synthetic repeated effect payload differs from authored fixture");
+    let inbox = ActualReceiptInbox::open_v4(admission).await?;
+    let held = guard.current_before_write().context(Stage::HeldReceipt)?;
+    let predecessor = PlainTextPredecessor {
+        cursor: guard.expected_cursor()?,
+        control_sha256: guard.control_sha256(),
+        personal_epoch: guard.personal_epoch(),
+        expected_revision: Some(guard.expected_revision()),
+    };
+    let observation = OrderedPlainTextObservation::retained_singleton(
+        &predecessor.cursor, guard.offset(), guard.serial(), observed, received_at,
+    ).context(Stage::Observation)?;
+    let committed = inbox.write_held(&predecessor, &observation, config, chrono::Utc::now().timestamp()).await?;
+    guard.finish(held, committed).await.context(Stage::Readback)
+}
+
+/// Independent actual two-effect readback of both marked terminal/archive
+/// rows, not just the latest rolling checkpoint. Exact authored synthetic scope only.
+#[cfg(unix)]
+pub(in crate::db::native_import_origin) async fn verify_v4_terminal_digests_on(
+    conn: &turso::Connection, identity: &CursorIdentity,
+) -> Result<[[u8;32];2]> {
+    let mut digests=[[0;32];2];
+    for serial in 0..2 {
+        let update: Update = serde_json::from_value(authored_v4_plain_update(serial)?)?;
+        let completed = {
+            let mut rows = conn.query(
+                "SELECT completed_at FROM telegram_ingress_receipt WHERE bot_id=? AND update_id=?",
+                (identity.bot, i64::from(update.id.0)),
+            ).await?;
+            let row = rows.next().await?.context("synthetic terminal row absent")?;
+            let completed: String = row.get(0)?;
+            ensure!(rows.next().await?.is_none(), "synthetic duplicate terminal row");
+            completed
+        };
+        verify_terminal_on(conn, identity, &update, &completed).await?;
+        digests[usize::try_from(serial)?]=terminal_digest_sha256(identity,&update,&completed)?;
+        crate::db::telegram::TursoArchiveRepository::verify_actual_mock_first_text_on(conn, &update).await?;
+    }
+    let mut rows = conn.query("SELECT COUNT(*) FROM telegram_ingress_receipt WHERE bot_id=? AND scope_chat=? AND route='message' AND phase='applied'",
+        (identity.bot, identity.chat)).await?;
+    let row = rows.next().await?.context("synthetic terminal count absent")?;
+    ensure!(row.get::<i64>(0)? == 2 && rows.next().await?.is_none(),
+        "synthetic terminal count differs");
+    Ok(digests)
+}
+
+#[cfg(all(test, unix))]
+pub(in crate::db::native_import_origin) async fn verify_v4_test_effects_on(conn:&turso::Connection,identity:&CursorIdentity)->Result<()> {
+    verify_v4_terminal_digests_on(conn,identity).await?;Ok(())
 }
 
 #[cfg(test)]
@@ -529,6 +922,83 @@ mod tests {
             .get(0)?;
         ensure!(rows.next().await?.is_none(), "fixture duplicate count");
         Ok(n)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_initial_descriptor_refuses_final_positive_or_reconstructed_batch() -> Result<()> {
+        use teloxide::update_listeners::DurablePollRequest;
+        let initial = DurablePollRequest {
+            offset: 0,
+            final_ack: false,
+            timeout: Some(0),
+        };
+        require_initial_observation_descriptor(initial, 0, 1)?;
+        assert!(
+            require_initial_observation_descriptor(
+                DurablePollRequest {
+                    final_ack: true,
+                    ..initial
+                },
+                0,
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            require_initial_observation_descriptor(
+                DurablePollRequest {
+                    offset: 8,
+                    ..initial
+                },
+                0,
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            require_initial_observation_descriptor(
+                DurablePollRequest {
+                    timeout: None,
+                    ..initial
+                },
+                0,
+                1
+            )
+            .is_err()
+        );
+        assert!(require_initial_observation_descriptor(initial, 1, 2).is_err());
+        assert!(require_initial_observation_descriptor(initial, 0, 2).is_err());
+        assert!(require_initial_observation_descriptor(initial, 0, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn actual_terminal_digest_binds_scope_payload_id_and_completion() -> Result<()> {
+        let id = identity();
+        let update = message(7, -100, 1, "hello")?;
+        let completed = "2026-01-01 00:00:00+00";
+        let digest = terminal_digest_sha256(&id, &update, completed)?;
+        assert_eq!(digest, terminal_digest_sha256(&id, &update, completed)?);
+        let mut foreign = id.clone();
+        foreign.profile_digest[0] ^= 1;
+        assert_ne!(
+            digest,
+            terminal_digest_sha256(&foreign, &update, completed)?
+        );
+        assert_ne!(
+            digest,
+            terminal_digest_sha256(&id, &message(8, -100, 1, "hello")?, completed)?
+        );
+        assert_ne!(
+            digest,
+            terminal_digest_sha256(&id, &message(7, -100, 1, "other")?, completed)?
+        );
+        assert_ne!(
+            digest,
+            terminal_digest_sha256(&id, &update, "2026-01-01 00:00:01+00")?
+        );
+        Ok(())
     }
 
     #[tokio::test]

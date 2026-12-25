@@ -248,6 +248,7 @@ pub(in crate::db::native_import_origin) struct VerifiedRuntimeOwnerContext {
     runtime_intent_sha256: String,
     verification_request_sha256: String,
     revision_sha256: String,
+    initial_revision: crate::features::search_turso::native_revision::RevisionToken,
     verified: VerifiedDiscovery,
     stage_identity: TargetIdentity,
     stage_files: ClosedFiles,
@@ -256,6 +257,36 @@ pub(in crate::db::native_import_origin) struct VerifiedRuntimeOwnerContext {
     index_files: ClosedFiles,
 }
 impl VerifiedRuntimeOwnerContext {
+    pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) fn index_path(
+        &self,
+    ) -> &Path {
+        &self.index_path
+    }
+    pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) fn owner_receipt_sha256(
+        &self,
+    ) -> &str {
+        &self.owner_receipt_sha256
+    }
+    pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) fn initial_revision(
+        &self,
+    ) -> &crate::features::search_turso::native_revision::RevisionToken {
+        &self.initial_revision
+    }
+    pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) fn stage_pin(
+        &self,
+    ) -> (&TargetIdentity, &ClosedFiles) {
+        (&self.stage_identity, &self.stage_files)
+    }
+    pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) fn index_pin(
+        &self,
+    ) -> (&TargetIdentity, &ClosedFiles) {
+        (&self.index_identity, &self.index_files)
+    }
+    pub(in crate::db::native_import_origin::staging_reservation::actual_prepare_entry) fn verified_discovery(
+        &self,
+    ) -> &VerifiedDiscovery {
+        &self.verified
+    }
     pub(in crate::db::native_import_origin) fn cursor_identity(&self) -> &CursorIdentity {
         &self.cursor_identity
     }
@@ -408,7 +439,7 @@ pub(super) async fn verify_locked(
                 && actual_cursor::verify_initialized_discovery_on(&tx, &verified).await? == cursor,
             "initialized owner closed logical/cursor mismatch"
         );
-        let revision = reserved
+        let (revision, token) = reserved
             .initial_fragments
             .verify_initialized_revision_gate_on(
                 &reserved.evidence,
@@ -422,10 +453,10 @@ pub(super) async fn verify_locked(
             valid_sha(&revision),
             "invalid actual revision comparison digest"
         );
-        Ok::<_, anyhow::Error>(revision)
+        Ok::<_, anyhow::Error>((revision, token))
     }
     .await;
-    let revision_sha256 = match checked {
+    let (revision_sha256, initial_revision) = match checked {
         Ok(revision) => {
             tx.commit().await?;
             revision
@@ -458,6 +489,7 @@ pub(super) async fn verify_locked(
         runtime_intent_sha256: runtime.runtime_intent_sha256.clone(),
         verification_request_sha256: verification_request_sha.to_owned(),
         revision_sha256,
+        initial_revision,
         verified,
         stage_identity: current_id,
         stage_files: current_files,

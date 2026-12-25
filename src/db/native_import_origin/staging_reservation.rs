@@ -963,7 +963,7 @@ mod tests {
 
 #[path = "actual_prepare_entry.rs"]
 pub(super) mod actual_prepare_entry;
-pub(crate) use actual_prepare_entry::MockRuntimeAdmission;
+pub(crate) use actual_prepare_entry::{ActualSyntheticRuntimeOwner, ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation, ActualProfileOperation, RetainedSyntheticRequest, MockRuntimeAdmission};
 
 pub(super) async fn prepare_consumed_initial_from_file(
     request: &Path,
@@ -1014,4 +1014,12 @@ pub(super) async fn mock_runtime_plain_from_file(
     approved_sha: &str,
 ) -> Result<String> {
     actual_prepare_entry::mock_runtime_plain_from_file(request, approved_sha).await
+}
+
+#[cfg(unix)]
+pub(super) async fn mock_runtime_plain_final_from_file(
+    request: &Path,
+    approved_sha: &str,
+) -> Result<String> {
+    actual_prepare_entry::mock_runtime_plain_final_from_file(request, approved_sha).await
 }

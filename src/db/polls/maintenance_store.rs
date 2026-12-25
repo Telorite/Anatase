@@ -104,6 +104,10 @@ pub async fn maintain_scoped_pg(pool: &PgPool, chats: &[i64]) -> Result<Maintena
     Ok(report)
 }
 
+#[cfg(feature = "turso-origin-audit")]
+#[path = "authored_answer_replay.rs"]
+pub(crate) mod authored_answer_replay;
+
 #[cfg(feature = "turso-ops")]
 pub mod embedded {
     use super::super::inbox_store::embedded::Transaction;
@@ -158,39 +162,11 @@ pub mod embedded {
         maintain_inner(conn, chats, now, None, Some(gate)).await
     }
 
-    async fn maintain_inner(
-        conn: &mut turso::Connection,
+    pub(super) async fn candidates_on(
+        conn: &turso::Connection,
         chats: &[i64],
         now: chrono::DateTime<chrono::Utc>,
-        personal_words: Option<&crate::db::personal_words::Activation>,
-        #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))] revision: Option<
-            &crate::features::search_turso::native_revision::RevisionGate,
-        >,
-    ) -> Result<MaintenanceReport> {
-        let tx = conn
-            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
-            .await?;
-        if let Some(activation) = personal_words {
-            activation.validate(&tx).await?;
-        }
-        let mut store = Transaction::new(&tx, now)?;
-        #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
-        if let Some(gate) = revision {
-            store = store
-                .with_decision_revision_for_test(chats[0], gate)
-                .await?;
-        }
-        let expired = store.prune_expired().await?;
-        let now = store.now;
-        crate::db::personal_words::ensure_current(&tx, personal_words).await?;
-        tx.commit().await?;
-        let mut report = MaintenanceReport {
-            expired,
-            ..MaintenanceReport::default()
-        };
-        if chats.is_empty() {
-            return Ok(report);
-        }
+    ) -> Result<Vec<Candidate>> {
         let cutoff = canonical_timestamp(now);
         // Parse only canonical numeric keys. SQLite integer casts saturate
         // or coerce malformed values to zero, so round-trip validation and
@@ -232,30 +208,74 @@ pub mod embedded {
             });
         }
         drop(rows);
+        Ok(parents)
+    }
+
+    pub(super) async fn eligible_parent_on(
+        tx: &turso::transaction::Transaction<'_>,
+        candidate: &Candidate,
+    ) -> Result<Option<Message>> {
+        let mut rows = tx
+            .query(
+                "SELECT raw_json FROM telegram_messages WHERE chat_id=?1 AND message_id=?2
+                AND CAST(json_extract(raw_json,'$.poll.id') AS TEXT)=?3 AND NOT is_forwarded
+                AND deleted_by_bot_at IS NULL AND spam_marked_at IS NULL",
+                turso::params![
+                    candidate.chat,
+                    i64::from(candidate.message),
+                    candidate.poll_id.as_str()
+                ],
+            )
+            .await?;
+        let raw = rows
+            .next()
+            .await?
+            .map(|r| -> Result<Value> { Ok(serde_json::from_str(&r.get::<String>(0)?)?) })
+            .transpose()?;
+        drop(rows);
+        Ok(raw.and_then(|raw| decode_parent(candidate, raw)))
+    }
+
+    async fn maintain_inner(
+        conn: &mut turso::Connection,
+        chats: &[i64],
+        now: chrono::DateTime<chrono::Utc>,
+        personal_words: Option<&crate::db::personal_words::Activation>,
+        #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))] revision: Option<
+            &crate::features::search_turso::native_revision::RevisionGate,
+        >,
+    ) -> Result<MaintenanceReport> {
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await?;
+        if let Some(activation) = personal_words {
+            activation.validate(&tx).await?;
+        }
+        let mut store = Transaction::new(&tx, now)?;
+        #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
+        if let Some(gate) = revision {
+            store = store
+                .with_decision_revision_for_test(chats[0], gate)
+                .await?;
+        }
+        let expired = store.prune_expired().await?;
+        let now = store.now;
+        crate::db::personal_words::ensure_current(&tx, personal_words).await?;
+        tx.commit().await?;
+        let mut report = MaintenanceReport {
+            expired,
+            ..MaintenanceReport::default()
+        };
+        if chats.is_empty() {
+            return Ok(report);
+        }
+        let parents = candidates_on(conn, chats, now).await?;
         report.candidates = parents.len();
         for candidate in parents {
             let tx = conn
                 .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
                 .await?;
-            let mut rows = tx
-                .query(
-                    "SELECT raw_json FROM telegram_messages WHERE chat_id=?1 AND message_id=?2
-                AND CAST(json_extract(raw_json,'$.poll.id') AS TEXT)=?3 AND NOT is_forwarded
-                AND deleted_by_bot_at IS NULL AND spam_marked_at IS NULL",
-                    turso::params![
-                        candidate.chat,
-                        i64::from(candidate.message),
-                        candidate.poll_id.as_str()
-                    ],
-                )
-                .await?;
-            let raw = rows
-                .next()
-                .await?
-                .map(|r| -> Result<Value> { Ok(serde_json::from_str(&r.get::<String>(0)?)?) })
-                .transpose()?;
-            drop(rows);
-            if let Some(msg) = raw.and_then(|raw| decode_parent(&candidate, raw)) {
+            if let Some(msg) = eligible_parent_on(&tx, &candidate).await? {
                 if let Some(activation) = personal_words {
                     activation.validate(&tx).await?;
                 }

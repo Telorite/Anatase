@@ -729,13 +729,13 @@ impl TursoArchiveRepository {
         #[cfg(not(all(test, feature = "search-turso", feature = "turso-ops")))]
         let passive_historical_fixture = false;
         #[cfg(all(feature = "turso-origin-audit", unix))]
-        let actual_mock = self
+        let actual_full66_plain = self
             .personal_words
             .as_ref()
-            .is_some_and(|p| p.is_actual_mock());
+            .is_some_and(|p| p.is_actual_full66_plain());
         #[cfg(not(all(feature = "turso-origin-audit", unix)))]
-        let actual_mock = false;
-        if actual_mock {
+        let actual_full66_plain = false;
+        if actual_full66_plain {
             // require_archive_triggers above revalidates the full source-bound
             // canonical program and exact personal/owner state. No synthetic
             // selected-retention map or generic worker mode can represent it.
@@ -899,6 +899,20 @@ impl TursoArchiveRepository {
         verified_bot_id: i64,
         reply: Option<(&Message, Option<&str>)>,
     ) -> anyhow::Result<MessagePersistenceOutcome> {
+        self.require_confirmed_text(msg, config, verified_bot_id, reply)?;
+        self.persist_message(msg, config, ArchiveInput::ConfirmedText { reply })
+            .await
+    }
+
+    // Exact validation shared by ordinary selected persistence and the
+    // independently authorized caller-held actual health operation.
+    fn require_confirmed_text(
+        &self,
+        msg: &Message,
+        config: &Config,
+        verified_bot_id: i64,
+        reply: Option<(&Message, Option<&str>)>,
+    ) -> anyhow::Result<()> {
         let rich = crate::telegram::rich_content::rich_message(msg).is_some();
         // Narrow generated transcript document receipt only. Never admit
         // arbitrary outgoing files, edits or unqualified QR/media effects.
@@ -936,8 +950,7 @@ impl TursoArchiveRepository {
         if let Some((command, _)) = reply {
             identity::validate_message_user_ids(command)?;
         }
-        self.persist_message(msg, config, ArchiveInput::ConfirmedText { reply })
-            .await
+        Ok(())
     }
 
     /// Private qualification of PG `mark_message_deleted_by_bot` metadata
@@ -2079,6 +2092,194 @@ impl TursoArchiveRepository {
         );
         Ok(())
     }
+    /// Authored actual synthetic first public plain bot confirmation only.
+    /// This does not admit a route, send Telegram requests or accept an
+    /// incoming update, edits, rich content, reply metadata or media.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    fn require_actual_health_text_shape(msg: &Message, chat: i64, bot: i64) -> anyhow::Result<()> {
+        ensure!(
+            (bot, chat) == (123456, -1004242)
+                && crate::telegram::archive::eligible(
+                    msg,
+                    chat,
+                    Some(bot),
+                    crate::telegram::service_messages::MessageAudience::Public,
+                )
+                && msg.edit_date().is_none()
+                && msg.text().is_some_and(|text| !text.trim().is_empty())
+                && msg.entities().is_none_or(|entities| entities.is_empty())
+                && crate::telegram::rich_content::rich_message(msg).is_none()
+                && !msg.is_automatic_forward()
+                && msg.forward_origin().is_none()
+                && msg.sender_chat.is_none()
+                && msg.via_bot.is_none()
+                && msg.reply_to_message().is_none()
+                && msg.external_reply().is_none()
+                && msg.quote().is_none()
+                && msg.reply_to_story().is_none()
+                && msg.business_connection_id().is_none()
+                && msg.poll().is_none()
+                && crate::telegram::url_targets::extract_message_evidence(msg).is_empty(),
+            "unsupported actual health confirmed text shape"
+        );
+        identity::validate_message_user_ids(msg)
+    }
+
+    /// The caller holds the independently checked actual synthetic health
+    /// phase, same-owner immediate transaction, and opaque confirmation.
+    /// Only the pre-existing confirmed-text reducer is executed. No
+    /// provider, generic writer, cursor/terminal or checkpoint escapes.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn apply_actual_v4_confirmed_health_on(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        personal: crate::db::personal_words::Activation,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        msg: &Message,
+        config: &Config,
+    ) -> anyhow::Result<crate::db::personal_words::ActualHealthPersonalEffect> {
+        owner.require_health_archive_transition()?;
+        let (bot, chat) = owner.health_archive_identity()?;
+        let floors = owner.require_plain_text_archive_config(config)?;
+        ensure!(
+            personal.matches_actual_v4(&owner)
+                && revision.matches_actual_v4(&owner)
+                && personal.chat() == chat
+                && floors.0 == chat,
+            "actual health archive owner/scope mismatch"
+        );
+        Self::require_actual_health_text_shape(msg, chat, bot)?;
+        let repo = Self::actual_full66_ephemeral_repository(owner.db(), floors, personal, revision);
+        repo.require_confirmed_text(msg, config, bot, None)?;
+        repo.require_layout(tx).await?;
+        Self::require_first_text_absent_on(tx, chat, msg.id.0).await?;
+        crate::db::url_evidence::embedded::validate_foreign_keys(tx).await?;
+        repo.derived
+            .as_ref()
+            .context("missing actual derived effects")?
+            .validate_foreign_keys(tx)
+            .await?;
+        let prepared =
+            repo.prepare_archive_write(msg, config, ArchiveInput::ConfirmedText { reply: None })?;
+        ensure!(
+            prepared.outgoing
+                && prepared.confirmed_text
+                && prepared.update.is_none()
+                && prepared.edited.is_none()
+                && !prepared.poll_path
+                && prepared.p.user_id == Some(bot)
+                && prepared.p.source_channel_id.is_none()
+                && prepared.p.source_message_id.is_none()
+                && prepared.p.reply_to_message_id.is_none()
+                && prepared.p.reply_to_user_id.is_none()
+                && prepared.p.sender_chat_id.is_none()
+                && prepared.p.via_bot_id.is_none()
+                && !prepared.p.is_forwarded
+                && !prepared.p.is_automatic_forward
+                && !prepared.p.has_links
+                && !prepared.p.has_photo
+                && !prepared.p.has_video
+                && !prepared.p.has_document
+                && !prepared.p.has_audio
+                && !prepared.p.has_voice
+                && !prepared.p.has_sticker
+                && !prepared.p.has_animation,
+            "actual confirmed health projected non-plain effect"
+        );
+        // Outgoing created_at is the exact Telegram message date, not the
+        // transaction clock. The activity reducer uses that persisted day.
+        let proof = crate::db::personal_words::ActualHealthPersonalEffect::capture(
+            tx,
+            repo.personal_words
+                .as_ref()
+                .context("missing actual health personal owner")?,
+            bot,
+            prepared
+                .p
+                .text
+                .as_deref()
+                .context("missing actual confirmed text")?,
+            crate::telegram::entities::timestamp_to_chrono(msg.date),
+        )
+        .await?;
+        let outcome = repo
+            .persist_prepared_archive_write(tx, msg, config, prepared)
+            .await?;
+        ensure!(
+            outcome.inserted && outcome.applied,
+            "actual health must insert one fresh confirmed archive row"
+        );
+        proof.verify_on(tx).await?;
+        Self::verify_actual_v4_confirmed_health_on(tx, msg).await?;
+        owner.require_health_archive_transition()?;
+        Ok(proof)
+    }
+
+    /// Exact affected archive row and forbidden per-message children,
+    /// checked both before commit and after conclusive caller-held commit.
+    /// Caller separately validates the rest of the closed owner/checkpoint.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn verify_actual_v4_confirmed_health_on(
+        conn: &Connection,
+        msg: &Message,
+    ) -> anyhow::Result<()> {
+        Self::require_actual_health_text_shape(msg, -1004242, 123456)?;
+        let p = project_archive_message(msg, None)?;
+        let chat = msg.chat.id.0;
+        let id = i64::from(msg.id.0);
+        let old = old_row(conn, chat, msg.id.0)
+            .await?
+            .context("actual confirmed health row absent")?;
+        ensure!(
+            old.user_id == p.user_id
+                && old.text == p.text
+                && old.raw == p.raw_json
+                && old.edited.is_none()
+                && old.poll_update_id.is_none()
+                && old.poll_options.is_none(),
+            "actual confirmed health row differs"
+        );
+        let mut rows = conn.query("SELECT created_at,updated_at,edit_count,source_channel_id,source_message_id,reply_to_message_id,reply_to_user_id,sender_chat_id,via_bot_id,is_automatic_forward,has_photo,has_video,has_document,has_audio,has_voice,has_sticker,has_animation,has_links,is_forwarded FROM telegram_messages WHERE chat_id=?1 AND message_id=?2", (chat,id)).await?;
+        let row = rows
+            .next()
+            .await?
+            .context("actual confirmed health row absent")?;
+        ensure!(
+            row.get::<String>(0)?
+                == time_text(crate::telegram::entities::timestamp_to_chrono(msg.date))
+                && row.get::<i64>(2)? == 0,
+            "actual confirmed health clock or edit count differs"
+        );
+        parse_time(&row.get::<String>(1)?)?;
+        for index in 3..9 {
+            ensure!(
+                matches!(row.get_value(index)?, Value::Null),
+                "actual health unexpected source/reply reference"
+            );
+        }
+        for index in 9..19 {
+            ensure!(
+                matches!(row.get_value(index)?, Value::Integer(0)),
+                "actual health unexpected archive flag"
+            );
+        }
+        ensure!(
+            rows.next().await?.is_none(),
+            "duplicate actual health archive row"
+        );
+        drop(rows);
+        let mut rows = conn.query("SELECT EXISTS(SELECT 1 FROM telegram_message_edits WHERE chat_id=?1 AND message_id=?2 UNION ALL SELECT 1 FROM telegram_message_embeddings WHERE chat_id=?1 AND message_id=?2 UNION ALL SELECT 1 FROM telegram_message_embeddings_gemma WHERE chat_id=?1 AND message_id=?2 UNION ALL SELECT 1 FROM telegram_message_embeddings_gemma2 WHERE chat_id=?1 AND message_id=?2 UNION ALL SELECT 1 FROM sticker_message_embeddings WHERE chat_id=?1 AND message_id=?2 UNION ALL SELECT 1 FROM telegram_qr_scan_jobs WHERE chat_id=?1 AND message_id=?2 UNION ALL SELECT 1 FROM telegram_message_url_evidence WHERE chat_id=?1 AND message_id=?2 UNION ALL SELECT 1 FROM telegram_message_url_evidence_runs WHERE chat_id=?1 AND message_id=?2)", (chat,id)).await?;
+        let row = rows
+            .next()
+            .await?
+            .context("actual health child verification absent")?;
+        ensure!(
+            matches!(row.get_value(0)?, Value::Integer(0)) && rows.next().await?.is_none(),
+            "unexpected actual health derived row or history"
+        );
+        Ok(())
+    }
+
     /// Ephemeral archive binding for the single retained mock effect. Do not
     /// return a general repository or invoke any initializer/DDL.
     #[cfg(all(feature = "turso-origin-audit", unix))]
@@ -2098,13 +2299,61 @@ impl TursoArchiveRepository {
                 && personal.chat() == chat,
             "actual personal/revision owner mismatch"
         );
-        let teloxide::types::UpdateKind::Message(msg) = &update.kind else {
-            anyhow::bail!("actual mock first text requires message")
-        };
-        Self::require_first_text_shape(msg, false)?;
-        Self::require_first_text_absent_on(tx, chat, msg.id.0).await?;
-        let repo = Self {
-            db: admission.db().clone(),
+        Self::apply_actual_full66_first_text_held(
+            admission.db(),
+            (chat, message_floor, edit_floor, qr, shadow, gemma),
+            personal,
+            revision,
+            tx,
+            update,
+            config,
+        )
+        .await
+    }
+
+    /// Only the v4 in-flight owner's exact current receipt transaction can
+    /// bind the shared archive reducer. No generic repository escapes.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn apply_actual_v4_first_text_on(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        personal: crate::db::personal_words::Activation,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        update: &teloxide::types::Update,
+        config: &Config,
+    ) -> anyhow::Result<crate::db::personal_words::ActualMockPersonalEffect> {
+        owner.require_observed_transition()?;
+        let floors = owner.require_plain_text_archive_config(config)?;
+        ensure!(
+            personal.matches_actual_v4(&owner)
+                && revision.matches_actual_v4(&owner)
+                && personal.chat() == floors.0,
+            "actual v4 personal/revision owner mismatch"
+        );
+        Self::apply_actual_full66_first_text_held(
+            owner.db(),
+            floors,
+            personal,
+            revision,
+            tx,
+            update,
+            config,
+        )
+        .await
+    }
+
+    /// Same exact full66 archive/derived/personal repository shape for the
+    /// held ingress reducer and the separately guarded actual Gemma worker.
+    /// No public repository, DDL, open-path, or transaction escapes here.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    fn actual_full66_ephemeral_repository(
+        db: &turso::Database,
+        (chat, message_floor, edit_floor, qr, shadow, gemma): (i64, i64, i64, i64, i64, i64),
+        personal: crate::db::personal_words::Activation,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+    ) -> Self {
+        Self {
+            db: db.clone(),
             gate: Mutex::new(()),
             chat_id: chat,
             message_id_floor: message_floor,
@@ -2115,7 +2364,34 @@ impl TursoArchiveRepository {
             )),
             personal_words: Some(personal),
             search_revision: Some(revision),
+        }
+    }
+
+    /// Common previously qualified actual first-text reducer, reachable
+    /// only after one of the distinct checked owner wrappers. The exact
+    /// same archive, personal/activity, URL/Gemma and revision operations
+    /// remain in the caller's held receipt transaction.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    async fn apply_actual_full66_first_text_held(
+        db: &turso::Database,
+        (chat, message_floor, edit_floor, qr, shadow, gemma): (i64, i64, i64, i64, i64, i64),
+        personal: crate::db::personal_words::Activation,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        update: &teloxide::types::Update,
+        config: &Config,
+    ) -> anyhow::Result<crate::db::personal_words::ActualMockPersonalEffect> {
+        let teloxide::types::UpdateKind::Message(msg) = &update.kind else {
+            anyhow::bail!("actual mock first text requires message")
         };
+        Self::require_first_text_shape(msg, false)?;
+        Self::require_first_text_absent_on(tx, chat, msg.id.0).await?;
+        let repo = Self::actual_full66_ephemeral_repository(
+            db,
+            (chat, message_floor, edit_floor, qr, shadow, gemma),
+            personal,
+            revision,
+        );
         crate::db::url_evidence::embedded::validate_foreign_keys(tx).await?;
         repo.derived
             .as_ref()

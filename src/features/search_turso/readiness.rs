@@ -2042,6 +2042,161 @@ pub(crate) async fn verify_checked_prepared_index(
     Ok(())
 }
 
+/// Fully built and independently compared unpublished actual generation.
+/// Opaque facts only: an exclusive owner still has to conclusively close
+/// its native read, verify original/source/control/output physical pins,
+/// fsync and atomically publish an independently qualified checkpoint.
+/// Nothing here installs a Ready manifest or returns a search model.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) struct ActualIndexGeneration {
+    index_path: PathBuf,
+    native_content_digest: String,
+    message_count: usize,
+    revision: RevisionToken,
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualIndexGeneration {
+    pub(crate) fn index_path(&self) -> &Path {
+        &self.index_path
+    }
+    pub(crate) fn content_digest(&self) -> &str {
+        &self.native_content_digest
+    }
+    pub(crate) fn message_count(&self) -> usize {
+        self.message_count
+    }
+    pub(crate) fn revision(&self) -> &RevisionToken {
+        &self.revision
+    }
+}
+
+/// Actual source-bound held read. The controller supplies an independently
+/// pinned distinct empty private output directory and exact current token
+/// from its still-held exclusive owner snapshot; no independent source DB
+/// open, generic Ready publisher, or path-derived native authority.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn build_checked_actual_index_on(
+    source_tx: &turso::transaction::Transaction<'_>,
+    output_parent: &Path,
+    pin: &ShadowPin,
+    source: &crate::db::ActualFull66RevisionSource,
+    revision: &RevisionToken,
+) -> anyhow::Result<ActualIndexGeneration> {
+    validate_pin(pin,&mut BTreeSet::new())?;
+    ensure!(
+        parent(output_parent)?.as_path()==output_parent
+            && fs::symlink_metadata(output_parent)?.is_dir()
+            && fs::read_dir(output_parent)?.next().is_none(),
+        "actual new index output parent not canonical or empty"
+    );
+    let generation=super::projection::build_actual_index_on(source_tx,output_parent,pin,source,revision).await?;
+    let directory=generation.index_path.parent().context("missing actual generation parent")?;
+    let mut unpublished=UnpublishedGeneration(Some(directory.to_owned()));
+    ensure!(
+        directory.parent()==Some(output_parent)
+            && generation.snapshot_id==pin.snapshot_id
+            && generation.capture_seq==pin.capture_seq
+            && generation.revision_token.as_ref()==Some(revision),
+        "actual generated index origin differs"
+    );
+    let digest=generation.native_content_digest.context("missing actual index digest")?;
+    // Exactly once, only while this unique generation is unpublished.
+    bind_generation(&ReadyEntry {
+        pin:pin.clone(),index_file:generation.index_path.clone(),
+    }).await?;
+    verify_checked_actual_index_on(source_tx,&generation.index_path,pin,source,revision,&digest,generation.message_count).await?;
+    // Transfer only a fully built compared artifact. A later owner/read
+    // closure or durable publication failure does not adopt this artifact.
+    unpublished.0=None;
+    Ok(ActualIndexGeneration {
+        index_path:generation.index_path,
+        native_content_digest:digest,
+        message_count:generation.message_count,
+        revision:revision.clone(),
+    })
+}
+
+/// Read-only re-open and complete ordered compare with the current source
+/// snapshot. No standalone index path or claimed digest qualifies a
+/// generation without the controller's independently current owner.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn verify_checked_actual_index_on(
+    source_tx: &turso::transaction::Transaction<'_>,
+    index_path: &Path,
+    pin: &ShadowPin,
+    source: &crate::db::ActualFull66RevisionSource,
+    revision: &RevisionToken,
+    expected_digest: &str,
+    expected_count: usize,
+) -> anyhow::Result<()> {
+    open_checked_actual_index_on(source_tx,index_path,pin,source,revision,expected_digest,expected_count).await?;
+    Ok(())
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+async fn open_checked_actual_index_on(
+    source_tx: &turso::transaction::Transaction<'_>,
+    index_path: &Path,
+    pin: &ShadowPin,
+    source: &crate::db::ActualFull66RevisionSource,
+    revision: &RevisionToken,
+    expected_digest: &str,
+    expected_count: usize,
+) -> anyhow::Result<super::TursoSearchReadModel> {
+    validate_pin(pin,&mut BTreeSet::new())?;
+    ensure!(
+        file(index_path)?.as_path()==index_path
+            && !fs::symlink_metadata(index_path)?.file_type().is_symlink()
+            && expected_digest.len()==64
+            && expected_digest.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),
+        "actual index path or digest invalid"
+    );
+    let read=open_entry(ReadyEntry{pin:pin.clone(),index_file:index_path.to_owned()}).await?;
+    ensure!(
+        read.verify_actual_index_on(source_tx,pin,source,revision,expected_digest).await?==expected_count,
+        "actual complete source/index count differs"
+    );
+    Ok(read)
+}
+
+/// Authored synthetic lexical proof only, not a search transport or generic
+/// query surface. Complete pinned source comparison occurs on the SAME
+/// opened read model; no hybrid, provider, stale fallback or model escape.
+#[cfg(all(test, feature = "turso-origin-audit", unix))]
+pub(crate) async fn search_checked_actual_index_on(
+    source_tx: &turso::transaction::Transaction<'_>,
+    index_path: &Path,
+    pin: &ShadowPin,
+    source: &crate::db::ActualFull66RevisionSource,
+    revision: &RevisionToken,
+    expected_digest: &str,
+    expected_count: usize,
+    query: &str,
+) -> anyhow::Result<Vec<i32>> {
+    ensure!(matches!(query,"синтетический"|"синтетический архив"|"архив"),
+        "actual lexical probe requires authored synthetic query");
+    let read=open_checked_actual_index_on(source_tx,index_path,pin,source,revision,expected_digest,expected_count).await?;
+    let request=super::MessageSearchRequest {
+        query:query.to_owned(),
+        user_id:Some(7105),
+        date_from:None,date_to:None,reply_to_message_id:None,
+        is_automatic_forward:None,is_forwarded:None,has_reply:None,has_links:None,
+        has_media:None,has_photo:None,has_video:None,has_document:None,has_audio:None,
+        has_voice:None,has_sticker:None,has_animation:None,has_video_note:None,has_live_photo:None,
+        match_mode:super::MessageMatch::WholeWord,
+        sort:super::MessageSort::Oldest,
+        limit:20,offset:0,include_forwards:false,
+    };
+    let page=read.search_messages(&request,None).await?;
+    ensure!(!page.has_more && page.next_offset.is_none() && !page.scan_limit_reached
+        && usize::try_from(page.total_count)?==page.messages.len()
+        && page.messages.iter().all(|m|m.user_id==Some(7105)),
+        "authored lexical probe requires one exact complete scoped page");
+    ensure!(read.verify_actual_index_on(source_tx,pin,source,revision,expected_digest).await?==expected_count,
+        "actual source/index changed during authored lexical probe");
+    Ok(page.messages.into_iter().map(|m|m.message_id).collect())
+}
+
 struct UnpublishedGeneration(Option<PathBuf>);
 impl Drop for UnpublishedGeneration {
     fn drop(&mut self) {

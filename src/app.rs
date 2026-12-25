@@ -41,6 +41,15 @@ use crate::state;
 /// The exact runtime dispatcher graph; also used by the local mock
 /// differential harness so production endpoint selection cannot drift.
 pub(crate) fn production_update_router() -> telegram::router::Handler {
+    let handler = ordinary_update_router();
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    let handler = refuse_actual_generic_router(handler);
+    handler
+}
+
+/// Existing ordinary/selected graph. Its observed and filtered update
+/// interests must not change when the private actual-owner guard is enabled.
+fn ordinary_update_router() -> telegram::router::Handler {
     telegram::router::build(telegram::router::Routes {
         command: dptree::filter_map(telegram::router::parse_bot_command)
             .endpoint(handle_command_update),
@@ -60,6 +69,64 @@ pub(crate) fn production_update_router() -> telegram::router::Handler {
         my_chat_member: Update::filter_my_chat_member()
             .endpoint(telegram::updates::handle_bot_membership_change),
     })
+}
+
+/// Guard the private actual owner without composing a catch-all endpoint.
+/// Preserve both observed and filtered interest sets, exact signature and
+/// original continuation; a false guard cannot broaden AllowedUpdates.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+fn refuse_actual_generic_router(handler: telegram::router::Handler) -> telegram::router::Handler {
+    use std::ops::ControlFlow;
+    let description = handler.description().clone();
+    let signature = handler.sig().clone();
+    dptree::from_fn_with_description(
+        description,
+        move |input, cont| {
+            let handler = handler.clone();
+            async move {
+                if input
+                    .try_get::<AppState>()
+                    .is_some_and(|state| state.archive_ingress.is_actual())
+                {
+                    return ControlFlow::Break(Err(teloxide::RequestError::Io(
+                        std::io::Error::other(
+                            "actual receipt owner requires explicit observed adapter",
+                        )
+                        .into(),
+                    )));
+                }
+                handler.execute(input, cont).await
+            }
+        },
+        signature,
+    )
+}
+
+#[cfg(all(test, feature = "turso-origin-audit", unix))]
+#[test]
+fn actual_generic_guard_preserves_ordinary_router_interest_and_signature() {
+    let ordinary = ordinary_update_router();
+    let guarded = production_update_router();
+    // Locked Telorite's DpHandlerDescription equality checks both observed
+    // and filtered InterestSet halves (not just listener allowed updates).
+    assert_eq!(ordinary.description(), guarded.description());
+    assert_eq!(ordinary.sig(), guarded.sig());
+}
+
+#[cfg(all(test, feature = "turso-origin-audit", unix))]
+#[tokio::test]
+async fn actual_generic_guard_preserves_outer_continuation() {
+    // False guard must delegate to the original handler with the original
+    // dependency map and its one-shot caller continuation, not dispatch in
+    // a separate scope or swallow a continuation result.
+    let entry: telegram::router::Handler = dptree::entry();
+    let result = refuse_actual_generic_router(entry)
+        .execute(dptree::deps![42_u32], |input| async move {
+            assert_eq!(*input.get::<u32>(), 42);
+            std::ops::ControlFlow::Break(Ok(()))
+        })
+        .await;
+    assert!(matches!(result, std::ops::ControlFlow::Break(Ok(()))));
 }
 
 /// The same dispatcher graph, with the selected owner consuming every
@@ -541,6 +608,10 @@ async fn prepare_dispatcher(
     selected_v12: Option<telegram::router::selected_plan::SelectedV12Intake>,
 ) -> anyhow::Result<(PreparedDispatcherBuilder, usize)> {
     let validated = (|| {
+        anyhow::ensure!(
+            !state.archive_ingress.is_actual(),
+            "actual receipt owner is not admitted to ordinary dispatcher"
+        );
         #[cfg(all(
             test,
             feature = "turso-ops",

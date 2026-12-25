@@ -1,5 +1,6 @@
-//! Independent audited-profile transaction probe. Not an AppState
-//! admission or a new production worker. No separate queue or wire client.
+//! Shared profile reducers for the audited selected probe and private
+//! actual-v4 synthetic caller-held operation. Not an AppState admission
+//! or a new production worker. No separate queue or wire client.
 use super::{ProfileIdentityObservation, UserProfileDetails, normalize_telegram_username};
 use crate::db::{
     turso_native::norm_ddl,
@@ -7,7 +8,9 @@ use crate::db::{
 };
 use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
-use turso::{Connection, Database, Value, params_from_iter, transaction::TransactionBehavior};
+use turso::{Connection, Value, params_from_iter, transaction::Transaction};
+#[cfg(test)]
+use turso::{Database, transaction::TransactionBehavior};
 #[path = "../../../tools/turso-migration/src/core_observation.rs"]
 mod core_observation;
 
@@ -23,6 +26,7 @@ const OBSERVATIONS: &str = "telegram_profile_identity_observations";
 
 /// Receipt provenance admitted only by the independent exact-copy fixture.
 /// This is intentionally not accepted by the V8 projection/owner.
+#[cfg(test)]
 pub(crate) struct AuditedProfileProbe {
     db: Database,
     chat: i64,
@@ -151,6 +155,7 @@ async fn require_layout(conn: &Connection, composed: bool) -> anyhow::Result<()>
         .await?;
     Ok(())
 }
+#[cfg(test)]
 impl AuditedProfileProbe {
     /// Caller must authenticate the complete independent immutable fixture
     /// receipt and copy before opening; source floor5, retained max50.
@@ -258,16 +263,6 @@ impl AuditedProfileProbe {
         }
         require_layout(conn, self.composed.is_some()).await
     }
-    async fn row(&self, conn: &Connection, user: i64) -> anyhow::Result<Vec<Value>> {
-        ensure!(user > 0, "invalid refresh user");
-        let mut rs=conn.query("SELECT p.* FROM telegram_user_profiles p WHERE p.telegram_user_id=?1 AND EXISTS(SELECT 1 FROM telegram_messages m WHERE m.user_id=p.telegram_user_id AND m.chat_id=?2)",(user,self.chat)).await?;
-        let row = rs.next().await?.context("no scoped archived profile")?;
-        let raw = (0..row.column_count())
-            .map(|i| row.get_value(i))
-            .collect::<Result<Vec<_>, _>>()?;
-        ensure!(rs.next().await?.is_none(), "duplicate profile");
-        Ok(raw)
-    }
     /// Exact PG eligibility for already archived authors. No missing-row
     /// insert and no bot/global-only lookup in this independent probe.
     pub(crate) async fn begin(
@@ -281,18 +276,9 @@ impl AuditedProfileProbe {
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .await?;
         self.guard(&tx).await?;
-        let raw = self.row(&tx, user).await?;
-        let mut rows=tx.query("SELECT is_bot,profile_refreshed_at,personal_channel_refreshed_at,profile_refresh_error,profile_refresh_retry_at,profile_refresh_failure_count FROM telegram_user_profiles WHERE telegram_user_id=?1",(user,)).await?;
-        let row = rows.next().await?.context("profile freshness missing")?;
-        let (due, failure_count) = freshness(&row, 0, now)?;
-        ensure!(rows.next().await?.is_none(), "duplicate profile freshness");
-        drop(rows);
+        let token = begin_profile_on(&tx, self.chat, user, now).await?;
         tx.commit().await?;
-        Ok(due.then_some(RefreshToken {
-            user,
-            row: raw,
-            failure_count,
-        }))
+        Ok(token)
     }
     /// One bounded, ordered page of actual scoped archived profile rows.
     /// A due decision uses exact `begin` semantics in this same verified
@@ -313,20 +299,7 @@ impl AuditedProfileProbe {
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .await?;
         self.guard(&tx).await?;
-        let mut rows=tx.query("SELECT p.telegram_user_id,p.is_bot,p.profile_refreshed_at,p.personal_channel_refreshed_at,p.profile_refresh_error,p.profile_refresh_retry_at,p.profile_refresh_failure_count FROM telegram_user_profiles p WHERE p.telegram_user_id>?1 AND EXISTS(SELECT 1 FROM telegram_messages m WHERE m.user_id=p.telegram_user_id AND m.chat_id=?2) ORDER BY p.telegram_user_id LIMIT ?3",(after,self.chat,i64::try_from(limit)?)).await?;
-        let mut result = Vec::new();
-        let mut previous = after;
-        while let Some(row) = rows.next().await? {
-            let user = row.get::<i64>(0)?;
-            ensure!(
-                user > previous && result.len() < limit,
-                "invalid profile recovery page ordering"
-            );
-            let (due, _) = freshness(&row, 1, now)?;
-            result.push((user, due));
-            previous = user;
-        }
-        drop(rows);
+        let result = recovery_page_on(&tx, self.chat, after, limit, now).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -367,107 +340,7 @@ impl AuditedProfileProbe {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         self.guard(&tx).await?;
-        ensure!(
-            self.row(&tx, token.user).await? == token.row,
-            "stale profile observation"
-        );
-        let clock = canonical_pg_timestamp(now)?;
-        let retry = retry_at(now, token.failure_count)?;
-        if !details.chat_fetched && details.profile_refresh_error.is_some() {
-            token
-                .failure_count
-                .checked_add(1)
-                .context("profile failure counter exhausted")?;
-        }
-        let observation = ProfileIdentityObservation::from_details(&details);
-        let usernames = details
-            .active_usernames
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .chain(details.username.iter())
-            .filter_map(|u| normalize_telegram_username(u))
-            .collect::<std::collections::BTreeSet<_>>();
-        let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
-        let optnum = |v: Option<i64>| v.map_or(Value::Null, Value::Integer);
-        let opttime = |v: Option<DateTime<Utc>>| -> anyhow::Result<Value> {
-            Ok(text(v.map(canonical_pg_timestamp).transpose()?))
-        };
-        let args = vec![
-            Value::Integer(token.user),
-            text(details.username),
-            text(details.first_name),
-            text(details.last_name),
-            text(details.bio),
-            text(details.small_photo_file_id),
-            text(details.small_photo_file_unique_id),
-            text(details.big_photo_file_id),
-            text(details.big_photo_file_unique_id),
-            text(details.profile_photo_file_id),
-            text(details.profile_photo_file_unique_id),
-            optnum(details.profile_photo_width.map(i64::from)),
-            optnum(details.profile_photo_height.map(i64::from)),
-            optnum(details.profile_photo_count.map(i64::from)),
-            text(details.emoji_status_custom_emoji_id),
-            optnum(details.profile_accent_color_id.map(i64::from)),
-            optnum(details.personal_channel_chat_id),
-            text(details.personal_channel_title),
-            text(details.personal_channel_username),
-            optnum(details.personal_channel_message_count.map(i64::from)),
-            optnum(details.personal_channel_last_message_id.map(i64::from)),
-            opttime(details.personal_channel_last_message_at)?,
-            text(details.personal_channel_last_text),
-            Value::Integer(i64::from(details.personal_channel_has_adult_links)),
-            text(
-                details
-                    .personal_channel_raw_json
-                    .map(|v| serde_json::to_string(&v))
-                    .transpose()?,
-            ),
-            opttime(details.personal_channel_refreshed_at)?,
-            text(details.personal_channel_fetch_error),
-            Value::Text(serde_json::to_string(&details.raw_json)?),
-            Value::Integer(i64::from(details.chat_fetched)),
-            text(details.profile_refresh_error),
-            Value::Integer(i64::from(details.photos_fetched)),
-            Value::Text(clock.clone()),
-            Value::Text(retry),
-        ];
-        ensure!(
-            tx.execute(DETAILS_SQL, params_from_iter(args)).await? == 1,
-            "profile update lost"
-        );
-        if details.chat_fetched {
-            let public_id = core_observation::upsert_core_observation_in_transaction(
-                &tx,
-                &core_observation::CoreObservation {
-                    telegram_user_id: observation.telegram_user_id,
-                    snapshot_key: &observation.snapshot_key,
-                    username_normalized: observation.username_normalized.as_deref(),
-                    display_name_normalized: observation.display_name_normalized.as_deref(),
-                    profile_photo_file_unique_id: observation
-                        .profile_photo_file_unique_id
-                        .as_deref(),
-                },
-                &clock,
-                None,
-            )
-            .await?;
-            ensure!(public_id > 0, "invalid profile public identity");
-            ensure!(
-                scalar(
-                    &tx,
-                    "SELECT max(observation_id) FROM telegram_profile_identity_observations"
-                )
-                .await?
-                    >= self.imported_max,
-                "profile imported high-water lost"
-            );
-            tx.execute("UPDATE telegram_username_aliases SET is_active=0 WHERE telegram_peer_id=?1 AND peer_type='user'",(token.user,)).await?;
-            for username in usernames {
-                tx.execute("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES(?1,?2,'user','profile_refresh',?3,1) ON CONFLICT(username_normalized,telegram_peer_id,peer_type,source) DO UPDATE SET observed_at=excluded.observed_at,is_active=1",(username.as_str(),token.user,clock.as_str())).await?;
-            }
-        }
+        finish_profile_on(&tx, self.chat, self.imported_max, token, details, now).await?;
         // The pinned sequence engine compacts its backing B-tree at
         // COMMIT; only the pre-mutation snapshot can require one row.
         // nextval + the natural-key upsert remain in this same transaction.
@@ -490,19 +363,427 @@ impl AuditedProfileProbe {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         self.guard(&tx).await?;
-        ensure!(
-            self.row(&tx, token.user).await? == token.row,
-            "stale failed profile observation"
-        );
-        let failures = token
-            .failure_count
-            .checked_add(1)
-            .context("profile failure counter exhausted")?;
-        ensure!(tx.execute("UPDATE telegram_user_profiles SET profile_refresh_error=?2,profile_refresh_failure_count=?3,profile_refresh_retry_at=?4,updated_at=?5 WHERE telegram_user_id=?1",(token.user,error,failures,retry_at(now,token.failure_count)?,canonical_pg_timestamp(now)?)).await?==1,"profile failure update lost");
+        fail_profile_on(&tx, self.chat, token, error, now).await?;
         tx.commit().await?;
         Ok(())
     }
 }
+// These are the existing selected profile reducers, running only inside a
+// caller-held transaction. The wrapper owns admission, commit and rollback.
+async fn scoped_profile_row(conn: &Connection, chat: i64, user: i64) -> anyhow::Result<Vec<Value>> {
+    ensure!(user > 0, "invalid refresh user");
+    let mut rs=conn.query("SELECT p.* FROM telegram_user_profiles p WHERE p.telegram_user_id=?1 AND EXISTS(SELECT 1 FROM telegram_messages m WHERE m.user_id=p.telegram_user_id AND m.chat_id=?2)",(user,chat)).await?;
+    let row = rs.next().await?.context("no scoped archived profile")?;
+    let raw = (0..row.column_count())
+        .map(|i| row.get_value(i))
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(rs.next().await?.is_none(), "duplicate profile");
+    Ok(raw)
+}
+
+async fn begin_profile_on(
+    tx: &Transaction<'_>,
+    chat: i64,
+    user: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<RefreshToken>> {
+    let raw = scoped_profile_row(tx, chat, user).await?;
+    let mut rows=tx.query("SELECT is_bot,profile_refreshed_at,personal_channel_refreshed_at,profile_refresh_error,profile_refresh_retry_at,profile_refresh_failure_count FROM telegram_user_profiles WHERE telegram_user_id=?1",(user,)).await?;
+    let row = rows.next().await?.context("profile freshness missing")?;
+    let (due, failure_count) = freshness(&row, 0, now)?;
+    ensure!(rows.next().await?.is_none(), "duplicate profile freshness");
+    drop(rows);
+    Ok(due.then_some(RefreshToken {
+        user,
+        row: raw,
+        failure_count,
+    }))
+}
+
+async fn recovery_page_on(
+    tx: &Transaction<'_>,
+    chat: i64,
+    after: i64,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<(i64, bool)>> {
+    ensure!(
+        after >= 0 && (1..=256).contains(&limit),
+        "invalid profile recovery page"
+    );
+    let mut rows=tx.query("SELECT p.telegram_user_id,p.is_bot,p.profile_refreshed_at,p.personal_channel_refreshed_at,p.profile_refresh_error,p.profile_refresh_retry_at,p.profile_refresh_failure_count FROM telegram_user_profiles p WHERE p.telegram_user_id>?1 AND EXISTS(SELECT 1 FROM telegram_messages m WHERE m.user_id=p.telegram_user_id AND m.chat_id=?2) ORDER BY p.telegram_user_id LIMIT ?3",(after,chat,i64::try_from(limit)?)).await?;
+    let mut result = Vec::new();
+    let mut previous = after;
+    while let Some(row) = rows.next().await? {
+        let user = row.get::<i64>(0)?;
+        ensure!(
+            user > previous && result.len() < limit,
+            "invalid profile recovery page ordering"
+        );
+        let (due, _) = freshness(&row, 1, now)?;
+        result.push((user, due));
+        previous = user;
+    }
+    drop(rows);
+    Ok(result)
+}
+
+async fn finish_profile_on(
+    tx: &Transaction<'_>,
+    chat: i64,
+    imported_max: i64,
+    token: RefreshToken,
+    details: UserProfileDetails,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    ensure!(
+        details.telegram_user_id == token.user,
+        "profile response identity mismatch"
+    );
+    ensure!(
+        scoped_profile_row(tx, chat, token.user).await? == token.row,
+        "stale profile observation"
+    );
+    let clock = canonical_pg_timestamp(now)?;
+    let retry = retry_at(now, token.failure_count)?;
+    if !details.chat_fetched && details.profile_refresh_error.is_some() {
+        token
+            .failure_count
+            .checked_add(1)
+            .context("profile failure counter exhausted")?;
+    }
+    let observation = ProfileIdentityObservation::from_details(&details);
+    let usernames = details
+        .active_usernames
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .chain(details.username.iter())
+        .filter_map(|u| normalize_telegram_username(u))
+        .collect::<std::collections::BTreeSet<_>>();
+    let text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
+    let optnum = |v: Option<i64>| v.map_or(Value::Null, Value::Integer);
+    let opttime = |v: Option<DateTime<Utc>>| -> anyhow::Result<Value> {
+        Ok(text(v.map(canonical_pg_timestamp).transpose()?))
+    };
+    let args = vec![
+        Value::Integer(token.user),
+        text(details.username),
+        text(details.first_name),
+        text(details.last_name),
+        text(details.bio),
+        text(details.small_photo_file_id),
+        text(details.small_photo_file_unique_id),
+        text(details.big_photo_file_id),
+        text(details.big_photo_file_unique_id),
+        text(details.profile_photo_file_id),
+        text(details.profile_photo_file_unique_id),
+        optnum(details.profile_photo_width.map(i64::from)),
+        optnum(details.profile_photo_height.map(i64::from)),
+        optnum(details.profile_photo_count.map(i64::from)),
+        text(details.emoji_status_custom_emoji_id),
+        optnum(details.profile_accent_color_id.map(i64::from)),
+        optnum(details.personal_channel_chat_id),
+        text(details.personal_channel_title),
+        text(details.personal_channel_username),
+        optnum(details.personal_channel_message_count.map(i64::from)),
+        optnum(details.personal_channel_last_message_id.map(i64::from)),
+        opttime(details.personal_channel_last_message_at)?,
+        text(details.personal_channel_last_text),
+        Value::Integer(i64::from(details.personal_channel_has_adult_links)),
+        text(
+            details
+                .personal_channel_raw_json
+                .map(|v| serde_json::to_string(&v))
+                .transpose()?,
+        ),
+        opttime(details.personal_channel_refreshed_at)?,
+        text(details.personal_channel_fetch_error),
+        Value::Text(serde_json::to_string(&details.raw_json)?),
+        Value::Integer(i64::from(details.chat_fetched)),
+        text(details.profile_refresh_error),
+        Value::Integer(i64::from(details.photos_fetched)),
+        Value::Text(clock.clone()),
+        Value::Text(retry),
+    ];
+    ensure!(
+        tx.execute(DETAILS_SQL, params_from_iter(args)).await? == 1,
+        "profile update lost"
+    );
+    if details.chat_fetched {
+        let public_id = core_observation::upsert_core_observation_in_transaction(
+            tx,
+            &core_observation::CoreObservation {
+                telegram_user_id: observation.telegram_user_id,
+                snapshot_key: &observation.snapshot_key,
+                username_normalized: observation.username_normalized.as_deref(),
+                display_name_normalized: observation.display_name_normalized.as_deref(),
+                profile_photo_file_unique_id: observation.profile_photo_file_unique_id.as_deref(),
+            },
+            &clock,
+            None,
+        )
+        .await?;
+        ensure!(public_id > 0, "invalid profile public identity");
+        ensure!(
+            scalar(
+                tx,
+                "SELECT max(observation_id) FROM telegram_profile_identity_observations"
+            )
+            .await?
+                >= imported_max,
+            "profile imported high-water lost"
+        );
+        tx.execute("UPDATE telegram_username_aliases SET is_active=0 WHERE telegram_peer_id=?1 AND peer_type='user'",(token.user,)).await?;
+        for username in usernames {
+            tx.execute("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES(?1,?2,'user','profile_refresh',?3,1) ON CONFLICT(username_normalized,telegram_peer_id,peer_type,source) DO UPDATE SET observed_at=excluded.observed_at,is_active=1",(username.as_str(),token.user,clock.as_str())).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn fail_profile_on(
+    tx: &Transaction<'_>,
+    chat: i64,
+    token: RefreshToken,
+    error: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    ensure!(
+        scoped_profile_row(tx, chat, token.user).await? == token.row,
+        "stale failed profile observation"
+    );
+    let failures = token
+        .failure_count
+        .checked_add(1)
+        .context("profile failure counter exhausted")?;
+    ensure!(tx.execute("UPDATE telegram_user_profiles SET profile_refresh_error=?2,profile_refresh_failure_count=?3,profile_refresh_retry_at=?4,updated_at=?5 WHERE telegram_user_id=?1",(token.user,error,failures,retry_at(now,token.failure_count)?,canonical_pg_timestamp(now)?)).await?==1,"profile failure update lost");
+    Ok(())
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+use crate::{
+    db::{ActualProfileOperation, ActualSyntheticRuntimeOwner},
+    features::search_turso::native_revision::RevisionGate,
+};
+#[cfg(all(feature = "turso-origin-audit", unix))]
+use std::sync::Arc;
+
+/// Opaque one-use token ties the exact pre-fetch profile row to this same
+/// admitted owner and chat. It is not a storage or publication capability.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) struct ActualV4RefreshToken {
+    owner: Arc<ActualSyntheticRuntimeOwner>,
+    chat: i64,
+    inner: RefreshToken,
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualV4RefreshToken {
+    pub(crate) fn user(&self) -> i64 {
+        self.inner.user
+    }
+    fn require_owner(
+        &self,
+        owner: &Arc<ActualSyntheticRuntimeOwner>,
+        chat: i64,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.owner, owner) && self.chat == chat,
+            "actual profile token owner/scope mismatch"
+        );
+        Ok(())
+    }
+}
+
+/// The controller checks the exact same typed observation fields as the
+/// real reducer, rather than inventing a second normalization policy.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) fn actual_profile_observation_fields(
+    details: &UserProfileDetails,
+) -> (String, Option<String>, Option<String>, Option<String>) {
+    let observation = ProfileIdentityObservation::from_details(details);
+    (
+        observation.snapshot_key,
+        observation.username_normalized,
+        observation.display_name_normalized,
+        observation.profile_photo_file_unique_id,
+    )
+}
+
+/// Read-only named allocator state on the same held transaction. The first
+/// candidate is independently verified source evidence, never inferred
+/// from the retained maximum. Source sequence gaps and empty history are
+/// valid; an allocation may skip on natural-key conflict.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+async fn actual_observation_high_water_on(tx: &Transaction<'_>, floor: i64) -> anyhow::Result<i64> {
+    ensure!(
+        (1..i64::MAX).contains(&floor),
+        "invalid actual observation floor"
+    );
+    let mut rows = tx.query("SELECT value,is_called,start,inc,min,max,cycle FROM __turso_internal_seq_anatase_profile_observation_ids", ()).await?;
+    let row = rows
+        .next()
+        .await?
+        .context("missing actual named observation allocator")?;
+    let value = row.get::<i64>(0)?;
+    let called = row.get::<i64>(1)?;
+    ensure!(
+        rows.next().await?.is_none()
+            && row.get::<i64>(2)? == floor
+            && row.get::<i64>(3)? == 1
+            && row.get::<i64>(4)? == 1
+            && row.get::<i64>(5)? == i64::MAX
+            && row.get::<i64>(6)? == 0
+            && (floor..i64::MAX).contains(&value)
+            && matches!(called, 0 | 1)
+            && (called != 0 || value == floor),
+        "actual observation allocator metadata/watermark mismatch"
+    );
+    drop(rows);
+    let mut rows = tx
+        .query(
+            "SELECT max(observation_id) FROM telegram_profile_identity_observations",
+            (),
+        )
+        .await?;
+    let row = rows
+        .next()
+        .await?
+        .context("missing actual observation maximum")?;
+    let highest = match row.get_value(0)? {
+        Value::Null => 0,
+        Value::Integer(value) => value,
+        _ => anyhow::bail!("noninteger actual observation maximum"),
+    };
+    ensure!(
+        rows.next().await?.is_none()
+            && (if called == 0 {
+                highest < value
+            } else {
+                highest <= value
+            }),
+        "actual observation allocator below retained IDs"
+    );
+    Ok(highest)
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+async fn require_actual_profile_on(
+    owner: &Arc<ActualSyntheticRuntimeOwner>,
+    revision: &RevisionGate,
+    tx: &Transaction<'_>,
+    op: ActualProfileOperation,
+) -> anyhow::Result<(i64, i64)> {
+    owner.require_profile_transition(op)?;
+    let (chat, floor) = owner.profile_observation_floor()?;
+    ensure!(
+        revision.matches_actual_v4(owner),
+        "actual profile revision owner mismatch"
+    );
+    revision.require_writer_tables(tx, TABLES).await?;
+    require_layout(tx, true).await?;
+    let highest = actual_observation_high_water_on(tx, floor).await?;
+    Ok((chat, highest))
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn actual_v4_recovery_page_on(
+    owner: &Arc<ActualSyntheticRuntimeOwner>,
+    revision: &RevisionGate,
+    tx: &Transaction<'_>,
+    after: i64,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<(i64, bool)>> {
+    let (chat, _) =
+        require_actual_profile_on(owner, revision, tx, ActualProfileOperation::Select).await?;
+    let page = recovery_page_on(tx, chat, after, limit, now).await?;
+    owner.require_profile_transition(ActualProfileOperation::Select)?;
+    Ok(page)
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn begin_actual_v4_profile_on(
+    owner: &Arc<ActualSyntheticRuntimeOwner>,
+    revision: &RevisionGate,
+    tx: &Transaction<'_>,
+    user: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<ActualV4RefreshToken>> {
+    let (chat, _) =
+        require_actual_profile_on(owner, revision, tx, ActualProfileOperation::Select).await?;
+    let inner = begin_profile_on(tx, chat, user, now).await?;
+    owner.require_profile_transition(ActualProfileOperation::Select)?;
+    Ok(inner.map(|inner| ActualV4RefreshToken {
+        owner: owner.clone(),
+        chat,
+        inner,
+    }))
+}
+
+/// The controller owns the immediate transaction, independent checkpoint,
+/// effect verification and publication. No provider or observer can run here.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn finish_actual_v4_profile_on(
+    owner: &Arc<ActualSyntheticRuntimeOwner>,
+    revision: &RevisionGate,
+    tx: &Transaction<'_>,
+    token: ActualV4RefreshToken,
+    details: UserProfileDetails,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    ensure!(
+        details.telegram_user_id == token.user(),
+        "profile response identity mismatch"
+    );
+    // Only the authored all-success synthetic path is qualified here.
+    // The existing selected wrapper retains its partial-result semantics.
+    ensure!(
+        details.chat_fetched
+            && details.photos_fetched
+            && details.personal_channel_refreshed_at.is_some()
+            && details.profile_refresh_error.is_none()
+            && details.personal_channel_fetch_error.is_none(),
+        "unqualified actual partial profile response"
+    );
+    let (chat, highest) =
+        require_actual_profile_on(owner, revision, tx, ActualProfileOperation::Finish).await?;
+    token.require_owner(owner, chat)?;
+    finish_profile_on(tx, chat, highest, token.inner, details, now).await?;
+    // The pinned sequence engine compacts its backing B-tree at commit;
+    // do not inspect the uncommitted physical sequence representation.
+    owner.require_profile_transition(ActualProfileOperation::Finish)
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn fail_actual_v4_profile_on(
+    owner: &Arc<ActualSyntheticRuntimeOwner>,
+    revision: &RevisionGate,
+    tx: &Transaction<'_>,
+    token: ActualV4RefreshToken,
+    error: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    ensure!(
+        error == "synthetic_profile_fetch_failed",
+        "unqualified actual profile failure category"
+    );
+    let (chat, _) =
+        require_actual_profile_on(owner, revision, tx, ActualProfileOperation::Finish).await?;
+    token.require_owner(owner, chat)?;
+    fail_profile_on(tx, chat, token.inner, error, now).await?;
+    owner.require_profile_transition(ActualProfileOperation::Finish)
+}
+
+/// Exact existing retry schedule for independent controller readback.
+/// A malformed count must not reach the existing nonnegative retry reducer.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) fn actual_profile_retry_at(now: DateTime<Utc>, failures: i32) -> anyhow::Result<String> {
+    ensure!(failures >= 0, "negative profile failure count");
+    retry_at(now, failures)
+}
+
 fn retry_at(now: DateTime<Utc>, failures: i32) -> anyhow::Result<String> {
     canonical_pg_timestamp(
         now.checked_add_signed(chrono::Duration::seconds(

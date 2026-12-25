@@ -122,7 +122,10 @@ pub(crate) async fn fetch_profile_details(
     fetch_profile_details_inner(bot, user_id, false).await
 }
 
-#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 pub(crate) async fn fetch_selected_profile_details(
     bot: &Bot,
     user_id: i64,

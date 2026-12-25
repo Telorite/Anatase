@@ -29,7 +29,9 @@ mod full_catalogue;
 #[cfg(unix)]
 mod staging_reservation;
 #[cfg(unix)]
-pub(crate) use staging_reservation::MockRuntimeAdmission;
+pub(crate) use staging_reservation::{ActualSyntheticRuntimeOwner, ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation, ActualProfileOperation, RetainedSyntheticRequest, MockRuntimeAdmission};
+#[cfg(unix)]
+pub(crate) use actual_cursor::apply_v4_plain_text as commit_actual_synthetic_observation;
 
 const METADATA_FORMAT: &str = "anatase-cursed-readonly-profile-metadata-v1";
 
@@ -1180,6 +1182,23 @@ pub async fn mock_runtime_plain_from_file(
     approved_sha: &str,
 ) -> Result<String> {
     staging_reservation::mock_runtime_plain_from_file(request, approved_sha)
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(MockPlainStage::from_error(
+                &error,
+                MockPlainStage::Preflight,
+            ))
+        })
+}
+
+/// Explicit authored synthetic loopback final-only diagnostic. No production
+/// startup, serving capability or Telegram ACK is returned.
+#[cfg(unix)]
+pub async fn mock_runtime_plain_final_from_file(
+    request: &std::path::Path,
+    approved_sha: &str,
+) -> Result<String> {
+    staging_reservation::mock_runtime_plain_final_from_file(request, approved_sha)
         .await
         .map_err(|error| {
             anyhow::Error::new(MockPlainStage::from_error(

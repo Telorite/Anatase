@@ -736,7 +736,8 @@ impl InitialAuthoredFragments {
     /// Controller-only continuation on the very same held read-only tx
     /// after verify_initialized_logical_on and independent runtime intent/
     /// physical index, current control and owner row checks. The returned
-    /// digest is not a RevisionGate, mutable owner, or serving permission.
+    /// digest and exact checked token are not a RevisionGate, mutable owner,
+    /// or serving permission.
     #[cfg(unix)]
     pub(super) async fn verify_initialized_revision_gate_on(
         &self,
@@ -745,7 +746,7 @@ impl InitialAuthoredFragments {
         preparation: &InitialPreparationBinding,
         owner_receipt_sha256: &str,
         verified: &super::staging_reservation::actual_prepare_entry::owner_genesis::VerifiedDiscovery,
-    ) -> Result<String> {
+    ) -> Result<(String, crate::features::search_turso::native_revision::RevisionToken)> {
         let source =
             self.actual_initialized_source(evidence, preparation, owner_receipt_sha256, verified)?;
         crate::features::search_turso::native_revision::verify_actual_full66_initialized_on(

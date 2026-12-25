@@ -20,7 +20,8 @@ async fn main() -> std::process::ExitCode {
         && command != OsStr::new("admit-genesis")
         && command != OsStr::new("verify-owner-genesis")
         && command != OsStr::new("mock-runtime-admit-genesis")
-        && command != OsStr::new("mock-runtime-plain-genesis"))
+        && command != OsStr::new("mock-runtime-plain-genesis")
+        && command != OsStr::new("mock-runtime-plain-final-genesis"))
         || request_flag != OsStr::new("--request")
         || pin_flag != OsStr::new("--approved-sha256")
     {
@@ -57,6 +58,25 @@ async fn main() -> std::process::ExitCode {
             Err(_) => {
                 eprintln!(
                     "Offline index build refused or indeterminate; independently reconcile before retry."
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if command == OsStr::new("mock-runtime-plain-final-genesis") {
+        return match tg_ai_bot_teloxide::db::mock_runtime_plain_final_from_file(
+            Path::new(request),
+            pin,
+        )
+        .await
+        {
+            Ok(sha) => {
+                println!("mock_plain_effect_local_final_sha256={sha}");
+                ExitCode::SUCCESS
+            }
+            Err(stage) => {
+                eprintln!(
+                    "Synthetic local final effect refused or indeterminate at {stage}; independently reconcile before retry."
                 );
                 ExitCode::FAILURE
             }

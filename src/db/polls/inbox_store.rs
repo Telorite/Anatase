@@ -93,6 +93,10 @@ impl PollInbox for sqlx::PgConnection {
     }
 }
 
+#[cfg(feature = "turso-origin-audit")]
+#[path = "authored_expiry_prune.rs"]
+pub(crate) mod authored_expiry_prune;
+
 #[cfg(feature = "turso-ops")]
 pub mod embedded {
     use super::*;

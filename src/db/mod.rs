@@ -8,11 +8,12 @@ pub(crate) mod native_decision_change;
 #[cfg(feature = "turso-origin-audit")]
 mod native_import_origin;
 #[cfg(all(feature = "turso-origin-audit", unix))]
-pub(crate) use native_import_origin::{ActualFull66RevisionSource, MockRuntimeAdmission};
+pub(crate) use native_import_origin::{ActualFull66RevisionSource, ActualSyntheticRuntimeOwner, ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation, ActualProfileOperation, RetainedSyntheticRequest, MockRuntimeAdmission, commit_actual_synthetic_observation};
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub use native_import_origin::{
     admit_prepared_genesis_from_file, build_prepared_index_from_file,
-    inspect_initial_context_from_file, mock_runtime_admit_from_file, mock_runtime_plain_from_file,
+    inspect_initial_context_from_file, mock_runtime_admit_from_file,
+    mock_runtime_plain_final_from_file, mock_runtime_plain_from_file,
     prepare_consumed_initial_from_file, verify_initialized_owner_from_file,
 };
 #[cfg(feature = "turso-ops")]

@@ -317,6 +317,56 @@ pub async fn handle_poll_update(update: Update, state: AppState) -> ResponseResu
     Ok(())
 }
 
+/// Actual synthetic polling admission: genuine ordered observation and
+/// its one retained request enter through the AppState's exact bound owner.
+/// The archive/receipt/cursor transaction and external checkpoint complete
+/// BEFORE the update may be yielded to the message handler.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn admit_actual_observed_message(
+    state: &AppState,
+    request: crate::db::RetainedSyntheticRequest,
+    observation: &teloxide::update_listeners::DurablePollObservation,
+    received_at: i64,
+) -> anyhow::Result<crate::db::ActualCommittedDispatch> {
+    let owner = state.actual_receipt_owner()?.clone();
+    let teloxide::types::UpdateKind::Message(msg) = &observation.update().kind else {
+        anyhow::bail!("actual synthetic observed route requires ordinary message")
+    };
+    anyhow::ensure!(!msg.chat.is_private()
+        && managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ingest),
+        "actual synthetic observed message scope differs");
+    crate::db::commit_actual_synthetic_observation(
+        owner, request, &state.config, observation, received_at,
+    ).await
+}
+
+/// Private synthetic visitor only: the genuine yielded update and opaque
+/// actual commit receipt visit the SAME scoped message handler. Ordinary
+/// public message routing cannot create or supply this receipt.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn dispatch_actual_committed_message(
+    update: Update,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    state: AppState,
+    profile_refresh_queue: ProfileRefreshQueue,
+    #[cfg(feature = "ask")] me: BotFullInfo,
+    receipt: crate::db::ActualCommittedDispatch,
+) -> ResponseResult<()> {
+    let teloxide::types::UpdateKind::Message(msg) = &update.kind else {
+        return Err(teloxide::RequestError::Io(std::io::Error::other("actual committed visitor requires message").into()));
+    };
+    let msg = msg.clone();
+    crate::telegram::archive::scope(
+        &state.clone(),
+        handle_message_scoped(
+            update, bot, msg, state, profile_refresh_queue,
+            #[cfg(feature = "ask")]
+            me,
+            Some(receipt),
+        ),
+    ).await
+}
+
 pub async fn handle_message(
     update: Update,
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
@@ -335,6 +385,8 @@ pub async fn handle_message(
             profile_refresh_queue,
             #[cfg(feature = "ask")]
             me,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            None,
         ),
     )
     .await
@@ -347,7 +399,37 @@ async fn handle_message_scoped(
     state: AppState,
     profile_refresh_queue: ProfileRefreshQueue,
     #[cfg(feature = "ask")] me: BotFullInfo,
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    actual_receipt: Option<crate::db::ActualCommittedDispatch>,
 ) -> ResponseResult<()> {
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    {
+        if state.archive_ingress.is_actual() {
+            // The archive-only actual effect is already terminal, including
+            // inbox and cursor. Do not run generic mark_done, archive again,
+            // profile/voice/Ask or any unqualified downstream handler.
+            let check = async {
+                let owner = state.actual_receipt_owner()?;
+                let receipt = actual_receipt.ok_or_else(|| anyhow::anyhow!("actual message has no committed observation receipt"))?;
+                anyhow::ensure!(
+                    matches!(&update.kind, teloxide::types::UpdateKind::Message(value) if value == &msg)
+                        && !msg.chat.is_private()
+                        && managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ingest),
+                    "actual committed message visitor scope differs"
+                );
+                receipt.confirm_message(owner, &update).await
+            }.await;
+            return check.map_err(|_| teloxide::RequestError::Io(
+                std::io::Error::other("actual committed archive visitor refused").into()
+            ));
+        }
+        // Never reinterpret an actual receipt as generic PG/native work.
+        if actual_receipt.is_some() {
+            return Err(teloxide::RequestError::Io(
+                std::io::Error::other("actual receipt requires bound actual archive").into()
+            ));
+        }
+    }
     let _archive_delivery = archive_delivery_guard(&state).await?;
     if state.archive_ingress.rejects_update(&update) {
         return Err(teloxide::RequestError::Io(
@@ -1033,6 +1115,14 @@ mod tests {
         let crate::db::inbox::InboxStore::Postgres(inbox_pool) = &state.inbox else {
             panic!("expected PostgreSQL inbox");
         };
+        let derived = state.archive_ingress.bound_inbox();
+        #[cfg(not(feature = "turso-ops"))]
+        let crate::db::inbox::InboxStore::Postgres(derived_pool) = derived;
+        #[cfg(feature = "turso-ops")]
+        let crate::db::inbox::InboxStore::Postgres(derived_pool) = derived else {
+            panic!("expected derived PostgreSQL inbox");
+        };
+        assert!(!derived_pool.is_closed());
         assert!(
             !state
                 .fixture_postgres_origin()
@@ -1050,6 +1140,7 @@ mod tests {
                 .is_closed()
         );
         assert!(inbox_pool.is_closed());
+        assert!(derived_pool.is_closed());
         assert!(state.require_postgres_pool().unwrap().is_closed());
     }
 

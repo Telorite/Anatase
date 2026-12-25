@@ -116,6 +116,42 @@ impl CursorState {
     }
 }
 
+/// Reuse the canonical cursor digest for the independently pinned external
+/// runtime checkpoint. This validates data shape only, never reads or adopts
+/// a database cursor and never grants any polling authority.
+pub(super) fn cursor_checkpoint_digest(
+    identity: &CursorIdentity,
+    next_offset: i64,
+    serial: i64,
+    observed_at: Option<i64>,
+) -> Result<[u8; 32]> {
+    CursorState {
+        identity: identity.clone(),
+        next_offset,
+        serial,
+        observed_at,
+    }
+    .digest()
+}
+
+/// Apply the same existing bounded freshness and independent checkpoint
+/// policy without opening any storage or returning a request permission.
+pub(super) fn require_independent_cursor_fields(
+    expected: &ExpectedCursor<'_>,
+    next_offset: i64,
+    serial: i64,
+    observed_at: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    CursorState {
+        identity: expected.identity.clone(),
+        next_offset,
+        serial,
+        observed_at,
+    }
+    .require_current(expected, now)
+}
+
 /// Read the exact current bound owner in the caller's held immediate
 /// transaction. The old unbound owner shape is deliberately refused, not
 /// interpreted as offset zero. No write handle is returned.
@@ -309,6 +345,18 @@ async fn verify_immutable_genesis_owner_on(
         "actual genesis owner readback mismatch"
     );
     Ok(())
+}
+
+/// Verify immutable initialized owner and separately retained current cursor,
+/// never adopt state from DB or reset discovery. Pending same-held receipt
+/// does not represent cold restart evidence.
+#[cfg(unix)]
+pub(super) async fn verify_immutable_and_current_owner_on(
+    conn: &turso::Connection, facts: &GenesisOwnerFacts, expected: &ExpectedCursor<'_>, now: i64,
+) -> Result<()> {
+    verify_immutable_genesis_owner_on(conn, facts).await?;
+    ensure!(&facts.identity == expected.identity, "actual retained owner identity differs");
+    read_on(conn).await?.require_current(expected, now)
 }
 
 // The only non-test bridge to the row kernel consumes a private verified
@@ -1359,4 +1407,8 @@ mod tests {
 #[path = "actual_plain_text_intake.rs"]
 mod plain_text_intake;
 #[cfg(unix)]
-pub(super) use plain_text_intake::{CommittedPlainText, apply_mock_plain_text};
+pub(super) use plain_text_intake::{CommittedPlainText, apply_mock_plain_text, authored_v4_plain_update, verify_v4_terminal_digests_on};
+#[cfg(unix)]
+pub(crate) use plain_text_intake::apply_v4_plain_text;
+#[cfg(all(test, unix))]
+pub(super) use plain_text_intake::verify_v4_test_effects_on;

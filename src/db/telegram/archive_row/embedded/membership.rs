@@ -251,12 +251,25 @@ impl TursoMembershipRepository {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .await?;
-        self.require_layout(&tx).await?;
+        let users = self.startup_author_ids_on(&tx).await?;
+        tx.commit().await?;
+        Ok(users)
+    }
+
+    #[cfg(all(
+        feature = "search-turso",
+        any(test, all(feature = "turso-origin-audit", unix))
+    ))]
+    async fn startup_author_ids_on(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+    ) -> anyhow::Result<Vec<i64>> {
+        self.require_layout(tx).await?;
         let gate = self
             .search_revision
             .as_ref()
             .context("startup requires revision owner")?;
-        gate.require_writer_tables(&tx, &["telegram_messages"])
+        gate.require_writer_tables(tx, &["telegram_messages"])
             .await?;
         let mut rows = tx.query(
             "SELECT DISTINCT user_id FROM telegram_messages WHERE chat_id=?1 AND user_id IS NOT NULL ORDER BY user_id LIMIT 250",
@@ -267,7 +280,6 @@ impl TursoMembershipRepository {
             users.push(row.get::<i64>(0)?);
         }
         drop(rows);
-        tx.commit().await?;
         Ok(users)
     }
 
@@ -283,43 +295,63 @@ impl TursoMembershipRepository {
         config: &Config,
     ) -> anyhow::Result<()> {
         self.scope(self.chat_id, config)?;
-        anyhow::ensure!(
-            requested > 0 && i64::try_from(member.user.id.0).ok() == Some(requested),
-            "native ranked member response identity mismatch"
-        );
-        let observed_at = DateTime::from_timestamp_micros(observed_at.timestamp_micros())
-            .context("invalid ranked member observation")?;
+        let observed_at = Self::ranked_observation_time(requested, member, observed_at)?;
         {
             let _guard = self.gate.lock().await;
             let mut conn = self.connect()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .await?;
-            self.require_layout(&tx).await?;
-            super::identity::require_layout(&tx).await?;
-            // A response can wait behind earlier responses in its bounded
-            // batch. Do not assign it a fabricated later freshness timestamp
-            // or overwrite a profile observed after this response.
-            let mut rows = tx.query(
-                "SELECT last_seen_at,updated_at FROM telegram_user_profiles WHERE telegram_user_id=?1",
-                (requested,),
-            ).await?;
-            let newer = if let Some(row) = rows.next().await? {
-                let seen = parse_time(&row.get::<String>(0)?)?;
-                let updated = parse_time(&row.get::<String>(1)?)?;
-                ensure!(rows.next().await?.is_none(), "nonunique ranked profile");
-                seen > observed_at || updated > observed_at
-            } else {
-                false
-            };
-            drop(rows);
-            if !newer {
-                super::identity::observe_user(&tx, &member.user, &time_text(observed_at)).await?;
-            }
+            self.observe_ranked_profile_on(&tx, requested, member, observed_at)
+                .await?;
             tx.commit().await?;
         }
         self.save_chat_member_snapshot(member, observed_at, config)
             .await
+    }
+
+    fn ranked_observation_time(
+        requested: i64,
+        member: &teloxide::types::ChatMember,
+        observed_at: DateTime<Utc>,
+    ) -> anyhow::Result<DateTime<Utc>> {
+        anyhow::ensure!(
+            requested > 0 && i64::try_from(member.user.id.0).ok() == Some(requested),
+            "native ranked member response identity mismatch"
+        );
+        DateTime::from_timestamp_micros(observed_at.timestamp_micros())
+            .context("invalid ranked member observation")
+    }
+
+    async fn observe_ranked_profile_on(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        requested: i64,
+        member: &teloxide::types::ChatMember,
+        observed_at: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        self.require_layout(tx).await?;
+        super::identity::require_layout(tx).await?;
+        // A response can wait behind earlier responses in its bounded
+        // batch. Do not assign it a fabricated later freshness timestamp
+        // or overwrite a profile observed after this response.
+        let mut rows = tx.query(
+            "SELECT last_seen_at,updated_at FROM telegram_user_profiles WHERE telegram_user_id=?1",
+            (requested,),
+        ).await?;
+        let newer = if let Some(row) = rows.next().await? {
+            let seen = parse_time(&row.get::<String>(0)?)?;
+            let updated = parse_time(&row.get::<String>(1)?)?;
+            ensure!(rows.next().await?.is_none(), "nonunique ranked profile");
+            seen > observed_at || updated > observed_at
+        } else {
+            false
+        };
+        drop(rows);
+        if !newer {
+            super::identity::observe_user(tx, &member.user, &time_text(observed_at)).await?;
+        }
+        Ok(())
     }
 
     /// Persist an already obtained ChatMember observation. Mirrors actual
@@ -339,10 +371,103 @@ impl TursoMembershipRepository {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
-        self.require_layout(&tx).await?;
-        write_snapshot(&tx, &s, &clock_text()?).await?;
+        self.save_member_snapshot_on(&tx, &s).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn save_member_snapshot_on(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        snapshot: &MemberSnapshot,
+    ) -> anyhow::Result<()> {
+        self.require_layout(tx).await?;
+        write_snapshot(tx, snapshot, &clock_text()?).await
+    }
+
+    /// Private adapter for one caller-held synthetic startup membership
+    /// operation. No new connection/transaction is opened and the ephemeral
+    /// repository cannot escape. The actual owner retains the same DB, exact
+    /// operation phase and independently verified checkpoint.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    fn actual_v4_membership_repository(
+        owner: &std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        operation: crate::db::ActualMembershipOperation,
+        config: &Config,
+    ) -> anyhow::Result<Self> {
+        owner.require_membership_transition(operation)?;
+        let (chat_id, event_id_floor) = owner.membership_floor()?;
+        let floors = owner.require_plain_text_archive_config(config)?;
+        ensure!(
+            floors.0 == chat_id && revision.matches_actual_v4(owner),
+            "actual v4 membership owner/scope mismatch"
+        );
+        let repo = Self {
+            db: owner.db().clone(),
+            gate: Mutex::new(()),
+            chat_id,
+            event_id_floor,
+            search_revision: Some(revision),
+        };
+        repo.scope(chat_id, config)?;
+        Ok(repo)
+    }
+
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn actual_v4_startup_author_ids_on(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        config: &Config,
+    ) -> anyhow::Result<Vec<i64>> {
+        use crate::db::ActualMembershipOperation::Select;
+        let repo = Self::actual_v4_membership_repository(&owner, revision, Select, config)?;
+        let users = repo.startup_author_ids_on(tx).await?;
+        owner.require_membership_transition(Select)?;
+        Ok(users)
+    }
+
+    /// Persist only the profile phase with the real observation timestamp
+    /// and exact requested/returned identity. The caller publishes this
+    /// separate transaction before a snapshot phase may start.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn observe_actual_v4_ranked_profile_on(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        requested: i64,
+        member: &teloxide::types::ChatMember,
+        observed_at: DateTime<Utc>,
+        config: &Config,
+    ) -> anyhow::Result<()> {
+        use crate::db::ActualMembershipOperation::Profile;
+        let repo = Self::actual_v4_membership_repository(&owner, revision, Profile, config)?;
+        let observed_at = Self::ranked_observation_time(requested, member, observed_at)?;
+        repo.observe_ranked_profile_on(tx, requested, member, observed_at)
+            .await?;
+        owner.require_membership_transition(Profile)
+    }
+
+    /// Persist only the existing membership snapshot reducer; no profile
+    /// rewrite or membership event, no artificial revision increment, and no
+    /// independent checkpoint/publication authority.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) async fn save_actual_v4_ranked_member_on(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        revision: std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        tx: &turso::transaction::Transaction<'_>,
+        requested: i64,
+        member: &teloxide::types::ChatMember,
+        observed_at: DateTime<Utc>,
+        config: &Config,
+    ) -> anyhow::Result<()> {
+        use crate::db::ActualMembershipOperation::Snapshot;
+        let repo = Self::actual_v4_membership_repository(&owner, revision, Snapshot, config)?;
+        let observed_at = Self::ranked_observation_time(requested, member, observed_at)?;
+        let snapshot = MemberSnapshot::from_observation(repo.chat_id, member, observed_at)?;
+        repo.save_member_snapshot_on(tx, &snapshot).await?;
+        owner.require_membership_transition(Snapshot)
     }
 }
 

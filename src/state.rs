@@ -52,8 +52,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(pool: PgPool, config: Config) -> Self {
         let state = Self::from_bound_repositories(
-            config,
-            crate::db::inbox::InboxStore::Postgres(pool.clone()),
+            Arc::new(config),
             crate::db::telegram::ingress_store::ArchiveIngressStore::Postgres(pool.clone()),
         );
         #[cfg(test)]
@@ -69,8 +68,7 @@ impl AppState {
     // owner archive/inbox handles and bind all configured domain services
     // before startup. This private core creates no database or authority.
     fn from_bound_repositories(
-        config: Config,
-        inbox: crate::db::inbox::InboxStore,
+        config: Arc<Config>,
         archive_ingress: crate::db::telegram::ingress_store::ArchiveIngressStore,
     ) -> Self {
         let ask_concurrency = config.ask_max_concurrency;
@@ -81,7 +79,7 @@ impl AppState {
             health: Arc::new(HealthRegistry::new()),
             #[cfg(test)]
             fixture_postgres_origin: None,
-            inbox,
+            inbox: archive_ingress.bound_inbox(),
             archive_ingress,
             #[cfg(all(feature = "voice", feature = "turso-ops"))]
             native_voice: None,
@@ -89,7 +87,7 @@ impl AppState {
             native_topword: None,
             #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
             native_ask: None,
-            config: Arc::new(config),
+            config,
             render_time: Arc::clone(&time_context),
             llm_formatter: Arc::new(LlmMarkdownFormatter::new()),
             ask_slots: Arc::new(Semaphore::new(ask_concurrency)),
@@ -106,6 +104,162 @@ impl AppState {
             #[cfg(feature = "spam-sync")]
             spam_reputation: None,
         }
+    }
+
+    /// Pool-free actual authored synthetic owner only. The retained owner
+    /// independently verifies current Ready storage and exact effect
+    /// configuration; this state has no ordinary worker/dispatcher or
+    /// serving authorization and cannot be changed into a selected fixture.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn from_actual_synthetic_owner(
+        config: Config,
+        owner: Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    ) -> anyhow::Result<Self> {
+        use crate::db::{
+            inbox::ActualReceiptInboxBinding, telegram::ingress_store::ArchiveIngressStore,
+        };
+        anyhow::ensure!(
+            TimeContext::from_name(&config.render_timezone).is_ok()
+                && config.ask_max_concurrency <= Semaphore::MAX_PERMITS,
+            "actual synthetic state common configuration invalid"
+        );
+        let config = Arc::new(config);
+        let binding = ActualReceiptInboxBinding::new(owner, config.clone())?;
+        let bot = binding.bot();
+        let mut state = Self::from_bound_repositories(config, ArchiveIngressStore::Actual(binding));
+        state.archive_bot_id = Some(bot);
+        state.actual_receipt_owner()?;
+        Ok(state)
+    }
+
+    /// Exact same owner binding only; no generic database clone or
+    /// independently constructed inbox. The owner itself still decides
+    /// current phase, actual observation, commit and checkpoint.
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    pub(crate) fn actual_receipt_owner(
+        &self,
+    ) -> anyhow::Result<&Arc<crate::db::ActualSyntheticRuntimeOwner>> {
+        self.archive_ingress
+            .actual_receipt_owner(&self.inbox, self.archive_bot_id, &self.config)
+    }
+
+    /// Exercised only on the real separately admitted synthetic v4 owner.
+    /// No dummy database, fake state or unqualified generic inbox writes.
+    #[cfg(all(test, feature = "turso-origin-audit", unix))]
+    pub(crate) async fn test_assert_actual_receipt_binding(
+        &self,
+        expected: &Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        update: &teloxide::types::Update,
+    ) -> anyhow::Result<()> {
+        use crate::db::inbox::{ActualReceiptInboxBinding, InboxStore};
+        anyhow::ensure!(
+            self.archive_ingress.is_actual()
+                && self.archive_ingress.is_native()
+                && self.fixture_postgres_origin().is_none()
+                && self.require_postgres_pool().is_err()
+                && self.native_archive_database().is_none()
+                && Arc::ptr_eq(self.actual_receipt_owner()?, expected)
+                && Arc::ptr_eq(self.clone().actual_receipt_owner()?, expected),
+            "actual state same-owner pool-free binding differs"
+        );
+        let bot = self
+            .archive_bot_id
+            .ok_or_else(|| anyhow::anyhow!("missing actual bot pin"))?;
+        let derived = self.archive_ingress.bound_inbox();
+        self.archive_ingress.check_binding(&derived, Some(bot))?;
+        let separately_bound = InboxStore::ActualReceipt(ActualReceiptInboxBinding::new(
+            expected.clone(),
+            Arc::new((*self.config).clone()),
+        )?);
+        assert!(
+            self.archive_ingress
+                .check_binding(&separately_bound, Some(bot))
+                .is_err()
+        );
+        let mut mismatch = self.clone();
+        mismatch.archive_bot_id = bot.checked_add(1);
+        assert!(mismatch.actual_receipt_owner().is_err());
+        let mut mismatch = self.clone();
+        mismatch.config = Arc::new((*self.config).clone());
+        assert!(mismatch.actual_receipt_owner().is_err());
+        let mut mismatch = self.clone();
+        assert!(
+            mismatch
+                .replace_bound_repositories(self.archive_ingress.clone())
+                .is_err()
+        );
+        assert!(
+            self.archive_ingress
+                .delivery_guard(&self.inbox, Some(bot))
+                .await
+                .is_err()
+        );
+        assert!(self.archive_ingress.rejects_update(update));
+        let id = i64::from(update.id.0);
+        assert!(
+            self.inbox
+                .record_update(bot, id, "message", serde_json::Value::Null)
+                .await
+                .is_err()
+        );
+        assert!(self.inbox.mark_done(bot, id).await.is_err());
+        assert!(
+            self.inbox
+                .record_failure(bot, id, "synthetic_refusal")
+                .await
+                .is_err()
+        );
+        assert!(self.inbox.pending_updates(bot, 1).await.is_err());
+        assert!(self.inbox.prune_done(7).await.is_err());
+        // A generic operator identity binder may not even issue getMe
+        // on this actual owner. Use a disposable loopback listener without
+        // a server: explicit rejection must precede any socket connection.
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let bot = teloxide::Bot::with_client("123456:offline", client)
+            .set_api_url(format!("http://{}/", listener.local_addr()?).parse()?);
+        let refused = match self.clone().bind_archive_identity(&bot).await {
+            Err(error) => error,
+            Ok(_) => anyhow::bail!("actual generic identity binding accepted"),
+        };
+        assert_eq!(
+            refused.to_string(),
+            "actual receipt owner refuses generic archive identity binding"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        // This is the actual production graph boundary. It must refuse
+        // before any downstream command, provider, Bot, or worker dependency
+        // is used. The distinct observed adapter never uses this graph.
+        let result = crate::app::production_update_router()
+            .dispatch(teloxide::dptree::deps![self.clone(), update.clone()])
+            .await;
+        assert!(matches!(result, std::ops::ControlFlow::Break(Err(_))));
+        Ok(())
+    }
+
+    /// Replace the selected storage pair as one owner-bound operation.
+    /// No independently chosen inbox can enter the state through this API.
+    /// Existing stage constructors still perform their own scope/profile
+    /// checks before calling this method.
+    #[cfg(feature = "turso-ops")]
+    pub(crate) fn replace_bound_repositories(
+        &mut self,
+        archive: crate::db::telegram::ingress_store::ArchiveIngressStore,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.archive_ingress.is_actual() && !archive.is_actual(),
+            "actual receipt owner cannot be replaced by a staged binding"
+        );
+        self.inbox = archive.bound_inbox();
+        self.archive_ingress = archive;
+        Ok(())
     }
 
     /// PG-only callers must select the real PG repository. Native state has
@@ -260,6 +414,10 @@ impl AppState {
         projection: Option<crate::db::native_stage::NativeProjectionPlan>,
         personal: Option<crate::db::personal_words::Activation>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !self.archive_ingress.is_actual(),
+            "actual receipt owner cannot open a selected archive"
+        );
         #[cfg(feature = "voice")]
         anyhow::ensure!(
             self.native_voice.is_none(),
@@ -287,7 +445,7 @@ impl AppState {
             "native archive stage does not accept a live spam reputation store"
         );
         use crate::db::telegram::ingress_store::ArchiveIngressStore;
-        let (archive, inbox) = if let Some(activation) = personal {
+        let (archive, _) = if let Some(activation) = personal {
             ArchiveIngressStore::open_native_personal_projection(
                 path,
                 chat_id,
@@ -318,8 +476,7 @@ impl AppState {
                 }
             }
         };
-        self.archive_ingress = archive;
-        self.inbox = inbox;
+        self.replace_bound_repositories(archive)?;
         Ok(self)
     }
 
@@ -348,7 +505,7 @@ impl AppState {
             self.spam_reputation.is_none(),
             "native Ask cannot accept live spam reputation store"
         );
-        let (archive, inbox) =
+        let (archive, _) =
             crate::db::telegram::ingress_store::ArchiveIngressStore::open_native_ask(
                 path,
                 chat_id,
@@ -369,8 +526,7 @@ impl AppState {
             ask_floors,
         )
         .await?;
-        self.archive_ingress = archive;
-        self.inbox = inbox;
+        self.replace_bound_repositories(archive)?;
         self.native_ask = Some(Arc::new(stage));
         Ok(self)
     }
@@ -384,6 +540,10 @@ impl AppState {
 
     /// Operator jobs bypass the dispatcher's preflight.
     pub async fn bind_archive_identity(mut self, bot: &teloxide::Bot) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !self.archive_ingress.is_actual(),
+            "actual receipt owner refuses generic archive identity binding"
+        );
         use teloxide::prelude::Requester;
         let me = tokio::time::timeout(std::time::Duration::from_secs(8), bot.get_me()).await??;
         self.archive_bot_id = Some(Self::verified_bot_id(me.id.0)?);
