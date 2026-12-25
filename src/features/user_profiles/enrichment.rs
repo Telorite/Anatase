@@ -1,4 +1,4 @@
-#[cfg(all(feature="turso-origin-audit",unix))]
+#[cfg(all(feature = "turso-origin-audit", unix))]
 use anyhow::Context;
 use std::{
     collections::HashSet,
@@ -232,7 +232,10 @@ pub(crate) fn require_selected_profile_queue(
 /// A private selected recovery page is an accelerator only; durable work is
 /// derived from the exact scoped archive/profile predicate, not moderation's
 /// audit intent table. No provider call in this phase.
-#[cfg(any(all(test, feature = "turso-ops", feature = "search-turso"),all(feature="turso-origin-audit",unix)))]
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SelectedProfileRecoveryPage {
     pub(crate) next_after: i64,
@@ -264,14 +267,23 @@ pub(crate) async fn recover_selected_profile_page(
             .await?;
         repo.recovery_page(after, limit, now).await?
     };
-    enqueue_recovery_page(queue,repo.scope_chat(),after,limit,page)
+    enqueue_recovery_page(queue, repo.scope_chat(), after, limit, page)
 }
 
 /// Shared original bounded persisted-author recovery queue logic. Every
 /// actual caller first owns its independently verified source page; the
 /// queue is an accelerator, not a second durable ledger or owner.
-#[cfg(any(all(test,feature="turso-ops",feature="search-turso"),all(feature="turso-origin-audit",unix)))]
-fn enqueue_recovery_page(queue:&ProfileRefreshQueue,chat:i64,after:i64,limit:usize,page:Vec<(i64,bool)>)->anyhow::Result<SelectedProfileRecoveryPage>{
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
+fn enqueue_recovery_page(
+    queue: &ProfileRefreshQueue,
+    chat: i64,
+    after: i64,
+    limit: usize,
+    page: Vec<(i64, bool)>,
+) -> anyhow::Result<SelectedProfileRecoveryPage> {
     let mut report = SelectedProfileRecoveryPage {
         next_after: after,
         scanned: page.len(),
@@ -285,7 +297,7 @@ fn enqueue_recovery_page(queue:&ProfileRefreshQueue,chat:i64,after:i64,limit:usi
             "selected profile recovery queue closed"
         );
         if due {
-            match queue.try_enqueue(chat,user) {
+            match queue.try_enqueue(chat, user) {
                 ProfileRefreshEnqueueResult::Queued => report.queued += 1,
                 ProfileRefreshEnqueueResult::Coalesced => report.coalesced += 1,
                 ProfileRefreshEnqueueResult::Full => {
@@ -311,31 +323,87 @@ fn enqueue_recovery_page(queue:&ProfileRefreshQueue,chat:i64,after:i64,limit:usi
     Ok(report)
 }
 
-#[cfg(all(feature="turso-origin-audit",unix))]
-pub(crate) struct ActualProfileRecoveryJob { queue:ProfileRefreshQueue, job:ProfileRefreshJob }
-#[cfg(all(feature="turso-origin-audit",unix))]
-impl ActualProfileRecoveryJob {
-    pub(crate) fn user(&self)->i64 {self.job.user_id}
-    pub(crate) fn chat(&self)->i64 {self.job.chat_id}
-    pub(crate) async fn lock(&self)->tokio::sync::MutexGuard<'static,()> {profile_refresh_gate(self.job.user_id).lock().await}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) struct ActualProfileRecoveryJob {
+    queue: ProfileRefreshQueue,
+    job: ProfileRefreshJob,
 }
-#[cfg(all(feature="turso-origin-audit",unix))]
-impl Drop for ActualProfileRecoveryJob {fn drop(&mut self){self.queue.mark_completed(self.job);}}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualProfileRecoveryJob {
+    pub(crate) fn user(&self) -> i64 {
+        self.job.user_id
+    }
+    pub(crate) fn chat(&self) -> i64 {
+        self.job.chat_id
+    }
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'static, ()> {
+        profile_refresh_gate(self.job.user_id).lock().await
+    }
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl Drop for ActualProfileRecoveryJob {
+    fn drop(&mut self) {
+        self.queue.mark_completed(self.job);
+    }
+}
 /// One bounded real recovery/queue step for the sealed authored synthetic
 /// owner. Same queue and Full/coalesced semantics as existing selected worker;
 /// no ordinary worker registration or profile route.
-#[cfg(all(feature="turso-origin-audit",unix))]
-pub(crate) async fn actual_profile_recovery_job(chat:i64,page:Vec<(i64,bool)>)->anyhow::Result<ActualProfileRecoveryJob>{
-    let first=page.iter().find(|(_,due)|*due).map(|(id,_)|*id).ok_or_else(||anyhow::anyhow!("no actual authored due profile"))?;
-    anyhow::ensure!(!page.is_empty()&&page.len()<=256&&page.windows(2).all(|w|w[0].0<w[1].0),"invalid actual recovery page");
-    let expected_full=page.iter().filter(|(_,due)|*due).count()>1;
-    let expected_cursor=if expected_full {let second=page.iter().filter(|(_,due)|*due).nth(1).map(|(id,_)|*id).context("missing second due profile")?;page.iter().take_while(|(id,_)|*id<second).last().map(|(id,_)|*id).context("missing previous recovery cursor")?}else if page.len()==256{page.last().map(|(id,_)|*id).unwrap_or_default()}else{0};
-    let (queue,receiver)=ProfileRefreshQueue::new(1);let report=enqueue_recovery_page(&queue,chat,0,256,page)?;
-    anyhow::ensure!(report.queued==1 && report.full==expected_full && report.next_after==expected_cursor && queue.full_events()==u64::from(expected_full),"actual bounded profile recovery differs");
-    let (shutdown_tx,mut shutdown)=tokio::sync::watch::channel(false);let mut draining=false;
-    let job=next_profile_refresh_job(&receiver,&mut shutdown,&mut draining).await.context("actual recovery queue closed")?;
-    anyhow::ensure!(job.user_id==first && job.chat_id==chat && queue.try_enqueue(chat,job.user_id)==ProfileRefreshEnqueueResult::Coalesced,"actual recovery queue lost exact first due job");
-    drop(shutdown_tx);drop(receiver);Ok(ActualProfileRecoveryJob{queue,job})
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn actual_profile_recovery_job(
+    chat: i64,
+    page: Vec<(i64, bool)>,
+) -> anyhow::Result<ActualProfileRecoveryJob> {
+    let first = page
+        .iter()
+        .find(|(_, due)| *due)
+        .map(|(id, _)| *id)
+        .ok_or_else(|| anyhow::anyhow!("no actual authored due profile"))?;
+    anyhow::ensure!(
+        !page.is_empty() && page.len() <= 256 && page.windows(2).all(|w| w[0].0 < w[1].0),
+        "invalid actual recovery page"
+    );
+    let expected_full = page.iter().filter(|(_, due)| *due).count() > 1;
+    let expected_cursor = if expected_full {
+        let second = page
+            .iter()
+            .filter(|(_, due)| *due)
+            .nth(1)
+            .map(|(id, _)| *id)
+            .context("missing second due profile")?;
+        page.iter()
+            .take_while(|(id, _)| *id < second)
+            .last()
+            .map(|(id, _)| *id)
+            .context("missing previous recovery cursor")?
+    } else if page.len() == 256 {
+        page.last().map(|(id, _)| *id).unwrap_or_default()
+    } else {
+        0
+    };
+    let (queue, receiver) = ProfileRefreshQueue::new(1);
+    let report = enqueue_recovery_page(&queue, chat, 0, 256, page)?;
+    anyhow::ensure!(
+        report.queued == 1
+            && report.full == expected_full
+            && report.next_after == expected_cursor
+            && queue.full_events() == u64::from(expected_full),
+        "actual bounded profile recovery differs"
+    );
+    let (shutdown_tx, mut shutdown) = tokio::sync::watch::channel(false);
+    let mut draining = false;
+    let job = next_profile_refresh_job(&receiver, &mut shutdown, &mut draining)
+        .await
+        .context("actual recovery queue closed")?;
+    anyhow::ensure!(
+        job.user_id == first
+            && job.chat_id == chat
+            && queue.try_enqueue(chat, job.user_id) == ProfileRefreshEnqueueResult::Coalesced,
+        "actual recovery queue lost exact first due job"
+    );
+    drop(shutdown_tx);
+    drop(receiver);
+    Ok(ActualProfileRecoveryJob { queue, job })
 }
 
 /// Explicit selected-only worker, separate from ordinary PG audit intent

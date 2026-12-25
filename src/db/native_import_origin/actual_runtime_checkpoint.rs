@@ -28,21 +28,21 @@ use gemma_worker::WorkerPin;
 mod membership_worker;
 pub(crate) use membership_worker::ActualMembershipOperation;
 use membership_worker::MemberPin;
-#[path="actual_runtime_index.rs"]
+#[path = "actual_runtime_index.rs"]
 mod index_refresh;
-use index_refresh::{RefreshedIndexPin,RetainedIndexArtifact};
-#[path="actual_runtime_profile.rs"]
+use index_refresh::{RefreshedIndexPin, RetainedIndexArtifact};
+#[path = "actual_runtime_profile.rs"]
 mod profile_worker;
 pub(crate) use profile_worker::ActualProfileOperation;
 use profile_worker::ProfileRefreshPin;
-#[path="actual_runtime_poll_prune.rs"]
+#[path = "actual_runtime_poll_prune.rs"]
 mod poll_prune;
 use poll_prune::PollPrunePin;
-#[path="actual_runtime_health_archive.rs"]
+#[path = "actual_runtime_health_archive.rs"]
 mod health_archive;
 pub(crate) use health_archive::ActualHealthArchiveRequest;
 use health_archive::HealthArchivePin;
-#[path="actual_runtime_poll_answer.rs"]
+#[path = "actual_runtime_poll_answer.rs"]
 mod poll_answer;
 use poll_answer::PollAnswerMaintenancePin;
 fn hex32(value: &[u8; 32]) -> String {
@@ -245,17 +245,17 @@ struct RuntimeCheckpoint {
     published_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker: Option<WorkerPin>,
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     membership: Option<MemberPin>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     refreshed_index: Option<RefreshedIndexPin>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     profile_refresh: Option<ProfileRefreshPin>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     poll_prune: Option<PollPrunePin>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     health_archive: Option<HealthArchivePin>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     poll_answer: Option<PollAnswerMaintenancePin>,
 }
 impl RuntimeCheckpoint {
@@ -269,7 +269,10 @@ impl RuntimeCheckpoint {
                 && valid_sha(&self.previous_control_identity_sha256)
                 && !(self.health_archive.is_some() && self.poll_answer.is_some())
                 && self.terminal_count == self.cursor.serial
-                && self.terminal_count.checked_add(i64::from(self.health_archive.is_some()))==Some(self.personal_epoch)
+                && self
+                    .terminal_count
+                    .checked_add(i64::from(self.health_archive.is_some()))
+                    == Some(self.personal_epoch)
                 && valid_sha(&self.terminal_chain_sha256)
                 && expected.not_before <= self.published_at
                 && self.published_at <= now
@@ -288,12 +291,24 @@ impl RuntimeCheckpoint {
         if let Some(worker) = &self.worker {
             worker.validate(self.cursor.serial)?;
         }
-        if let Some(member)=&self.membership { member.validate(self)?; }
-        if let Some(index)=&self.refreshed_index {index.validate(self)?;}
-        if let Some(profile)=&self.profile_refresh {profile.validate(self)?;}
-        if let Some(prune)=&self.poll_prune {prune.validate(self)?;}
-        if let Some(health)=&self.health_archive {health.validate(self)?;}
-        if let Some(answer)=&self.poll_answer {answer.validate(self)?;}
+        if let Some(member) = &self.membership {
+            member.validate(self)?;
+        }
+        if let Some(index) = &self.refreshed_index {
+            index.validate(self)?;
+        }
+        if let Some(profile) = &self.profile_refresh {
+            profile.validate(self)?;
+        }
+        if let Some(prune) = &self.poll_prune {
+            prune.validate(self)?;
+        }
+        if let Some(health) = &self.health_archive {
+            health.validate(self)?;
+        }
+        if let Some(answer) = &self.poll_answer {
+            answer.validate(self)?;
+        }
         self.staging.validate()?;
         self.index.validate()?;
         ensure!(
@@ -384,7 +399,8 @@ pub(super) fn propose_genesis(
             && revision == checked.initial_revision()
             && context.source_binding_sha256 == req.source_binding_sha256
             && expires_at <= prior.expires_at
-            && not_before <= published_at && published_at < expires_at,
+            && not_before <= published_at
+            && published_at < expires_at,
         "independent synthetic genesis context differs"
     );
     let (stage_id, stage_files) = checked.stage_pin();
@@ -430,10 +446,10 @@ enum RuntimeOwnerPhase {
     AwaitingObservation(std::sync::Arc<PublishedCurrent>),
     InFlight(std::sync::Arc<PublishedCurrent>),
     InFlightWorker(std::sync::Arc<PublishedCurrent>),
-    InFlightMembership(ActualMembershipOperation,std::sync::Arc<PublishedCurrent>),
+    InFlightMembership(ActualMembershipOperation, std::sync::Arc<PublishedCurrent>),
     AwaitingMemberObservation(std::sync::Arc<PublishedCurrent>),
     AwaitingMemberSnapshot(std::sync::Arc<PublishedCurrent>),
-    InFlightProfile(ActualProfileOperation,std::sync::Arc<PublishedCurrent>),
+    InFlightProfile(ActualProfileOperation, std::sync::Arc<PublishedCurrent>),
     // Expiry-only mutation never participates in generic revision writer
     // phase_snapshot(true) or observed/member/profile admission.
     InFlightPollPrune(std::sync::Arc<PublishedCurrent>),
@@ -457,14 +473,17 @@ enum RuntimeOwnerPhase {
 /// no cold reopen/adoption or ordinary application selector.
 pub(crate) struct InitializedRuntimeOwner {
     storage: RetainedOwnerStorage,
-    preparation: crate::db::native_import_origin::actual_initial_fragments::InitialPreparationBinding,
+    preparation:
+        crate::db::native_import_origin::actual_initial_fragments::InitialPreparationBinding,
     phase: std::sync::Mutex<RuntimeOwnerPhase>,
     expires_at: i64,
     last_time: std::sync::atomic::AtomicI64,
     refreshed_artifacts: std::sync::Mutex<Vec<std::sync::Arc<RetainedIndexArtifact>>>,
 }
 impl InitializedRuntimeOwner {
-    pub(crate) fn db(&self) -> &turso::Database { &self.storage.db }
+    pub(crate) fn db(&self) -> &turso::Database {
+        &self.storage.db
+    }
     fn expected<'a>(&'a self, published: &'a PublishedCurrent) -> ExpectedReservedControl<'a> {
         let context = &published.record.context;
         ExpectedReservedControl {
@@ -486,30 +505,59 @@ impl InitializedRuntimeOwner {
         use std::sync::atomic::Ordering;
         let now = time_now()?;
         let previous = self.last_time.fetch_max(now, Ordering::AcqRel);
-        ensure!(now >= previous && now < self.expires_at, "synthetic current expired or clock moved backwards");
+        ensure!(
+            now >= previous && now < self.expires_at,
+            "synthetic current expired or clock moved backwards"
+        );
         Ok(now)
     }
     fn phase_snapshot(&self, inflight: bool) -> Result<std::sync::Arc<PublishedCurrent>> {
-        let phase = self.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+        let phase = self
+            .phase
+            .lock()
+            .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
         match &*phase {
             RuntimeOwnerPhase::Ready(pin) if !inflight => Ok(pin.clone()),
-            RuntimeOwnerPhase::InFlight(pin) | RuntimeOwnerPhase::InFlightWorker(pin) | RuntimeOwnerPhase::InFlightMembership(_,pin) | RuntimeOwnerPhase::InFlightProfile(_,pin) | RuntimeOwnerPhase::InFlightHealthArchive(pin) if inflight => Ok(pin.clone()),
+            RuntimeOwnerPhase::InFlight(pin)
+            | RuntimeOwnerPhase::InFlightWorker(pin)
+            | RuntimeOwnerPhase::InFlightMembership(_, pin)
+            | RuntimeOwnerPhase::InFlightProfile(_, pin)
+            | RuntimeOwnerPhase::InFlightHealthArchive(pin)
+                if inflight =>
+            {
+                Ok(pin.clone())
+            }
             _ => anyhow::bail!("synthetic owner phase refused"),
         }
     }
     fn poison(&self) {
-        let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut phase = self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *phase = RuntimeOwnerPhase::Poisoned;
     }
-    fn require_same_phase(&self, published: &std::sync::Arc<PublishedCurrent>, inflight: bool) -> Result<()> {
-        ensure!(std::sync::Arc::ptr_eq(&self.phase_snapshot(inflight)?, published), "synthetic owner current snapshot changed");
+    fn require_same_phase(
+        &self,
+        published: &std::sync::Arc<PublishedCurrent>,
+        inflight: bool,
+    ) -> Result<()> {
+        ensure!(
+            std::sync::Arc::ptr_eq(&self.phase_snapshot(inflight)?, published),
+            "synthetic owner current snapshot changed"
+        );
         Ok(())
     }
     fn check_awaiting(&self, published: &std::sync::Arc<PublishedCurrent>) -> Result<()> {
         let require_phase = || -> Result<()> {
-            let phase = self.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-            ensure!(matches!(&*phase, RuntimeOwnerPhase::AwaitingObservation(pin) if std::sync::Arc::ptr_eq(pin,published)),
-                "synthetic observation request no longer current");
+            let phase = self
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            ensure!(
+                matches!(&*phase, RuntimeOwnerPhase::AwaitingObservation(pin) if std::sync::Arc::ptr_eq(pin,published)),
+                "synthetic observation request no longer current"
+            );
             Ok(())
         };
         require_phase()?;
@@ -524,10 +572,15 @@ impl InitializedRuntimeOwner {
         require_phase()
     }
     fn retained_source(&self) -> Result<crate::db::ActualFull66RevisionSource> {
-        self.storage.reserved.initial_fragments.actual_initialized_source(
-            &self.storage.reserved.evidence, &self.preparation,
-            self.storage.checked.owner_receipt_sha256(), self.storage.checked.verified_discovery(),
-        )
+        self.storage
+            .reserved
+            .initial_fragments
+            .actual_initialized_source(
+                &self.storage.reserved.evidence,
+                &self.preparation,
+                self.storage.checked.owner_receipt_sha256(),
+                self.storage.checked.verified_discovery(),
+            )
     }
     pub(crate) fn revision_source(&self) -> Result<crate::db::ActualFull66RevisionSource> {
         self.revalidate_inflight()?;
@@ -537,13 +590,24 @@ impl InitializedRuntimeOwner {
         self.revalidate_inflight()?;
         Ok(self.phase_snapshot(true)?.record.revision.clone())
     }
-    pub(in crate::db::native_import_origin) fn index_receipt_sha256(&self) -> &str { &self.storage.index_receipt_sha256 }
-    pub(in crate::db::native_import_origin) fn require_retained_index(&self, path: &Path) -> Result<()> {
+    pub(in crate::db::native_import_origin) fn index_receipt_sha256(&self) -> &str {
+        &self.storage.index_receipt_sha256
+    }
+    pub(in crate::db::native_import_origin) fn require_retained_index(
+        &self,
+        path: &Path,
+    ) -> Result<()> {
         self.revalidate_inflight()?;
-        ensure!(path == self.storage.checked.index_path(), "synthetic retained index path changed");
+        ensure!(
+            path == self.storage.checked.index_path(),
+            "synthetic retained index path changed"
+        );
         Ok(())
     }
-    fn expected_cursor<'a>(&'a self, published: &'a PublishedCurrent) -> Result<ExpectedCursor<'a>> {
+    fn expected_cursor<'a>(
+        &'a self,
+        published: &'a PublishedCurrent,
+    ) -> Result<ExpectedCursor<'a>> {
         Ok(ExpectedCursor {
             identity: self.storage.checked.cursor_identity(),
             checkpoint_sha256: exact32(&published.record.cursor.checkpoint_sha256)?,
@@ -554,34 +618,51 @@ impl InitializedRuntimeOwner {
     fn check_physical(&self, published: &PublishedCurrent, include_stage: bool) -> Result<()> {
         let storage = HeldRuntimeCheckpointStorage::from_owner(&self.storage);
         storage.check_index_membership()?;
-        index_refresh::check_retained_indexes(self,published)?;
+        index_refresh::check_retained_indexes(self, published)?;
         ensure!(
-            (!include_stage || PhysicalPin::inspect(&self.storage.reserved.reservation.staging_target)? == published.record.staging)
+            (!include_stage
+                || PhysicalPin::inspect(&self.storage.reserved.reservation.staging_target)?
+                    == published.record.staging)
                 && PhysicalPin::inspect(storage.index_path())? == published.record.index,
             "synthetic current physical pin changed"
         );
         Ok(())
     }
-    fn read_current<'a>(&'a self, published: &'a PublishedCurrent, include_stage: bool) -> Result<HeldRuntimeCurrent<'a, 'a>> {
+    fn read_current<'a>(
+        &'a self,
+        published: &'a PublishedCurrent,
+        include_stage: bool,
+    ) -> Result<HeldRuntimeCurrent<'a, 'a>> {
         owner_genesis::runtime_verify::mock_admission::require_mock_network_none()?;
         let now = self.sample_time()?;
         let storage = HeldRuntimeCheckpointStorage::from_owner(&self.storage);
         self.check_physical(published, include_stage)?;
-        let current = storage.read_current(self.expected(published), &published.record.context, now)?;
+        let current =
+            storage.read_current(self.expected(published), &published.record.context, now)?;
         self.check_physical(published, include_stage)?;
         ensure!(
-            read_control_locked(storage.control_lock(), storage.control_root(),
-                &storage.control_root().join("checkpoint.json"), &current.prior.expected,
-                storage.protected(), None)? == current.prior.raw,
+            read_control_locked(
+                storage.control_lock(),
+                storage.control_root(),
+                &storage.control_root().join("checkpoint.json"),
+                &current.prior.expected,
+                storage.protected(),
+                None
+            )? == current.prior.raw,
             "synthetic current control changed after physical comparison"
         );
-        current.prior.record.validate(&published.record.context, self.sample_time()?)?;
+        current
+            .prior
+            .record
+            .validate(&published.record.context, self.sample_time()?)?;
         Ok(current)
     }
     fn check_ready(&self, published: &std::sync::Arc<PublishedCurrent>) -> Result<()> {
         self.require_same_phase(published, false)?;
         let result = self.read_current(published, true);
-        if result.is_err() { self.poison(); }
+        if result.is_err() {
+            self.poison();
+        }
         result?;
         self.require_same_phase(published, false)
     }
@@ -591,7 +672,9 @@ impl InitializedRuntimeOwner {
     pub(crate) fn revalidate_inflight(&self) -> Result<()> {
         let published = self.phase_snapshot(true)?;
         let result = self.read_current(&published, false);
-        if result.is_err() { self.poison(); }
+        if result.is_err() {
+            self.poison();
+        }
         result?;
         self.require_same_phase(&published, true)
     }
@@ -600,27 +683,50 @@ impl InitializedRuntimeOwner {
     /// and receipt mutations must not use that broader predicate.
     pub(crate) fn require_observed_transition(&self) -> Result<()> {
         let published = {
-            let phase=self.phase.lock().map_err(|_|anyhow::anyhow!("synthetic owner state poisoned"))?;
-            let RuntimeOwnerPhase::InFlight(pin)=&*phase else {
+            let phase = self
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            let RuntimeOwnerPhase::InFlight(pin) = &*phase else {
                 anyhow::bail!("actual observed transition is not held")
             };
             pin.clone()
         };
-        let result=self.read_current(&published,false);
-        if result.is_err(){ self.poison(); }
+        let result = self.read_current(&published, false);
+        if result.is_err() {
+            self.poison();
+        }
         result?;
-        let phase=self.phase.lock().map_err(|_|anyhow::anyhow!("synthetic owner state poisoned"))?;
-        ensure!(matches!(&*phase,RuntimeOwnerPhase::InFlight(pin) if std::sync::Arc::ptr_eq(pin,&published)),
-            "actual observed transition changed");
+        let phase = self
+            .phase
+            .lock()
+            .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+        ensure!(
+            matches!(&*phase,RuntimeOwnerPhase::InFlight(pin) if std::sync::Arc::ptr_eq(pin,&published)),
+            "actual observed transition changed"
+        );
         Ok(())
     }
-    async fn verify_predecessor_on(&self, conn: &turso::Connection, published: &PublishedCurrent) -> Result<()> {
+    async fn verify_predecessor_on(
+        &self,
+        conn: &turso::Connection,
+        published: &PublishedCurrent,
+    ) -> Result<()> {
         let source = self.retained_source()?;
         actual_cursor::verify_immutable_and_current_owner_on(
-            conn, &source.owner, &self.expected_cursor(published)?, self.sample_time()?,
-        ).await?;
+            conn,
+            &source.owner,
+            &self.expected_cursor(published)?,
+            self.sample_time()?,
+        )
+        .await?;
         ensure!(
-            crate::db::personal_words::require_actual_shared_personal_epoch(conn, source.scope_chat(), source.personal_context().2).await?
+            crate::db::personal_words::require_actual_shared_personal_epoch(
+                conn,
+                source.scope_chat(),
+                source.personal_context().2
+            )
+            .await?
                 == published.record.personal_epoch,
             "synthetic retained predecessor personal epoch changed"
         );
@@ -636,18 +742,27 @@ impl InitializedRuntimeOwner {
     }
     /// Pool-free non-serving AppState binding from this exact idle owner.
     /// No provider, ordinary worker or public route is enabled by it.
-    pub(crate) fn verify_state_binding(&self, config: &crate::config::Config) -> Result<(i64, i64)> {
+    pub(crate) fn verify_state_binding(
+        &self,
+        config: &crate::config::Config,
+    ) -> Result<(i64, i64)> {
         let published = self.phase_snapshot(false)?;
         self.check_ready(&published)?;
         require_retained_plain_text_archive_config(&self.storage, config)?;
         let identity = self.storage.checked.cursor_identity();
         ensure!(
-            !config.ask_enabled && !config.voice.enabled && !config.voice.auto_transcribe
+            !config.ask_enabled
+                && !config.voice.enabled
+                && !config.voice.auto_transcribe
                 && !config.voice.asr_shadow_enabled
                 && !config.community.ask.gateway.private_messages_enabled
                 && !config.community.first_comment.enabled
-                && config.chat_allows(identity.chat, |chat| chat.ingest && !chat.moderation
-                    && !chat.manual_moderation && !chat.voice && !chat.ask && !chat.review_destination)
+                && config.chat_allows(identity.chat, |chat| chat.ingest
+                    && !chat.moderation
+                    && !chat.manual_moderation
+                    && !chat.voice
+                    && !chat.ask
+                    && !chat.review_destination)
                 && config.chat_retrieval_embedding_url == "http://127.0.0.1:0"
                 && config.rag_embedding_url == "http://127.0.0.1:0",
             "actual synthetic state requires sealed archive-only local profile"
@@ -655,7 +770,10 @@ impl InitializedRuntimeOwner {
         self.check_ready(&published)?;
         Ok((identity.bot, identity.chat))
     }
-    pub(crate) fn require_plain_text_archive_config(&self, config: &crate::config::Config) -> Result<(i64,i64,i64,i64,i64,i64)> {
+    pub(crate) fn require_plain_text_archive_config(
+        &self,
+        config: &crate::config::Config,
+    ) -> Result<(i64, i64, i64, i64, i64, i64)> {
         self.revalidate_inflight()?;
         require_retained_plain_text_archive_config(&self.storage, config)
     }
@@ -684,28 +802,53 @@ impl InitializedRuntimeOwner {
         let prior = self.phase_snapshot(false)?;
         let request = self.prepare_synthetic_observation().await?;
         let descriptor = teloxide::update_listeners::DurablePollRequest {
-            offset: request.expected_offset(), final_ack: false, timeout: Some(0),
+            offset: request.expected_offset(),
+            final_ack: false,
+            timeout: Some(0),
         };
-        let wrong = teloxide::update_listeners::DurablePollRequest { final_ack: true, ..descriptor };
+        let wrong = teloxide::update_listeners::DurablePollRequest {
+            final_ack: true,
+            ..descriptor
+        };
         assert!(request.revalidate_for_request(wrong).is_err());
         request.revalidate_for_request(descriptor)?; // wrong descriptor does not poison
-        let mut sidecar = self.storage.reserved.reservation.staging_target.as_os_str().to_os_string();
+        let mut sidecar = self
+            .storage
+            .reserved
+            .reservation
+            .staging_target
+            .as_os_str()
+            .to_os_string();
         sidecar.push("-journal");
         let sidecar = PathBuf::from(sidecar);
-        let file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&sidecar)?;
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&sidecar)?;
         drop(file);
         let refused = request.revalidate_for_request(descriptor);
         fs::remove_file(&sidecar)?;
-        ensure!(refused.is_err(), "synthetic drifted closed-file comparison unexpectedly passed");
+        ensure!(
+            refused.is_err(),
+            "synthetic drifted closed-file comparison unexpectedly passed"
+        );
         self.check_physical(&prior, true)?; // exact original stage/index pins restored
         {
-            let phase = self.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-            ensure!(matches!(&*phase, RuntimeOwnerPhase::Poisoned),
-                "synthetic exact-current failure did not poison awaiting request");
+            let phase = self
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            ensure!(
+                matches!(&*phase, RuntimeOwnerPhase::Poisoned),
+                "synthetic exact-current failure did not poison awaiting request"
+            );
         }
-        ensure!(request.revalidate_for_request(descriptor).is_err()
-            && self.prepare_synthetic_observation().await.is_err(),
-            "synthetic restored bytes revived a poisoned request");
+        ensure!(
+            request.revalidate_for_request(descriptor).is_err()
+                && self.prepare_synthetic_observation().await.is_err(),
+            "synthetic restored bytes revived a poisoned request"
+        );
         Ok(())
     }
 
@@ -731,23 +874,36 @@ impl InitializedRuntimeOwner {
         before: chrono::DateTime<chrono::Utc>,
         after: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
-        ensure!(matches!(message_id,900001|900002) && before<=after,
-            "invalid authored incoming creation bracket");
-        match self.begin_actual_local_read()?.collect_query(
-            LocalReadQuery::FixtureIncomingCreation { message_id,before,after },
-        ).await?? {
+        ensure!(
+            matches!(message_id, 900001 | 900002) && before <= after,
+            "invalid authored incoming creation bracket"
+        );
+        match self
+            .begin_actual_local_read()?
+            .collect_query(LocalReadQuery::FixtureIncomingCreation {
+                message_id,
+                before,
+                after,
+            })
+            .await??
+        {
             LocalReadResult::FixtureIncomingCreation => Ok(()),
-            _=>anyhow::bail!("unexpected authored creation read result"),
+            _ => anyhow::bail!("unexpected authored creation read result"),
         }
     }
     #[cfg(test)]
     pub(super) async fn test_verify_two_effects(&self) -> Result<()> {
         let current = self.phase_snapshot(false)?;
         self.check_ready(&current)?;
-        ensure!(current.record.cursor.serial == 2, "synthetic two effects not committed");
+        ensure!(
+            current.record.cursor.serial == 2,
+            "synthetic two effects not committed"
+        );
         let mut conn = self.db().connect()?;
         conn.execute("PRAGMA foreign_keys=ON", ()).await?;
-        let tx = conn.transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred).await?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred)
+            .await?;
         let checked = async {
             self.verify_predecessor_on(&tx, &current).await?;
             crate::features::search_turso::native_revision::verify_actual_mock_committed_revision_on(&tx, &current.record.revision).await?;
@@ -755,7 +911,11 @@ impl InitializedRuntimeOwner {
         }.await;
         match checked {
             Ok(()) => tx.commit().await?,
-            Err(error) => { self.poison(); tx.rollback().await?; return Err(error); }
+            Err(error) => {
+                self.poison();
+                tx.rollback().await?;
+                return Err(error);
+            }
         }
         drop(conn);
         self.check_ready(&current)
@@ -771,22 +931,39 @@ impl InitializedRuntimeOwner {
         self.check_physical(&published, true)?;
         let storage = HeldRuntimeCheckpointStorage::from_owner(&self.storage);
         ensure!(
-            read_control_locked(storage.control_lock(), storage.control_root(),
-                &storage.control_root().join("checkpoint.json"), &self.expected(&published),
-                storage.protected(), None)? == published.bytes,
+            read_control_locked(
+                storage.control_lock(),
+                storage.control_root(),
+                &storage.control_root().join("checkpoint.json"),
+                &self.expected(&published),
+                storage.protected(),
+                None
+            )? == published.bytes,
             "abandoned synthetic health read changed control"
         );
-        ensure!(matches!(&*self.phase.lock().map_err(|_|anyhow::anyhow!("synthetic owner state poisoned"))?,
-            RuntimeOwnerPhase::Poisoned),
-            "abandoned synthetic health read did not poison");
-        ensure!(self.begin_actual_health_read().is_err(), "abandoned health read reopened");
+        ensure!(
+            matches!(
+                &*self
+                    .phase
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?,
+                RuntimeOwnerPhase::Poisoned
+            ),
+            "abandoned synthetic health read did not poison"
+        );
+        ensure!(
+            self.begin_actual_health_read().is_err(),
+            "abandoned health read reopened"
+        );
         Ok(())
     }
 
     /// One actual typed local health read. Claim the idle current before
     /// spawning/awaiting any SQL so polling cannot race this snapshot.
     /// No generic query, raw DB or public health route is returned.
-    pub(crate) fn begin_actual_health_read(self: &std::sync::Arc<Self>) -> Result<ActualHealthRead> {
+    pub(crate) fn begin_actual_health_read(
+        self: &std::sync::Arc<Self>,
+    ) -> Result<ActualHealthRead> {
         self.begin_actual_local_read()
     }
 
@@ -798,7 +975,11 @@ impl InitializedRuntimeOwner {
         chat: i64,
         word: &str,
     ) -> Result<Vec<crate::features::stats::repo::TopWordUserRow>> {
-        match self.begin_actual_stats_read(config,chat)?.collect_query(LocalReadQuery::TopWord(word)).await?? {
+        match self
+            .begin_actual_stats_read(config, chat)?
+            .collect_query(LocalReadQuery::TopWord(word))
+            .await??
+        {
             LocalReadResult::TopWord(rows) => Ok(rows),
             _ => anyhow::bail!("unexpected actual local topword result"),
         }
@@ -810,24 +991,35 @@ impl InitializedRuntimeOwner {
         chat: i64,
         lookback: Option<crate::features::stats::types::RankingLookback>,
     ) -> Result<Vec<crate::features::stats::repo::TopMessage>> {
-        match self.begin_actual_stats_read(config,chat)?.collect_query(LocalReadQuery::TopMessages(lookback)).await?? {
+        match self
+            .begin_actual_stats_read(config, chat)?
+            .collect_query(LocalReadQuery::TopMessages(lookback))
+            .await??
+        {
             LocalReadResult::TopMessages(rows) => Ok(rows),
             _ => anyhow::bail!("unexpected actual local topmsg result"),
         }
     }
 
     pub(crate) async fn actual_me_report(
-        self:&std::sync::Arc<Self>,
-        config:&crate::config::Config,
-        chat:i64,
-        actor:i64,
-    )->Result<Option<crate::features::stats::types::UserStatsReportData>> {
-        ensure!(actor>0 && !config.community.first_comment.enabled
-            && config.chat_allows(chat,|c|!c.moderation && !c.manual_moderation),
-            "actual local personal report domain denied");
-        match self.begin_actual_stats_read(config,chat)?.collect_query(LocalReadQuery::Me(actor)).await?? {
-            LocalReadResult::Me(report)=>Ok(report),
-            _=>anyhow::bail!("unexpected actual local personal result"),
+        self: &std::sync::Arc<Self>,
+        config: &crate::config::Config,
+        chat: i64,
+        actor: i64,
+    ) -> Result<Option<crate::features::stats::types::UserStatsReportData>> {
+        ensure!(
+            actor > 0
+                && !config.community.first_comment.enabled
+                && config.chat_allows(chat, |c| !c.moderation && !c.manual_moderation),
+            "actual local personal report domain denied"
+        );
+        match self
+            .begin_actual_stats_read(config, chat)?
+            .collect_query(LocalReadQuery::Me(actor))
+            .await??
+        {
+            LocalReadResult::Me(report) => Ok(report),
+            _ => anyhow::bail!("unexpected actual local personal result"),
         }
     }
 
@@ -836,8 +1028,12 @@ impl InitializedRuntimeOwner {
         config: &crate::config::Config,
         chat: i64,
     ) -> Result<ActualHealthRead> {
-        ensure!(config.chat_allows(chat, |c| c.ingest && c.stats && !c.ephemeral_command_replies),
-            "actual local stats configuration denied");
+        ensure!(
+            config.chat_allows(chat, |c| c.ingest
+                && c.stats
+                && !c.ephemeral_command_replies),
+            "actual local stats configuration denied"
+        );
         let (_, bound_chat) = self.verify_state_binding(config)?;
         ensure!(chat == bound_chat, "actual local stats scope differs");
         self.begin_actual_local_read()
@@ -845,15 +1041,22 @@ impl InitializedRuntimeOwner {
 
     fn begin_actual_local_read(self: &std::sync::Arc<Self>) -> Result<ActualHealthRead> {
         let published = {
-            let mut phase = self.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            let mut phase = self
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
             let RuntimeOwnerPhase::Ready(pin) = &*phase else {
                 anyhow::bail!("actual local read requires idle retained owner")
             };
-            let pin=pin.clone();
-            *phase=RuntimeOwnerPhase::ReadingLocal(pin.clone());
+            let pin = pin.clone();
+            *phase = RuntimeOwnerPhase::ReadingLocal(pin.clone());
             pin
         };
-        Ok(ActualHealthRead { owner:self.clone(), published, active:true })
+        Ok(ActualHealthRead {
+            owner: self.clone(),
+            published,
+            active: true,
+        })
     }
 
     /// Retain the already-published current before one synthetic request.
@@ -862,18 +1065,32 @@ impl InitializedRuntimeOwner {
         self: &std::sync::Arc<Self>,
     ) -> Result<RetainedSyntheticRequest> {
         let published = {
-            let mut phase = self.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-            let RuntimeOwnerPhase::Ready(pin) = &*phase else { anyhow::bail!("synthetic request already outstanding or owner poisoned") };
-            ensure!((0..2).contains(&pin.record.cursor.serial), "synthetic two-effect request budget exhausted");
+            let mut phase = self
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            let RuntimeOwnerPhase::Ready(pin) = &*phase else {
+                anyhow::bail!("synthetic request already outstanding or owner poisoned")
+            };
+            ensure!(
+                (0..2).contains(&pin.record.cursor.serial),
+                "synthetic two-effect request budget exhausted"
+            );
             let pin = pin.clone();
             *phase = RuntimeOwnerPhase::AwaitingObservation(pin.clone());
             pin
         };
-        let request = RetainedSyntheticRequest { owner: self.clone(), predecessor: published, active: true };
+        let request = RetainedSyntheticRequest {
+            owner: self.clone(),
+            predecessor: published,
+            active: true,
+        };
         self.check_awaiting(&request.predecessor)?;
         let mut conn = self.db().connect()?;
         conn.execute("PRAGMA foreign_keys=ON", ()).await?;
-        let tx = conn.transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred).await?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred)
+            .await?;
         let readback = async {
             self.verify_predecessor_on(&tx, &request.predecessor).await?;
             crate::features::search_turso::native_revision::verify_actual_mock_committed_revision_on(&tx, &request.predecessor.record.revision).await?;
@@ -881,31 +1098,47 @@ impl InitializedRuntimeOwner {
         }.await;
         match readback {
             Ok(()) => tx.commit().await?,
-            Err(error) => { tx.rollback().await?; return Err(error); }
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error);
+            }
         }
         drop(conn);
         self.check_awaiting(&request.predecessor)?;
         Ok(request)
     }
     pub(in crate::db::native_import_origin) fn begin_synthetic_effect(
-        self: &std::sync::Arc<Self>, mut request: RetainedSyntheticRequest,
+        self: &std::sync::Arc<Self>,
+        mut request: RetainedSyntheticRequest,
         observed: &teloxide::update_listeners::DurablePollObservation,
     ) -> Result<SyntheticEffectGuard> {
-        ensure!(std::sync::Arc::ptr_eq(self, &request.owner)
-            && request.matches_descriptor(observed.request())
-            && observed.ordinal()==0 && observed.ordered_update_ids().len()==1,
-            "synthetic retained request/observation mismatch");
+        ensure!(
+            std::sync::Arc::ptr_eq(self, &request.owner)
+                && request.matches_descriptor(observed.request())
+                && observed.ordinal() == 0
+                && observed.ordered_update_ids().len() == 1,
+            "synthetic retained request/observation mismatch"
+        );
         request.revalidate_for_request(observed.request())?;
         let predecessor = request.predecessor.clone();
         {
-            let mut phase = self.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-            ensure!(matches!(&*phase, RuntimeOwnerPhase::AwaitingObservation(pin) if std::sync::Arc::ptr_eq(pin,&predecessor)),
-                "synthetic retained request is no longer current");
+            let mut phase = self
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            ensure!(
+                matches!(&*phase, RuntimeOwnerPhase::AwaitingObservation(pin) if std::sync::Arc::ptr_eq(pin,&predecessor)),
+                "synthetic retained request is no longer current"
+            );
             *phase = RuntimeOwnerPhase::InFlight(predecessor.clone());
         }
         request.active = false;
-        let guard = SyntheticEffectGuard { owner: self.clone(), predecessor,
-            finishing: std::sync::atomic::AtomicBool::new(false), finished: std::sync::atomic::AtomicBool::new(false) };
+        let guard = SyntheticEffectGuard {
+            owner: self.clone(),
+            predecessor,
+            finishing: std::sync::atomic::AtomicBool::new(false),
+            finished: std::sync::atomic::AtomicBool::new(false),
+        };
         guard.current_before_write()?;
         Ok(guard)
     }
@@ -920,9 +1153,9 @@ enum LocalReadQuery<'a> {
     Me(i64),
     #[cfg(test)]
     FixtureIncomingCreation {
-        message_id:i32,
-        before:chrono::DateTime<chrono::Utc>,
-        after:chrono::DateTime<chrono::Utc>,
+        message_id: i32,
+        before: chrono::DateTime<chrono::Utc>,
+        after: chrono::DateTime<chrono::Utc>,
     },
 }
 enum LocalReadResult {
@@ -944,33 +1177,47 @@ pub(crate) struct ActualHealthRead {
 }
 impl Drop for ActualHealthRead {
     fn drop(&mut self) {
-        if self.active { self.owner.poison(); }
+        if self.active {
+            self.owner.poison();
+        }
     }
 }
 impl ActualHealthRead {
     fn require_phase(&self) -> Result<()> {
-        let phase=self.owner.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-        ensure!(matches!(&*phase,RuntimeOwnerPhase::ReadingLocal(pin) if std::sync::Arc::ptr_eq(pin,&self.published)),
-            "actual local read no longer current");
+        let phase = self
+            .owner
+            .phase
+            .lock()
+            .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+        ensure!(
+            matches!(&*phase,RuntimeOwnerPhase::ReadingLocal(pin) if std::sync::Arc::ptr_eq(pin,&self.published)),
+            "actual local read no longer current"
+        );
         Ok(())
     }
     fn check_current(&self) -> Result<()> {
         self.require_phase()?;
-        self.owner.read_current(&self.published,true)?;
+        self.owner.read_current(&self.published, true)?;
         self.require_phase()
     }
-    async fn verify_snapshot_on(&self, conn:&turso::Connection) -> Result<()> {
+    async fn verify_snapshot_on(&self, conn: &turso::Connection) -> Result<()> {
         self.require_phase()?;
-        self.owner.verify_predecessor_on(conn,&self.published).await?;
+        self.owner
+            .verify_predecessor_on(conn, &self.published)
+            .await?;
         crate::features::search_turso::native_revision::verify_actual_mock_committed_revision_on(
-            conn,&self.published.record.revision,
-        ).await?;
+            conn,
+            &self.published.record.revision,
+        )
+        .await?;
         self.require_phase()
     }
     /// Outer Err is an unavailable/unconfirmed current owner; a nested
     /// metric Err can escape only after conclusive rollback and a second
     /// exact typed owner readback on the SAME retained DB. No mutation.
-    pub(crate) async fn collect(self) -> Result<Result<crate::features::health::NativeHealthCounts>> {
+    pub(crate) async fn collect(
+        self,
+    ) -> Result<Result<crate::features::health::NativeHealthCounts>> {
         Ok(match self.collect_query(LocalReadQuery::Health).await? {
             Ok(LocalReadResult::Health(counts)) => Ok(counts),
             Ok(_) => anyhow::bail!("unexpected actual local health result"),
@@ -980,11 +1227,13 @@ impl ActualHealthRead {
 
     async fn collect_query(mut self, query: LocalReadQuery<'_>) -> Result<Result<LocalReadResult>> {
         self.check_current()?;
-        let identity=self.owner.storage.checked.cursor_identity();
-        let mut conn=self.owner.db().connect()?;
-        conn.execute("PRAGMA foreign_keys=ON",()).await?;
-        let tx=conn.transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred).await?;
-        if let Err(error)=self.verify_snapshot_on(&tx).await {
+        let identity = self.owner.storage.checked.cursor_identity();
+        let mut conn = self.owner.db().connect()?;
+        conn.execute("PRAGMA foreign_keys=ON", ()).await?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred)
+            .await?;
+        if let Err(error) = self.verify_snapshot_on(&tx).await {
             tx.rollback().await?;
             return Err(error);
         }
@@ -1023,24 +1272,29 @@ impl ActualHealthRead {
                 Ok(LocalReadResult::FixtureIncomingCreation)
             }.await,
         };
-        let counts=match counts {
-            Ok(counts)=>{
-                if let Err(error)=self.verify_snapshot_on(&tx).await {
+        let counts = match counts {
+            Ok(counts) => {
+                if let Err(error) = self.verify_snapshot_on(&tx).await {
                     tx.rollback().await?;
                     return Err(error);
                 }
                 tx.commit().await?;
                 Ok(counts)
             }
-            Err(metric_error)=>{
+            Err(metric_error) => {
                 tx.rollback().await?;
                 // Only metric failure, not an unknown transaction or changed
                 // owner. Reverify typed checkpoint on the same connection
                 // after the first read transaction was conclusively closed.
-                let check=conn.transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred).await?;
+                let check = conn
+                    .transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred)
+                    .await?;
                 match self.verify_snapshot_on(&check).await {
-                    Ok(())=>check.commit().await?,
-                    Err(error)=>{check.rollback().await?; return Err(error);}
+                    Ok(()) => check.commit().await?,
+                    Err(error) => {
+                        check.rollback().await?;
+                        return Err(error);
+                    }
                 }
                 Err(metric_error)
             }
@@ -1048,11 +1302,17 @@ impl ActualHealthRead {
         drop(conn);
         self.check_current()?;
         {
-            let mut phase=self.owner.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-            ensure!(matches!(&*phase,RuntimeOwnerPhase::ReadingLocal(pin) if std::sync::Arc::ptr_eq(pin,&self.published)),
-                "actual local read current changed");
-            *phase=RuntimeOwnerPhase::Ready(self.published.clone());
-            self.active=false;
+            let mut phase = self
+                .owner
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            ensure!(
+                matches!(&*phase,RuntimeOwnerPhase::ReadingLocal(pin) if std::sync::Arc::ptr_eq(pin,&self.published)),
+                "actual local read current changed"
+            );
+            *phase = RuntimeOwnerPhase::Ready(self.published.clone());
+            self.active = false;
         }
         Ok(counts)
     }
@@ -1067,18 +1327,31 @@ pub(crate) struct RetainedSyntheticRequest {
 }
 impl Drop for RetainedSyntheticRequest {
     fn drop(&mut self) {
-        if self.active { self.owner.poison(); }
+        if self.active {
+            self.owner.poison();
+        }
     }
 }
 impl RetainedSyntheticRequest {
-    pub(in crate::db::native_import_origin) fn expected_offset(&self) -> i64 { self.predecessor.record.cursor.next_offset }
-    fn matches_descriptor(&self, descriptor: teloxide::update_listeners::DurablePollRequest) -> bool {
-        descriptor.offset == self.expected_offset() && !descriptor.final_ack && descriptor.timeout == Some(0)
+    pub(in crate::db::native_import_origin) fn expected_offset(&self) -> i64 {
+        self.predecessor.record.cursor.next_offset
+    }
+    fn matches_descriptor(
+        &self,
+        descriptor: teloxide::update_listeners::DurablePollRequest,
+    ) -> bool {
+        descriptor.offset == self.expected_offset()
+            && !descriptor.final_ack
+            && descriptor.timeout == Some(0)
     }
     pub(in crate::db::native_import_origin) fn revalidate_for_request(
-        &self, descriptor: teloxide::update_listeners::DurablePollRequest,
+        &self,
+        descriptor: teloxide::update_listeners::DurablePollRequest,
     ) -> Result<()> {
-        ensure!(self.matches_descriptor(descriptor), "synthetic request descriptor differs");
+        ensure!(
+            self.matches_descriptor(descriptor),
+            "synthetic request descriptor differs"
+        );
         self.owner.check_awaiting(&self.predecessor)
     }
 }
@@ -1092,44 +1365,77 @@ pub(in crate::db::native_import_origin) struct SyntheticEffectGuard {
 }
 impl Drop for SyntheticEffectGuard {
     fn drop(&mut self) {
-        if !self.finished.load(std::sync::atomic::Ordering::Acquire) { self.owner.poison(); }
+        if !self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            self.owner.poison();
+        }
     }
 }
 impl SyntheticEffectGuard {
-    pub(in crate::db::native_import_origin) fn expected_cursor(&self) -> Result<ExpectedCursor<'_>> { self.owner.expected_cursor(&self.predecessor) }
-    pub(in crate::db::native_import_origin) fn control_sha256(&self) -> &str { &self.predecessor.sha256 }
-    pub(in crate::db::native_import_origin) fn offset(&self) -> i64 { self.predecessor.record.cursor.next_offset }
-    pub(in crate::db::native_import_origin) fn serial(&self) -> i64 { self.predecessor.record.cursor.serial }
-    pub(in crate::db::native_import_origin) fn personal_epoch(&self) -> i64 { self.predecessor.record.personal_epoch }
-    pub(in crate::db::native_import_origin) fn expected_revision(&self) -> &RevisionToken { &self.predecessor.record.revision }
-    pub(in crate::db::native_import_origin) fn current_before_write(&self) -> Result<HeldRuntimeCurrent<'_, '_>> {
+    pub(in crate::db::native_import_origin) fn expected_cursor(
+        &self,
+    ) -> Result<ExpectedCursor<'_>> {
+        self.owner.expected_cursor(&self.predecessor)
+    }
+    pub(in crate::db::native_import_origin) fn control_sha256(&self) -> &str {
+        &self.predecessor.sha256
+    }
+    pub(in crate::db::native_import_origin) fn offset(&self) -> i64 {
+        self.predecessor.record.cursor.next_offset
+    }
+    pub(in crate::db::native_import_origin) fn serial(&self) -> i64 {
+        self.predecessor.record.cursor.serial
+    }
+    pub(in crate::db::native_import_origin) fn personal_epoch(&self) -> i64 {
+        self.predecessor.record.personal_epoch
+    }
+    pub(in crate::db::native_import_origin) fn expected_revision(&self) -> &RevisionToken {
+        &self.predecessor.record.revision
+    }
+    pub(in crate::db::native_import_origin) fn current_before_write(
+        &self,
+    ) -> Result<HeldRuntimeCurrent<'_, '_>> {
         self.owner.require_same_phase(&self.predecessor, true)?;
         self.owner.read_current(&self.predecessor, true)
     }
     pub(in crate::db::native_import_origin) async fn finish(
-        &self, held: HeldRuntimeCurrent<'_, '_>, proof: CommittedPlainText,
+        &self,
+        held: HeldRuntimeCurrent<'_, '_>,
+        proof: CommittedPlainText,
     ) -> Result<ActualCommittedDispatch> {
         use std::sync::atomic::Ordering;
-        ensure!(!self.finishing.swap(true, Ordering::AcqRel)
-            && !self.finished.load(Ordering::Acquire)
-            && std::ptr::eq(held.owner, &self.owner.storage)
-            && held.prior.expected.state_sha256 == self.predecessor.sha256,
-            "synthetic held current committed predecessor differs");
+        ensure!(
+            !self.finishing.swap(true, Ordering::AcqRel)
+                && !self.finished.load(Ordering::Acquire)
+                && std::ptr::eq(held.owner, &self.owner.storage)
+                && held.prior.expected.state_sha256 == self.predecessor.sha256,
+            "synthetic held current committed predecessor differs"
+        );
         self.owner.require_same_phase(&self.predecessor, true)?;
         let next = publish_after_committed(held, &proof, || self.owner.sample_time()).await?;
         let next = std::sync::Arc::new(next);
         // Keep InFlight until all exact successor checks complete.
         self.owner.read_current(&next, true)?;
         {
-            let mut phase = self.owner.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-            ensure!(matches!(&*phase, RuntimeOwnerPhase::InFlight(pin) if std::sync::Arc::ptr_eq(pin,&self.predecessor)),
-                "synthetic committed owner phase changed during publication");
+            let mut phase = self
+                .owner
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            ensure!(
+                matches!(&*phase, RuntimeOwnerPhase::InFlight(pin) if std::sync::Arc::ptr_eq(pin,&self.predecessor)),
+                "synthetic committed owner phase changed during publication"
+            );
             // Only conclusive typed publisher output replaces in-process
             // predecessor. A changed DB or disk readback cannot do this.
             *phase = RuntimeOwnerPhase::AwaitingDispatch(next.clone());
             self.finished.store(true, Ordering::Release);
         }
-        Ok(ActualCommittedDispatch { owner: self.owner.clone(), published: next, proof, active: true })
+        Ok(ActualCommittedDispatch {
+            owner: self.owner.clone(),
+            published: next,
+            proof,
+            active: true,
+        })
     }
 }
 
@@ -1145,47 +1451,70 @@ pub(crate) struct ActualCommittedDispatch {
 }
 impl Drop for ActualCommittedDispatch {
     fn drop(&mut self) {
-        if self.active { self.owner.poison(); }
+        if self.active {
+            self.owner.poison();
+        }
     }
 }
 impl ActualCommittedDispatch {
     pub(crate) async fn confirm_message(
-        mut self, owner: &std::sync::Arc<InitializedRuntimeOwner>,
+        mut self,
+        owner: &std::sync::Arc<InitializedRuntimeOwner>,
         update: &teloxide::types::Update,
     ) -> Result<()> {
         ensure!(
             std::sync::Arc::ptr_eq(owner, &self.owner)
                 && self.proof.same_retained_db(owner.db())
                 && self.proof.matches_update(update)?
-                && self.published.record.latest_terminal.as_ref().is_some_and(|last|
-                    last.update_id == update.id.0
+                && self
+                    .published
+                    .record
+                    .latest_terminal
+                    .as_ref()
+                    .is_some_and(|last| last.update_id == update.id.0
                         && last.digest_sha256 == hex32(&self.proof.terminal_digest_sha256()))
-                && self.published.record.cursor.checkpoint_sha256 == hex32(&self.proof.cursor_advance().next_checkpoint_sha256)
+                && self.published.record.cursor.checkpoint_sha256
+                    == hex32(&self.proof.cursor_advance().next_checkpoint_sha256)
                 && &self.published.record.revision == self.proof.revision()
                 && self.published.record.personal_epoch == self.proof.personal_epoch(),
             "actual committed dispatch owner/update differs"
         );
         let require_phase = || -> Result<()> {
-            let phase = owner.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-            ensure!(matches!(&*phase, RuntimeOwnerPhase::AwaitingDispatch(pin) if std::sync::Arc::ptr_eq(pin,&self.published)),
-                "actual committed dispatch no longer current");
+            let phase = owner
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            ensure!(
+                matches!(&*phase, RuntimeOwnerPhase::AwaitingDispatch(pin) if std::sync::Arc::ptr_eq(pin,&self.published)),
+                "actual committed dispatch no longer current"
+            );
             Ok(())
         };
         require_phase()?;
         owner.read_current(&self.published, true)?;
         let mut conn = owner.db().connect()?;
         conn.execute("PRAGMA foreign_keys=ON", ()).await?;
-        let tx = conn.transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred).await?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred)
+            .await?;
         match self.proof.verify_committed_on(&tx).await {
             Ok(()) => tx.commit().await?,
-            Err(error) => { tx.rollback().await?; return Err(error); }
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error);
+            }
         }
         drop(conn);
         owner.read_current(&self.published, true)?;
         {
-            let mut phase = owner.phase.lock().map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
-            ensure!(matches!(&*phase, RuntimeOwnerPhase::AwaitingDispatch(pin) if std::sync::Arc::ptr_eq(pin,&self.published)),
-                "actual committed dispatch current changed on readback");
+            let mut phase = owner
+                .phase
+                .lock()
+                .map_err(|_| anyhow::anyhow!("synthetic owner state poisoned"))?;
+            ensure!(
+                matches!(&*phase, RuntimeOwnerPhase::AwaitingDispatch(pin) if std::sync::Arc::ptr_eq(pin,&self.published)),
+                "actual committed dispatch current changed on readback"
+            );
             *phase = RuntimeOwnerPhase::Ready(self.published.clone());
             self.active = false;
         }
@@ -1200,7 +1529,8 @@ pub(super) async fn finish_genesis(
     publication: owner_genesis::runtime_verify::mock_admission::ConclusiveGenesisPublication,
     revalidate_intent: impl FnOnce(&RetainedOwnerStorage, i64) -> Result<()>,
 ) -> Result<InitializedRuntimeOwner> {
-    let (proposed, storage, preparation, identity, digest, bytes, last_time) = publication.into_parts();
+    let (proposed, storage, preparation, identity, digest, bytes, last_time) =
+        publication.into_parts();
     let record = proposed.record;
     ensure!(
         bytes == serde_json::to_vec(&record)?
@@ -1209,9 +1539,15 @@ pub(super) async fn finish_genesis(
         "synthetic genesis published bytes differ"
     );
     let expires_at = record.context.expires_at;
-    let published = std::sync::Arc::new(PublishedCurrent { identity, sha256: digest, bytes, record });
+    let published = std::sync::Arc::new(PublishedCurrent {
+        identity,
+        sha256: digest,
+        bytes,
+        record,
+    });
     let owner = InitializedRuntimeOwner {
-        storage, preparation,
+        storage,
+        preparation,
         phase: std::sync::Mutex::new(RuntimeOwnerPhase::Ready(published.clone())),
         expires_at,
         last_time: std::sync::atomic::AtomicI64::new(last_time),
@@ -1231,17 +1567,25 @@ pub(super) async fn finish_genesis(
                 == *owner.storage.checked.cursor_sha256(),
             "synthetic genesis retained handle cursor differs"
         );
-        let (_, actual_revision) = owner.storage.reserved.initial_fragments
+        let (_, actual_revision) = owner
+            .storage
+            .reserved
+            .initial_fragments
             .verify_initialized_revision_gate_on(
-                &owner.storage.reserved.evidence, &tx, &owner.preparation,
-                owner.storage.checked.owner_receipt_sha256(), v,
-            ).await?;
+                &owner.storage.reserved.evidence,
+                &tx,
+                &owner.preparation,
+                owner.storage.checked.owner_receipt_sha256(),
+                v,
+            )
+            .await?;
         ensure!(
             actual_revision == published.record.context.initial_revision,
             "synthetic genesis retained handle revision differs"
         );
         Ok::<_, anyhow::Error>(())
-    }.await;
+    }
+    .await;
     match checked {
         Ok(()) => tx.commit().await?,
         Err(error) => {
@@ -1365,34 +1709,67 @@ fn atomic_publish(
         "runtime checkpoint next transition mismatch"
     );
     if next.health_archive != prior.record.health_archive {
-        health_archive::validate_successor(&prior.record,&next,prior.expected.state_sha256)?;
+        health_archive::validate_successor(&prior.record, &next, prior.expected.state_sha256)?;
     } else if next.poll_answer != prior.record.poll_answer {
-        poll_answer::validate_successor(&prior.record,&next,prior.expected.state_sha256)?;
+        poll_answer::validate_successor(&prior.record, &next, prior.expected.state_sha256)?;
     } else if next.poll_prune != prior.record.poll_prune {
-        poll_prune::validate_successor(&prior.record,&next,prior.expected.state_sha256)?;
-    } else if index_refresh::is_publication(&prior.record,&next) {
-        index_refresh::validate_successor(&prior.record,&next,prior.expected.state_sha256)?;
+        poll_prune::validate_successor(&prior.record, &next, prior.expected.state_sha256)?;
+    } else if index_refresh::is_publication(&prior.record, &next) {
+        index_refresh::validate_successor(&prior.record, &next, prior.expected.state_sha256)?;
     } else {
-    ensure!(next.staging!=prior.record.staging && next.refreshed_index==index_refresh::stale(&prior.record.refreshed_index),"actual source mutation must stale refreshed index");
-    if next.profile_refresh != prior.record.profile_refresh {
-        profile_worker::validate_successor(&prior.record,&next,prior.expected.state_sha256)?;
-    } else if next.membership != prior.record.membership {
-        membership_worker::validate_successor(&prior.record,&next,prior.expected.state_sha256)?;
-    } else if next.cursor == prior.record.cursor {
-        // A worker checkpoint never advances the Telegram receipt prefix.
-        ensure!(next.revision.advances_exact_epoch(&prior.record.revision),"actual Gemma revision must advance");
-        gemma_worker::validate_successor(&prior.record,&next,prior.expected.state_sha256)?;
-    } else {
-        ensure!(next.previous_cursor_sha256.as_deref()==Some(prior.record.cursor.checkpoint_sha256.as_str())
-            && next.cursor.serial==prior.record.cursor.serial.checked_add(1).context("checkpoint serial exhausted")?
-            && next.cursor.next_offset>prior.record.cursor.next_offset
-            && next.cursor.observed_at>=prior.record.cursor.observed_at
-            && next.personal_epoch==prior.record.personal_epoch.checked_add(1).context("checkpoint personal epoch exhausted")?
-            && next.worker==prior.record.worker && next.revision.advances_exact_epoch(&prior.record.revision),
-            "runtime Telegram checkpoint transition mismatch");
-        let latest=next.latest_terminal.as_ref().context("missing actual terminal")?;
-        ensure!(next.terminal_chain_sha256==advance_terminal_chain(&prior.record.terminal_chain_sha256,latest)?,"runtime checkpoint terminal chain mismatch");
-    }
+        ensure!(
+            next.staging != prior.record.staging
+                && next.refreshed_index == index_refresh::stale(&prior.record.refreshed_index),
+            "actual source mutation must stale refreshed index"
+        );
+        if next.profile_refresh != prior.record.profile_refresh {
+            profile_worker::validate_successor(&prior.record, &next, prior.expected.state_sha256)?;
+        } else if next.membership != prior.record.membership {
+            membership_worker::validate_successor(
+                &prior.record,
+                &next,
+                prior.expected.state_sha256,
+            )?;
+        } else if next.cursor == prior.record.cursor {
+            // A worker checkpoint never advances the Telegram receipt prefix.
+            ensure!(
+                next.revision.advances_exact_epoch(&prior.record.revision),
+                "actual Gemma revision must advance"
+            );
+            gemma_worker::validate_successor(&prior.record, &next, prior.expected.state_sha256)?;
+        } else {
+            ensure!(
+                next.previous_cursor_sha256.as_deref()
+                    == Some(prior.record.cursor.checkpoint_sha256.as_str())
+                    && next.cursor.serial
+                        == prior
+                            .record
+                            .cursor
+                            .serial
+                            .checked_add(1)
+                            .context("checkpoint serial exhausted")?
+                    && next.cursor.next_offset > prior.record.cursor.next_offset
+                    && next.cursor.observed_at >= prior.record.cursor.observed_at
+                    && next.personal_epoch
+                        == prior
+                            .record
+                            .personal_epoch
+                            .checked_add(1)
+                            .context("checkpoint personal epoch exhausted")?
+                    && next.worker == prior.record.worker
+                    && next.revision.advances_exact_epoch(&prior.record.revision),
+                "runtime Telegram checkpoint transition mismatch"
+            );
+            let latest = next
+                .latest_terminal
+                .as_ref()
+                .context("missing actual terminal")?;
+            ensure!(
+                next.terminal_chain_sha256
+                    == advance_terminal_chain(&prior.record.terminal_chain_sha256, latest)?,
+                "runtime checkpoint terminal chain mismatch"
+            );
+        }
     }
     let bytes = serde_json::to_vec(&next)?;
     ensure!(bytes.len() <= LIMIT_BYTES, "runtime checkpoint oversized");
@@ -1534,10 +1911,14 @@ impl<'a> HeldRuntimeCheckpointStorage<'a> {
         &self.owner.prior.control.path
     }
     pub(super) fn protected(&self) -> [ProtectedRoot<'_>; 2] {
-        self.owner.prior.protected.each_ref().map(|p| ProtectedRoot {
-            path: &p.path,
-            identity: p.identity,
-        })
+        self.owner
+            .prior
+            .protected
+            .each_ref()
+            .map(|p| ProtectedRoot {
+                path: &p.path,
+                identity: p.identity,
+            })
     }
     fn index_path(&self) -> &Path {
         self.owner.checked.index_path()
@@ -1553,18 +1934,25 @@ impl<'a> HeldRuntimeCheckpointStorage<'a> {
         );
         let mut entries = fs::read_dir(&root.path)?;
         ensure!(
-            entries.next().transpose()?.is_some_and(|e| e.path().as_path() == generation)
+            entries
+                .next()
+                .transpose()?
+                .is_some_and(|e| e.path().as_path() == generation)
                 && entries.next().is_none(),
             "runtime retained index output membership changed"
         );
         let names = fs::read_dir(generation)?
             .map(|entry| Ok::<_, std::io::Error>(entry?.file_name()))
             .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
-        let mut expected = std::collections::BTreeSet::from([std::ffi::OsString::from("search.db")]);
+        let mut expected =
+            std::collections::BTreeSet::from([std::ffi::OsString::from("search.db")]);
         if self.owner.checked.index_pin().1.wal.is_some() {
             expected.insert("search.db-wal".into());
         }
-        ensure!(names == expected, "runtime retained index generation membership changed");
+        ensure!(
+            names == expected,
+            "runtime retained index generation membership changed"
+        );
         Ok(())
     }
     /// Read an independently pinned v4 checkpoint using only this owner's

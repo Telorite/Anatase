@@ -34,7 +34,9 @@ pub(crate) async fn actual_synthetic_top_word_report(
     word: &str,
 ) -> anyhow::Result<types::TopWordReportData> {
     let owner = state.actual_receipt_owner()?;
-    let rows = owner.actual_top_word_rows(&state.config, chat, word).await?;
+    let rows = owner
+        .actual_top_word_rows(&state.config, chat, word)
+        .await?;
     Ok(service::top_word_report(rows, word))
 }
 
@@ -47,7 +49,9 @@ pub(crate) async fn actual_synthetic_top_messages_report(
     lookback: Option<types::RankingLookback>,
 ) -> anyhow::Result<types::TopMessagesReportData> {
     let owner = state.actual_receipt_owner()?;
-    let rows = owner.actual_top_message_rows(&state.config, chat, lookback).await?;
+    let rows = owner
+        .actual_top_message_rows(&state.config, chat, lookback)
+        .await?;
     Ok(service::ranked_message_report(rows, lookback))
 }
 
@@ -55,10 +59,10 @@ pub(crate) async fn actual_synthetic_top_messages_report(
 /// alias, profile provider, public route or outbound command delivery.
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub(crate) async fn actual_synthetic_me_report(
-    state:&crate::state::AppState,
-    chat:i64,
-    actor:i64,
-)->anyhow::Result<Option<types::UserStatsReportData>> {
-    let owner=state.actual_receipt_owner()?;
-    owner.actual_me_report(&state.config,chat,actor).await
+    state: &crate::state::AppState,
+    chat: i64,
+    actor: i64,
+) -> anyhow::Result<Option<types::UserStatsReportData>> {
+    let owner = state.actual_receipt_owner()?;
+    owner.actual_me_report(&state.config, chat, actor).await
 }

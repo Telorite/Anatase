@@ -963,7 +963,11 @@ mod tests {
 
 #[path = "actual_prepare_entry.rs"]
 pub(super) mod actual_prepare_entry;
-pub(crate) use actual_prepare_entry::{ActualSyntheticRuntimeOwner, ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation, ActualProfileOperation, RetainedSyntheticRequest, MockRuntimeAdmission};
+pub(crate) use actual_prepare_entry::{
+    ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation,
+    ActualProfileOperation, ActualSyntheticRuntimeOwner, MockRuntimeAdmission,
+    RetainedSyntheticRequest,
+};
 
 pub(super) async fn prepare_consumed_initial_from_file(
     request: &Path,

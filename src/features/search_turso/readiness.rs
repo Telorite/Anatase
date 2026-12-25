@@ -2082,37 +2082,55 @@ pub(crate) async fn build_checked_actual_index_on(
     source: &crate::db::ActualFull66RevisionSource,
     revision: &RevisionToken,
 ) -> anyhow::Result<ActualIndexGeneration> {
-    validate_pin(pin,&mut BTreeSet::new())?;
+    validate_pin(pin, &mut BTreeSet::new())?;
     ensure!(
-        parent(output_parent)?.as_path()==output_parent
+        parent(output_parent)?.as_path() == output_parent
             && fs::symlink_metadata(output_parent)?.is_dir()
             && fs::read_dir(output_parent)?.next().is_none(),
         "actual new index output parent not canonical or empty"
     );
-    let generation=super::projection::build_actual_index_on(source_tx,output_parent,pin,source,revision).await?;
-    let directory=generation.index_path.parent().context("missing actual generation parent")?;
-    let mut unpublished=UnpublishedGeneration(Some(directory.to_owned()));
+    let generation =
+        super::projection::build_actual_index_on(source_tx, output_parent, pin, source, revision)
+            .await?;
+    let directory = generation
+        .index_path
+        .parent()
+        .context("missing actual generation parent")?;
+    let mut unpublished = UnpublishedGeneration(Some(directory.to_owned()));
     ensure!(
-        directory.parent()==Some(output_parent)
-            && generation.snapshot_id==pin.snapshot_id
-            && generation.capture_seq==pin.capture_seq
-            && generation.revision_token.as_ref()==Some(revision),
+        directory.parent() == Some(output_parent)
+            && generation.snapshot_id == pin.snapshot_id
+            && generation.capture_seq == pin.capture_seq
+            && generation.revision_token.as_ref() == Some(revision),
         "actual generated index origin differs"
     );
-    let digest=generation.native_content_digest.context("missing actual index digest")?;
+    let digest = generation
+        .native_content_digest
+        .context("missing actual index digest")?;
     // Exactly once, only while this unique generation is unpublished.
     bind_generation(&ReadyEntry {
-        pin:pin.clone(),index_file:generation.index_path.clone(),
-    }).await?;
-    verify_checked_actual_index_on(source_tx,&generation.index_path,pin,source,revision,&digest,generation.message_count).await?;
+        pin: pin.clone(),
+        index_file: generation.index_path.clone(),
+    })
+    .await?;
+    verify_checked_actual_index_on(
+        source_tx,
+        &generation.index_path,
+        pin,
+        source,
+        revision,
+        &digest,
+        generation.message_count,
+    )
+    .await?;
     // Transfer only a fully built compared artifact. A later owner/read
     // closure or durable publication failure does not adopt this artifact.
-    unpublished.0=None;
+    unpublished.0 = None;
     Ok(ActualIndexGeneration {
-        index_path:generation.index_path,
-        native_content_digest:digest,
-        message_count:generation.message_count,
-        revision:revision.clone(),
+        index_path: generation.index_path,
+        native_content_digest: digest,
+        message_count: generation.message_count,
+        revision: revision.clone(),
     })
 }
 
@@ -2129,7 +2147,16 @@ pub(crate) async fn verify_checked_actual_index_on(
     expected_digest: &str,
     expected_count: usize,
 ) -> anyhow::Result<()> {
-    open_checked_actual_index_on(source_tx,index_path,pin,source,revision,expected_digest,expected_count).await?;
+    open_checked_actual_index_on(
+        source_tx,
+        index_path,
+        pin,
+        source,
+        revision,
+        expected_digest,
+        expected_count,
+    )
+    .await?;
     Ok(())
 }
 
@@ -2143,17 +2170,25 @@ async fn open_checked_actual_index_on(
     expected_digest: &str,
     expected_count: usize,
 ) -> anyhow::Result<super::TursoSearchReadModel> {
-    validate_pin(pin,&mut BTreeSet::new())?;
+    validate_pin(pin, &mut BTreeSet::new())?;
     ensure!(
-        file(index_path)?.as_path()==index_path
+        file(index_path)?.as_path() == index_path
             && !fs::symlink_metadata(index_path)?.file_type().is_symlink()
-            && expected_digest.len()==64
-            && expected_digest.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),
+            && expected_digest.len() == 64
+            && expected_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
         "actual index path or digest invalid"
     );
-    let read=open_entry(ReadyEntry{pin:pin.clone(),index_file:index_path.to_owned()}).await?;
+    let read = open_entry(ReadyEntry {
+        pin: pin.clone(),
+        index_file: index_path.to_owned(),
+    })
+    .await?;
     ensure!(
-        read.verify_actual_index_on(source_tx,pin,source,revision,expected_digest).await?==expected_count,
+        read.verify_actual_index_on(source_tx, pin, source, revision, expected_digest)
+            .await?
+            == expected_count,
         "actual complete source/index count differs"
     );
     Ok(read)
@@ -2173,28 +2208,62 @@ pub(crate) async fn search_checked_actual_index_on(
     expected_count: usize,
     query: &str,
 ) -> anyhow::Result<Vec<i32>> {
-    ensure!(matches!(query,"синтетический"|"синтетический архив"|"архив"),
-        "actual lexical probe requires authored synthetic query");
-    let read=open_checked_actual_index_on(source_tx,index_path,pin,source,revision,expected_digest,expected_count).await?;
-    let request=super::MessageSearchRequest {
-        query:query.to_owned(),
-        user_id:Some(7105),
-        date_from:None,date_to:None,reply_to_message_id:None,
-        is_automatic_forward:None,is_forwarded:None,has_reply:None,has_links:None,
-        has_media:None,has_photo:None,has_video:None,has_document:None,has_audio:None,
-        has_voice:None,has_sticker:None,has_animation:None,has_video_note:None,has_live_photo:None,
-        match_mode:super::MessageMatch::WholeWord,
-        sort:super::MessageSort::Oldest,
-        limit:20,offset:0,include_forwards:false,
+    ensure!(
+        matches!(query, "синтетический" | "синтетический архив" | "архив"),
+        "actual lexical probe requires authored synthetic query"
+    );
+    let read = open_checked_actual_index_on(
+        source_tx,
+        index_path,
+        pin,
+        source,
+        revision,
+        expected_digest,
+        expected_count,
+    )
+    .await?;
+    let request = super::MessageSearchRequest {
+        query: query.to_owned(),
+        user_id: Some(7105),
+        date_from: None,
+        date_to: None,
+        reply_to_message_id: None,
+        is_automatic_forward: None,
+        is_forwarded: None,
+        has_reply: None,
+        has_links: None,
+        has_media: None,
+        has_photo: None,
+        has_video: None,
+        has_document: None,
+        has_audio: None,
+        has_voice: None,
+        has_sticker: None,
+        has_animation: None,
+        has_video_note: None,
+        has_live_photo: None,
+        match_mode: super::MessageMatch::WholeWord,
+        sort: super::MessageSort::Oldest,
+        limit: 20,
+        offset: 0,
+        include_forwards: false,
     };
-    let page=read.search_messages(&request,None).await?;
-    ensure!(!page.has_more && page.next_offset.is_none() && !page.scan_limit_reached
-        && usize::try_from(page.total_count)?==page.messages.len()
-        && page.messages.iter().all(|m|m.user_id==Some(7105)),
-        "authored lexical probe requires one exact complete scoped page");
-    ensure!(read.verify_actual_index_on(source_tx,pin,source,revision,expected_digest).await?==expected_count,
-        "actual source/index changed during authored lexical probe");
-    Ok(page.messages.into_iter().map(|m|m.message_id).collect())
+    let page = read.search_messages(&request, None).await?;
+    ensure!(
+        !page.has_more
+            && page.next_offset.is_none()
+            && !page.scan_limit_reached
+            && usize::try_from(page.total_count)? == page.messages.len()
+            && page.messages.iter().all(|m| m.user_id == Some(7105)),
+        "authored lexical probe requires one exact complete scoped page"
+    );
+    ensure!(
+        read.verify_actual_index_on(source_tx, pin, source, revision, expected_digest)
+            .await?
+            == expected_count,
+        "actual source/index changed during authored lexical probe"
+    );
+    Ok(page.messages.into_iter().map(|m| m.message_id).collect())
 }
 
 struct UnpublishedGeneration(Option<PathBuf>);

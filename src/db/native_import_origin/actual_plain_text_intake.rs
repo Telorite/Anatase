@@ -74,19 +74,30 @@ impl<'a> OrderedPlainTextObservation<'a> {
     /// checkpoint. No numeric ordering or reconstructed batch authority.
     #[cfg(unix)]
     fn retained_singleton(
-        expected: &ExpectedCursor<'a>, request_offset: i64, request_serial: i64,
+        expected: &ExpectedCursor<'a>,
+        request_offset: i64,
+        request_serial: i64,
         observation: &'a teloxide::update_listeners::DurablePollObservation,
         received_at: i64,
     ) -> Result<Self> {
         let request = observation.request();
-        ensure!(request.offset == request_offset && !request.final_ack && request.timeout == Some(0)
-            && observation.ordinal() == 0 && observation.ordered_update_ids().len() == 1,
-            "actual retained synthetic singleton descriptor mismatch");
+        ensure!(
+            request.offset == request_offset
+                && !request.final_ack
+                && request.timeout == Some(0)
+                && observation.ordinal() == 0
+                && observation.ordered_update_ids().len() == 1,
+            "actual retained synthetic singleton descriptor mismatch"
+        );
         Ok(Self {
-            request_identity: expected.identity, request_offset, request_serial,
+            request_identity: expected.identity,
+            request_offset,
+            request_serial,
             request_checkpoint: expected.checkpoint_sha256,
-            ordered_ids: observation.ordered_update_ids(), ordinal: observation.ordinal(),
-            update: observation.update(), received_at,
+            ordered_ids: observation.ordered_update_ids(),
+            ordinal: observation.ordinal(),
+            update: observation.update(),
+            received_at,
         })
     }
 
@@ -387,10 +398,12 @@ impl CommittedPlainText {
         db: &turso::Database,
     ) -> bool {
         match &self.0.retained_owner {
-            RetainedProofOwner::MockV3(owner) =>
-                owner.upgrade().is_some_and(|owner| std::ptr::eq(owner.db(), db)),
-            RetainedProofOwner::SyntheticV4(owner) =>
-                owner.upgrade().is_some_and(|owner| std::ptr::eq(owner.db(), db)),
+            RetainedProofOwner::MockV3(owner) => owner
+                .upgrade()
+                .is_some_and(|owner| std::ptr::eq(owner.db(), db)),
+            RetainedProofOwner::SyntheticV4(owner) => owner
+                .upgrade()
+                .is_some_and(|owner| std::ptr::eq(owner.db(), db)),
         }
     }
     pub(in crate::db::native_import_origin) fn require_retained_index(
@@ -398,10 +411,14 @@ impl CommittedPlainText {
         path: &std::path::Path,
     ) -> Result<()> {
         match &self.0.retained_owner {
-            RetainedProofOwner::MockV3(owner) =>
-                owner.upgrade().context("actual committed owner no longer retained")?.require_retained_index(path),
-            RetainedProofOwner::SyntheticV4(owner) =>
-                owner.upgrade().context("actual committed owner no longer retained")?.require_retained_index(path),
+            RetainedProofOwner::MockV3(owner) => owner
+                .upgrade()
+                .context("actual committed owner no longer retained")?
+                .require_retained_index(path),
+            RetainedProofOwner::SyntheticV4(owner) => owner
+                .upgrade()
+                .context("actual committed owner no longer retained")?
+                .require_retained_index(path),
         }
     }
     pub(in crate::db::native_import_origin) fn owner_receipt_sha256(&self) -> &str {
@@ -435,7 +452,10 @@ impl CommittedPlainText {
     pub(in crate::db::native_import_origin) fn update_id(&self) -> u32 {
         self.0.update.id.0
     }
-    pub(in crate::db::native_import_origin) fn matches_update(&self, update: &Update) -> Result<bool> {
+    pub(in crate::db::native_import_origin) fn matches_update(
+        &self,
+        update: &Update,
+    ) -> Result<bool> {
         Ok(serde_json::to_value(&self.0.update)? == serde_json::to_value(update)?)
     }
     pub(in crate::db::native_import_origin) fn terminal_digest_sha256(&self) -> [u8; 32] {
@@ -588,19 +608,30 @@ enum ActualReceiptOwner {
 #[cfg(unix)]
 impl ActualReceiptOwner {
     fn db(&self) -> &turso::Database {
-        match self { Self::MockV3(owner) => owner.db(), Self::SyntheticV4(owner) => owner.db() }
+        match self {
+            Self::MockV3(owner) => owner.db(),
+            Self::SyntheticV4(owner) => owner.db(),
+        }
     }
     fn weak(&self) -> RetainedProofOwner {
         match self {
             Self::MockV3(owner) => RetainedProofOwner::MockV3(std::sync::Arc::downgrade(owner)),
-            Self::SyntheticV4(owner) => RetainedProofOwner::SyntheticV4(std::sync::Arc::downgrade(owner)),
+            Self::SyntheticV4(owner) => {
+                RetainedProofOwner::SyntheticV4(std::sync::Arc::downgrade(owner))
+            }
         }
     }
     fn index_receipt_sha256(&self) -> &str {
-        match self { Self::MockV3(owner) => owner.index_receipt_sha256(), Self::SyntheticV4(owner) => owner.index_receipt_sha256() }
+        match self {
+            Self::MockV3(owner) => owner.index_receipt_sha256(),
+            Self::SyntheticV4(owner) => owner.index_receipt_sha256(),
+        }
     }
     fn revalidate_for_commit(&self) -> Result<()> {
-        match self { Self::MockV3(owner) => owner.revalidate(), Self::SyntheticV4(owner) => owner.require_observed_transition() }
+        match self {
+            Self::MockV3(owner) => owner.revalidate(),
+            Self::SyntheticV4(owner) => owner.require_observed_transition(),
+        }
     }
 }
 #[cfg(unix)]
@@ -641,17 +672,32 @@ impl ActualReceiptInbox {
         );
         Ok(Self {
             owner: ActualReceiptOwner::MockV3(admission),
-            source, personal, revision,
+            source,
+            personal,
+            revision,
         })
     }
 
-    async fn open_v4(admission: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>) -> Result<Self> {
+    async fn open_v4(
+        admission: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    ) -> Result<Self> {
         use super::super::MockPlainStage as Stage;
         use crate::features::search_turso::native_revision::RevisionGate;
         let source = admission.revision_source().context(Stage::Activation)?;
-        let personal = crate::db::personal_words::Activation::from_actual_v4(admission.clone()).await.context(Stage::Activation)?;
-        let revision = std::sync::Arc::new(RevisionGate::open_actual_v4_owner(admission.clone()).await.context(Stage::Revision)?);
-        Ok(Self { owner: ActualReceiptOwner::SyntheticV4(admission), source, personal, revision })
+        let personal = crate::db::personal_words::Activation::from_actual_v4(admission.clone())
+            .await
+            .context(Stage::Activation)?;
+        let revision = std::sync::Arc::new(
+            RevisionGate::open_actual_v4_owner(admission.clone())
+                .await
+                .context(Stage::Revision)?,
+        );
+        Ok(Self {
+            owner: ActualReceiptOwner::SyntheticV4(admission),
+            source,
+            personal,
+            revision,
+        })
     }
 
     async fn commit_initial_observation(
@@ -667,7 +713,10 @@ impl ActualReceiptInbox {
         let ActualReceiptOwner::MockV3(admission) = &self.owner else {
             anyhow::bail!("actual initial observation requires v3 mock owner")
         };
-        let guard = admission.begin_plain_text_effect().await.context(Stage::HeldReceipt)?;
+        let guard = admission
+            .begin_plain_text_effect()
+            .await
+            .context(Stage::HeldReceipt)?;
         let predecessor = PlainTextPredecessor {
             cursor: guard.expected_cursor(),
             control_sha256: admission.control_state_sha256(),
@@ -701,7 +750,9 @@ impl ActualReceiptInbox {
         let update = observation.update;
         // Refuse the wrong operation phase before any receipt/inbox write,
         // not only at the final commit boundary.
-        self.owner.revalidate_for_commit().context(Stage::HeldReceipt)?;
+        self.owner
+            .revalidate_for_commit()
+            .context(Stage::HeldReceipt)?;
         let mut conn = self.owner.db().connect().context(Stage::HeldReceipt)?;
         crate::db::telegram::enable_archive_fk(&conn)
             .await
@@ -787,15 +838,19 @@ pub(in crate::db::native_import_origin) async fn apply_mock_plain_text(
 /// Two distinct authored singleton updates only. No arbitrary user input or
 /// real endpoint can enter this provisional synthetic repeated-owner lane.
 #[cfg(unix)]
-pub(in crate::db::native_import_origin) fn authored_v4_plain_update(serial: i64) -> Result<serde_json::Value> {
+pub(in crate::db::native_import_origin) fn authored_v4_plain_update(
+    serial: i64,
+) -> Result<serde_json::Value> {
     let (id, message, text) = match serial {
         0 => (990003_u32, 900001_i32, "синтетический архив проверка"),
         1 => (990017_u32, 900002_i32, "синтетический архив продолжение"),
         _ => anyhow::bail!("synthetic repeated effect budget exhausted"),
     };
-    Ok(serde_json::json!({"update_id":id,"message":{"message_id":message,"date":1767225600,
+    Ok(
+        serde_json::json!({"update_id":id,"message":{"message_id":message,"date":1767225600,
         "chat":{"id":-1004242_i64,"type":"supergroup","title":"synthetic archive fixture"},
-        "from":{"id":7105,"is_bot":false,"first_name":"synthetic archive fixture"},"text":text}}))
+        "from":{"id":7105,"is_bot":false,"first_name":"synthetic archive fixture"},"text":text}}),
+    )
 }
 
 /// Actual same-process repeated v4 effect. The request snapshot belongs to
@@ -808,12 +863,16 @@ pub(crate) async fn apply_v4_plain_text(
     config: &crate::config::Config,
     observed: &teloxide::update_listeners::DurablePollObservation,
     received_at: i64,
-) -> Result<super::super::staging_reservation::actual_prepare_entry::runtime_checkpoint::ActualCommittedDispatch> {
+) -> Result<super::super::staging_reservation::actual_prepare_entry::runtime_checkpoint::ActualCommittedDispatch>{
     use super::super::MockPlainStage as Stage;
-    let guard = admission.begin_synthetic_effect(request, observed).context(Stage::Observation)?;
+    let guard = admission
+        .begin_synthetic_effect(request, observed)
+        .context(Stage::Observation)?;
     let expected: Update = serde_json::from_value(authored_v4_plain_update(guard.serial())?)?;
-    ensure!(serde_json::to_value(&expected)? == serde_json::to_value(observed.update())?,
-        "synthetic repeated effect payload differs from authored fixture");
+    ensure!(
+        serde_json::to_value(&expected)? == serde_json::to_value(observed.update())?,
+        "synthetic repeated effect payload differs from authored fixture"
+    );
     let inbox = ActualReceiptInbox::open_v4(admission).await?;
     let held = guard.current_before_write().context(Stage::HeldReceipt)?;
     let predecessor = PlainTextPredecessor {
@@ -823,9 +882,21 @@ pub(crate) async fn apply_v4_plain_text(
         expected_revision: Some(guard.expected_revision()),
     };
     let observation = OrderedPlainTextObservation::retained_singleton(
-        &predecessor.cursor, guard.offset(), guard.serial(), observed, received_at,
-    ).context(Stage::Observation)?;
-    let committed = inbox.write_held(&predecessor, &observation, config, chrono::Utc::now().timestamp()).await?;
+        &predecessor.cursor,
+        guard.offset(),
+        guard.serial(),
+        observed,
+        received_at,
+    )
+    .context(Stage::Observation)?;
+    let committed = inbox
+        .write_held(
+            &predecessor,
+            &observation,
+            config,
+            chrono::Utc::now().timestamp(),
+        )
+        .await?;
     guard.finish(held, committed).await.context(Stage::Readback)
 }
 
@@ -833,9 +904,10 @@ pub(crate) async fn apply_v4_plain_text(
 /// rows, not just the latest rolling checkpoint. Exact authored synthetic scope only.
 #[cfg(unix)]
 pub(in crate::db::native_import_origin) async fn verify_v4_terminal_digests_on(
-    conn: &turso::Connection, identity: &CursorIdentity,
-) -> Result<[[u8;32];2]> {
-    let mut digests=[[0;32];2];
+    conn: &turso::Connection,
+    identity: &CursorIdentity,
+) -> Result<[[u8; 32]; 2]> {
+    let mut digests = [[0; 32]; 2];
     for serial in 0..2 {
         let update: Update = serde_json::from_value(authored_v4_plain_update(serial)?)?;
         let completed = {
@@ -843,26 +915,44 @@ pub(in crate::db::native_import_origin) async fn verify_v4_terminal_digests_on(
                 "SELECT completed_at FROM telegram_ingress_receipt WHERE bot_id=? AND update_id=?",
                 (identity.bot, i64::from(update.id.0)),
             ).await?;
-            let row = rows.next().await?.context("synthetic terminal row absent")?;
+            let row = rows
+                .next()
+                .await?
+                .context("synthetic terminal row absent")?;
             let completed: String = row.get(0)?;
-            ensure!(rows.next().await?.is_none(), "synthetic duplicate terminal row");
+            ensure!(
+                rows.next().await?.is_none(),
+                "synthetic duplicate terminal row"
+            );
             completed
         };
         verify_terminal_on(conn, identity, &update, &completed).await?;
-        digests[usize::try_from(serial)?]=terminal_digest_sha256(identity,&update,&completed)?;
-        crate::db::telegram::TursoArchiveRepository::verify_actual_mock_first_text_on(conn, &update).await?;
+        digests[usize::try_from(serial)?] = terminal_digest_sha256(identity, &update, &completed)?;
+        crate::db::telegram::TursoArchiveRepository::verify_actual_mock_first_text_on(
+            conn, &update,
+        )
+        .await?;
     }
     let mut rows = conn.query("SELECT COUNT(*) FROM telegram_ingress_receipt WHERE bot_id=? AND scope_chat=? AND route='message' AND phase='applied'",
         (identity.bot, identity.chat)).await?;
-    let row = rows.next().await?.context("synthetic terminal count absent")?;
-    ensure!(row.get::<i64>(0)? == 2 && rows.next().await?.is_none(),
-        "synthetic terminal count differs");
+    let row = rows
+        .next()
+        .await?
+        .context("synthetic terminal count absent")?;
+    ensure!(
+        row.get::<i64>(0)? == 2 && rows.next().await?.is_none(),
+        "synthetic terminal count differs"
+    );
     Ok(digests)
 }
 
 #[cfg(all(test, unix))]
-pub(in crate::db::native_import_origin) async fn verify_v4_test_effects_on(conn:&turso::Connection,identity:&CursorIdentity)->Result<()> {
-    verify_v4_terminal_digests_on(conn,identity).await?;Ok(())
+pub(in crate::db::native_import_origin) async fn verify_v4_test_effects_on(
+    conn: &turso::Connection,
+    identity: &CursorIdentity,
+) -> Result<()> {
+    verify_v4_terminal_digests_on(conn, identity).await?;
+    Ok(())
 }
 
 #[cfg(test)]

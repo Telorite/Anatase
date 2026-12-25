@@ -16,7 +16,11 @@ use std::{
 
 #[path = "actual_runtime_checkpoint.rs"]
 pub(in crate::db::native_import_origin) mod runtime_checkpoint;
-pub(crate) use runtime_checkpoint::{InitializedRuntimeOwner as ActualSyntheticRuntimeOwner, ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation, ActualProfileOperation, RetainedSyntheticRequest};
+pub(crate) use runtime_checkpoint::{
+    ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation,
+    ActualProfileOperation, InitializedRuntimeOwner as ActualSyntheticRuntimeOwner,
+    RetainedSyntheticRequest,
+};
 
 #[path = "actual_prepared_receipt.rs"]
 mod prepared_receipt;
@@ -414,9 +418,18 @@ async fn prepare_or_index(
         &str,
     )>,
 ) -> Result<String> {
-    prepare_or_index_inner(request_path, approved_sha, index, admission, runtime, mock, plain,
-        owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionWire::MockV3)
-        .await?.into_digest()
+    prepare_or_index_inner(
+        request_path,
+        approved_sha,
+        index,
+        admission,
+        runtime,
+        mock,
+        plain,
+        owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionWire::MockV3,
+    )
+    .await?
+    .into_digest()
 }
 
 async fn prepare_or_index_inner(
@@ -443,7 +456,8 @@ async fn prepare_or_index_inner(
             && (runtime.is_none() || admission.is_some())
             && (mock.is_none() || runtime.is_some())
             && (plain.is_none() || mock.is_some())
-            && (wire == owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionWire::MockV3
+            && (wire
+                == owner_genesis::runtime_verify::mock_admission::RuntimeAdmissionWire::MockV3
                 || (mock.is_some() && plain.is_none())),
         "owner initialization requires pinned offline index"
     );
@@ -750,7 +764,9 @@ async fn prepare_or_index_inner(
                             crate::features::search_turso::native_revision::verify_mock_runtime_gate(admission).await.context("indeterminate mock runtime handoff; independently reconcile before retry").map(LocalPreparationOutcome::Digest)
                         }
                     } else {
-                        checked.comparison_digest().map(LocalPreparationOutcome::Digest)
+                        checked
+                            .comparison_digest()
+                            .map(LocalPreparationOutcome::Digest)
                     }
                 }
             };
@@ -766,7 +782,8 @@ async fn prepare_or_index_inner(
             &receipt,
             &mut compare_control,
         )
-        .await.map(LocalPreparationOutcome::Digest);
+        .await
+        .map(LocalPreparationOutcome::Digest);
     }
     let receipt_destination =
         receipt_destination.context("missing preparation receipt destination")?;

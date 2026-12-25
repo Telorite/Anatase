@@ -87,7 +87,8 @@ pub(super) fn validate_successor(
             && next.membership == prior.membership
             && next.profile_refresh == prior.profile_refresh
             && next.poll_prune == prior.poll_prune
-            && next.poll_answer == prior.poll_answer && prior.poll_answer.is_none()
+            && next.poll_answer == prior.poll_answer
+            && prior.poll_answer.is_none()
             && next.personal_epoch
                 == prior
                     .personal_epoch

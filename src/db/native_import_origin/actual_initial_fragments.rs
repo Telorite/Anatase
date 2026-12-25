@@ -746,7 +746,10 @@ impl InitialAuthoredFragments {
         preparation: &InitialPreparationBinding,
         owner_receipt_sha256: &str,
         verified: &super::staging_reservation::actual_prepare_entry::owner_genesis::VerifiedDiscovery,
-    ) -> Result<(String, crate::features::search_turso::native_revision::RevisionToken)> {
+    ) -> Result<(
+        String,
+        crate::features::search_turso::native_revision::RevisionToken,
+    )> {
         let source =
             self.actual_initialized_source(evidence, preparation, owner_receipt_sha256, verified)?;
         crate::features::search_turso::native_revision::verify_actual_full66_initialized_on(

@@ -89,7 +89,10 @@ pub(super) async fn top_word_users_shared_current(
     activation.require_current_epoch(conn).await?;
     top_word_users_projection_rows(conn, scope, word, limit, activation.lexical_profile()).await
 }
-#[cfg(any(all(test, feature = "search-turso"), all(feature = "turso-origin-audit", unix)))]
+#[cfg(any(
+    all(test, feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 async fn top_word_users_projection_rows(
     conn: &Connection,
     scope: i64,
@@ -390,7 +393,11 @@ pub(super) fn ranked_period_window_at(
     let zone = teloxide::utils::time::TimeContext::from_name("Europe/Moscow")?;
     let day = editorial_day(&zone, end)?;
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-    super::repo::rolling_ranking_window_at(end, day.signed_duration_since(epoch).num_days(), lookback)
+    super::repo::rolling_ranking_window_at(
+        end,
+        day.signed_duration_since(epoch).num_days(),
+        lookback,
+    )
 }
 
 /// Local report facts only, without the still-unqualified all-time live
@@ -407,7 +414,9 @@ pub(crate) async fn actual_top_message_rows_on(
     crate::db::personal_words::require_actual_shared_personal_epoch(conn, scope, binding).await?;
     let limit = super::service::STATS_TOP_LIMIT;
     let k = usize::try_from(limit)?;
-    let window = lookback.map(|period| ranked_period_window_at(end, period)).transpose()?;
+    let window = lookback
+        .map(|period| ranked_period_window_at(end, period))
+        .transpose()?;
     // Complete all-history materialized day/reaction totals when safe.
     // The existing exact fallback handles legacy unsafe reaction facts.
     // Fractional boundary days in rolling lookbacks must use the original
@@ -1131,48 +1140,87 @@ impl TursoRankings {
 /// and existing report assembly; no time/candidate cutoff is added.
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub(crate) async fn actual_personal_report_on(
-    conn:&Connection,
-    source:&crate::db::ActualFull66RevisionSource,
-    actor:i64,
-    as_of:DateTime<Utc>,
-)->anyhow::Result<Option<super::types::UserStatsReportData>> {
-    use super::{service::{USER_TOP_WORDS_LIMIT,UserReportFacts,assemble_user_report,needs_post_comment_fallback},
-        stop_words::USER_TOP_WORD_STOP_WORDS};
-    let (chat,_profile,_)=source.personal_context();
-    ensure!(actor>0,"actual personal report requires positive actor identity");
-    ensure!(resolve_user_id_current(conn,chat,None,Some(actor),as_of).await?==Some(actor),
-        "actual personal direct identity differs");
-    if !user_has_scope(conn,chat,actor).await? {
+    conn: &Connection,
+    source: &crate::db::ActualFull66RevisionSource,
+    actor: i64,
+    as_of: DateTime<Utc>,
+) -> anyhow::Result<Option<super::types::UserStatsReportData>> {
+    use super::{
+        service::{
+            USER_TOP_WORDS_LIMIT, UserReportFacts, assemble_user_report,
+            needs_post_comment_fallback,
+        },
+        stop_words::USER_TOP_WORD_STOP_WORDS,
+    };
+    let (chat, _profile, _) = source.personal_context();
+    ensure!(
+        actor > 0,
+        "actual personal report requires positive actor identity"
+    );
+    ensure!(
+        resolve_user_id_current(conn, chat, None, Some(actor), as_of).await? == Some(actor),
+        "actual personal direct identity differs"
+    );
+    if !user_has_scope(conn, chat, actor).await? {
         return Ok(None);
     }
-    let details=user_detail_facts_current(conn,chat,actor,as_of,false,false).await?;
-    let limit=usize::try_from(USER_TOP_WORDS_LIMIT)?;
-    let (projected,top_words)=crate::db::personal_words::actual_personal_report_inputs_on(
-        conn,source,actor,USER_TOP_WORD_STOP_WORDS,limit).await?;
-    let summary=match projected {
-        Some(value)=>value,
-        None=>user_activity_current(conn,chat,actor,false).await?,
+    let details = user_detail_facts_current(conn, chat, actor, as_of, false, false).await?;
+    let limit = usize::try_from(USER_TOP_WORDS_LIMIT)?;
+    let (projected, top_words) = crate::db::personal_words::actual_personal_report_inputs_on(
+        conn,
+        source,
+        actor,
+        USER_TOP_WORD_STOP_WORDS,
+        limit,
+    )
+    .await?;
+    let summary = match projected {
+        Some(value) => value,
+        None => user_activity_current(conn, chat, actor, false).await?,
     };
     #[cfg(test)]
     {
-        ensure!(summary==user_activity_current(conn,chat,actor,false).await?,
-            "actual personal activity disagrees with complete original source fold");
-        let stops=USER_TOP_WORD_STOP_WORDS.iter().map(|word|(*word).to_owned()).collect::<Vec<_>>();
-        let source_words=personal_word_counts_current(conn,chat,actor,&stops,_profile).await?;
-        let (_,all_words)=crate::db::personal_words::actual_personal_report_inputs_on(
-            conn,source,actor,USER_TOP_WORD_STOP_WORDS,usize::MAX).await?;
-        ensure!(all_words==source_words.stable_utf8_rank(usize::MAX)
-            && top_words==source_words.stable_utf8_rank(limit),
-            "actual personal full lexical bag/display rank disagrees with original source");
+        ensure!(
+            summary == user_activity_current(conn, chat, actor, false).await?,
+            "actual personal activity disagrees with complete original source fold"
+        );
+        let stops = USER_TOP_WORD_STOP_WORDS
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>();
+        let source_words =
+            personal_word_counts_current(conn, chat, actor, &stops, _profile).await?;
+        let (_, all_words) = crate::db::personal_words::actual_personal_report_inputs_on(
+            conn,
+            source,
+            actor,
+            USER_TOP_WORD_STOP_WORDS,
+            usize::MAX,
+        )
+        .await?;
+        ensure!(
+            all_words == source_words.stable_utf8_rank(usize::MAX)
+                && top_words == source_words.stable_utf8_rank(limit),
+            "actual personal full lexical bag/display rank disagrees with original source"
+        );
     }
-    let fallback=if needs_post_comment_fallback(&summary.activity,details.cached_stats.as_ref()) {
-        Some(user_post_comments_current(conn,chat,actor).await?)
-    } else {None};
+    let fallback = if needs_post_comment_fallback(&summary.activity, details.cached_stats.as_ref())
+    {
+        Some(user_post_comments_current(conn, chat, actor).await?)
+    } else {
+        None
+    };
     Ok(Some(assemble_user_report(UserReportFacts {
-        user_id:actor,profile:details.profile,member:details.member,
-        moderation:details.moderation,cached:details.cached_stats,
-        membership_context:details.membership,summary,top_words,comments:false,
-        post_comments_fallback:fallback,
+        user_id: actor,
+        profile: details.profile,
+        member: details.member,
+        moderation: details.moderation,
+        cached: details.cached_stats,
+        membership_context: details.membership,
+        summary,
+        top_words,
+        comments: false,
+        post_comments_fallback: fallback,
     })))
 }
 

@@ -332,12 +332,19 @@ pub(crate) async fn admit_actual_observed_message(
     let teloxide::types::UpdateKind::Message(msg) = &observation.update().kind else {
         anyhow::bail!("actual synthetic observed route requires ordinary message")
     };
-    anyhow::ensure!(!msg.chat.is_private()
-        && managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ingest),
-        "actual synthetic observed message scope differs");
+    anyhow::ensure!(
+        !msg.chat.is_private()
+            && managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ingest),
+        "actual synthetic observed message scope differs"
+    );
     crate::db::commit_actual_synthetic_observation(
-        owner, request, &state.config, observation, received_at,
-    ).await
+        owner,
+        request,
+        &state.config,
+        observation,
+        received_at,
+    )
+    .await
 }
 
 /// Private synthetic visitor only: the genuine yielded update and opaque
@@ -353,18 +360,25 @@ pub(crate) async fn dispatch_actual_committed_message(
     receipt: crate::db::ActualCommittedDispatch,
 ) -> ResponseResult<()> {
     let teloxide::types::UpdateKind::Message(msg) = &update.kind else {
-        return Err(teloxide::RequestError::Io(std::io::Error::other("actual committed visitor requires message").into()));
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("actual committed visitor requires message").into(),
+        ));
     };
     let msg = msg.clone();
     crate::telegram::archive::scope(
         &state.clone(),
         handle_message_scoped(
-            update, bot, msg, state, profile_refresh_queue,
+            update,
+            bot,
+            msg,
+            state,
+            profile_refresh_queue,
             #[cfg(feature = "ask")]
             me,
             Some(receipt),
         ),
-    ).await
+    )
+    .await
 }
 
 pub async fn handle_message(
@@ -399,8 +413,9 @@ async fn handle_message_scoped(
     state: AppState,
     profile_refresh_queue: ProfileRefreshQueue,
     #[cfg(feature = "ask")] me: BotFullInfo,
-    #[cfg(all(feature = "turso-origin-audit", unix))]
-    actual_receipt: Option<crate::db::ActualCommittedDispatch>,
+    #[cfg(all(feature = "turso-origin-audit", unix))] actual_receipt: Option<
+        crate::db::ActualCommittedDispatch,
+    >,
 ) -> ResponseResult<()> {
     #[cfg(all(feature = "turso-origin-audit", unix))]
     {
@@ -419,14 +434,16 @@ async fn handle_message_scoped(
                 );
                 receipt.confirm_message(owner, &update).await
             }.await;
-            return check.map_err(|_| teloxide::RequestError::Io(
-                std::io::Error::other("actual committed archive visitor refused").into()
-            ));
+            return check.map_err(|_| {
+                teloxide::RequestError::Io(
+                    std::io::Error::other("actual committed archive visitor refused").into(),
+                )
+            });
         }
         // Never reinterpret an actual receipt as generic PG/native work.
         if actual_receipt.is_some() {
             return Err(teloxide::RequestError::Io(
-                std::io::Error::other("actual receipt requires bound actual archive").into()
+                std::io::Error::other("actual receipt requires bound actual archive").into(),
             ));
         }
     }

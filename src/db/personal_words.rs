@@ -792,9 +792,14 @@ pub(crate) async fn require_actual_shared_personal_epoch(
 /// Exact selected personal word ordering and eligibility kernel. Callers
 /// must verify the source/scope/current aggregate epoch before entering.
 async fn ranked_top_words_on(
-    conn:&Connection,chat:i64,shared_lexical:bool,user:i64,stop_words:&[&str],
-    limit:usize,order:PersonalWordOrder,
-)->anyhow::Result<Vec<(String,i64)>> {
+    conn: &Connection,
+    chat: i64,
+    shared_lexical: bool,
+    user: i64,
+    stop_words: &[&str],
+    limit: usize,
+    order: PersonalWordOrder,
+) -> anyhow::Result<Vec<(String, i64)>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -848,31 +853,48 @@ async fn ranked_top_words_on(
 /// historical reaction reducer cannot represent a valid legacy source fact.
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub(crate) async fn actual_personal_report_inputs_on(
-    conn:&Connection,
-    source:&crate::db::ActualFull66RevisionSource,
-    user:i64,
-    stop_words:&[&str],
-    limit:usize,
-)->anyhow::Result<(Option<crate::features::stats::repo::UserActivitySummary>,Vec<(String,i64)>)> {
-    use crate::features::stats::repo::{UserActivityExtras,UserActivitySummary};
-    let (chat,_,binding)=source.personal_context();
-    ensure!(user>0,"actual personal report user identity invalid");
+    conn: &Connection,
+    source: &crate::db::ActualFull66RevisionSource,
+    user: i64,
+    stop_words: &[&str],
+    limit: usize,
+) -> anyhow::Result<(
+    Option<crate::features::stats::repo::UserActivitySummary>,
+    Vec<(String, i64)>,
+)> {
+    use crate::features::stats::repo::{UserActivityExtras, UserActivitySummary};
+    let (chat, _, binding) = source.personal_context();
+    ensure!(user > 0, "actual personal report user identity invalid");
     source.verify_cold_schema_on(conn).await?;
-    validate_materialized_scope(conn,chat,true,true).await?;
-    require_actual_shared_personal_epoch(conn,chat,binding).await?;
-    let (mut activity,active_days)=activity::totals(conn,chat,user).await?;
-    let summary=match reactions::read_fast(conn,chat,user).await? {
-        Some((received,given))=>{
-            activity.reactions_received=received;
+    validate_materialized_scope(conn, chat, true, true).await?;
+    require_actual_shared_personal_epoch(conn, chat, binding).await?;
+    let (mut activity, active_days) = activity::totals(conn, chat, user).await?;
+    let summary = match reactions::read_fast(conn, chat, user).await? {
+        Some((received, given)) => {
+            activity.reactions_received = received;
             Some(UserActivitySummary {
                 activity,
-                extras:UserActivityExtras {active_days,reactions_given:given,replies_to_bot:0,post_comments:0},
+                extras: UserActivityExtras {
+                    active_days,
+                    reactions_given: given,
+                    replies_to_bot: 0,
+                    post_comments: 0,
+                },
             })
         }
-        None=>None,
+        None => None,
     };
-    let top_words=ranked_top_words_on(conn,chat,true,user,stop_words,limit,PersonalWordOrder::StableUtf8V1).await?;
-    Ok((summary,top_words))
+    let top_words = ranked_top_words_on(
+        conn,
+        chat,
+        true,
+        user,
+        stop_words,
+        limit,
+        PersonalWordOrder::StableUtf8V1,
+    )
+    .await?;
+    Ok((summary, top_words))
 }
 
 /// Separate opt-in plan; unchanged old NativeProjectionPlan witness encoding.
@@ -1550,7 +1572,16 @@ impl Activation {
         order: PersonalWordOrder,
     ) -> anyhow::Result<Vec<(String, i64)>> {
         self.validate(conn).await?;
-        ranked_top_words_on(conn,self.chat,self.supports_shared_lexical(),user,stop_words,limit,order).await
+        ranked_top_words_on(
+            conn,
+            self.chat,
+            self.supports_shared_lexical(),
+            user,
+            stop_words,
+            limit,
+            order,
+        )
+        .await
     }
 
     #[cfg(all(test, feature = "search-turso"))]

@@ -412,7 +412,12 @@ impl HealthRegistry {
         // This is the explicitly non-serving archive-only synthetic owner.
         // The real runtime domains and external providers are unqualified.
         for id in ["ask", "moderation", "qr", "llm", "agent_mcp"] {
-            self.set_check(id,HealthStatus::Unknown,"not activated in synthetic archive owner",None);
+            self.set_check(
+                id,
+                HealthStatus::Unknown,
+                "not activated in synthetic archive owner",
+                None,
+            );
         }
         // Claim the exact idle owner before spawning so polling cannot
         // overlap the read. An already-busy owner is unavailable to this
@@ -420,40 +425,70 @@ impl HealthRegistry {
         let read = match owner.begin_actual_health_read() {
             Ok(read) => read,
             Err(_) => {
-                for id in ["turso","queues","voice"] {
-                    self.set_check(id,HealthStatus::Unavailable,"retained local owner unavailable",None);
+                for id in ["turso", "queues", "voice"] {
+                    self.set_check(
+                        id,
+                        HealthStatus::Unavailable,
+                        "retained local owner unavailable",
+                        None,
+                    );
                 }
                 self.finish_refresh();
                 return Ok(());
             }
         };
-        let this=Arc::clone(self);
+        let this = Arc::clone(self);
         tokio::spawn(async move {
-            let started=Instant::now();
-            let result=tokio::time::timeout(Duration::from_secs(3),read.collect()).await;
-            let ms=Some(milliseconds(started.elapsed()));
+            let started = Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(3), read.collect()).await;
+            let ms = Some(milliseconds(started.elapsed()));
             match result {
-                Ok(Ok(counts))=>{
-                    this.set_check("turso",HealthStatus::Healthy,"verified local synthetic owner snapshot; not serving",ms);
+                Ok(Ok(counts)) => {
+                    this.set_check(
+                        "turso",
+                        HealthStatus::Healthy,
+                        "verified local synthetic owner snapshot; not serving",
+                        ms,
+                    );
                     match counts {
-                        Ok(c)=>{
+                        Ok(c) => {
                             this.set_check("queues",HealthStatus::Unknown,format!("actual counts: voice={} embeddings={} rag={} inbox={}; due/expiry not qualified",c.voice_pending,c.embedding_pending,c.rag_pending,c.inbox_pending),ms);
                             this.set_check("voice",if c.voice_unknown>0 {HealthStatus::Degraded}else{HealthStatus::Unknown},format!("queued={} failed={} delivery_unknown={}; due/expiry not qualified",c.voice_pending,c.voice_failed,c.voice_unknown),ms);
                         }
-                        Err(_)=>{
-                            this.set_check("queues",HealthStatus::Unavailable,"actual scoped metrics unavailable",ms);
-                            this.set_check("voice",HealthStatus::Unavailable,"actual scoped voice metrics unavailable",ms);
+                        Err(_) => {
+                            this.set_check(
+                                "queues",
+                                HealthStatus::Unavailable,
+                                "actual scoped metrics unavailable",
+                                ms,
+                            );
+                            this.set_check(
+                                "voice",
+                                HealthStatus::Unavailable,
+                                "actual scoped voice metrics unavailable",
+                                ms,
+                            );
                         }
                     }
                 }
-                Ok(Err(_))=>{
-                    for id in ["turso","queues","voice"] {
-                        this.set_check(id,HealthStatus::Unavailable,"retained local owner probe failed",ms);
+                Ok(Err(_)) => {
+                    for id in ["turso", "queues", "voice"] {
+                        this.set_check(
+                            id,
+                            HealthStatus::Unavailable,
+                            "retained local owner probe failed",
+                            ms,
+                        );
                     }
                 }
-                Err(_)=>{
-                    for id in ["turso","queues","voice"] {
-                        this.set_check(id,HealthStatus::TimedOut,"retained local owner probe deadline exceeded",ms);
+                Err(_) => {
+                    for id in ["turso", "queues", "voice"] {
+                        this.set_check(
+                            id,
+                            HealthStatus::TimedOut,
+                            "retained local owner probe deadline exceeded",
+                            ms,
+                        );
                     }
                 }
             }
@@ -719,7 +754,10 @@ impl HealthRegistry {
     }
 }
 
-#[cfg(any(all(test, feature = "turso-ops", feature = "search-turso"), all(feature = "turso-origin-audit", unix)))]
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 #[derive(Debug)]
 pub(crate) struct NativeHealthCounts {
     voice_pending: i64,
@@ -729,7 +767,10 @@ pub(crate) struct NativeHealthCounts {
     rag_pending: i64,
     pub(crate) inbox_pending: i64,
 }
-#[cfg(any(all(test, feature = "turso-ops", feature = "search-turso"), all(feature = "turso-origin-audit", unix)))]
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 pub(crate) async fn native_health_counts(
     c: &turso::Connection,
     chat: i64,

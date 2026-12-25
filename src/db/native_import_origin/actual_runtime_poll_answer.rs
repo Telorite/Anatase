@@ -116,7 +116,8 @@ pub(super) fn validate_successor(
             && next.membership == prior.membership
             && next.profile_refresh == prior.profile_refresh
             && next.poll_prune == prior.poll_prune
-            && next.health_archive == prior.health_archive && prior.health_archive.is_none()
+            && next.health_archive == prior.health_archive
+            && prior.health_archive.is_none()
             && prior.poll_prune.is_none()
             && next.staging != prior.staging
             && prior.refreshed_index.is_some()

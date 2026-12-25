@@ -227,7 +227,10 @@ impl RevisionToken {
     #[cfg(feature = "turso-origin-audit")]
     pub(crate) fn expected_single_source_advance(&self) -> anyhow::Result<Self> {
         let mut next = self.clone();
-        next.revision = next.revision.checked_add(1).context("source revision exhausted")?;
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .context("source revision exhausted")?;
         Ok(next)
     }
 

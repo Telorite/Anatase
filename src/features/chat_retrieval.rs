@@ -458,9 +458,14 @@ pub async fn enqueue_backfill_batch(
 
 /// Actual same-owner authored synthetic Gemma worker. Real lease transitions
 /// and durable checkpoint publication, but deterministic local embedding only.
-#[cfg(all(feature="turso-origin-audit",unix))]
-pub(crate) async fn process_actual_synthetic_embedding(state:&crate::state::AppState)->anyhow::Result<()> {
-    state.actual_receipt_owner()?.process_actual_synthetic_gemma(&state.config).await
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn process_actual_synthetic_embedding(
+    state: &crate::state::AppState,
+) -> anyhow::Result<()> {
+    state
+        .actual_receipt_owner()?
+        .process_actual_synthetic_gemma(&state.config)
+        .await
 }
 
 pub async fn process_next_embedding_batch(pool: &PgPool, config: &Config) -> anyhow::Result<bool> {

@@ -8,7 +8,11 @@ pub(crate) mod native_decision_change;
 #[cfg(feature = "turso-origin-audit")]
 mod native_import_origin;
 #[cfg(all(feature = "turso-origin-audit", unix))]
-pub(crate) use native_import_origin::{ActualFull66RevisionSource, ActualSyntheticRuntimeOwner, ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation, ActualProfileOperation, RetainedSyntheticRequest, MockRuntimeAdmission, commit_actual_synthetic_observation};
+pub(crate) use native_import_origin::{
+    ActualCommittedDispatch, ActualFull66RevisionSource, ActualHealthArchiveRequest,
+    ActualMembershipOperation, ActualProfileOperation, ActualSyntheticRuntimeOwner,
+    MockRuntimeAdmission, RetainedSyntheticRequest, commit_actual_synthetic_observation,
+};
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub use native_import_origin::{
     admit_prepared_genesis_from_file, build_prepared_index_from_file,

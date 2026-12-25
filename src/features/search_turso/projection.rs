@@ -631,9 +631,18 @@ async fn build_snapshot_with_fts(
         None
     };
     build_verified_snapshot(
-        conn, output_parent, scope_chat_id, snapshot_id, capture_seq,
-        expected_model, public_metadata, native_digest, revision_token, fts_mode,
-    ).await
+        conn,
+        output_parent,
+        scope_chat_id,
+        snapshot_id,
+        capture_seq,
+        expected_model,
+        public_metadata,
+        native_digest,
+        revision_token,
+        fts_mode,
+    )
+    .await
 }
 
 /// The actual controller must already own the exclusive current read and
@@ -648,25 +657,35 @@ pub(super) async fn verify_actual_index_source_on(
     revision: &RevisionToken,
 ) -> anyhow::Result<()> {
     let (scope, lexical, binding) = source.personal_context();
-    let pin_lexical = pin.pg_lexical_profile.as_ref()
-        .context("actual index requires retained lexical profile")?.verify()?.lexical();
+    let pin_lexical = pin
+        .pg_lexical_profile
+        .as_ref()
+        .context("actual index requires retained lexical profile")?
+        .verify()?
+        .lexical();
     ensure!(
         pin.public_metadata
             && pin.scope_chat_id == scope
             && source.matches_origin(&pin.snapshot_id, pin.capture_seq)
-            && pin.gemma2_model.as_deref() == Some(crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID)
+            && pin.gemma2_model.as_deref()
+                == Some(crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID)
             && pin_lexical.recorded_collation_version() == lexical.recorded_collation_version()
-            && revision.matches_actual_full66_origin(source.revision_epoch(),source.snapshot(),source.capture(),source.program_sha256()),
+            && revision.matches_actual_full66_origin(
+                source.revision_epoch(),
+                source.snapshot(),
+                source.capture(),
+                source.program_sha256()
+            ),
         "actual index retained source/profile/revision differs"
     );
     ensure!(
-        meta(conn,"snapshot_id").await? == pin.snapshot_id
-            && meta(conn,"last_change_seq").await?.parse::<i64>()? == pin.capture_seq,
+        meta(conn, "snapshot_id").await? == pin.snapshot_id
+            && meta(conn, "last_change_seq").await?.parse::<i64>()? == pin.capture_seq,
         "actual index source snapshot/capture differs"
     );
     source.verify_cold_schema_on(conn).await?;
-    crate::db::personal_words::require_actual_shared_personal_epoch(conn,scope,binding).await?;
-    super::native_revision::verify_actual_mock_committed_revision_on(conn,revision).await
+    crate::db::personal_words::require_actual_shared_personal_epoch(conn, scope, binding).await?;
+    super::native_revision::verify_actual_mock_committed_revision_on(conn, revision).await
 }
 
 /// Only the checked actual source-bound read may use this new held entry.
@@ -681,11 +700,20 @@ pub(super) async fn build_actual_index_on(
     source: &crate::db::ActualFull66RevisionSource,
     revision: &RevisionToken,
 ) -> anyhow::Result<ShadowGeneration> {
-    verify_actual_index_source_on(conn,pin,source,revision).await?;
+    verify_actual_index_source_on(conn, pin, source, revision).await?;
     build_verified_snapshot(
-        conn,output_parent,pin.scope_chat_id,pin.snapshot_id.clone(),pin.capture_seq,
-        pin.gemma2_model.as_deref(),true,true,Some(revision.clone()),FtsBuildMode::DeferredFresh,
-    ).await
+        conn,
+        output_parent,
+        pin.scope_chat_id,
+        pin.snapshot_id.clone(),
+        pin.capture_seq,
+        pin.gemma2_model.as_deref(),
+        true,
+        true,
+        Some(revision.clone()),
+        FtsBuildMode::DeferredFresh,
+    )
+    .await
 }
 
 /// Existing complete snapshot projection kernel. The caller has verified
@@ -1019,29 +1047,40 @@ impl TursoSearchReadModel {
         revision: Option<(&RevisionGate, &RevisionToken)>,
         origin: &SourceIdentity,
     ) -> anyhow::Result<()> {
-        let (snapshot_id,capture_seq,expected_digest)=self.source_comparison_pin().await?;
+        let (snapshot_id, capture_seq, expected_digest) = self.source_comparison_pin().await?;
 
         source.execute("BEGIN", ()).await?;
-        let result=async {
-        if let Some((gate,expected))=revision {
-            ensure!(&gate.in_snapshot(source).await?==expected,"native search revision changed before exact content verification");
-        }
-        if origin.receipt_sha256().is_some() {
-            ensure!(origin.matches_scope(self.scope_chat_id), "audited projection scope mismatch");
-            origin.verify(source, &snapshot_id, capture_seq).await?;
-        } else {
-            ensure!(
-                meta(source, "snapshot_id").await? == snapshot_id
-                    && meta(source, "last_change_seq").await?.parse::<i64>()? == capture_seq,
-                "native search source snapshot/capture mismatch"
-            );
-        }
-        self.verify_projected_rows_on(source,&snapshot_id,capture_seq,&expected_digest).await?;
-        if let Some((gate,expected))=revision {
-            ensure!(&gate.in_snapshot(source).await?==expected,"native search revision changed during exact content verification");
-        }
+        let result = async {
+            if let Some((gate, expected)) = revision {
+                ensure!(
+                    &gate.in_snapshot(source).await? == expected,
+                    "native search revision changed before exact content verification"
+                );
+            }
+            if origin.receipt_sha256().is_some() {
+                ensure!(
+                    origin.matches_scope(self.scope_chat_id),
+                    "audited projection scope mismatch"
+                );
+                origin.verify(source, &snapshot_id, capture_seq).await?;
+            } else {
+                ensure!(
+                    meta(source, "snapshot_id").await? == snapshot_id
+                        && meta(source, "last_change_seq").await?.parse::<i64>()? == capture_seq,
+                    "native search source snapshot/capture mismatch"
+                );
+            }
+            self.verify_projected_rows_on(source, &snapshot_id, capture_seq, &expected_digest)
+                .await?;
+            if let Some((gate, expected)) = revision {
+                ensure!(
+                    &gate.in_snapshot(source).await? == expected,
+                    "native search revision changed during exact content verification"
+                );
+            }
             anyhow::Ok(())
-        }.await;
+        }
+        .await;
         let finish = source
             .execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }, ())
             .await;
@@ -1050,7 +1089,7 @@ impl TursoSearchReadModel {
         Ok(())
     }
 
-    async fn source_comparison_pin(&self) -> anyhow::Result<(String,i64,Option<String>)> {
+    async fn source_comparison_pin(&self) -> anyhow::Result<(String, i64, Option<String>)> {
         ensure!(
             self.public_metadata && self.exact_locale_verified(),
             "native search requires public and verified lexical generation"
@@ -1069,7 +1108,7 @@ impl TursoSearchReadModel {
         metadata::verify(&self.conn, self.scope_chat_id, true).await?;
         let expected_digest = stored_native_digest(&self.conn).await?;
 
-        Ok((snapshot_id,capture_seq,expected_digest))
+        Ok((snapshot_id, capture_seq, expected_digest))
     }
 
     /// The one original ordered, unfiltered index comparison: a foreign or
@@ -1082,7 +1121,17 @@ impl TursoSearchReadModel {
         capture_seq: i64,
         expected_digest: &Option<String>,
     ) -> anyhow::Result<usize> {
-        let mut digest=expected_digest.as_ref().map(|_|ContentDigest::new(snapshot_id,capture_seq,self.scope_chat_id,self.gemma2_model.as_deref())).transpose()?;
+        let mut digest = expected_digest
+            .as_ref()
+            .map(|_| {
+                ContentDigest::new(
+                    snapshot_id,
+                    capture_seq,
+                    self.scope_chat_id,
+                    self.gemma2_model.as_deref(),
+                )
+            })
+            .transpose()?;
         let (sql, vector_col) = source_select(true, self.gemma2_model.as_deref());
         let mut source_rows = source.query(&sql, (self.scope_chat_id,)).await?;
         // No scope-filtered index query here: a foreign row is an error,
@@ -1093,7 +1142,7 @@ impl TursoSearchReadModel {
             ()
         ).await?;
         let mut previous_key = None;
-        let mut count=0usize;
+        let mut count = 0usize;
         loop {
             let (row, index_row) = match (source_rows.next().await?, index_rows.next().await?) {
                 (Some(row), Some(index_row)) => (row, index_row),
@@ -1116,10 +1165,17 @@ impl TursoSearchReadModel {
             );
             previous_key = Some(key);
             compare_index_row(&index_row, &doc, &facts)?;
-            count=count.checked_add(1).context("index comparison count overflow")?;
-            if let Some(digest)=digest.as_mut() {digest.row(&doc,&facts)?;}
+            count = count
+                .checked_add(1)
+                .context("index comparison count overflow")?;
+            if let Some(digest) = digest.as_mut() {
+                digest.row(&doc, &facts)?;
+            }
         }
-        ensure!(digest.map(ContentDigest::finish).as_deref()==expected_digest.as_deref(),"native content digest mismatch");
+        ensure!(
+            digest.map(ContentDigest::finish).as_deref() == expected_digest.as_deref(),
+            "native content digest mismatch"
+        );
         drop(source_rows);
         drop(index_rows);
 
@@ -1135,17 +1191,20 @@ impl TursoSearchReadModel {
         revision: &RevisionToken,
         expected_digest: &str,
     ) -> anyhow::Result<usize> {
-        let (snapshot,capture,digest)=self.source_comparison_pin().await?;
+        let (snapshot, capture, digest) = self.source_comparison_pin().await?;
         ensure!(
-            snapshot==pin.snapshot_id && capture==pin.capture_seq
-                && self.scope_chat_id==pin.scope_chat_id
-                && digest.as_deref()==Some(expected_digest)
-                && stored_native_revision(&self.conn).await?.as_ref()==Some(revision),
+            snapshot == pin.snapshot_id
+                && capture == pin.capture_seq
+                && self.scope_chat_id == pin.scope_chat_id
+                && digest.as_deref() == Some(expected_digest)
+                && stored_native_revision(&self.conn).await?.as_ref() == Some(revision),
             "actual index receipt/source/revision differs"
         );
-        verify_actual_index_source_on(conn,pin,source,revision).await?;
-        let count=self.verify_projected_rows_on(conn,&snapshot,capture,&digest).await?;
-        verify_actual_index_source_on(conn,pin,source,revision).await?;
+        verify_actual_index_source_on(conn, pin, source, revision).await?;
+        let count = self
+            .verify_projected_rows_on(conn, &snapshot, capture, &digest)
+            .await?;
+        verify_actual_index_source_on(conn, pin, source, revision).await?;
         Ok(count)
     }
 

@@ -29,9 +29,13 @@ mod full_catalogue;
 #[cfg(unix)]
 mod staging_reservation;
 #[cfg(unix)]
-pub(crate) use staging_reservation::{ActualSyntheticRuntimeOwner, ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation, ActualProfileOperation, RetainedSyntheticRequest, MockRuntimeAdmission};
-#[cfg(unix)]
 pub(crate) use actual_cursor::apply_v4_plain_text as commit_actual_synthetic_observation;
+#[cfg(unix)]
+pub(crate) use staging_reservation::{
+    ActualCommittedDispatch, ActualHealthArchiveRequest, ActualMembershipOperation,
+    ActualProfileOperation, ActualSyntheticRuntimeOwner, MockRuntimeAdmission,
+    RetainedSyntheticRequest,
+};
 
 const METADATA_FORMAT: &str = "anatase-cursed-readonly-profile-metadata-v1";
 

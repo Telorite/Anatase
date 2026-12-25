@@ -352,10 +352,16 @@ async fn verify_immutable_genesis_owner_on(
 /// does not represent cold restart evidence.
 #[cfg(unix)]
 pub(super) async fn verify_immutable_and_current_owner_on(
-    conn: &turso::Connection, facts: &GenesisOwnerFacts, expected: &ExpectedCursor<'_>, now: i64,
+    conn: &turso::Connection,
+    facts: &GenesisOwnerFacts,
+    expected: &ExpectedCursor<'_>,
+    now: i64,
 ) -> Result<()> {
     verify_immutable_genesis_owner_on(conn, facts).await?;
-    ensure!(&facts.identity == expected.identity, "actual retained owner identity differs");
+    ensure!(
+        &facts.identity == expected.identity,
+        "actual retained owner identity differs"
+    );
     read_on(conn).await?.require_current(expected, now)
 }
 
@@ -1407,8 +1413,11 @@ mod tests {
 #[path = "actual_plain_text_intake.rs"]
 mod plain_text_intake;
 #[cfg(unix)]
-pub(super) use plain_text_intake::{CommittedPlainText, apply_mock_plain_text, authored_v4_plain_update, verify_v4_terminal_digests_on};
-#[cfg(unix)]
 pub(crate) use plain_text_intake::apply_v4_plain_text;
 #[cfg(all(test, unix))]
 pub(super) use plain_text_intake::verify_v4_test_effects_on;
+#[cfg(unix)]
+pub(super) use plain_text_intake::{
+    CommittedPlainText, apply_mock_plain_text, authored_v4_plain_update,
+    verify_v4_terminal_digests_on,
+};
