@@ -1390,9 +1390,19 @@ mod policy_tests {
 mod empty_pair_tests {
     use super::*;
 
+    fn private_tempdir() -> Result<tempfile::TempDir> {
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(builder.tempdir()?)
+    }
+
     #[tokio::test]
     async fn composite_voice_v3_empty_pair_verified_and_no_overwrite() -> Result<()> {
-        let workspace = tempfile::tempdir()?;
+        let workspace = private_tempdir()?;
         let receipt = initialize_composite_voice_v3_pair(workspace.path()).await?;
         assert_eq!(receipt.authored_ddl_sha256, COMPOSITE_VOICE_V3_DDL_SHA256);
         assert_eq!(receipt.application_tables, 66);
@@ -1435,7 +1445,7 @@ mod empty_pair_tests {
             std::fs::read(workspace.path().join("reference.db"))?,
             before
         );
-        let other = tempfile::tempdir()?;
+        let other = private_tempdir()?;
         std::fs::write(other.path().join("target.db"), b"fixture sentinel")?;
         assert!(initialize_composite_voice_v3_pair(other.path())
             .await
@@ -1445,7 +1455,7 @@ mod empty_pair_tests {
             std::fs::read(other.path().join("target.db"))?,
             b"fixture sentinel"
         );
-        let sidecar = tempfile::tempdir()?;
+        let sidecar = private_tempdir()?;
         std::fs::write(sidecar.path().join("reference.db-wal"), b"fixture sentinel")?;
         assert!(initialize_composite_voice_v3_pair(sidecar.path())
             .await
@@ -1453,7 +1463,17 @@ mod empty_pair_tests {
         assert!(!sidecar.path().join("target.db").exists());
         #[cfg(unix)]
         {
-            let symlink = tempfile::tempdir()?;
+            use std::os::unix::fs::PermissionsExt;
+            let nonprivate = private_tempdir()?;
+            std::fs::set_permissions(nonprivate.path(), std::fs::Permissions::from_mode(0o755))?;
+            let error = initialize_composite_voice_v3_pair(nonprivate.path())
+                .await
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("schema workspace must be owner-private"));
+            assert!(std::fs::read_dir(nonprivate.path())?.next().is_none());
+            let symlink = private_tempdir()?;
             std::os::unix::fs::symlink("missing", symlink.path().join("target.db"))?;
             assert!(initialize_composite_voice_v3_pair(symlink.path())
                 .await
