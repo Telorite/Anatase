@@ -1490,9 +1490,9 @@ async fn run_ask_command(
                         msg,
                         state,
                         store,
-                        ask_run_id,
                         delivery,
                         AskFallback {
+                            ask_run_id,
                             status: AskRunStatus::Completed,
                             text: rendered.fallback_text.clone(),
                             pending_conversation_memory,
@@ -1545,9 +1545,9 @@ async fn run_ask_command(
                         msg,
                         state,
                         store,
-                        ask_run_id,
                         delivery,
                         AskFallback {
+                            ask_run_id,
                             status: AskRunStatus::Failed,
                             text: failure_message.to_owned(),
                             pending_conversation_memory: None,
@@ -1605,6 +1605,7 @@ fn finish_error_certainty<E>(error: &DraftFinishError<E>) -> DeliveryCertainty {
 
 #[cfg(feature = "ask")]
 struct AskFallback {
+    ask_run_id: Option<i64>,
     status: AskRunStatus,
     text: String,
     pending_conversation_memory: Option<PendingConversationMemory>,
@@ -1648,11 +1649,11 @@ async fn fallback_after_finish_error(
     command: &Message,
     state: &AppState,
     store: AskStore<'_>,
-    ask_run_id: Option<i64>,
     delivery: Option<&crate::features::ask::gateway::delivery::Session>,
     fallback: AskFallback,
     error: DraftFinishError<teloxide::drafter::DrafterRequestError>,
 ) -> ResponseResult<()> {
+    let ask_run_id = fallback.ask_run_id;
     let certainty = finish_error_certainty(&error);
     if let Some(delivery) = delivery {
         use crate::features::ask::gateway::delivery::{Attempt, Receipt};

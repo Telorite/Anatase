@@ -1018,15 +1018,20 @@ mod tests {
     #[tokio::test]
     async fn archive_and_inbox_share_the_constructed_postgres_pool() {
         let state = dead_pool_state();
-        let archive_pool = match &state.archive_ingress {
-            crate::db::telegram::ingress_store::ArchiveIngressStore::Postgres(pool) => pool,
-            #[cfg(feature = "turso-ops")]
-            _ => panic!("expected PostgreSQL archive"),
+        #[cfg(not(feature = "turso-ops"))]
+        let crate::db::telegram::ingress_store::ArchiveIngressStore::Postgres(archive_pool) =
+            &state.archive_ingress;
+        #[cfg(feature = "turso-ops")]
+        let crate::db::telegram::ingress_store::ArchiveIngressStore::Postgres(archive_pool) =
+            &state.archive_ingress
+        else {
+            panic!("expected PostgreSQL archive");
         };
-        let inbox_pool = match &state.inbox {
-            crate::db::inbox::InboxStore::Postgres(pool) => pool,
-            #[cfg(feature = "turso-ops")]
-            _ => panic!("expected PostgreSQL inbox"),
+        #[cfg(not(feature = "turso-ops"))]
+        let crate::db::inbox::InboxStore::Postgres(inbox_pool) = &state.inbox;
+        #[cfg(feature = "turso-ops")]
+        let crate::db::inbox::InboxStore::Postgres(inbox_pool) = &state.inbox else {
+            panic!("expected PostgreSQL inbox");
         };
         assert!(
             !state

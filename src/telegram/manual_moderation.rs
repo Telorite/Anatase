@@ -348,7 +348,7 @@ pub async fn handle(
     }
     let context = BatchContext {
         bot,
-        pool: pool,
+        pool,
         batch_id: batch.id,
         chat_id: msg.chat.id,
         actor_id,

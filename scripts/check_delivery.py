@@ -80,7 +80,7 @@ def audit(path, source):
             compact = re.sub(r"\s+", "", body)
             address = "letvalid=sent.id.0>0&&sent.chat.id==chat_id&&sent.reply_to_message().is_some_and(|r|r.id==source_message_id&&r.chat.id==chat_id)&&sent.document().is_some_and(|doc|doc.file_name.as_deref()==Some(filename.as_str()))&&file_id.as_ref().is_some_and(|id|!id.is_empty());"
             committed = "letarchived=valid&&crate::telegram::archive::committed().await;"
-            prior = compact.find("if!crate::telegram::archive::committed().await||!journal.begin().await.unwrap_or(false){returnErr(VoiceDeliveryFailure::Unknown);}")
+            prior = compact.find("ifletSome(journal)=journal&&(!crate::telegram::archive::committed().await||!journal.begin().await.unwrap_or(false)){returnErr(VoiceDeliveryFailure::Unknown);}")
             send = compact.find(".send_document_reply(chat_id,source_message_id,filename.clone(),body.clone())")
             checked = compact.find(address)
             archived = compact.find(committed)
@@ -172,6 +172,7 @@ def main():
         ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("archive_checked: false,", "archive_checked: true,")),
         ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("let archived = valid && crate::telegram::archive::committed().await;", "let archived = true;")),
         ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("let valid = sent.id.0 > 0", "let valid = true")),
+        ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("!journal.begin().await.unwrap_or(false)", "false")),
         ("telegram/callbacks.rs", (ROOT / "telegram/callbacks.rs").read_text().replace("mark_message_deleted_by_bot(", "lost(")),
         ("features/first_comment/pipeline.rs", (ROOT / "features/first_comment/pipeline.rs").read_text().replace("archive::committed(", "bypass(")),
         ("features/spam_review.rs", (ROOT / "features/spam_review.rs").read_text().replace("bot.edit_message_text(", "archive::public(chat, bot.edit_message_text(")),

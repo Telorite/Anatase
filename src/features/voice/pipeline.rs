@@ -896,8 +896,7 @@ async fn send_rendered_transcript_tracked(
                 chat_id,
                 source_message_id,
                 progress_message_id,
-                html,
-                fallback,
+                RichTranscriptFallback { html, fallback },
                 journal,
             )
             .await
@@ -943,22 +942,26 @@ async fn send_rich_transcript_with_fallback(
         chat_id,
         source_message_id,
         progress_message_id,
-        html,
-        fallback,
+        RichTranscriptFallback { html, fallback },
         None,
     )
     .await
 }
+struct RichTranscriptFallback<'a> {
+    html: &'a str,
+    fallback: &'a RenderedTranscript,
+}
+
 async fn send_rich_transcript_with_fallback_tracked(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     send_port: &impl TelegramSendPort,
     chat_id: ChatId,
     source_message_id: MessageId,
     progress_message_id: MessageId,
-    html: &str,
-    fallback: &RenderedTranscript,
+    rich: RichTranscriptFallback<'_>,
     journal: Option<&dyn DocumentDeliveryJournal>,
 ) -> Result<SentRenderedTranscript, VoiceDeliveryFailure> {
+    let RichTranscriptFallback { html, fallback } = rich;
     let effect = match normalize_rich_text(html.to_owned()) {
         Ok(bounded_html) => {
             let rich = InputRichMessage::html(bounded_html).skip_entity_detection(true);
@@ -1042,12 +1045,11 @@ async fn send_regular_transcript(
             // Fallback text already reached Telegram. Even definite file
             // rejection must not restart this multi-effect delivery; begin
             // the document fence only after the prior archive receipt.
-            if let Some(journal) = journal {
-                if !crate::telegram::archive::committed().await
-                    || !journal.begin().await.unwrap_or(false)
-                {
-                    return Err(VoiceDeliveryFailure::Unknown);
-                }
+            if let Some(journal) = journal
+                && (!crate::telegram::archive::committed().await
+                    || !journal.begin().await.unwrap_or(false))
+            {
+                return Err(VoiceDeliveryFailure::Unknown);
             }
             let sent = send_port
                 .send_document_reply(chat_id, source_message_id, filename.clone(), body.clone())

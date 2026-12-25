@@ -250,12 +250,12 @@ pub(crate) async fn pg_receipt(
     tx.commit().await?;
     Ok(true)
 }
-fn audit_receipt<'a>(
+fn audit_receipt(
     attempt: Attempt,
     receipt: Receipt,
-    answer_status: &'a str,
+    answer_status: &str,
     archive_committed: bool,
-) -> (&'a str, &'static str) {
+) -> (&str, &'static str) {
     match receipt {
         Receipt::Confirmed(_) => (
             answer_status,

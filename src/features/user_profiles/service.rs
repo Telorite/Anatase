@@ -155,10 +155,11 @@ async fn fetch_profile_details_inner(
     );
 
     let chat = chat_result.as_ref().ok();
-    if verify_identity && let Some(chat) = chat {
-        if chat.id.0 != user_id.0 as i64 || !chat.is_private() {
-            return Err(SelectedProfileIdentityMismatch.into());
-        }
+    if verify_identity
+        && let Some(chat) = chat
+        && (chat.id.0 != user_id.0 as i64 || !chat.is_private())
+    {
+        return Err(SelectedProfileIdentityMismatch.into());
     }
     let photos = photos_result.as_ref().ok();
     let personal_channel = personal_channel_result.as_ref().ok();

@@ -2,6 +2,7 @@
 //! archive owns the parent message and its transaction; this module never
 //! creates or commits telegram_messages.
 use super::answer_store::{PollAnswerStore, apply_live_answer, authorized_answer};
+#[cfg(feature = "turso-ops")]
 use super::inbox_store::{PollInbox, StagedPollEvent};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -167,9 +168,9 @@ pub(super) fn origin(msg: &Message, outgoing: bool) -> &'static str {
 /// Decode and validate the event before any mutation. Both replay engines
 /// use this same contract. A payload failure is distinct from a storage error.
 pub(super) enum ReplayAction {
-    Snapshot(Poll),
+    Snapshot(Box<Poll>),
     Answer(PollAnswer),
-    Option(Message),
+    Option(Box<Message>),
 }
 pub(super) fn decode_action(
     msg: &Message,
@@ -182,7 +183,7 @@ pub(super) fn decode_action(
         let update = serde_json::from_value::<Update>(event)?;
         anyhow::ensure!(i64::from(update.id.0) == seq, "poll sequence mismatch");
         match update.kind {
-            UpdateKind::Poll(p) if p.id == poll.id => Ok(ReplayAction::Snapshot(p)),
+            UpdateKind::Poll(p) if p.id == poll.id => Ok(ReplayAction::Snapshot(Box::new(p))),
             UpdateKind::PollAnswer(a) if authorized_answer(msg, poll, bot, &a) => {
                 Ok(ReplayAction::Answer(a))
             }
@@ -200,7 +201,7 @@ pub(super) fn decode_action(
                 && parent.is_some_and(|p| p.id() == msg.id && p.chat().id == msg.chat.id),
             "wrong option target"
         );
-        Ok(ReplayAction::Option(service))
+        Ok(ReplayAction::Option(Box::new(service)))
     }
 }
 pub(super) async fn apply_action(

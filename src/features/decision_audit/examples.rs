@@ -236,30 +236,6 @@ pub async fn sources_are_current(
     Ok(true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn example_provenance_is_private_and_strictly_shaped() {
-        let source = ExampleSource {
-            author_id: 123,
-            label_event_id: 456,
-            message_id: 789,
-            source_hash: "a".repeat(64),
-        };
-        let encoded = serde_json::to_value(&source).unwrap();
-        assert_eq!(
-            serde_json::from_value::<ExampleSource>(encoded.clone()).unwrap(),
-            source
-        );
-        let mut malformed = encoded;
-        malformed["unexpected"] = json!(true);
-        assert!(serde_json::from_value::<ExampleSource>(malformed).is_err());
-    }
-}
-
 fn context_from_rows(rows: Vec<CorpusRow>) -> Context {
     let mut context = Context::default();
     for row in rows {
@@ -329,4 +305,28 @@ pub(crate) async fn load_native(
         }
     }
     Ok(context_from_rows(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn example_provenance_is_private_and_strictly_shaped() {
+        let source = ExampleSource {
+            author_id: 123,
+            label_event_id: 456,
+            message_id: 789,
+            source_hash: "a".repeat(64),
+        };
+        let encoded = serde_json::to_value(&source).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ExampleSource>(encoded.clone()).unwrap(),
+            source
+        );
+        let mut malformed = encoded;
+        malformed["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<ExampleSource>(malformed).is_err());
+    }
 }

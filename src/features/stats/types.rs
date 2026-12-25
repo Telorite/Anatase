@@ -32,6 +32,7 @@ impl PersonalWordOrder {
             Self::StableUtf8V1 => "word COLLATE \"C\"",
         }
     }
+    #[cfg(feature = "turso-ops")]
     pub(crate) fn stable_cmp(a: &(String, i64), b: &(String, i64)) -> std::cmp::Ordering {
         b.1.cmp(&a.1)
             .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))

@@ -1,6 +1,8 @@
 //! Test-only bounded typed witness. No payload, IDs, errors, or credentials.
 use crate::telegram::delivery::DeliveryCertainty;
-use std::{cell::RefCell, future::Future};
+use std::cell::RefCell;
+#[cfg(feature = "turso-ops")]
+use std::future::Future;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteOutcome {
@@ -84,6 +86,7 @@ pub(super) fn take_document_delay(document: bool) -> bool {
             .unwrap_or(false)
 }
 
+#[cfg(feature = "turso-ops")]
 pub(crate) async fn collect<T>(delay_document: bool, work: impl Future<Output = T>) -> (T, Trace) {
     TRACE
         .scope(

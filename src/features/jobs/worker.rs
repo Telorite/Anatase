@@ -311,7 +311,7 @@ impl WorkerSupervisor {
             && self.tasks.is_empty()
             && self.selected_abnormal_exits == 0
     }
-    #[cfg(any(test, all(feature = "turso-ops", feature = "search-turso")))]
+    #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
     pub(crate) fn registered_count(&self, id: WorkerId) -> usize {
         self.worker_ids
             .values()
