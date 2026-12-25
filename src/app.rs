@@ -9,10 +9,10 @@
 use std::sync::Arc;
 
 use teloxide::{
-    dispatching::{Dispatcher, UpdateFilterExt},
+    dispatching::{DefaultKey, Dispatcher, DispatcherBuilder, UpdateFilterExt},
     dptree,
     prelude::*,
-    types::ParseMode,
+    types::{BotFullInfo, ParseMode},
 };
 
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
     features::{self, jobs::worker::WorkerSupervisor},
     llm::genai_transport::GenAiTransport,
     state::AppState,
-    telegram::{self, command_handler::handle_command},
+    telegram::{self, command_handler::handle_command_update},
 };
 
 #[cfg(feature = "spam-sync")]
@@ -37,6 +37,73 @@ use crate::features::user_profiles::enrichment::spawn_profile_refresh_intent_rec
 use crate::features::user_profiles::enrichment::spawn_profile_refresh_workers;
 #[cfg(feature = "ask")]
 use crate::state;
+
+/// The exact runtime dispatcher graph; also used by the local mock
+/// differential harness so production endpoint selection cannot drift.
+pub(crate) fn production_update_router() -> telegram::router::Handler {
+    telegram::router::build(telegram::router::Routes {
+        command: dptree::filter_map(telegram::router::parse_bot_command)
+            .endpoint(handle_command_update),
+        message: dptree::endpoint(telegram::updates::handle_message),
+        poll: Update::filter_poll().endpoint(telegram::updates::handle_poll_update),
+        poll_answer: Update::filter_poll_answer().endpoint(telegram::updates::handle_poll_update),
+        reaction: Update::filter_message_reaction_updated()
+            .endpoint(telegram::updates::handle_message_reaction),
+        reaction_count: Update::filter_message_reaction_count_updated()
+            .endpoint(telegram::updates::handle_message_reaction_count),
+        edited_message: Update::filter_edited_message()
+            .endpoint(telegram::updates::handle_edited_message),
+        #[cfg(feature = "moderation")]
+        callback: Update::filter_callback_query()
+            .endpoint(telegram::callbacks::handle_callback_query),
+        chat_member: Update::filter_chat_member().endpoint(telegram::updates::handle_chat_member),
+        my_chat_member: Update::filter_my_chat_member()
+            .endpoint(telegram::updates::handle_bot_membership_change),
+    })
+}
+
+/// The same dispatcher graph, with the selected owner consuming every
+/// update at its boundary. No selected failure may fall through to generic
+/// inbox endpoints. This is test-only and does not change listener admission.
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "voice",
+    feature = "ask"
+))]
+pub(crate) fn selected_v12_update_router() -> telegram::router::Handler {
+    selected_v12_router_boundary(production_update_router())
+}
+
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "voice",
+    feature = "ask"
+))]
+fn selected_v12_router_boundary(handler: telegram::router::Handler) -> telegram::router::Handler {
+    dptree::entry()
+        .branch(dptree::endpoint(
+            telegram::router::selected_plan::SelectedV12Intake::endpoint,
+        ))
+        .branch(handler)
+}
+
+/// Native staged startup counterpart to the existing PG snapshot call.
+/// Only the exact selected local owner can register this step; ordinary app::run
+/// remains PG until the rest of the startup graph is qualified.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn refresh_selected_staged_startup_members(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &AppState,
+) -> anyhow::Result<()> {
+    state
+        .archive_ingress
+        .refresh_selected_startup_members(&state.inbox, state.archive_bot_id, bot, &state.config)
+        .await
+}
 
 /// Load the dotenv file honouring an explicit `ENV_FILE`. Operator
 /// binaries must use this too: plain `dotenvy::dotenv()` silently
@@ -65,6 +132,184 @@ fn load_environment() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validate all currently selected local V8 domain bindings before any
+/// supervisor task registration. No unsupported active flag can be hidden
+/// by an early-disabled return. This is not a full startup registry.
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "voice"
+))]
+pub(crate) fn prevalidate_selected_local_workers(state: &AppState) -> anyhow::Result<()> {
+    state
+        .archive_ingress
+        .check_binding(&state.inbox, state.archive_bot_id)?;
+    state.archive_ingress.check_staged_profile(&state.config)?;
+    // Existing exact V8 binder, not a second local mode.
+    state
+        .archive_ingress
+        .staged_rag_worker(&state.inbox, state.archive_bot_id, &state.config)?;
+    state.archive_ingress.staged_embedding_worker(
+        &state.inbox,
+        state.archive_bot_id,
+        &state.config,
+    )?;
+    anyhow::ensure!(
+        state.staged_voice_repo()?.is_some() && state.health_archive.is_none(),
+        "native selected worker prevalidation requires voice and unregistered health archive"
+    );
+    Ok(())
+}
+
+/// Complete selected-local registration only for the existing Cursed V11
+/// fixture. Never selected by app::run; no new backend or listener choice.
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "voice"
+))]
+pub(crate) async fn register_selected_local_workers<F>(
+    workers: &mut WorkerSupervisor,
+    profile_bot: Bot,
+    member_bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &mut AppState,
+    register_voice: F,
+) -> anyhow::Result<crate::features::user_profiles::enrichment::ProfileRefreshQueue>
+where
+    F: FnOnce(&mut WorkerSupervisor, &AppState) -> anyhow::Result<()>,
+{
+    use crate::{features::user_profiles::enrichment, telegram::archive::HealthArchive};
+    prevalidate_selected_local_workers(state)?;
+    anyhow::ensure!(
+        workers.selected_registration_fresh() && state.pool.is_closed(),
+        "selected registration needs fresh supervisor and closed PG"
+    );
+    state
+        .archive_ingress
+        .staged_health_owner(&state.inbox, state.archive_bot_id, &state.config)?;
+    state.archive_ingress.require_selected_poll_maintenance(
+        &state.inbox,
+        state.archive_bot_id,
+        &state.config,
+    )?;
+    let member_url = member_bot.inner().api_url();
+    anyhow::ensure!(
+        member_url.scheme() == "http"
+            && member_url.host_str() == Some("127.0.0.1")
+            && member_url.username().is_empty()
+            && member_url.password().is_none(),
+        "selected startup requires local member transport"
+    );
+    // Claim before any startup I/O; a second fresh supervisor must not
+    // refresh membership or register a second queue for this same owner.
+    let profile = enrichment::SelectedProfileRegistration::claim(profile_bot, state)?;
+    // Match the source startup order: observe known member snapshots before
+    // the worker graph and before replay. Existing per-user API failures are
+    // skipped; storage/identity failure poisons this selected composition.
+    let registered = async {
+        refresh_selected_staged_startup_members(member_bot, state).await?;
+        state.health_archive = Some(HealthArchive::spawn_selected_staged(workers, state)?);
+        register_selected_staged_poll_maintenance(workers, state)?;
+        let queue = profile.spawn(workers, state)?;
+        enrichment::spawn_selected_staged_profile_recovery(
+            workers,
+            state,
+            &queue,
+            std::time::Duration::from_secs(
+                features::jobs::policy::PROFILE_REFRESH_INTENT_POLL.idle_seconds(),
+            ),
+            64,
+            chrono::Utc::now,
+        )?;
+        features::memory::service::spawn_selected_staged_history_worker(workers, state)?;
+        features::chat_retrieval::spawn_selected_embedding_worker(workers, state.clone())?;
+        register_voice(workers, state)?;
+        validate_selected_prepared_workers(workers, state, &queue)?;
+        Ok::<_, anyhow::Error>(queue)
+    }
+    .await;
+    match registered {
+        Ok(queue) => Ok(queue),
+        Err(err) => {
+            state.health_archive = None;
+            workers.shutdown_and_drain().await;
+            Err(err)
+        }
+    }
+}
+
+/// The selected fixture startup must prove actual lane census and live,
+/// exact same-owner queue bindings before replay. No production PG changes.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn validate_selected_prepared_workers(
+    workers: &WorkerSupervisor,
+    state: &AppState,
+    queue: &crate::features::user_profiles::enrichment::ProfileRefreshQueue,
+) -> anyhow::Result<()> {
+    use crate::features::jobs::worker::WorkerId;
+    anyhow::ensure!(
+        state.archive_ingress.is_native() && state.pool.is_closed(),
+        "selected startup requires native owner and closed PG"
+    );
+    state
+        .health_archive
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("selected startup requires health archive"))?
+        .require_selected_staged(state)?;
+    anyhow::ensure!(
+        crate::features::user_profiles::enrichment::require_selected_profile_queue(state, queue)?
+            && queue.selected_startup_live(),
+        "selected startup requires live owner profile queue"
+    );
+    for id in [
+        WorkerId::HealthArchive,
+        WorkerId::PollInbox,
+        WorkerId::PostHistory,
+        WorkerId::ChatRetrievalEmbedding,
+        WorkerId::ProfileRefreshReconciler,
+    ] {
+        anyhow::ensure!(
+            workers.registered_count(id) == 1,
+            "selected startup missing or duplicate lane {}",
+            id.as_str()
+        );
+    }
+    anyhow::ensure!(
+        cfg!(feature = "voice")
+            && state.config.voice.enabled
+            && workers.registered_count(WorkerId::VoiceTranscription) == 1,
+        "selected startup requires voice lane"
+    );
+    anyhow::ensure!(
+        workers.registered_count(WorkerId::ProfileRefresh)
+            == state.config.profile_refresh_concurrency
+            && state.config.profile_refresh_concurrency > 0
+            && workers.registered_count(WorkerId::UpdateInboxPrune) == 0,
+        "selected startup profile worker count or retention mismatch"
+    );
+    anyhow::ensure!(
+        state.config.profile_refresh_concurrency.checked_add(6)
+            == Some(workers.selected_registered_total()),
+        "selected startup has unrelated worker lanes"
+    );
+    Ok(())
+}
+
+/// The ordinary startup registry still constructs PostgreSQL-only worker
+/// dependencies. An already-selected native projection must never reach
+/// it, even if a future staged caller reuses the process bootstrap code.
+/// The separately staged native composition/read receipts are not full
+/// profile authorization, and no native process is activated here.
+pub(crate) fn require_postgres_worker_registration(state: &AppState) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !state.archive_ingress.is_native(),
+        "PostgreSQL worker registration refuses staged native archive; a qualified full native profile registry is required"
+    );
+    Ok(())
+}
+
 async fn register_workers(
     workers: &mut WorkerSupervisor,
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
@@ -75,6 +320,7 @@ async fn register_workers(
     AppState,
     crate::features::user_profiles::enrichment::ProfileRefreshQueue,
 )> {
+    require_postgres_worker_registration(&state)?;
     #[cfg(feature = "moderation")]
     if state.config.community.moderation.url_feed_enabled {
         features::url_feeds::spawn_worker(
@@ -187,14 +433,401 @@ async fn register_workers(
         state.pool.clone(),
         Arc::clone(&state.config),
     );
-    features::chat_retrieval::spawn_embedding_worker(
-        workers,
-        state.pool.clone(),
-        Arc::clone(&state.config),
-    );
+    features::chat_retrieval::spawn_selected_embedding_worker(workers, state.clone())?;
     #[cfg(feature = "voice")]
     features::voice::pipeline::spawn_transcription_worker(workers, bot.clone(), state.clone());
     Ok((state, profile_refresh_queue))
+}
+
+/// Shared periodic inbox retention. The database is the per-instance
+/// retention boundary, like the existing PostgreSQL operation; pending
+/// replay remains independently scoped to the verified bot.
+fn spawn_inbox_retention(
+    workers: &mut WorkerSupervisor,
+    prune_inbox: crate::db::inbox::InboxStore,
+) {
+    use crate::features::jobs::policy::WorkerPollPolicy;
+    use crate::features::jobs::worker::{PollOutcome, WorkerId, WorkerSpec, run_poll_worker};
+    workers.spawn(WorkerId::UpdateInboxPrune, move |shutdown| async move {
+        run_poll_worker(
+            WorkerSpec::new(WorkerId::UpdateInboxPrune, WorkerPollPolicy::new(3600, 60)),
+            shutdown,
+            || {
+                let prune_inbox = prune_inbox.clone();
+                async move {
+                    match prune_inbox.prune_done(7).await {
+                        Ok(0) => PollOutcome::Idle,
+                        Ok(_) => PollOutcome::Processed,
+                        Err(_) => PollOutcome::Failed("inbox_prune_failed"),
+                    }
+                }
+            },
+        )
+        .await;
+    });
+}
+
+/// Register the selected original poll lane before startup replay. Terminal
+/// update retention is deliberately registered only after replay by the
+/// common startup tail. No new mode or backend admission.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn register_selected_staged_poll_maintenance(
+    workers: &mut WorkerSupervisor,
+    state: &AppState,
+) -> anyhow::Result<()> {
+    use crate::features::jobs::worker::WorkerId;
+    state.archive_ingress.require_selected_poll_maintenance(
+        &state.inbox,
+        state.archive_bot_id,
+        &state.config,
+    )?;
+    anyhow::ensure!(
+        workers.registered_count(WorkerId::PollInbox) == 0
+            && workers.registered_count(WorkerId::UpdateInboxPrune) == 0,
+        "selected maintenance lanes already registered"
+    );
+    let selected = state.clone();
+    crate::db::polls::spawn_maintenance(workers, move || {
+        let selected = selected.clone();
+        async move {
+            selected
+                .archive_ingress
+                .maintain_selected_startup_polls(
+                    &selected.inbox,
+                    selected.archive_bot_id,
+                    &selected.config,
+                )
+                .await?;
+            Ok(())
+        }
+    });
+    Ok(())
+}
+
+/// Direct selected maintenance component tests still use both lanes. The
+/// common prepared startup instead starts retention only after replay.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn register_selected_staged_maintenance(
+    workers: &mut WorkerSupervisor,
+    state: &AppState,
+) -> anyhow::Result<()> {
+    register_selected_staged_poll_maintenance(workers, state)?;
+    spawn_inbox_retention(workers, state.inbox.clone());
+    Ok(())
+}
+
+type PreparedDispatcherBuilder = DispatcherBuilder<
+    teloxide::adaptors::DefaultParseMode<Bot>,
+    teloxide::RequestError,
+    DefaultKey,
+>;
+
+/// Shared tail of startup, after the backend-specific owner and domain
+/// workers have been admitted and the health lane is installed. Preserve
+/// replay-before-intake and retention-after-replay, and construct the
+/// same dispatcher/dependencies. Process signal registration and actual
+/// listener selection stay with the caller. This does not open a database,
+/// select an unqualified backend, or admit any network listener.
+async fn prepare_dispatcher(
+    workers: &mut WorkerSupervisor,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    mut state: AppState,
+    profile_refresh_queue: crate::features::user_profiles::enrichment::ProfileRefreshQueue,
+    me: &BotFullInfo,
+    #[cfg(all(
+        test,
+        feature = "turso-ops",
+        feature = "search-turso",
+        feature = "voice",
+        feature = "ask"
+    ))]
+    selected_v12: Option<telegram::router::selected_plan::SelectedV12Intake>,
+) -> anyhow::Result<(PreparedDispatcherBuilder, usize)> {
+    let validated = (|| {
+        #[cfg(all(
+            test,
+            feature = "turso-ops",
+            feature = "search-turso",
+            feature = "voice",
+            feature = "ask"
+        ))]
+        if selected_v12.is_some() {
+            anyhow::ensure!(
+                state.archive_ingress.is_native(),
+                "V12 requires selected native owner"
+            );
+        }
+        let verified_id = AppState::verified_bot_id(me.id.0)?;
+        anyhow::ensure!(
+            state.archive_bot_id == Some(verified_id),
+            "prepared dispatcher bot identity mismatch"
+        );
+        state
+            .archive_ingress
+            .check_binding(&state.inbox, state.archive_bot_id)?;
+        state.archive_ingress.check_staged_profile(&state.config)?;
+        #[cfg(not(all(test, feature = "turso-ops", feature = "search-turso")))]
+        require_postgres_worker_registration(&state)?;
+        #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+        if state.archive_ingress.is_native() {
+            validate_selected_prepared_workers(workers, &state, &profile_refresh_queue)?;
+        }
+        Ok::<i64, anyhow::Error>(verified_id)
+    })();
+    let verified_id = match validated {
+        Ok(id) => id,
+        Err(err) => {
+            workers.shutdown_and_drain().await;
+            return Err(err);
+        }
+    };
+    state.command_usernames = me
+        .username_opt()
+        .into_iter()
+        .chain(me.active_usernames.iter().flatten().map(String::as_str))
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let replay = async {
+        #[cfg(all(
+            test,
+            feature = "turso-ops",
+            feature = "search-turso",
+            feature = "voice",
+            feature = "ask"
+        ))]
+        if let Some(intake) = &selected_v12 {
+            return intake
+                .replay_startup(&bot, &state, &profile_refresh_queue, me)
+                .await;
+        }
+        telegram::updates::replay_pending_inbox(
+            bot.clone(),
+            state.clone(),
+            profile_refresh_queue.clone(),
+            #[cfg(feature = "ask")]
+            me.clone(),
+        )
+        .await
+    };
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    let replay_result = if state.archive_ingress.is_native() {
+        // Observe exits during actual replay; a fatal phase owns its drain.
+        workers.supervise_selected_phase(replay).await?
+    } else {
+        replay.await
+    };
+    #[cfg(not(all(test, feature = "turso-ops", feature = "search-turso")))]
+    let replay_result = replay.await;
+    let replayed = match replay_result {
+        Ok(count) => count,
+        Err(err) => {
+            workers.shutdown_and_drain().await;
+            return Err(err);
+        }
+    };
+    if replayed > 0 {
+        tracing::info!(replayed, "replayed pending inbox updates at startup");
+    }
+    #[cfg(all(
+        test,
+        feature = "turso-ops",
+        feature = "search-turso",
+        feature = "voice",
+        feature = "ask"
+    ))]
+    let selected = selected_v12.is_some();
+    #[cfg(not(all(
+        test,
+        feature = "turso-ops",
+        feature = "search-turso",
+        feature = "voice",
+        feature = "ask"
+    )))]
+    let selected = false;
+    // V12 deliberately refuses the older generic inbox prune path.
+    if !selected {
+        spawn_inbox_retention(workers, state.inbox.clone());
+    }
+    let handler = production_update_router();
+    #[cfg(all(
+        test,
+        feature = "turso-ops",
+        feature = "search-turso",
+        feature = "voice",
+        feature = "ask"
+    ))]
+    let handler = if selected {
+        selected_v12_router_boundary(handler)
+    } else {
+        handler
+    };
+    // Telorite fetches getMe again when starting the real dispatcher. The
+    // selected local guard refuses any mismatched injected actor before
+    // all existing message/poll/member routes. No public admission change.
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    let handler = if state.archive_ingress.is_native() && !selected {
+        dptree::entry()
+            .branch(
+                dptree::filter(move |current: BotFullInfo| {
+                    AppState::verified_bot_id(current.id.0).ok() != Some(verified_id)
+                })
+                .endpoint(|| async {
+                    Err(teloxide::RequestError::Io(
+                        std::io::Error::other("prepared dispatcher identity changed").into(),
+                    ))
+                }),
+            )
+            .branch(handler)
+    } else {
+        handler
+    };
+    let _ = verified_id;
+    #[cfg(all(
+        test,
+        feature = "turso-ops",
+        feature = "search-turso",
+        feature = "voice",
+        feature = "ask"
+    ))]
+    if let Some(intake) = selected_v12 {
+        return Ok((
+            Dispatcher::builder(bot, handler).dependencies(dptree::deps![
+                state,
+                profile_refresh_queue,
+                intake
+            ]),
+            replayed,
+        ));
+    }
+    Ok((
+        Dispatcher::builder(bot, handler).dependencies(dptree::deps![state, profile_refresh_queue]),
+        replayed,
+    ))
+}
+
+/// Local use of the shared startup tail. The caller supplies its strictly
+/// loopback-only listener, never default polling or a public listener.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn prepare_selected_dispatcher(
+    workers: &mut WorkerSupervisor,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    state: AppState,
+    profile_refresh_queue: crate::features::user_profiles::enrichment::ProfileRefreshQueue,
+    me: &BotFullInfo,
+) -> anyhow::Result<(PreparedDispatcherBuilder, usize)> {
+    let validated = (|| {
+        anyhow::ensure!(
+            state.archive_ingress.is_native(),
+            "selected local dispatcher requires native owner"
+        );
+        let url = bot.inner().api_url();
+        anyhow::ensure!(
+            url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "selected dispatcher requires local Telegram transport"
+        );
+        Ok::<(), anyhow::Error>(())
+    })();
+    if let Err(err) = validated {
+        workers.shutdown_and_drain().await;
+        return Err(err);
+    }
+    prepare_dispatcher(
+        workers,
+        bot,
+        state,
+        profile_refresh_queue,
+        me,
+        #[cfg(all(
+            test,
+            feature = "turso-ops",
+            feature = "search-turso",
+            feature = "voice",
+            feature = "ask"
+        ))]
+        None,
+    )
+    .await
+}
+
+/// Only used by the private selected fixture; it cannot start an external
+/// listener. Replay is still supervised by the shared startup tail.
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "voice",
+    feature = "ask"
+))]
+pub(crate) async fn prepare_selected_v12_dispatcher(
+    workers: &mut WorkerSupervisor,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    state: AppState,
+    profile_refresh_queue: crate::features::user_profiles::enrichment::ProfileRefreshQueue,
+    me: &BotFullInfo,
+    intake: telegram::router::selected_plan::SelectedV12Intake,
+) -> anyhow::Result<(PreparedDispatcherBuilder, usize)> {
+    intake
+        .protect_startup(async {
+            let url = bot.inner().api_url();
+            if intake.is_failed()
+                || !(state.archive_ingress.is_native()
+                    && url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.username().is_empty()
+                    && url.password().is_none())
+            {
+                workers.shutdown_and_drain().await;
+                anyhow::bail!("selected dispatcher requires live local native transport");
+            }
+            prepare_dispatcher(
+                workers,
+                bot,
+                state,
+                profile_refresh_queue,
+                me,
+                Some(intake.clone()),
+            )
+            .await
+        })
+        .await
+}
+
+/// Private finite local foreground: observe the sticky fault before polling
+/// and drop the owned future before draining the existing worker supervisor.
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "voice",
+    feature = "ask"
+))]
+pub(crate) async fn supervise_selected_v12_foreground<F>(
+    workers: &mut WorkerSupervisor,
+    intake: &telegram::router::selected_plan::SelectedV12Intake,
+    foreground: F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let result = workers
+        .supervise_selected_phase(async {
+            tokio::select! {
+                biased;
+                _ = intake.wait_failed() => anyhow::bail!("selected intake fault"),
+                _ = foreground => {
+                    anyhow::ensure!(!intake.is_failed(), "selected intake fault");
+                    Ok(())
+                }
+            }
+        })
+        .await;
+    let result = result?;
+    workers.shutdown_and_drain().await;
+    result
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -372,68 +1005,23 @@ pub async fn run() -> anyhow::Result<()> {
         Arc::clone(&state.config),
     ));
 
-    // Durable ingress: replay updates recorded before a crash or DB
-    // outage whose handlers never finished, before polling resumes.
-    let replayed = telegram::updates::replay_pending_inbox(
-        bot.clone(),
-        state.clone(),
-        profile_refresh_queue.clone(),
-        #[cfg(feature = "ask")]
-        me.clone(),
+    let (builder, _replayed) = prepare_dispatcher(
+        &mut workers,
+        bot,
+        state,
+        profile_refresh_queue,
+        &me,
+        #[cfg(all(
+            test,
+            feature = "turso-ops",
+            feature = "search-turso",
+            feature = "voice",
+            feature = "ask"
+        ))]
+        None,
     )
     .await?;
-    if replayed > 0 {
-        tracing::info!(replayed, "replayed pending inbox updates at startup");
-    }
-
-    // Periodic inbox retention for long-running processes (startup
-    // replay prunes once; this keeps done/dead rows bounded after).
-    {
-        use crate::features::jobs::policy::WorkerPollPolicy;
-        use crate::features::jobs::worker::{PollOutcome, WorkerId, WorkerSpec, run_poll_worker};
-        let prune_pool = state.pool.clone();
-        workers.spawn(WorkerId::UpdateInboxPrune, move |shutdown| async move {
-            run_poll_worker(
-                WorkerSpec::new(WorkerId::UpdateInboxPrune, WorkerPollPolicy::new(3600, 60)),
-                shutdown,
-                || {
-                    let prune_pool = prune_pool.clone();
-                    async move {
-                        match crate::db::inbox::prune_done(&prune_pool, 7).await {
-                            Ok(0) => PollOutcome::Idle,
-                            Ok(_) => PollOutcome::Processed,
-                            Err(_) => PollOutcome::Failed("inbox_prune_failed"),
-                        }
-                    }
-                },
-            )
-            .await;
-        });
-    }
-
-    let handler = telegram::router::build(telegram::router::Routes {
-        command: dptree::filter_map(telegram::router::parse_bot_command).endpoint(handle_command),
-        message: dptree::endpoint(telegram::updates::handle_message),
-        poll: Update::filter_poll().endpoint(telegram::updates::handle_poll_update),
-        poll_answer: Update::filter_poll_answer().endpoint(telegram::updates::handle_poll_update),
-        reaction: Update::filter_message_reaction_updated()
-            .endpoint(telegram::updates::handle_message_reaction),
-        reaction_count: Update::filter_message_reaction_count_updated()
-            .endpoint(telegram::updates::handle_message_reaction_count),
-        edited_message: Update::filter_edited_message()
-            .endpoint(telegram::updates::handle_edited_message),
-        #[cfg(feature = "moderation")]
-        callback: Update::filter_callback_query()
-            .endpoint(telegram::callbacks::handle_callback_query),
-        chat_member: Update::filter_chat_member().endpoint(telegram::updates::handle_chat_member),
-        my_chat_member: Update::filter_my_chat_member()
-            .endpoint(telegram::updates::handle_bot_membership_change),
-    });
-
-    let mut dispatcher = Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![state, profile_refresh_queue])
-        .enable_ctrlc_handler()
-        .build();
+    let mut dispatcher = builder.enable_ctrlc_handler().build();
 
     // teloxide's ctrlc handler covers SIGINT only; systemd stops
     // services with SIGTERM, which would otherwise kill the process

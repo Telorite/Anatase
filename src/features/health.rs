@@ -256,7 +256,7 @@ impl HealthRegistry {
         self.notify();
     }
 
-    pub fn refresh(self: &Arc<Self>, pool: PgPool, config: Arc<Config>) {
+    fn begin_refresh(&self, ids: &[&'static str]) -> bool {
         // Avoid a new burst of SQL for every /ping, even after the last sample finished.
         if self
             .last_refresh
@@ -264,21 +264,137 @@ impl HealthRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
         {
-            return;
+            return false;
         }
         if self.collecting.swap(true, Ordering::AcqRel) {
-            return;
+            return false;
         }
-        for name in ["postgres", "queues", "ask", "voice", "moderation", "qr"] {
+        for &name in ids {
             self.set_check(name, HealthStatus::Checking, "refreshing", None);
+        }
+        true
+    }
+    fn finish_refresh(&self) {
+        *self.last_refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.collecting.store(false, Ordering::Release);
+        self.notify();
+    }
+    pub fn refresh(self: &Arc<Self>, pool: PgPool, config: Arc<Config>) {
+        if !self.begin_refresh(&["postgres", "queues", "ask", "voice", "moderation", "qr"]) {
+            return;
         }
         let this = Arc::clone(self);
         tokio::spawn(async move {
             this.refresh_inner(pool, config).await;
-            *this.last_refresh.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            this.collecting.store(false, Ordering::Release);
-            this.notify();
+            this.finish_refresh();
         });
+    }
+
+    /// Scoped local V8 health probe. Keep the existing one-shot throttle
+    /// and collection lifecycle; no new watcher or provider request.
+    /// Counts are diagnostic, NOT parity with PG due/expired-lease reports.
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) fn refresh_selected_staged(
+        self: &Arc<Self>,
+        state: &crate::state::AppState,
+    ) -> anyhow::Result<()> {
+        let (db, gate, chat, bot) = state.archive_ingress.staged_health_owner(
+            &state.inbox,
+            state.archive_bot_id,
+            &state.config,
+        )?;
+        if !self.begin_refresh(&["turso", "queues", "voice"]) {
+            return Ok(());
+        }
+        // Exact V8 admission refuses these enabled domains. Do not mask an
+        // unsupported active feature in a later production selector.
+        for id in ["ask", "moderation"] {
+            self.set_check(
+                id,
+                HealthStatus::Disabled,
+                "disabled in selected local profile",
+                None,
+            );
+        }
+        // QR worker is not enabled, but selected URL evidence/projection
+        // does exist, so combined QR/URL sample is not called disabled.
+        self.set_check(
+            "qr",
+            HealthStatus::Unknown,
+            "URL evidence metrics not qualified",
+            None,
+        );
+        self.set_check("llm", HealthStatus::Unknown, "provider not probed", None);
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut conn = db.connect()?;
+                let tx = conn
+                    .transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred)
+                    .await?;
+                gate.require_live_owner_snapshot(&tx).await?;
+                let counts = native_health_counts(&tx, chat, bot).await;
+                tx.commit().await?;
+                Ok::<_, anyhow::Error>(counts)
+            })
+            .await;
+            let ms = Some(milliseconds(started.elapsed()));
+            match result {
+                Ok(Ok(counts)) => {
+                    this.set_check(
+                        "turso",
+                        HealthStatus::Healthy,
+                        "verified local owner snapshot",
+                        ms,
+                    );
+                    match counts {
+                        Ok(c) => {
+                            // No false healthy claim: ready-age/lease parity
+                            // and all production workers are not qualified.
+                            this.set_check("queues",HealthStatus::Unknown,format!("selected counts: voice={} embeddings={} rag={} inbox={}; due/expiry not qualified",c.voice_pending,c.embedding_pending,c.rag_pending,c.inbox_pending),ms);
+                            this.set_check("voice",if c.voice_unknown>0 {HealthStatus::Degraded}else{HealthStatus::Unknown},format!("queued={} failed={} delivery_unknown={}; due/expiry not qualified",c.voice_pending,c.voice_failed,c.voice_unknown),ms);
+                        }
+                        Err(_) => {
+                            this.set_check(
+                                "queues",
+                                HealthStatus::Unavailable,
+                                "selected queue query failed",
+                                ms,
+                            );
+                            this.set_check(
+                                "voice",
+                                HealthStatus::Unavailable,
+                                "selected voice query failed",
+                                ms,
+                            );
+                        }
+                    }
+                }
+                Ok(Err(_)) => {
+                    for id in ["turso", "queues", "voice"] {
+                        this.set_check(
+                            id,
+                            HealthStatus::Unavailable,
+                            "selected owner probe failed",
+                            ms,
+                        );
+                    }
+                }
+                Err(_) => {
+                    for id in ["turso", "queues", "voice"] {
+                        this.set_check(
+                            id,
+                            HealthStatus::TimedOut,
+                            "selected owner probe deadline exceeded",
+                            ms,
+                        );
+                    }
+                }
+            }
+            this.finish_refresh();
+        });
+        Ok(())
     }
 
     async fn refresh_inner(self: &Arc<Self>, pool: PgPool, config: Arc<Config>) {
@@ -536,6 +652,48 @@ impl HealthRegistry {
             this.notify();
         });
     }
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+#[derive(Debug)]
+struct NativeHealthCounts {
+    voice_pending: i64,
+    voice_failed: i64,
+    voice_unknown: i64,
+    embedding_pending: i64,
+    rag_pending: i64,
+    inbox_pending: i64,
+}
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+async fn native_health_counts(
+    c: &turso::Connection,
+    chat: i64,
+    bot: i64,
+) -> anyhow::Result<NativeHealthCounts> {
+    async fn count(c: &turso::Connection, sql: &str, scope: i64) -> anyhow::Result<i64> {
+        use anyhow::Context;
+        let mut rows = c.query(sql, (scope,)).await?;
+        let n = rows
+            .next()
+            .await?
+            .context("missing local queue count")?
+            .get::<i64>(0)?;
+        anyhow::ensure!(
+            n >= 0 && rows.next().await?.is_none(),
+            "invalid local queue count"
+        );
+        Ok(n)
+    }
+    // Raw counts, fixed typed columns only, bounded by enclosing read
+    // timeout. Never read payloads/errors or treat future retry as due.
+    Ok(NativeHealthCounts{
+        voice_pending:count(c,"SELECT count(*) FROM voice_transcription_jobs WHERE chat_id=?1 AND status IN ('pending','retry_wait')",chat).await?,
+        voice_failed:count(c,"SELECT count(*) FROM voice_transcription_jobs WHERE chat_id=?1 AND status='failed'",chat).await?,
+        voice_unknown:count(c,"SELECT count(*) FROM voice_transcription_jobs WHERE chat_id=?1 AND status='delivery_unknown'",chat).await?,
+        embedding_pending:count(c,"SELECT count(*) FROM telegram_message_embeddings_gemma2 WHERE chat_id=?1 AND status IN ('pending','retry_wait')",chat).await?,
+        rag_pending:count(c,"SELECT count(*) FROM post_history_entries h JOIN post_comment_jobs j ON j.id=h.post_comment_job_id WHERE j.discussion_chat_id=?1 AND h.status IN ('pending','retry')",chat).await?,
+        inbox_pending:count(c,"SELECT count(*) FROM telegram_update_inbox WHERE bot_id=?1 AND status='pending'",bot).await?,
+    })
 }
 
 #[derive(Clone, Copy)]

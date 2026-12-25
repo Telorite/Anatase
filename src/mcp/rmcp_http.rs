@@ -20,13 +20,12 @@ use rmcp::transport::streamable_http_server::{
 };
 use tracing::info;
 
-use super::{
-    bootstrap::{
-        DATABASE_URL_ENV, MANIFEST_PATH_ENV, RmcpStdioConfig, build_chat_mcp_server,
-        build_staging_sidecar,
-    },
-    server::ChatMcpServer,
+use super::bootstrap::{
+    DATABASE_URL_ENV, MANIFEST_PATH_ENV, RmcpStdioConfig, build_chat_mcp_server,
+    build_staging_sidecar,
 };
+#[cfg(feature = "mcp-http-fuzz")]
+use super::server::ChatMcpServer;
 use crate::config::load_mcp_instance_settings;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
@@ -226,24 +225,23 @@ async fn staging_shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn router(
-    server: ChatMcpServer,
+fn router<S: rmcp::ServerHandler + Clone>(
+    server: S,
     path: &str,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
 ) -> Router {
-    let service: StreamableHttpService<ChatMcpServer, LocalSessionManager> =
-        StreamableHttpService::new(
-            move || Ok(server.clone()),
-            Default::default(),
-            StreamableHttpServerConfig::default()
-                .with_allowed_hosts(allowed_hosts)
-                .with_allowed_origins(allowed_origins.clone())
-                .with_legacy_session_mode(false)
-                .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
-                .with_json_response(true)
-                .with_sse_keep_alive(None),
-        );
+    let service: StreamableHttpService<S, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Default::default(),
+        StreamableHttpServerConfig::default()
+            .with_allowed_hosts(allowed_hosts)
+            .with_allowed_origins(allowed_origins.clone())
+            .with_legacy_session_mode(false)
+            .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
+            .with_json_response(true)
+            .with_sse_keep_alive(None),
+    );
 
     Router::new()
         .route_service(path, service)
@@ -252,6 +250,18 @@ fn router(
             enforce_origin_policy,
         ))
         .layer(middleware::from_fn_with_state((), enforce_request_timeout))
+}
+
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "public-mcp"
+))]
+pub(crate) fn staged_native_public_router(
+    server: super::tools::native_public::NativePublicMcpServer,
+) -> Router {
+    router(server, "/mcp", vec!["127.0.0.1".into()], Vec::new())
 }
 
 /// Drives arbitrary request bodies through the real RMCP Streamable HTTP router

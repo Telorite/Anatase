@@ -24,7 +24,8 @@ use crate::llm::profiles::RouteRequirements;
 use crate::telegram::render::validate_rich_markdown;
 
 pub struct AskService<'a> {
-    pool: &'a PgPool,
+    store: super::storage::AskStore<'a>,
+    audit: repo::AuditStore<'a>,
     config: &'a Config,
     scope_chat_id: i64,
     llm_formatter: &'a LlmMarkdownFormatter,
@@ -39,13 +40,36 @@ impl<'a> AskService<'a> {
         llm_formatter: &'a LlmMarkdownFormatter,
         render_time: &'a TimeContext,
     ) -> Self {
+        Self::new_selected(
+            super::storage::AskStore::Postgres(pool),
+            config,
+            scope_chat_id,
+            llm_formatter,
+            render_time,
+        )
+    }
+
+    pub(crate) fn new_selected(
+        store: super::storage::AskStore<'a>,
+        config: &'a Config,
+        scope_chat_id: i64,
+        llm_formatter: &'a LlmMarkdownFormatter,
+        render_time: &'a TimeContext,
+    ) -> Self {
         Self {
-            pool,
+            store,
+            audit: store.audit(),
             config,
             scope_chat_id,
             llm_formatter,
             render_time,
         }
+    }
+
+    #[cfg(all(test, feature = "turso-ops"))]
+    pub(crate) fn with_test_audit(mut self, audit: &'a repo::embedded::TursoAskAudit) -> Self {
+        self.audit = repo::AuditStore::Turso(audit);
+        self
     }
 
     pub async fn execute(
@@ -54,10 +78,18 @@ impl<'a> AskService<'a> {
         progress: Option<&UnboundedSender<AskProgress>>,
     ) -> Result<AskAnswer, AskServiceError> {
         let ask_run_id = self.start_run(&input).await;
+        if self.store.is_native() && ask_run_id.is_none() {
+            return Err(AskServiceError::new(
+                AskFailureKind::ToolError,
+                anyhow::anyhow!("native Ask audit creation failed before generation"),
+                None,
+            ));
+        }
         let semantic_aliases = self.semantic_aliases();
-        let answer = agent::answer(
+        let answer = agent::answer_with_store(
             self.config,
-            self.pool,
+            self.store,
+            self.audit,
             AskRequest {
                 reply_to_message_id: (input.chat_id == input.scope_chat_id)
                     .then_some(input.reply_to_message_id)
@@ -291,9 +323,9 @@ impl<'a> AskService<'a> {
                     })
             })
             .unwrap_or_else(|| ("profile_route".to_string(), None));
-        match repo::create_run(
-            self.pool,
-            CreateAskRunParams {
+        match self
+            .audit
+            .create_run(CreateAskRunParams {
                 chat_id: input.chat_id,
                 command_message_id: input.command_message_id,
                 requester_user_id: input.requester_user_id,
@@ -301,9 +333,8 @@ impl<'a> AskService<'a> {
                 reply_to_message_id: input.reply_to_message_id,
                 provider: &provider,
                 model: model.as_deref(),
-            },
-        )
-        .await
+            })
+            .await
         {
             Ok(ask_run_id) => Some(ask_run_id),
             Err(err) => {
@@ -324,15 +355,16 @@ impl<'a> AskService<'a> {
         let Some(ask_run_id) = ask_run_id else {
             return;
         };
-        if let Err(err) = repo::finish_run(
-            self.pool,
-            ask_run_id,
-            status,
-            answer_markdown,
-            render,
-            failure_kind.map(AskFailureKind::as_str),
-        )
-        .await
+        if let Err(err) = self
+            .audit
+            .finish_run(
+                ask_run_id,
+                status,
+                answer_markdown,
+                render,
+                failure_kind.map(AskFailureKind::as_str),
+            )
+            .await
         {
             tracing::warn!(%err, ask_run_id, "failed to finish ask audit run");
         }

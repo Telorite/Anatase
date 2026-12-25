@@ -1,0 +1,123 @@
+{
+  "format": "anatase-unified-synthetic-fixture-v1",
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "incremental_revision": "77e4729cfb8c220df49a69c9c5ab0f3a39a05172",
+  "parts": [
+    {
+      "source": "source_fixture.sql",
+      "source_sha256": "6886c9d8a1b05e4eeac37339a23d32c51678e6c781d65026d96ad839e4257a6f",
+      "emitted_sha256": "6886c9d8a1b05e4eeac37339a23d32c51678e6c781d65026d96ad839e4257a6f",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "reaction_source_fixture.sql",
+      "source_sha256": "bced1df5f5f427f021cd52cb0cecc41619c62aedd174657fe0d09e2e5024aafc",
+      "emitted_sha256": "bced1df5f5f427f021cd52cb0cecc41619c62aedd174657fe0d09e2e5024aafc",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "membership_source_fixture.sql",
+      "source_sha256": "aaa48fdeeb64a127c3de65a684e4dff72b2ab770241a7646a9f1162db4b88623",
+      "emitted_sha256": "aaa48fdeeb64a127c3de65a684e4dff72b2ab770241a7646a9f1162db4b88623",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "combined_archive_typed_pending_fixture.sql",
+      "source_sha256": "fc71d7d6e278ea8fd7c4cd7f66124296d57727b05b45540dfc969011e2a2c552",
+      "emitted_sha256": "fc71d7d6e278ea8fd7c4cd7f66124296d57727b05b45540dfc969011e2a2c552",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "decision_source_fixture.sql",
+      "source_sha256": "a3f08ba32d09fc2ba5c7fba1d5190a33eb9d5893a4892834eb6bed7ca705a44d",
+      "emitted_sha256": "a3f08ba32d09fc2ba5c7fba1d5190a33eb9d5893a4892834eb6bed7ca705a44d",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "audit_action_source_fixture.sql",
+      "source_sha256": "c29977bcf62a56448fbf7ec982baf6210e4f43e7407a5642137a77c394a52d49",
+      "emitted_sha256": "c29977bcf62a56448fbf7ec982baf6210e4f43e7407a5642137a77c394a52d49",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "combined_decision_pre_label_fixture.sql",
+      "source_sha256": "a97c6e37a4f788237b21cf1152a363eff765d5a46b3064d621c3d946bdf27f36",
+      "emitted_sha256": "a97c6e37a4f788237b21cf1152a363eff765d5a46b3064d621c3d946bdf27f36",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "spam_label_source_fixture.sql",
+      "source_sha256": "d19c903598442e50143ed30ecbe2bdd62b6e9c091701226ce0867156e622f090",
+      "emitted_sha256": "d19c903598442e50143ed30ecbe2bdd62b6e9c091701226ce0867156e622f090",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "combined_decision_extra_fixture.sql",
+      "source_sha256": "316323ac38f83e4ba37e81f11e40e2cd5fcc9568a522b74812e5b8898748b38a",
+      "emitted_sha256": "316323ac38f83e4ba37e81f11e40e2cd5fcc9568a522b74812e5b8898748b38a",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "moderation_reports_source_fixture.sql",
+      "source_sha256": "7b02e650126f431f0836a8037c10eb4016013017a6598991199c9373f46d771e",
+      "emitted_sha256": "7b02e650126f431f0836a8037c10eb4016013017a6598991199c9373f46d771e",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "combined_decision_avatar_review_source_fixture.sql",
+      "source_sha256": "32ab68b965b903ca6a97b721feb9cc2759dc47661be2ed3ac4e07fcac7507115",
+      "emitted_sha256": "32ab68b965b903ca6a97b721feb9cc2759dc47661be2ed3ac4e07fcac7507115",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "derived_source_fixture.sql",
+      "source_sha256": "ab8155e839e39adf84dc4c96befaf54bf469a9d6f596fe7b03866e54a0a0ba29",
+      "emitted_sha256": "ab8155e839e39adf84dc4c96befaf54bf469a9d6f596fe7b03866e54a0a0ba29",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "voice_source_fixture.sql",
+      "source_sha256": "4fa5556bb16478c31ae8d08be160146d23e413fb097327679e5f7a2e9b016b71",
+      "emitted_sha256": "4fa5556bb16478c31ae8d08be160146d23e413fb097327679e5f7a2e9b016b71",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "migrations/20261222170000_voice_preview_delivery_fence.sql",
+      "source_sha256": "5de70a9dfd819e07058ac4999cc56346fd9e61b50243ab8ae5144d09fa3c922a",
+      "emitted_sha256": "5de70a9dfd819e07058ac4999cc56346fd9e61b50243ab8ae5144d09fa3c922a",
+      "transformation": "exact incremental upgrade after old voice rows"
+    },
+    {
+      "source": "manual_moderation_source_fixture.sql",
+      "source_sha256": "4c01af2e349170530d596bdeb3e62fef0fd95d1ad8a07808d54adf34b9e74aa3",
+      "emitted_sha256": "4c01af2e349170530d596bdeb3e62fef0fd95d1ad8a07808d54adf34b9e74aa3",
+      "transformation": "verbatim"
+    },
+    {
+      "source": "first_comment_source_fixture.sql",
+      "source_sha256": "0cfe47541f9f1889215dcf62df03943a90e9e73614b46d58fe1fb3879f9268d9",
+      "emitted_sha256": "48e7b61f1448ecdc10bb65de8fd84b163b86f72273ba444842ac2225bedca307",
+      "transformation": "preserve archive parent IDs 1/2, isolated chat/channel, offset child job FKs by 2"
+    },
+    {
+      "source": "research_storage_source_fixture.sql",
+      "source_sha256": "2b8a83cd05fd06dd781c28827859687c19441848fd36ad7cf5f402456f6e8f20",
+      "emitted_sha256": "ec3daaf52abff5ca72b89e3946f07ee5d5854599d8b1f29da8665efbc01dbfd3",
+      "transformation": "offset linked job FKs by 2 only"
+    },
+    {
+      "source": "ask_storage_source_fixture.sql",
+      "source_sha256": "5ecf96b6ce0155935060a5f58cfc33d7774e3d20a19fa45523811780c6388c6d",
+      "emitted_sha256": "90e439b19ca692d3a24550455fb7955a01aea589058db8533ea74fe788c98044",
+      "transformation": "reuse existing combined32 profile parents"
+    },
+    {
+      "source": "core_identity_source_fixture.sql",
+      "source_sha256": "99cbdf7f173a5815f0e9ab62d7c11439098ddf2be952e3a0ce6f281230c58316",
+      "emitted_sha256": "d8cb33d399e5285c6ca1d717cfa2daad2bb74fb483732fc870ebef56a0415e54",
+      "transformation": "reuse existing combined32 profile parents, preserve all other source statements"
+    }
+  ],
+  "fixture_sha256": "0243bffb12977c141aef7ada978cbb3e6529d335e374efeb92e547ad19b61318",
+  "runtime_supported": false
+}

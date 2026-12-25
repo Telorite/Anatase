@@ -34,6 +34,35 @@ pub(super) async fn dispatch(
     state: &AppState,
     command: Command,
 ) -> ResponseResult<()> {
+    dispatch_inner(
+        bot,
+        msg,
+        state,
+        command,
+        #[cfg(feature = "turso-ops")]
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "turso-ops")]
+pub(super) async fn dispatch_native_topword(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+    command: Command,
+    key: &crate::features::stats::native_topword::Key,
+) -> ResponseResult<()> {
+    dispatch_inner(bot, msg, state, command, Some(key)).await
+}
+
+async fn dispatch_inner(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+    command: Command,
+    #[cfg(feature = "turso-ops")] native_key: Option<&crate::features::stats::native_topword::Key>,
+) -> ResponseResult<()> {
     let request = request_from_command(command);
     let output = request.output();
     let context = CommandContext::new(bot, msg, state, output.ephemeral);
@@ -41,6 +70,12 @@ pub(super) async fn dispatch(
         return Ok(());
     }
     let Some(audience) = context.audience.0 else {
+        #[cfg(feature = "turso-ops")]
+        if native_key.is_some() {
+            return Err(native_unavailable(
+                "native topword public audience not admitted",
+            ));
+        }
         return Ok(());
     };
     let engine = crate::engine::Invocation::bind(context.state, msg);
@@ -55,7 +90,163 @@ pub(super) async fn dispatch(
     let render = output.render;
     const TOP_USAGE: &str = "Использование: /topmsg 2d, 3w или 2m. d — дни, w — недели, m — по 30 дней. Без аргумента — весь архив.";
     const USAGE: &str = "Укажи слово или фразу до 64 знаков. Например: /topword привет, как дела";
-    match request.handle(&engine, &rankings, &users).await {
+    #[cfg(feature = "turso-ops")]
+    if let Some(key) = native_key {
+        if matches!(&request, Request::Reactions(_))
+            && render == anatase_commands::StatsRender::Html
+        {
+            let stage = state
+                .native_topword
+                .as_ref()
+                .ok_or_else(|| native_unavailable("native stats binding missing"))?;
+            if !matches!(
+                audience,
+                crate::telegram::service_messages::MessageAudience::Public
+            ) {
+                return Err(native_unavailable(
+                    "native stats pages require public audience",
+                ));
+            }
+            // Do not refresh/recompute current ranks when replaying a frozen
+            // vector. Only the known-not-sent first attempt renders once.
+            if !stage
+                .has_frozen_pages(key)
+                .await
+                .map_err(|_| native_unavailable("native stats page batch unavailable"))?
+            {
+                let result = request.handle(&engine, &rankings, &users).await;
+                let Ok(Report::Ranked(data @ crate::engine::RankingReport::Reactions(_, _))) =
+                    result
+                else {
+                    return Err(native_unavailable("native reaction report unavailable"));
+                };
+                let pages =
+                    crate::features::stats::report::render_ranking_reports(&strings, data, render);
+                stage
+                    .freeze_pages(key, pages)
+                    .await
+                    .map_err(|_| native_unavailable("native stats page freeze unavailable"))?;
+            }
+            return send_native_pages(bot, msg.chat.id, stage, key).await;
+        }
+    }
+    let result = request.handle(&engine, &rankings, &users).await;
+    #[cfg(feature = "turso-ops")]
+    if let Some(key) = native_key {
+        use crate::features::stats::native_topword::Receipt;
+        let stage = state
+            .native_topword
+            .as_ref()
+            .ok_or_else(|| native_unavailable("native topword binding missing"))?;
+        if !matches!(
+            audience,
+            crate::telegram::service_messages::MessageAudience::Public
+        ) {
+            return Err(native_unavailable(
+                "native topword requires public audience",
+            ));
+        }
+        enum PreparedReport {
+            Ranking(crate::engine::RankingReport),
+            Chat(i64, crate::features::stats::types::ChatStatsReportData),
+            User(String),
+            WordUsage,
+        }
+        let report = match result {
+            Ok(Report::Ranked(data @ crate::engine::RankingReport::Word(_))) => {
+                PreparedReport::Ranking(data)
+            }
+            Ok(Report::Ranked(
+                data @ (crate::engine::RankingReport::Top(_)
+                | crate::engine::RankingReport::Bottom(_)),
+            )) => PreparedReport::Ranking(data),
+            Ok(Report::Ranked(data @ crate::engine::RankingReport::Reactions(_, _)))
+                if render == anatase_commands::StatsRender::Rich =>
+            {
+                PreparedReport::Ranking(data)
+            }
+            Ok(Report::Chat((scope, mut data))) => {
+                crate::features::stats::report::prepare_chat_member_count(bot, scope, &mut data)
+                    .await;
+                PreparedReport::Chat(scope, data)
+            }
+            Ok(Report::User(data)) if stage.supports_personal_reports() => PreparedReport::User(
+                crate::features::stats::report::prepare_user_stats_report(
+                    bot,
+                    data,
+                    &state.config,
+                    request.target(),
+                    render,
+                    &strings,
+                    users.trace_id,
+                    &state.render_time,
+                )
+                .await,
+            ),
+            Ok(Report::WordUsage) => PreparedReport::WordUsage,
+            _ => return Err(native_unavailable("native stats read unavailable")),
+        };
+        let attempt = stage
+            .begin_sending(key)
+            .await
+            .map_err(|_| native_unavailable("native stats send intent unavailable"))?;
+        let sent = match report {
+            PreparedReport::Ranking(data) => {
+                crate::features::stats::report::send_native_ranking_receipt(
+                    bot,
+                    msg.chat.id,
+                    &strings,
+                    data,
+                    render,
+                )
+                .await
+            }
+            PreparedReport::Chat(scope, data) => {
+                crate::features::stats::report::send_chat_stats_receipt(
+                    bot,
+                    msg.chat.id,
+                    (scope, data),
+                    &state.render_time,
+                    render,
+                    &strings,
+                    audience,
+                )
+                .await
+            }
+            PreparedReport::User(report) => {
+                crate::features::stats::report::send_prepared_user_stats_receipt(
+                    bot,
+                    msg.chat.id,
+                    report,
+                    render,
+                    audience,
+                    users.trace_id,
+                )
+                .await
+            }
+            PreparedReport::WordUsage => {
+                crate::telegram::service_messages::send_html_reply(
+                    bot,
+                    msg.chat.id,
+                    msg.id,
+                    USAGE,
+                    audience,
+                )
+                .await
+            }
+        };
+        let receipt = native_receipt(msg.chat.id, &sent).await;
+        stage
+            .finish(key, attempt, receipt)
+            .await
+            .map_err(|_| native_unavailable("native topword receipt storage unavailable"))?;
+        return match (sent, receipt) {
+            (Ok(_), Receipt::Confirmed(_)) => Ok(()),
+            (Err(e), _) => Err(e),
+            _ => Err(native_unavailable("native topword delivery not verified")),
+        };
+    }
+    match result {
         Err(anatase_engine_api::Failure::Denied) => Ok(()),
         Err(anatase_engine_api::Failure::Unavailable) => Err(teloxide::RequestError::Io(
             std::io::Error::other("statistics unavailable").into(),
@@ -107,6 +298,93 @@ pub(super) async fn dispatch(
             .map(|_| ())
         }
     }
+}
+
+#[cfg(feature = "turso-ops")]
+async fn native_receipt(
+    chat: ChatId,
+    sent: &ResponseResult<Message>,
+) -> crate::features::stats::native_topword::Receipt {
+    use crate::features::stats::native_topword::Receipt;
+    match sent {
+        Ok(m) if m.chat.id == chat && m.id.0 == 0 => Receipt::AcceptedUnaddressable,
+        Ok(m) if m.chat.id == chat && m.id.0 > 0 => {
+            if crate::telegram::archive::committed().await {
+                Receipt::Confirmed(m.id.0)
+            } else {
+                Receipt::Unknown
+            }
+        }
+        Ok(_) => Receipt::Unknown,
+        Err(teloxide::RequestError::RetryAfter(seconds)) => {
+            Receipt::RetryAfter(i64::from(seconds.seconds()))
+        }
+        Err(e)
+            if crate::telegram::service_messages::delivery_outcome_is_unknown(e)
+                || matches!(
+                    e,
+                    teloxide::RequestError::Api(teloxide::errors::ApiError::Unknown(_))
+                ) =>
+        {
+            Receipt::Unknown
+        }
+        Err(_) => Receipt::Rejected,
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+async fn send_native_pages(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    chat: ChatId,
+    stage: &crate::features::stats::native_topword::NativeTopWordStage,
+    key: &crate::features::stats::native_topword::Key,
+) -> ResponseResult<()> {
+    use crate::features::stats::native_topword::{PageClaim, PageFinish};
+    loop {
+        match stage
+            .next_page(key)
+            .await
+            .map_err(|_| native_unavailable("native stats page claim unavailable"))?
+        {
+            PageClaim::Deferred => {
+                return Err(native_unavailable(
+                    "native stats page retry deadline pending",
+                ));
+            }
+            // Recovery quarantined a previously sending page. The inbox
+            // terminal failure is durable, not a confirmed delivery.
+            PageClaim::Terminal => return Ok(()),
+            PageClaim::Send {
+                ordinal,
+                attempt,
+                html,
+            } => {
+                let sent = crate::telegram::render::send_html(bot, chat, html).await;
+                let receipt = native_receipt(chat, &sent).await;
+                let finish = stage
+                    .finish_page(key, ordinal, attempt, receipt)
+                    .await
+                    .map_err(|_| native_unavailable("native stats page receipt unavailable"))?;
+                match finish {
+                    PageFinish::Complete => return Ok(()),
+                    PageFinish::Continue => continue,
+                    PageFinish::Stopped => {
+                        return match sent {
+                            Err(e) => Err(e),
+                            _ => Err(native_unavailable(
+                                "native stats page delivery not verified",
+                            )),
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+fn native_unavailable(msg: &'static str) -> teloxide::RequestError {
+    teloxide::RequestError::Io(std::io::Error::other(msg).into())
 }
 
 #[cfg(test)]

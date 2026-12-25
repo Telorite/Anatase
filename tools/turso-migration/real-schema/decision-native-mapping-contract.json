@@ -1,0 +1,195 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "native_scope": "authored storage-only reference; no runtime parity",
+  "tables": {
+    "moderation_decision_budget": {
+      "defaults": [],
+      "constraints": [
+        {
+          "name": "moderation_decision_budget_calls_check",
+          "postgres": "CHECK ((calls >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(calls >= 0)"
+        },
+        {
+          "name": "moderation_decision_budget_pkey",
+          "postgres": "PRIMARY KEY (instance_id, window_start)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "moderation_decision_budget_pkey",
+          "postgres": "CREATE UNIQUE INDEX moderation_decision_budget_pkey ON public.moderation_decision_budget USING btree (instance_id, window_start)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(calls <= 2147483647)"
+      ]
+    },
+    "moderation_decision_jobs": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('moderation_decision_jobs_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "fence",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "action_status",
+          "postgres": "'not_requested'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'not_requested'"
+        },
+        {
+          "column": "action_attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "action_fence",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "action_next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "moderation_decision_jobs_action_attempts_check",
+          "postgres": "CHECK ((action_attempts >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(action_attempts >= 0)"
+        },
+        {
+          "name": "moderation_decision_jobs_action_status_check",
+          "postgres": "CHECK ((action_status = ANY (ARRAY['not_requested'::text, 'pending'::text, 'processing'::text, 'retry_wait'::text, 'done'::text, 'skipped'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(action_status IN ('not_requested','pending','processing','retry_wait','done','skipped','failed'))"
+        },
+        {
+          "name": "moderation_decision_jobs_attempts_check",
+          "postgres": "CHECK ((attempts >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(attempts >= 0)"
+        },
+        {
+          "name": "moderation_decision_jobs_instance_id_chat_id_message_id_sna_key",
+          "postgres": "UNIQUE (instance_id, chat_id, message_id, snapshot_hash)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "moderation_decision_jobs_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "moderation_decision_jobs_shadow_verdict_check",
+          "postgres": "CHECK ((shadow_verdict = ANY (ARRAY['review_candidate'::text, 'no_signal'::text, 'abstain'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(shadow_verdict IN ('review_candidate','no_signal','abstain'))"
+        },
+        {
+          "name": "moderation_decision_jobs_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'retry_wait'::text, 'succeeded'::text, 'failed'::text, 'stale'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','retry_wait','succeeded','failed','stale'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "moderation_decision_action_ready_idx",
+          "postgres": "CREATE INDEX moderation_decision_action_ready_idx ON public.moderation_decision_jobs USING btree (instance_id, action_next_attempt_at, id) WHERE (action_status = ANY (ARRAY['pending'::text, 'retry_wait'::text, 'processing'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX moderation_decision_action_ready_idx ON moderation_decision_jobs(instance_id,action_next_attempt_at,id) WHERE action_status IN ('pending','retry_wait','processing')"
+        },
+        {
+          "name": "moderation_decision_jobs_instance_id_chat_id_message_id_sna_key",
+          "postgres": "CREATE UNIQUE INDEX moderation_decision_jobs_instance_id_chat_id_message_id_sna_key ON public.moderation_decision_jobs USING btree (instance_id, chat_id, message_id, snapshot_hash)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "moderation_decision_jobs_pkey",
+          "postgres": "CREATE UNIQUE INDEX moderation_decision_jobs_pkey ON public.moderation_decision_jobs USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "moderation_decision_ready_idx",
+          "postgres": "CREATE INDEX moderation_decision_ready_idx ON public.moderation_decision_jobs USING btree (instance_id, next_attempt_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text, 'processing'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX moderation_decision_ready_idx ON moderation_decision_jobs(instance_id,next_attempt_at,id) WHERE status IN ('pending','retry_wait','processing')"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(json_valid(input_json))",
+        "CHECK(attempts <= 2147483647)",
+        "CHECK(assessment_json IS NULL OR json_valid(assessment_json))",
+        "CHECK(action_attempts <= 2147483647)",
+        "CHECK(metrics_json IS NULL OR json_valid(metrics_json))"
+      ]
+    },
+    "moderation_text_observations": {
+      "defaults": [
+        {
+          "column": "observed_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "moderation_text_observations_pkey",
+          "postgres": "PRIMARY KEY (instance_id, chat_id, message_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "moderation_text_observations_pkey",
+          "postgres": "CREATE UNIQUE INDEX moderation_text_observations_pkey ON public.moderation_text_observations USING btree (instance_id, chat_id, message_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(eligible IN (0,1))",
+        "CHECK(local_candidate IN (0,1))",
+        "CHECK(json_valid(features))"
+      ]
+    }
+  }
+}

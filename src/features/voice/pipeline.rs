@@ -2,15 +2,16 @@ use teloxide::prelude::*;
 use teloxide::types::{InputRichMessage, MessageId};
 
 use crate::features::ingest::managed_chat_allows;
-use crate::features::voice::asr::transcribe_audio_with_shadow;
+use crate::features::voice::asr::AsrExecution;
 use crate::features::voice::cleanup::cleanup_transcript;
 use crate::features::voice::download::{download_media_file, validate_media};
+use crate::features::voice::queue::{ClaimedVoiceJob, VoiceQueue};
 use crate::features::voice::render::{RenderedTranscript, render_transcript};
 use crate::features::voice::repo::{
-    VoiceJob, VoiceJobPhase, VoiceTransition, claim_next_voice_job, enqueue_voice_job,
+    VoiceJob, VoiceJobPhase, VoiceJobRepository, VoicePreviewFailure, VoiceTransition,
     mark_voice_job_delivery_unknown, mark_voice_job_failed, mark_voice_job_phase,
-    mark_voice_job_retry_or_failed, mark_voice_job_skipped, recover_expired_voice_deliveries,
-    save_asr_result, save_progress_message, save_voice_result,
+    mark_voice_job_retry_or_failed, mark_voice_job_skipped, save_asr_result, save_progress_message,
+    save_voice_result,
 };
 use crate::features::voice::types::{AsrTranscript, VoiceEnqueueOutcome, VoiceMedia};
 use crate::state::AppState;
@@ -45,21 +46,74 @@ pub async fn maybe_transcribe_voice(
     msg: &Message,
     state: &AppState,
 ) -> anyhow::Result<VoiceEnqueueOutcome> {
-    if !state.config.voice.enabled || !state.config.voice.auto_transcribe {
+    if state.archive_ingress.is_native() {
+        #[cfg(feature = "turso-ops")]
+        if let Some(repo) = state.staged_voice_repo()? {
+            if !staged_voice_ingress_candidate(msg, state)? {
+                return Ok(VoiceEnqueueOutcome::NotTriggered);
+            }
+            return maybe_transcribe_voice_with_repo(msg, state, repo).await;
+        }
+        anyhow::ensure!(
+            !(voice_update_eligible(msg, state) && VoiceMedia::from_message(msg).is_some()),
+            "native voice queue not bound"
+        );
+        return Ok(VoiceEnqueueOutcome::NotTriggered);
+    }
+    maybe_transcribe_voice_with_repo(msg, state, &state.pool).await
+}
+async fn maybe_transcribe_voice_with_repo(
+    msg: &Message,
+    state: &AppState,
+    repo: &impl VoiceJobRepository,
+) -> anyhow::Result<VoiceEnqueueOutcome> {
+    if !voice_update_eligible(msg, state) {
         return Ok(VoiceEnqueueOutcome::NotTriggered);
     }
 
-    if !voice_chat_is_supported(msg, state)
-        || msg.from.as_ref().is_some_and(|user| user.is_bot)
+    enqueue_media_message(msg, repo).await
+}
+
+fn voice_update_eligible(msg: &Message, state: &AppState) -> bool {
+    state.config.voice.enabled
+        && state.config.voice.auto_transcribe
+        && voice_chat_is_supported(msg, state)
+        && !msg.from.as_ref().is_some_and(|user| user.is_bot)
+        && !msg
+            .text()
+            .is_some_and(|text| text.trim_start().starts_with('/'))
+        && !msg.is_automatic_forward()
+}
+
+#[cfg(feature = "turso-ops")]
+pub(crate) fn staged_voice_ingress_candidate(
+    msg: &Message,
+    state: &AppState,
+) -> anyhow::Result<bool> {
+    if !state.archive_ingress.is_native()
+        || !state.config.voice.enabled
+        || !voice_chat_is_supported(msg, state)
+        || msg.is_automatic_forward()
         || msg
             .text()
             .is_some_and(|text| text.trim_start().starts_with('/'))
-        || msg.is_automatic_forward()
+        || VoiceMedia::from_message(msg).is_none()
+        || msg.chat.is_private()
+        || msg.id.0 <= 0
+        || msg.edit_date().is_some()
+        || msg.ephemeral_message_id.is_some()
+        || !msg
+            .from
+            .as_ref()
+            .is_some_and(|user| !user.is_bot && user.id.0 > 0 && i64::try_from(user.id.0).is_ok())
     {
-        return Ok(VoiceEnqueueOutcome::NotTriggered);
+        return Ok(false);
     }
-
-    transcribe_media_message(msg, state).await
+    anyhow::ensure!(
+        state.staged_voice_repo()?.is_some(),
+        "native voice queue not bound"
+    );
+    Ok(true)
 }
 
 pub async fn transcribe_reply(
@@ -67,6 +121,14 @@ pub async fn transcribe_reply(
     command_message: &Message,
     state: &AppState,
 ) -> anyhow::Result<VoiceEnqueueOutcome> {
+    #[cfg(feature = "turso-ops")]
+    if state.archive_ingress.is_native() {
+        return transcribe_staged_reply(command_message, state).await;
+    }
+    anyhow::ensure!(
+        !state.archive_ingress.is_native(),
+        "manual native voice not compiled"
+    );
     if !state.config.voice.enabled {
         send_voice_command_message(bot, command_message, "Расшифровка отключена.").await?;
         return Ok(VoiceEnqueueOutcome::NotTriggered);
@@ -93,6 +155,89 @@ pub async fn transcribe_reply(
     transcribe_media_message(reply, state).await
 }
 
+#[cfg(feature = "turso-ops")]
+pub(crate) fn staged_manual_voice_command_actor(
+    command: &Message,
+    state: &AppState,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !state.config.voice.auto_transcribe
+            && state.config.voice.enabled
+            && !command.chat.is_private()
+            && command.id.0 > 0
+            && command.edit_date().is_none()
+            && command.ephemeral_message_id.is_none()
+            && command
+                .from
+                .as_ref()
+                .is_some_and(|u| !u.is_bot && i64::try_from(u.id.0).is_ok_and(|id| id > 0))
+            && voice_chat_is_supported(command, state),
+        "unqualified native manual voice command"
+    );
+    anyhow::ensure!(
+        state.staged_voice_repo()?.is_some(),
+        "native voice queue not bound"
+    );
+    Ok(())
+}
+/// Explicit manual-only staged route: the original media must already
+/// have a durable authoritative archive row; nested untrusted or stale
+/// reply snapshots cannot create a new audio job.
+#[cfg(feature = "turso-ops")]
+async fn transcribe_staged_reply(
+    command: &Message,
+    state: &AppState,
+) -> anyhow::Result<VoiceEnqueueOutcome> {
+    staged_manual_voice_command_actor(command, state)?;
+    let repo = state
+        .staged_voice_repo()?
+        .ok_or_else(|| anyhow::anyhow!("native voice queue not bound"))?;
+    let reply = command
+        .reply_to_message()
+        .ok_or_else(|| anyhow::anyhow!("native manual voice requires media reply"))?;
+    anyhow::ensure!(
+        reply.chat.id == command.chat.id && staged_voice_ingress_candidate(reply, state)?,
+        "unqualified native manual voice reply"
+    );
+    let requested = VoiceMedia::from_message(reply)
+        .ok_or_else(|| anyhow::anyhow!("native reply missing voice media"))?;
+    anyhow::ensure!(
+        crate::features::voice::asr::staged_media_supported(&state.config, &requested),
+        "native Gemini manual reply requires qualified audio or video-note fallback"
+    );
+    let db = state
+        .native_archive_database()
+        .ok_or_else(|| anyhow::anyhow!("native archive not bound"))?;
+    let conn = db.connect()?;
+    let stored = read_staged_voice_source(&conn, &requested).await?;
+    drop(conn);
+    drop(db);
+    enqueue_media_message(&stored, repo).await
+}
+
+/// Same authoritative archived reply check for ordinary manual enqueue and
+/// the private transaction-linked selected receipt. No provider or wire call.
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn read_staged_voice_source(
+    conn: &turso::Connection,
+    requested: &VoiceMedia,
+) -> anyhow::Result<Message> {
+    let mut rows=conn.query("SELECT raw_json FROM telegram_messages WHERE chat_id=?1 AND message_id=?2 AND deleted_by_bot_at IS NULL AND spam_marked_at IS NULL",turso::params![requested.chat_id,i64::from(requested.message_id)]).await?;
+    let row = rows
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("native reply source not archived"))?;
+    let stored = crate::telegram::entities::deserialize_stored_message(serde_json::from_str(
+        &row.get::<String>(0)?,
+    )?)?;
+    anyhow::ensure!(
+        rows.next().await?.is_none()
+            && VoiceMedia::from_message(&stored).as_ref() == Some(&requested),
+        "native reply source revision mismatch"
+    );
+    drop(rows);
+    Ok(stored)
+}
 fn voice_chat_is_supported(msg: &Message, state: &AppState) -> bool {
     (msg.chat.is_private() && state.config.community.voice.private_enabled)
         || managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.voice)
@@ -117,55 +262,95 @@ async fn transcribe_media_message(
     msg: &Message,
     state: &AppState,
 ) -> anyhow::Result<VoiceEnqueueOutcome> {
+    enqueue_media_message(msg, &state.pool).await
+}
+
+async fn enqueue_media_message(
+    msg: &Message,
+    repo: &impl VoiceJobRepository,
+) -> anyhow::Result<VoiceEnqueueOutcome> {
     let Some(media) = VoiceMedia::from_message(msg) else {
         return Ok(VoiceEnqueueOutcome::NotTriggered);
     };
 
-    let Some(job_id) = enqueue_voice_job(&state.pool, &media).await? else {
-        tracing::debug!(
-            chat_id = media.chat_id,
-            message_id = media.message_id,
-            "voice transcription job already exists; duplicate update was not enqueued"
-        );
-        return Ok(VoiceEnqueueOutcome::AlreadyPresent);
-    };
-    Ok(VoiceEnqueueOutcome::Enqueued { job_id })
+    VoiceQueue::new(repo).enqueue(&media).await
 }
 
 pub async fn process_next_voice_job(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
 ) -> anyhow::Result<bool> {
-    let recovered = recover_expired_voice_deliveries(&state.pool).await?;
-    if recovered > 0 {
-        tracing::warn!(count = recovered, "recovered expired voice delivery leases");
+    process_next_selected_voice_job_with_execution(bot, state, &AsrExecution::Production).await
+}
+async fn process_next_selected_voice_job_with_execution(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &AppState,
+    execution: &AsrExecution,
+) -> anyhow::Result<bool> {
+    if state.archive_ingress.is_native() {
+        #[cfg(feature = "turso-ops")]
+        if let Some(repo) = state.staged_voice_repo()? {
+            return process_next_voice_job_with_execution(bot, state, repo, execution).await;
+        }
+        anyhow::bail!("native voice worker not bound");
     }
-    let Some(job) = claim_next_voice_job(&state.pool).await? else {
+    process_next_voice_job_with_execution(bot, state, &state.pool, execution).await
+}
+async fn process_next_voice_job_with_execution<R: VoiceJobRepository>(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &AppState,
+    repo: &R,
+    execution: &AsrExecution,
+) -> anyhow::Result<bool> {
+    let Some(claim) = VoiceQueue::new(repo).poll().await?.claim else {
         return Ok(false);
     };
-    let queue_latency_seconds = chrono::Utc::now()
-        .signed_duration_since(job.created_at)
-        .num_seconds()
-        .max(0);
-    tracing::info!(
-        job_id = job.id,
-        queue_latency_seconds,
-        "claimed voice transcription job"
-    );
-    let media = job.media()?;
-    crate::telegram::archive::scope(state, process_claimed_voice_job(bot, state, job, media))
-        .await?;
+    crate::telegram::archive::scope(
+        state,
+        process_claimed_voice_job(bot, state, claim, execution),
+    )
+    .await?;
     Ok(true)
 }
 
 async fn process_claimed_voice_job(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
-    job: VoiceJob,
-    media: VoiceMedia,
+    claim: ClaimedVoiceJob<'_, impl VoiceJobRepository>,
+    execution: &AsrExecution,
 ) -> anyhow::Result<()> {
+    let ClaimedVoiceJob { repo, job, media } = claim;
+    if state.archive_ingress.is_native()
+        && (!job.user_id.is_some_and(|id| id > 0)
+            || job.message_id <= 0
+            || job.progress_message_id.is_some_and(|id| id <= 0))
+    {
+        mark_voice_job_failed(
+            repo,
+            &job,
+            "unsupported_native_voice_source",
+            "native stage requires addressable public media and a positive author",
+        )
+        .await?;
+        return Ok(());
+    }
+    #[cfg(feature = "turso-ops")]
+    if state.archive_ingress.is_native()
+        && !crate::features::voice::asr::staged_media_supported(&state.config, &media)
+    {
+        mark_voice_job_failed(
+            repo,
+            &job,
+            "unsupported_native_voice_source",
+            "native Gemini source or MIME fallback not qualified",
+        )
+        .await?;
+        return Ok(());
+    }
     if let Err(skip) = validate_media(&media, &state.config) {
-        let progress_message_id = ensure_progress_message(bot, &state.pool, &job).await?;
+        let Some(progress_message_id) = ensure_progress_message(bot, repo, &job).await? else {
+            return Ok(());
+        };
         // Send first, fence, then mark terminal: an unarchived edit must
         // not leave a terminal job hiding the archive gap. On fence
         // failure the job stays claimed and is retried after lease expiry
@@ -186,7 +371,7 @@ async fn process_claimed_voice_job(
         }
         let Ok(transition) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            mark_voice_job_failed(&state.pool, &job, "validation_failed", &skip.user_message()),
+            mark_voice_job_failed(repo, &job, "validation_failed", &skip.user_message()),
         )
         .await
         else {
@@ -202,8 +387,20 @@ async fn process_claimed_voice_job(
         return Ok(());
     }
 
-    let progress_message_id = ensure_progress_message(bot, &state.pool, &job).await?;
-    if let Err(failure) = process_voice_job(bot, state, &job, &media, progress_message_id).await {
+    let Some(progress_message_id) = ensure_progress_message(bot, repo, &job).await? else {
+        return Ok(());
+    };
+    if let Err(failure) = process_voice_job(
+        bot,
+        state,
+        repo,
+        &job,
+        &media,
+        progress_message_id,
+        execution,
+    )
+    .await
+    {
         if matches!(failure, VoiceProcessingFailure::LeaseLost) {
             tracing::warn!(job_id = job.id, "voice transcription lease was lost");
             return Ok(());
@@ -222,7 +419,7 @@ async fn process_claimed_voice_job(
             let Ok(result) = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 mark_voice_job_delivery_unknown(
-                    &state.pool,
+                    repo,
                     &job,
                     "Telegram delivery or DB finalization outcome is unknown",
                 ),
@@ -279,17 +476,16 @@ async fn process_claimed_voice_job(
                 return Ok(());
             }
         }
-        let Ok(transition) = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            mark_voice_job_retry_or_failed(
-                &state.pool,
-                &job,
-                failure.error_kind(),
-                failure
-                    .user_message()
-                    .unwrap_or("voice transcription failed"),
-            ),
-        )
+        let Ok(transition) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let message = failure
+                .user_message()
+                .unwrap_or("voice transcription failed");
+            if matches!(failure, VoiceProcessingFailure::UnsupportedProjection) {
+                mark_voice_job_failed(repo, &job, failure.error_kind(), message).await
+            } else {
+                mark_voice_job_retry_or_failed(repo, &job, failure.error_kind(), message).await
+            }
+        })
         .await
         else {
             tracing::error!(
@@ -308,23 +504,56 @@ async fn process_claimed_voice_job(
 
 async fn ensure_progress_message(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    pool: &sqlx::PgPool,
+    repo: &impl VoiceJobRepository,
     job: &VoiceJob,
-) -> anyhow::Result<MessageId> {
+) -> anyhow::Result<Option<MessageId>> {
     if let Some(message_id) = job.progress_message_id {
-        return Ok(MessageId(message_id));
+        anyhow::ensure!(message_id > 0, "stored voice preview is not addressable");
+        return Ok(Some(MessageId(message_id)));
     }
-    let progress = crate::telegram::service_messages::send_preview(
-        bot,
-        ChatId(job.chat_id),
-        MessageId(job.message_id),
-        "Расшифровка…",
-    )
-    .await?;
-    if !save_progress_message(pool, job, progress.id.0).await? {
-        anyhow::bail!("voice transcription lease lost while saving progress message");
+    // Durable boundary before the initial irreversible preview send.
+    // Cancellation or a failed confirmation write leaves preview_sending;
+    // recovery converts it to uncertainty instead of a replacement send.
+    if !repo.begin_voice_preview(job).await? {
+        return Ok(None);
     }
-    Ok(progress.id)
+    let effect = classify_request_result(
+        crate::telegram::service_messages::send_preview(
+            bot,
+            ChatId(job.chat_id),
+            MessageId(job.message_id),
+            "Расшифровка…",
+        )
+        .await,
+    );
+    let failure = match effect {
+        DeliveryEffect::Confirmed(progress)
+            if progress.id.0 > 0 && progress.chat.id.0 == job.chat_id =>
+        {
+            if !save_progress_message(repo, job, progress.id.0).await? {
+                tracing::warn!(
+                    job_id = job.id,
+                    "voice preview acknowledgment lost its ownership"
+                );
+                return Ok(None);
+            }
+            return Ok(Some(progress.id));
+        }
+        DeliveryEffect::NotAttempted(failure) | DeliveryEffect::Rejected(failure) => {
+            VoicePreviewFailure::KnownRejected {
+                retry_after_seconds: failure.retry_after_seconds,
+            }
+        }
+        DeliveryEffect::Confirmed(_) | DeliveryEffect::Unknown(_) => VoicePreviewFailure::Unknown,
+    };
+    let transition = repo.resolve_voice_preview_failure(job, failure).await?;
+    tracing::warn!(
+        job_id = job.id,
+        ?failure,
+        ?transition,
+        "voice preview delivery not confirmed"
+    );
+    Ok(None)
 }
 
 #[derive(Clone, Copy)]
@@ -332,6 +561,7 @@ enum VoiceProcessingFailure {
     Download,
     Asr,
     Cleanup,
+    UnsupportedProjection,
     DeliveryRejected,
     DeliveryUnknown,
     LeaseLost,
@@ -347,6 +577,7 @@ impl VoiceProcessingFailure {
             Self::Download => "download_failed",
             Self::Asr => "asr_failed",
             Self::Cleanup => "cleanup_failed",
+            Self::UnsupportedProjection => "unsupported_native_voice_projection",
             Self::DeliveryRejected => "delivery_rejected",
             Self::DeliveryUnknown => "delivery_unknown",
             Self::LeaseLost => "lease_lost",
@@ -361,6 +592,7 @@ impl VoiceProcessingFailure {
                 "Не смог расшифровать запись: сервис распознавания временно недоступен. Попробуйте позже.",
             ),
             Self::Cleanup => Some("Не смог подготовить расшифровку. Попробуйте позже."),
+            Self::UnsupportedProjection => Some("Этот формат расшифровки пока недоступен."),
             Self::DeliveryRejected | Self::DeliveryUnknown => None,
             Self::LeaseLost | Self::Storage => None,
         }
@@ -406,11 +638,13 @@ impl From<VoiceDeliveryFailure> for VoiceProcessingFailure {
 async fn process_voice_job(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
+    repo: &impl VoiceJobRepository,
     job: &VoiceJob,
     media: &VoiceMedia,
     progress_message_id: MessageId,
+    execution: &AsrExecution,
 ) -> Result<(), VoiceProcessingFailure> {
-    mark_voice_job_phase(&state.pool, job, VoiceJobPhase::Downloading)
+    mark_voice_job_phase(repo, job, VoiceJobPhase::Downloading)
         .await
         .map_err(|_| VoiceProcessingFailure::Storage)?
         .then_some(())
@@ -433,21 +667,22 @@ async fn process_voice_job(
             "downloaded media file for transcription"
         );
 
-        mark_voice_job_phase(&state.pool, job, VoiceJobPhase::Transcribing)
+        mark_voice_job_phase(repo, job, VoiceJobPhase::Transcribing)
             .await
             .map_err(|_| VoiceProcessingFailure::Storage)?
             .then_some(())
             .ok_or(VoiceProcessingFailure::LeaseLost)?;
-        transcribe_audio_with_shadow(
-            &state.config,
-            &downloaded.path,
-            &downloaded.filename,
-            downloaded.mime_type.as_deref(),
-        )
-        .await
-        .map_err(|_| VoiceProcessingFailure::Asr)?
+        execution
+            .transcribe(
+                &state.config,
+                &downloaded.path,
+                &downloaded.filename,
+                downloaded.mime_type.as_deref(),
+            )
+            .await
+            .map_err(|_| VoiceProcessingFailure::Asr)?
     };
-    save_asr_result(&state.pool, job, &transcript, &alternatives)
+    save_asr_result(repo, job, &transcript, &alternatives)
         .await
         .map_err(|_| VoiceProcessingFailure::Storage)?
         .then_some(())
@@ -465,9 +700,9 @@ async fn process_voice_job(
         .map_err(|_| VoiceProcessingFailure::Cleanup)?;
         if !crate::telegram::archive::committed().await {
             tracing::error!("voice no-speech edit confirmed without archive commit");
-            return Err(VoiceProcessingFailure::DeliveryUnknown);
+            return Err(VoiceProcessingFailure::Storage);
         }
-        mark_voice_job_skipped(&state.pool, job, NO_SPEECH_MESSAGE)
+        mark_voice_job_skipped(repo, job, NO_SPEECH_MESSAGE)
             .await
             .map_err(|_| VoiceProcessingFailure::Storage)?
             .then_some(())
@@ -475,7 +710,7 @@ async fn process_voice_job(
         return Ok(());
     }
 
-    mark_voice_job_phase(&state.pool, job, VoiceJobPhase::Cleaning)
+    mark_voice_job_phase(repo, job, VoiceJobPhase::Cleaning)
         .await
         .map_err(|_| VoiceProcessingFailure::Storage)?
         .then_some(())
@@ -484,34 +719,39 @@ async fn process_voice_job(
         .await
         .map_err(|_| VoiceProcessingFailure::Cleanup)?;
     let rendered = render_transcript(&cleanup.transcript, &state.config);
-    mark_voice_job_phase(&state.pool, job, VoiceJobPhase::Delivering)
+    if state.archive_ingress.is_native()
+        && !state.config.voice.send_full_file
+        && !matches!(&rendered, RenderedTranscript::Message { .. })
+    {
+        return Err(VoiceProcessingFailure::UnsupportedProjection);
+    }
+    mark_voice_job_phase(repo, job, VoiceJobPhase::Delivering)
         .await
         .map_err(|_| VoiceProcessingFailure::Storage)?
         .then_some(())
         .ok_or(VoiceProcessingFailure::LeaseLost)?;
-    let sent = send_rendered_transcript(
+    let journal = TrackedDocumentDelivery { repo, job };
+    let sent = send_rendered_transcript_tracked(
         bot,
         &BotTelegramSendPort::new(bot),
         ChatId(media.chat_id),
         MessageId(media.message_id),
         progress_message_id,
         &rendered,
+        Some(&journal),
     )
     .await
     .map_err(VoiceProcessingFailure::from)?;
-    if !crate::telegram::archive::committed().await {
+    if !sent.archive_checked && !crate::telegram::archive::committed().await {
         tracing::error!("voice delivery confirmed without archive commit");
         return Err(VoiceProcessingFailure::DeliveryUnknown);
     }
-    match save_voice_result(
-        &state.pool,
-        job,
-        &cleanup,
-        &sent.html,
-        sent.file_id.as_deref(),
-    )
-    .await
-    {
+    let saved = save_voice_result(repo, job, &cleanup, &sent.html, sent.file_id.as_deref()).await;
+    #[cfg(test)]
+    crate::telegram::archive::probe::record(crate::telegram::archive::probe::Event::FinalSave(
+        (&saved).into(),
+    ));
+    match saved {
         Ok(true) => {}
         Ok(false) | Err(_) => return Err(VoiceProcessingFailure::DeliveryUnknown),
     }
@@ -560,6 +800,27 @@ fn normalize_asr_text(text: &str) -> String {
 struct SentRenderedTranscript {
     html: String,
     file_id: Option<String>,
+    // Native archive::committed consumes the current batch acknowledgment.
+    // A verified document receipt has already crossed its own fence.
+    archive_checked: bool,
+}
+#[async_trait::async_trait]
+trait DocumentDeliveryJournal: Sync {
+    async fn begin(&self) -> anyhow::Result<bool>;
+    async fn resolve(&self, outcome: super::repo::VoiceFileOutcome<'_>) -> anyhow::Result<bool>;
+}
+struct TrackedDocumentDelivery<'a, R: VoiceJobRepository> {
+    repo: &'a R,
+    job: &'a VoiceJob,
+}
+#[async_trait::async_trait]
+impl<R: VoiceJobRepository> DocumentDeliveryJournal for TrackedDocumentDelivery<'_, R> {
+    async fn begin(&self) -> anyhow::Result<bool> {
+        self.repo.begin_voice_file(self.job).await
+    }
+    async fn resolve(&self, outcome: super::repo::VoiceFileOutcome<'_>) -> anyhow::Result<bool> {
+        self.repo.resolve_voice_file(self.job, outcome).await
+    }
 }
 
 async fn edit_transcription_message(
@@ -575,6 +836,7 @@ async fn edit_transcription_message(
     Ok(())
 }
 
+#[cfg(test)]
 async fn send_rendered_transcript(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     send_port: &impl TelegramSendPort,
@@ -582,6 +844,26 @@ async fn send_rendered_transcript(
     source_message_id: MessageId,
     progress_message_id: MessageId,
     rendered: &RenderedTranscript,
+) -> Result<SentRenderedTranscript, VoiceDeliveryFailure> {
+    send_rendered_transcript_tracked(
+        bot,
+        send_port,
+        chat_id,
+        source_message_id,
+        progress_message_id,
+        rendered,
+        None,
+    )
+    .await
+}
+async fn send_rendered_transcript_tracked(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    send_port: &impl TelegramSendPort,
+    chat_id: ChatId,
+    source_message_id: MessageId,
+    progress_message_id: MessageId,
+    rendered: &RenderedTranscript,
+    journal: Option<&dyn DocumentDeliveryJournal>,
 ) -> Result<SentRenderedTranscript, VoiceDeliveryFailure> {
     match rendered {
         RenderedTranscript::Message { html } => {
@@ -593,6 +875,7 @@ async fn send_rendered_transcript(
             Ok(SentRenderedTranscript {
                 html: html.clone(),
                 file_id: None,
+                archive_checked: false,
             })
         }
         RenderedTranscript::RichMessage { html, fallback } => {
@@ -606,7 +889,7 @@ async fn send_rendered_transcript(
             .map_err(|error| {
                 classify_voice_delivery_effect(&classify_request_result::<()>(Err(error)))
             })?;
-            send_rich_transcript_with_fallback(
+            send_rich_transcript_with_fallback_tracked(
                 bot,
                 send_port,
                 chat_id,
@@ -614,6 +897,7 @@ async fn send_rendered_transcript(
                 progress_message_id,
                 html,
                 fallback,
+                journal,
             )
             .await
         }
@@ -635,12 +919,14 @@ async fn send_rendered_transcript(
                 source_message_id,
                 progress_message_id,
                 rendered,
+                journal,
             )
             .await
         }
     }
 }
 
+#[cfg(test)]
 async fn send_rich_transcript_with_fallback(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     send_port: &impl TelegramSendPort,
@@ -649,6 +935,28 @@ async fn send_rich_transcript_with_fallback(
     progress_message_id: MessageId,
     html: &str,
     fallback: &RenderedTranscript,
+) -> Result<SentRenderedTranscript, VoiceDeliveryFailure> {
+    send_rich_transcript_with_fallback_tracked(
+        bot,
+        send_port,
+        chat_id,
+        source_message_id,
+        progress_message_id,
+        html,
+        fallback,
+        None,
+    )
+    .await
+}
+async fn send_rich_transcript_with_fallback_tracked(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    send_port: &impl TelegramSendPort,
+    chat_id: ChatId,
+    source_message_id: MessageId,
+    progress_message_id: MessageId,
+    html: &str,
+    fallback: &RenderedTranscript,
+    journal: Option<&dyn DocumentDeliveryJournal>,
 ) -> Result<SentRenderedTranscript, VoiceDeliveryFailure> {
     let effect = match normalize_rich_text(html.to_owned()) {
         Ok(bounded_html) => {
@@ -663,6 +971,7 @@ async fn send_rich_transcript_with_fallback(
         DeliveryEffect::Confirmed(_) => Ok(SentRenderedTranscript {
             html: html.to_owned(),
             file_id: None,
+            archive_checked: false,
         }),
         effect => match classify_voice_delivery_effect(&effect) {
             VoiceDeliveryFailure::PayloadRejected => {
@@ -673,6 +982,7 @@ async fn send_rich_transcript_with_fallback(
                     source_message_id,
                     progress_message_id,
                     fallback,
+                    journal,
                 )
                 .await
             }
@@ -689,6 +999,7 @@ async fn send_regular_transcript(
     source_message_id: MessageId,
     progress_message_id: MessageId,
     rendered: &RenderedTranscript,
+    journal: Option<&dyn DocumentDeliveryJournal>,
 ) -> Result<SentRenderedTranscript, VoiceDeliveryFailure> {
     match rendered {
         RenderedTranscript::Message { html } => {
@@ -702,6 +1013,7 @@ async fn send_regular_transcript(
             Ok(SentRenderedTranscript {
                 html: html.clone(),
                 file_id: None,
+                archive_checked: false,
             })
         }
         RenderedTranscript::MessageAndFile {
@@ -713,15 +1025,65 @@ async fn send_regular_transcript(
                 .send_html_reply(chat_id, source_message_id, html.clone())
                 .await
             {
-                DeliveryEffect::Confirmed(_) => {}
+                DeliveryEffect::Confirmed(ack) => {
+                    if journal.is_some()
+                        && (ack.id.0 <= 0
+                            || ack.chat.id != chat_id
+                            || !ack
+                                .reply_to_message()
+                                .is_some_and(|r| r.id == source_message_id && r.chat.id == chat_id))
+                    {
+                        return Err(VoiceDeliveryFailure::Unknown);
+                    }
+                }
                 effect => return Err(classify_voice_delivery_effect(&effect)),
+            }
+            // Fallback text already reached Telegram. Even definite file
+            // rejection must not restart this multi-effect delivery; begin
+            // the document fence only after the prior archive receipt.
+            if let Some(journal) = journal {
+                if !crate::telegram::archive::committed().await
+                    || !journal.begin().await.unwrap_or(false)
+                {
+                    return Err(VoiceDeliveryFailure::Unknown);
+                }
             }
             let sent = send_port
                 .send_document_reply(chat_id, source_message_id, filename.clone(), body.clone())
                 .await;
+            #[cfg(test)]
+            crate::telegram::archive::probe::record(
+                crate::telegram::archive::probe::Event::DocumentEffect(sent.certainty()),
+            );
             let sent = match sent {
                 DeliveryEffect::Confirmed(sent) => sent,
                 effect => {
+                    if let Some(journal) = journal {
+                        let outcome = match effect {
+                            DeliveryEffect::Rejected(_) | DeliveryEffect::NotAttempted(_) => {
+                                super::repo::VoiceFileOutcome::Rejected
+                            }
+                            _ => super::repo::VoiceFileOutcome::Unknown,
+                        };
+                        let resolved = journal.resolve(outcome).await;
+                        #[cfg(test)]
+                        crate::telegram::archive::probe::record(
+                            crate::telegram::archive::probe::Event::DocumentResolve {
+                                certainty: if matches!(
+                                    &effect,
+                                    DeliveryEffect::Rejected(_) | DeliveryEffect::NotAttempted(_)
+                                ) {
+                                    crate::telegram::delivery::DeliveryCertainty::Rejected
+                                } else {
+                                    crate::telegram::delivery::DeliveryCertainty::Unknown
+                                },
+                                transition: (&resolved).into(),
+                            },
+                        );
+                        if !resolved.unwrap_or(false) {
+                            return Err(VoiceDeliveryFailure::Unknown);
+                        }
+                    }
                     tracing::warn!(
                         certainty = ?effect.certainty(),
                         chat_id = chat_id.0,
@@ -741,9 +1103,57 @@ async fn send_regular_transcript(
                     return Err(VoiceDeliveryFailure::Unknown);
                 }
             };
+            let file_id = sent.document().map(|document| document.file.id.to_string());
+            if let Some(journal) = journal {
+                let valid = sent.id.0 > 0
+                    && sent.chat.id == chat_id
+                    && sent
+                        .reply_to_message()
+                        .is_some_and(|r| r.id == source_message_id && r.chat.id == chat_id)
+                    && sent
+                        .document()
+                        .is_some_and(|doc| doc.file_name.as_deref() == Some(filename.as_str()))
+                    && file_id.as_ref().is_some_and(|id| !id.is_empty());
+                let archived = valid && crate::telegram::archive::committed().await;
+                #[cfg(test)]
+                crate::telegram::archive::probe::record(
+                    crate::telegram::archive::probe::Event::DocumentAck { valid, archived },
+                );
+                if !archived {
+                    let resolved = journal
+                        .resolve(super::repo::VoiceFileOutcome::Unknown)
+                        .await;
+                    #[cfg(test)]
+                    crate::telegram::archive::probe::record(
+                        crate::telegram::archive::probe::Event::DocumentResolve {
+                            certainty: crate::telegram::delivery::DeliveryCertainty::Unknown,
+                            transition: (&resolved).into(),
+                        },
+                    );
+                    let _ = resolved;
+                    return Err(VoiceDeliveryFailure::Unknown);
+                }
+                let resolved = journal
+                    .resolve(super::repo::VoiceFileOutcome::Confirmed {
+                        message_id: sent.id.0,
+                        file_id: file_id.as_deref().unwrap(),
+                    })
+                    .await;
+                #[cfg(test)]
+                crate::telegram::archive::probe::record(
+                    crate::telegram::archive::probe::Event::DocumentResolve {
+                        certainty: crate::telegram::delivery::DeliveryCertainty::Confirmed,
+                        transition: (&resolved).into(),
+                    },
+                );
+                if !resolved.unwrap_or(false) {
+                    return Err(VoiceDeliveryFailure::Unknown);
+                }
+            }
             Ok(SentRenderedTranscript {
                 html: html.clone(),
-                file_id: sent.document().map(|document| document.file.id.to_string()),
+                file_id,
+                archive_checked: journal.is_some(),
             })
         }
         RenderedTranscript::RichMessage { .. } => Err(VoiceDeliveryFailure::Rejected),
@@ -760,6 +1170,15 @@ pub fn spawn_transcription_worker(
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     state: AppState,
 ) {
+    spawn_transcription_worker_with_execution(supervisor, bot, state, AsrExecution::Production);
+}
+
+fn spawn_transcription_worker_with_execution(
+    supervisor: &mut WorkerSupervisor,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    state: AppState,
+    execution: AsrExecution,
+) {
     if !state.config.voice.enabled {
         return;
     }
@@ -768,7 +1187,8 @@ pub fn spawn_transcription_worker(
             WorkerSpec::new(WorkerId::VoiceTranscription, VOICE_TRANSCRIPTION_POLL),
             shutdown,
             || async {
-                match process_next_voice_job(&bot, &state).await {
+                match process_next_selected_voice_job_with_execution(&bot, &state, &execution).await
+                {
                     Ok(true) => PollOutcome::Processed,
                     Ok(false) => PollOutcome::Idle,
                     Err(_) => PollOutcome::Failed("claim_or_process_failed"),
@@ -1236,3 +1656,12 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "pipeline/runtime_tests.rs"]
+mod runtime_tests;
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso", feature = "ask"))]
+pub(crate) use runtime_tests::{
+    CursedVoiceFixture, exercise_composed_voice, exercise_composed_voice_for_reverse,
+    exercise_cursed_local_voice,
+};

@@ -1,3 +1,4 @@
+use anyhow::Context;
 use sqlx::types::chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 
@@ -18,7 +19,7 @@ pub(crate) const MAX_RESULT_LIMIT: i64 = 100;
 pub(crate) const MAX_SEARCH_OFFSET: i64 = 10_000;
 const MAX_CONTEXT_MESSAGES: i64 = 5;
 
-fn bounded_context_window(value: i64) -> i32 {
+pub(crate) fn bounded_context_window(value: i64) -> i32 {
     value.clamp(0, MAX_CONTEXT_MESSAGES) as i32
 }
 
@@ -26,11 +27,11 @@ fn bounded_context_window(value: i64) -> i32 {
 pub fn fuzz_bounded_context_window(value: i64) -> i32 {
     bounded_context_window(value)
 }
-const MAX_MESSAGE_PREVIEW_CHARS: usize = 4_096;
+pub(crate) const MAX_MESSAGE_PREVIEW_CHARS: usize = 4_096;
 // Семантические кандидаты — приблизительная подсказка, а не второй полный
 // набор совпадений. Слабые cosine-совпадения не должны раздувать total_count.
-const MAX_SEMANTIC_CANDIDATES: i64 = 1_000;
-const MIN_SEMANTIC_RELEVANCE: f32 = 0.60;
+pub(crate) const MAX_SEMANTIC_CANDIDATES: i64 = 1_000;
+pub(crate) const MIN_SEMANTIC_RELEVANCE: f32 = 0.60;
 const SEMANTIC_HNSW_EF_SEARCH: &str = "200";
 const SEMANTIC_HNSW_ITERATIVE_SCAN: &str = "strict_order";
 
@@ -279,6 +280,7 @@ struct SearchPageRow {
     created_at: Option<DateTime<Utc>>,
     relevance: Option<f32>,
     total_count: i64,
+    semantic_diagnostics: Option<serde_json::Value>,
 }
 
 #[derive(FromRow)]
@@ -332,18 +334,184 @@ pub async fn search_messages(
     search_messages_with_semantic(pool, chat_id, request, None).await
 }
 
+/// A query vector validated once and shared verbatim by PG and staging Turso.
+/// The textual pgvector wire representation is derived from these same f32s.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedSemantic {
+    pub model: String,
+    #[cfg_attr(not(feature = "search-turso"), allow(dead_code))]
+    pub vector: Vec<f32>,
+    literal: String,
+}
+impl PreparedSemantic {
+    pub(crate) fn new(model: String, vector: Vec<f32>) -> anyhow::Result<Self> {
+        let literal = pgvector_literal_for_dimensions(&vector, CHAT_EMBEDDING_DIMENSIONS)?;
+        anyhow::ensure!(!model.is_empty(), "empty semantic model identity");
+        anyhow::ensure!(
+            vector.iter().any(|value| *value != 0.0),
+            "zero semantic query vector"
+        );
+        Ok(Self {
+            model,
+            vector,
+            literal,
+        })
+    }
+}
+#[derive(Clone, Debug, serde::Deserialize)]
+#[cfg_attr(not(feature = "search-turso"), allow(dead_code))]
+pub(crate) struct SemanticCandidate {
+    pub message_id: i32,
+    pub score: f64,
+}
+#[cfg_attr(not(feature = "search-turso"), allow(dead_code))]
+pub(crate) struct SemanticTrace {
+    pub query: PreparedSemantic,
+    pub candidates: Vec<SemanticCandidate>,
+}
+pub(crate) struct CapturedSearch {
+    pub page: MessageSearchPage,
+    #[cfg_attr(not(feature = "search-turso"), allow(dead_code))]
+    pub semantic: Option<SemanticTrace>,
+}
+
 pub async fn search_messages_with_semantic(
     pool: &PgPool,
     chat_id: i64,
     request: &MessageSearchRequest,
     semantic_config: Option<&SemanticSearchConfig>,
 ) -> anyhow::Result<MessageSearchPage> {
+    Ok(
+        search_messages_with_semantic_capture(pool, chat_id, request, semantic_config, false)
+            .await?
+            .page,
+    )
+}
+
+pub(crate) async fn search_messages_with_semantic_capture(
+    pool: &PgPool,
+    chat_id: i64,
+    request: &MessageSearchRequest,
+    semantic_config: Option<&SemanticSearchConfig>,
+    capture: bool,
+) -> anyhow::Result<CapturedSearch> {
+    let prepared = prepare_search_semantic(semantic_config, request).await?;
+    search_messages_prepared(pool, chat_id, request, prepared, capture).await
+}
+
+/// The exact existing PG search using an already prepared vector; enables
+/// provider-free tests and optional observation of the actual semantic CTE.
+pub(crate) async fn search_messages_prepared(
+    pool: &PgPool,
+    chat_id: i64,
+    request: &MessageSearchRequest,
+    prepared: Option<PreparedSemantic>,
+    capture: bool,
+) -> anyhow::Result<CapturedSearch> {
+    search_messages_prepared_inner(
+        pool,
+        chat_id,
+        request,
+        prepared,
+        capture,
+        #[cfg(all(test, feature = "search-turso"))]
+        None,
+    )
+    .await
+}
+
+/// Private offline diagnostic; production has no plan override or EXPLAIN path.
+#[cfg(all(test, feature = "search-turso"))]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SemanticPlanAggregate {
+    pub semantic_ctes: usize,
+    pub seq_scans: usize,
+    pub index_scans: usize,
+    pub hnsw_scans: usize,
+    pub sorts: usize,
+}
+
+#[cfg(all(test, feature = "search-turso"))]
+pub(crate) fn semantic_plan_aggregate(plan: &serde_json::Value) -> SemanticPlanAggregate {
+    fn walk(value: &serde_json::Value, inside: bool, out: &mut SemanticPlanAggregate) {
+        if let Some(items) = value.as_array() {
+            for item in items {
+                walk(item, inside, out);
+            }
+        } else if let Some(node) = value.as_object() {
+            let is_semantic = node.get("Subplan Name").and_then(|v| v.as_str())
+                == Some("CTE semantic_candidates");
+            out.semantic_ctes += usize::from(is_semantic);
+            let inside = inside || is_semantic;
+            if inside {
+                let kind = node
+                    .get("Node Type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                out.seq_scans += usize::from(kind == "Seq Scan");
+                out.index_scans += usize::from(kind.contains("Index") || kind.contains("Bitmap"));
+                out.sorts += usize::from(kind == "Sort" || kind == "Incremental Sort");
+                out.hnsw_scans += usize::from(
+                    node.get("Index Name").and_then(|v| v.as_str())
+                        == Some("telegram_message_embeddings_gemma2_ready_hnsw_idx"),
+                );
+            }
+            for value in node.values() {
+                walk(value, inside, out);
+            }
+        }
+    }
+    let mut out = SemanticPlanAggregate::default();
+    walk(plan, false, &mut out);
+    out
+}
+
+#[cfg(all(test, feature = "search-turso"))]
+pub(crate) async fn search_messages_prepared_with_plan(
+    pool: &PgPool,
+    chat_id: i64,
+    request: &MessageSearchRequest,
+    prepared: PreparedSemantic,
+    exact: bool,
+) -> anyhow::Result<(CapturedSearch, SemanticPlanAggregate)> {
+    let mut plan = SemanticPlanAggregate::default();
+    let result = search_messages_prepared_inner(
+        pool,
+        chat_id,
+        request,
+        Some(prepared),
+        true,
+        Some((exact, &mut plan)),
+    )
+    .await?;
+    Ok((result, plan))
+}
+
+async fn search_messages_prepared_inner(
+    pool: &PgPool,
+    chat_id: i64,
+    request: &MessageSearchRequest,
+    prepared: Option<PreparedSemantic>,
+    capture: bool,
+    #[cfg(all(test, feature = "search-turso"))] mut diagnostic: Option<(
+        bool,
+        &mut SemanticPlanAggregate,
+    )>,
+) -> anyhow::Result<CapturedSearch> {
     let query = normalized_query(&request.query)?;
     let ts_query = full_text_query(&query, &request.match_mode);
     let whole_word_pattern = whole_word_pattern(&query);
-    let query_embedding = query_embedding(semantic_config, request, &query).await?;
-    let query_embedding = query_embedding.as_deref();
+    let query_embedding = prepared.as_ref().map(|query| query.literal.as_str());
     let mut transaction = pool.begin().await?;
+    #[cfg(all(test, feature = "search-turso"))]
+    if let Some((exact, _)) = diagnostic.as_ref() {
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *transaction)
+            .await?;
+        if *exact {
+            sqlx::query("SELECT set_config('enable_indexscan','off',true),set_config('enable_indexonlyscan','off',true),set_config('enable_bitmapscan','off',true),set_config('enable_seqscan','on',true)").execute(&mut *transaction).await?;
+        }
+    }
     if query_embedding.is_some() {
         sqlx::query(
             "select set_config('hnsw.ef_search', $1, true), set_config('hnsw.iterative_scan', $2, true)",
@@ -353,9 +521,10 @@ pub async fn search_messages_with_semantic(
             .execute(&mut *transaction)
             .await?;
     }
-    macro_rules! search_page_sql {
-        ($semantic_candidates:literal) => {
+    macro_rules! search_page_sql_with_prefix {
+        ($prefix:literal, $semantic_candidates:literal) => {
             concat!(
+                $prefix,
                 "\n        with semantic_candidates as materialized (",
                 $semantic_candidates,
                 r#"
@@ -509,7 +678,12 @@ pub async fn search_messages_with_semantic(
             page.reply_to_message_id,
             page.created_at,
             page.relevance,
-            total.total_count
+            total.total_count,
+            case when $32::boolean then coalesce((
+                select jsonb_agg(jsonb_build_object('message_id',message_id,'score',semantic_relevance)
+                    order by semantic_relevance desc,message_id desc)
+                from semantic_candidates where semantic_relevance >= $29
+            ),'[]'::jsonb) else NULL::jsonb end as semantic_diagnostics
         from (
             select count(*)::bigint as total_count
             from matched
@@ -544,11 +718,23 @@ pub async fn search_messages_with_semantic(
         };
     }
 
+    // Both strings are compile-time literals from the same semantic SQL.
+    // In production the static EXPLAIN string is not compiled into this path.
+    macro_rules! search_page_sql {
+        ($semantic_candidates:literal) => {{
+            (
+                search_page_sql_with_prefix!("", $semantic_candidates),
+                #[cfg(all(test, feature = "search-turso"))]
+                search_page_sql_with_prefix!("EXPLAIN (FORMAT JSON) ", $semantic_candidates),
+            )
+        }};
+    }
+
     // PostgreSQL checks privileges for every referenced relation even if
     // a parameter would make the semantic CTE empty. Use a typed empty
     // relation when no embedding is available, not the private table.
     // The casts retain the fixed parameter types in both SQL statements.
-    let sql = if query_embedding.is_some() {
+    let statements = if query_embedding.is_some() {
         search_page_sql!(
             r#"
             select
@@ -615,64 +801,120 @@ pub async fn search_messages_with_semantic(
             where false and $26::vector is null and $27::text is null and $28::bigint is null"#
         )
     };
-    let rows = sqlx::query_as::<_, SearchPageRow>(sql)
-        .bind(chat_id)
-        .bind(&ts_query)
-        .bind(&query)
-        .bind(&whole_word_pattern)
-        .bind(request.user_id)
-        .bind(request.date_from)
-        .bind(request.date_to)
-        .bind(request.reply_to_message_id)
-        .bind(request.has_links)
-        .bind(request.has_media)
-        .bind(request.has_photo)
-        .bind(request.has_video)
-        .bind(request.has_document)
-        .bind(request.has_audio)
-        .bind(request.has_voice)
-        .bind(request.has_sticker)
-        .bind(request.has_animation)
-        .bind(request.sort.as_str())
-        .bind(request.limit.clamp(1, MAX_RESULT_LIMIT))
-        .bind(request.match_mode.as_str())
-        .bind(request.include_forwards)
-        .bind(request.offset.clamp(0, MAX_SEARCH_OFFSET))
-        .bind(request.is_automatic_forward)
-        .bind(request.has_reply)
-        .bind(request.is_forwarded)
-        .bind(query_embedding)
-        .bind(
-            semantic_config
-                .map(|config| config.embedding_model.as_str())
-                .unwrap_or_default(),
-        )
-        .bind(MAX_SEMANTIC_CANDIDATES)
-        .bind(MIN_SEMANTIC_RELEVANCE)
-        .bind(request.has_video_note)
-        .bind(request.has_live_photo)
+    // One bind list for both the original query and test-only plan capture.
+    macro_rules! bind_search {
+        ($statement:expr) => {
+            $statement
+                .bind(chat_id)
+                .bind(&ts_query)
+                .bind(&query)
+                .bind(&whole_word_pattern)
+                .bind(request.user_id)
+                .bind(request.date_from)
+                .bind(request.date_to)
+                .bind(request.reply_to_message_id)
+                .bind(request.has_links)
+                .bind(request.has_media)
+                .bind(request.has_photo)
+                .bind(request.has_video)
+                .bind(request.has_document)
+                .bind(request.has_audio)
+                .bind(request.has_voice)
+                .bind(request.has_sticker)
+                .bind(request.has_animation)
+                .bind(request.sort.as_str())
+                .bind(request.limit.clamp(1, MAX_RESULT_LIMIT))
+                .bind(request.match_mode.as_str())
+                .bind(request.include_forwards)
+                .bind(request.offset.clamp(0, MAX_SEARCH_OFFSET))
+                .bind(request.is_automatic_forward)
+                .bind(request.has_reply)
+                .bind(request.is_forwarded)
+                .bind(query_embedding)
+                .bind(
+                    prepared
+                        .as_ref()
+                        .map(|query| query.model.as_str())
+                        .unwrap_or_default(),
+                )
+                .bind(MAX_SEMANTIC_CANDIDATES)
+                .bind(MIN_SEMANTIC_RELEVANCE)
+                .bind(request.has_video_note)
+                .bind(request.has_live_photo)
+                .bind(capture)
+        };
+    }
+    #[cfg(all(test, feature = "search-turso"))]
+    if let Some((exact, plan)) = diagnostic.as_mut() {
+        let raw: serde_json::Value = bind_search!(sqlx::query_scalar(statements.1))
+            .fetch_one(&mut *transaction)
+            .await?;
+        **plan = semantic_plan_aggregate(&raw);
+        anyhow::ensure!(plan.semantic_ctes == 1, "missing semantic CTE plan");
+        if *exact {
+            anyhow::ensure!(
+                plan.index_scans == 0
+                    && plan.hnsw_scans == 0
+                    && plan.seq_scans > 0
+                    && plan.sorts > 0,
+                "exact semantic CTE plan not qualified"
+            );
+        }
+    }
+    let rows = bind_search!(sqlx::query_as::<_, SearchPageRow>(statements.0))
         .fetch_all(&mut *transaction)
         .await?;
     transaction.commit().await?;
 
+    let semantic = if capture {
+        match prepared {
+            Some(query) => {
+                let diagnostics = rows
+                    .first()
+                    .and_then(|row| row.semantic_diagnostics.as_ref())
+                    .context("missing staging semantic diagnostics")?;
+                Some(SemanticTrace {
+                    query,
+                    candidates: serde_json::from_value(diagnostics.clone())?,
+                })
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let (total_count, messages) = map_search_page_rows(chat_id, rows);
     let offset = request.offset.clamp(0, MAX_SEARCH_OFFSET);
     let (has_more, next_offset, scan_limit_reached) =
         page_metadata(total_count, offset, messages.len());
-    Ok(MessageSearchPage {
-        has_more,
-        messages,
-        total_count,
-        next_offset,
-        scan_limit_reached,
+    Ok(CapturedSearch {
+        page: MessageSearchPage {
+            has_more,
+            messages,
+            total_count,
+            next_offset,
+            scan_limit_reached,
+        },
+        semantic,
     })
+}
+
+/// Canonical provider admission and fallback, separate from database reads.
+/// Transport-neutral callers may await inference before obtaining an owner
+/// read lock; they still must revalidate their immutable generation after it.
+pub(crate) async fn prepare_search_semantic(
+    semantic_config: Option<&SemanticSearchConfig>,
+    request: &MessageSearchRequest,
+) -> anyhow::Result<Option<PreparedSemantic>> {
+    let query = normalized_query(&request.query)?;
+    query_embedding(semantic_config, request, &query).await
 }
 
 async fn query_embedding(
     semantic_config: Option<&SemanticSearchConfig>,
     request: &MessageSearchRequest,
     query: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<PreparedSemantic>> {
     if query.is_empty() || !matches!(request.match_mode, MessageMatch::Hybrid) {
         return Ok(None);
     }
@@ -689,15 +931,13 @@ async fn query_embedding(
     )
     .await
     {
-        Ok(embedding) => {
-            match pgvector_literal_for_dimensions(&embedding, CHAT_EMBEDDING_DIMENSIONS) {
-                Ok(literal) => Ok(Some(literal)),
-                Err(error) => {
-                    tracing::warn!(%error, "semantic chat query vector is invalid; continuing with lexical search");
-                    Ok(None)
-                }
+        Ok(embedding) => match PreparedSemantic::new(config.embedding_model.clone(), embedding) {
+            Ok(prepared) => Ok(Some(prepared)),
+            Err(error) => {
+                tracing::warn!(%error, "semantic chat query vector is invalid; continuing with lexical search");
+                Ok(None)
             }
-        }
+        },
         Err(error) => {
             tracing::warn!(%error, "semantic chat query failed; continuing with lexical search");
             Ok(None)
@@ -1365,14 +1605,18 @@ fn full_text_query(query: &str, mode: &MessageMatch) -> String {
     }
 }
 
-fn whole_word_pattern(query: &str) -> String {
+pub(crate) fn whole_word_pattern(query: &str) -> String {
     format!(
         r"(?i)(?<![[:alnum:]_]){}(?![[:alnum:]_])",
         regex_escape(query)
     )
 }
 
-fn page_metadata(total_count: i64, offset: i64, message_count: usize) -> (bool, Option<i64>, bool) {
+pub(crate) fn page_metadata(
+    total_count: i64,
+    offset: i64,
+    message_count: usize,
+) -> (bool, Option<i64>, bool) {
     let offset = offset.clamp(0, MAX_SEARCH_OFFSET);
     let page_end = offset + message_count as i64;
     let has_more = total_count > page_end;
@@ -1484,7 +1728,7 @@ pub fn source_id(message_id: i32) -> String {
     format!("chat:{message_id}")
 }
 
-fn media_flags(
+pub(crate) fn media_flags(
     [
         photo,
         video,
@@ -1515,7 +1759,7 @@ pub fn message_url(chat_id: i64, message_id: i32) -> Option<String> {
     Some(format!("https://t.me/c/{internal_id}/{message_id}"))
 }
 
-fn author_url(username: Option<&str>) -> Option<String> {
+pub(crate) fn author_url(username: Option<&str>) -> Option<String> {
     let username = username?.trim();
     let valid = (5..=32).contains(&username.len())
         && username
@@ -1667,6 +1911,7 @@ mod tests {
                 created_at: Some(created_at),
                 relevance: Some(0.42),
                 total_count: 1,
+                semantic_diagnostics: None,
             }],
         );
 

@@ -225,10 +225,76 @@ pub async fn load_relevant_memory_notes(
 }
 
 pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyhow::Result<bool> {
+    process_history_entry(HistoryStore::Pg(pool), config).await
+}
+
+#[derive(Clone, Copy)]
+enum HistoryStore<'a> {
+    Pg(&'a PgPool),
+    #[cfg(all(test, feature = "turso-ops"))]
+    Native(&'a native_history::TursoHistoryRepository),
+}
+impl HistoryStore<'_> {
+    async fn claim(self) -> anyhow::Result<Option<HistoryEntryClaim>> {
+        match self {
+            Self::Pg(pool) => claim_next_history_entry(pool).await,
+            #[cfg(all(test, feature = "turso-ops"))]
+            Self::Native(repo) => repo.claim().await,
+        }
+    }
+    async fn ready(
+        self,
+        entry: &HistoryEntryClaim,
+        completion: HistoryEntryCompletion,
+    ) -> anyhow::Result<CasResult> {
+        match self {
+            Self::Pg(pool) => finalize_history_entry(pool, entry, completion).await,
+            #[cfg(all(test, feature = "turso-ops"))]
+            Self::Native(repo) => repo.ready(entry, completion).await,
+        }
+    }
+    async fn preserve(
+        self,
+        entry: &HistoryEntryClaim,
+        summary: &MemorySummaryOutput,
+        provider: &str,
+        model: &str,
+        error: &str,
+    ) -> anyhow::Result<CasResult> {
+        match self {
+            Self::Pg(pool) => {
+                finalize_history_preserve_summary(pool, entry, summary, provider, model, error)
+                    .await
+            }
+            #[cfg(all(test, feature = "turso-ops"))]
+            Self::Native(repo) => repo.preserve(entry, summary, provider, model, error).await,
+        }
+    }
+    async fn failure(
+        self,
+        entry: &HistoryEntryClaim,
+        error: &str,
+        retry: bool,
+    ) -> anyhow::Result<CasResult> {
+        match self {
+            Self::Pg(pool) => {
+                if retry {
+                    finalize_history_retry(pool, entry, error).await
+                } else {
+                    finalize_history_failed(pool, entry, error).await
+                }
+            }
+            #[cfg(all(test, feature = "turso-ops"))]
+            Self::Native(repo) => repo.failure(entry, error, retry).await,
+        }
+    }
+}
+
+async fn process_history_entry(store: HistoryStore<'_>, config: &Config) -> anyhow::Result<bool> {
     if !config.rag_enabled {
         return Ok(false);
     }
-    let Some(entry) = claim_next_history_entry(pool).await? else {
+    let Some(entry) = store.claim().await? else {
         return Ok(false);
     };
 
@@ -267,15 +333,9 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
                             .map(|g| g.model.clone())
                             .or_else(|| entry.stored_model.clone())
                             .unwrap_or_default();
-                        finalize_history_preserve_summary(
-                            pool,
-                            &entry,
-                            &summary,
-                            &provider,
-                            &model,
-                            &error_kind,
-                        )
-                        .await?;
+                        store
+                            .preserve(&entry, &summary, &provider, &model, &error_kind)
+                            .await?;
                         tracing::warn!(
                             %err,
                             history_entry_id = entry.id,
@@ -294,22 +354,22 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
                     entry.stored_model.clone().unwrap_or_default(),
                 ),
             };
-            let saved = finalize_history_entry(
-                pool,
-                &entry,
-                HistoryEntryCompletion {
-                    summary: summary.summary,
-                    entities: summary.entities,
-                    used_angle: summary.used_angle,
-                    external_fact: summary.external_fact,
-                    skip_reason: summary.skip_reason,
-                    provider,
-                    model,
-                    embedding,
-                    embedding_model: config.rag_embedding_model.clone(),
-                },
-            )
-            .await?;
+            let saved = store
+                .ready(
+                    &entry,
+                    HistoryEntryCompletion {
+                        summary: summary.summary,
+                        entities: summary.entities,
+                        used_angle: summary.used_angle,
+                        external_fact: summary.external_fact,
+                        skip_reason: summary.skip_reason,
+                        provider,
+                        model,
+                        embedding,
+                        embedding_model: config.rag_embedding_model.clone(),
+                    },
+                )
+                .await?;
             if saved == CasResult::LeaseLost {
                 tracing::info!(
                     history_entry_id = entry.id,
@@ -323,11 +383,9 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
             let error_kind = classify_error(&err);
             let updated = match history_retry_action(entry.attempts) {
                 HistoryRetryAction::Retry { .. } => {
-                    finalize_history_retry(pool, &entry, &error_kind).await?
+                    store.failure(&entry, &error_kind, true).await?
                 }
-                HistoryRetryAction::Fail => {
-                    finalize_history_failed(pool, &entry, &error_kind).await?
-                }
+                HistoryRetryAction::Fail => store.failure(&entry, &error_kind, false).await?,
             };
             if updated == CasResult::Applied {
                 match history_retry_action(entry.attempts) {
@@ -844,6 +902,47 @@ pub fn spawn_post_history_worker(
     });
 }
 
+/// V8 registration selects the repository already bound into the one
+/// admitted AppState archive owner. Never creates another source handle.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn spawn_selected_staged_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    state: &crate::state::AppState,
+) -> anyhow::Result<()> {
+    let (repo, config) = state.archive_ingress.staged_rag_worker(
+        &state.inbox,
+        state.archive_bot_id,
+        &state.config,
+    )?;
+    spawn_staged_composed_history_worker(supervisor, repo, config)
+}
+
+/// Explicit local same-owner staged registration. No AppState/startup or
+/// public profile admission follows from this worker-only proof.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn spawn_staged_composed_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    repo: std::sync::Arc<native_history::TursoHistoryRepository>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    repo.require_selected_config(&config)?;
+    supervisor.spawn(WorkerId::PostHistory, move |shutdown| async move {
+        run_poll_worker(
+            WorkerSpec::new(WorkerId::PostHistory, POST_HISTORY_POLL),
+            shutdown,
+            || async {
+                match process_history_entry(HistoryStore::Native(&repo), &config).await {
+                    Ok(true) => PollOutcome::Processed,
+                    Ok(false) => PollOutcome::Idle,
+                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                }
+            },
+        )
+        .await;
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::{
@@ -1106,3 +1205,7 @@ mod tests {
             });
     }
 }
+
+#[cfg(all(test, feature = "turso-ops"))]
+#[path = "service/native_history.rs"]
+pub(crate) mod native_history;

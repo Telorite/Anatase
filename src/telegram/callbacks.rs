@@ -70,6 +70,11 @@ pub async fn handle_callback_query(
     query: CallbackQuery,
     state: AppState,
 ) -> ResponseResult<()> {
+    if state.archive_ingress.is_native() {
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("unsupported staged archive route").into(),
+        ));
+    }
     crate::telegram::archive::scope(
         &state.clone(),
         handle_callback_query_scoped(bot, query, state),

@@ -1,0 +1,120 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "runtime_revision": "77e4729cfb8c220df49a69c9c5ab0f3a39a05172",
+  "tables": {
+    "voice_transcription_jobs": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('voice_transcription_jobs_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "failure_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "voice_transcription_jobs_chat_id_message_id_key",
+          "postgres": "UNIQUE (chat_id, message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "voice_transcription_jobs_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "voice_transcription_jobs_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'retry_wait'::text, 'processing'::text, 'preview_sending'::text, 'downloading'::text, 'transcribing'::text, 'cleaning'::text, 'delivering'::text, 'delivery_unknown'::text, 'sent'::text, 'failed'::text, 'skipped'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','retry_wait','processing','preview_sending','downloading','transcribing','cleaning','delivering','delivery_unknown','sent','failed','skipped'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "voice_transcription_jobs_chat_id_message_id_key",
+          "postgres": "CREATE UNIQUE INDEX voice_transcription_jobs_chat_id_message_id_key ON public.voice_transcription_jobs USING btree (chat_id, message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "voice_transcription_jobs_claim_idx",
+          "postgres": "CREATE INDEX voice_transcription_jobs_claim_idx ON public.voice_transcription_jobs USING btree (status, next_attempt_at, lease_expires_at, id)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX voice_transcription_jobs_claim_idx ON voice_transcription_jobs(status,next_attempt_at,lease_expires_at,id)"
+        },
+        {
+          "name": "voice_transcription_jobs_created_at_idx",
+          "postgres": "CREATE INDEX voice_transcription_jobs_created_at_idx ON public.voice_transcription_jobs USING btree (created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX voice_transcription_jobs_created_at_idx ON voice_transcription_jobs(created_at DESC)"
+        },
+        {
+          "name": "voice_transcription_jobs_delivery_lease_idx",
+          "postgres": "CREATE INDEX voice_transcription_jobs_delivery_lease_idx ON public.voice_transcription_jobs USING btree (lease_expires_at, id) WHERE (status = ANY (ARRAY['delivering'::text, 'preview_sending'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX voice_transcription_jobs_delivery_lease_idx ON voice_transcription_jobs(lease_expires_at,id) WHERE status IN ('delivering','preview_sending')"
+        },
+        {
+          "name": "voice_transcription_jobs_pkey",
+          "postgres": "CREATE UNIQUE INDEX voice_transcription_jobs_pkey ON public.voice_transcription_jobs USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "voice_transcription_jobs_status_idx",
+          "postgres": "CREATE INDEX voice_transcription_jobs_status_idx ON public.voice_transcription_jobs USING btree (status)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX voice_transcription_jobs_status_idx ON voice_transcription_jobs(status)"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(duration_sec IS NULL OR duration_sec BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(chapters_json IS NULL OR json_valid(chapters_json))",
+        "CHECK(segments_json IS NULL OR json_valid(segments_json))",
+        "CHECK(raw_asr_json IS NULL OR json_valid(raw_asr_json))",
+        "CHECK(attempts BETWEEN 0 AND 2147483647)",
+        "CHECK(progress_message_id IS NULL OR progress_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(asr_alternatives_json IS NULL OR json_valid(asr_alternatives_json))",
+        "CHECK(failure_count BETWEEN 0 AND 2147483647)"
+      ]
+    }
+  },
+  "source_incremental_migration": {
+    "revision": "77e4729cfb8c220df49a69c9c5ab0f3a39a05172",
+    "path": "migrations/20261222170000_voice_preview_delivery_fence.sql",
+    "sha256": "5de70a9dfd819e07058ac4999cc56346fd9e61b50243ab8ae5144d09fa3c922a",
+    "base_fixture_before_incremental": true
+  },
+  "runtime_verified": false
+}

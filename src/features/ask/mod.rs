@@ -6,10 +6,13 @@ pub use crate::features::ask_metrics as metrics;
 pub use crate::features::chat_search;
 pub mod gateway;
 pub mod mcp_client;
+#[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+pub(crate) mod native_stage;
 pub mod notes;
 pub mod profile;
 pub mod python_sandbox;
 pub mod repo;
 pub mod rich_markdown;
 pub mod service;
+pub(crate) mod storage;
 pub mod types;

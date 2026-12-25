@@ -1,3 +1,7 @@
+// Local staged contract only until the authorized native label route and
+// independently verified combined avatar closure exist.
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) mod native_staged;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 

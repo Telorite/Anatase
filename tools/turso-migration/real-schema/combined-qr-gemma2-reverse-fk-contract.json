@@ -1,0 +1,106 @@
+[
+  {
+    "table": "avatar_analysis_jobs",
+    "conname": "avatar_analysis_jobs_telegram_user_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "avatar_profile_assessments",
+    "conname": "avatar_profile_assessments_telegram_user_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "chat_research_runs",
+    "conname": "chat_research_runs_post_comment_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "llm_generations",
+    "conname": "llm_generations_post_comment_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "post_comment_job_operator_audit",
+    "conname": "post_comment_job_operator_audit_post_comment_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE RESTRICT",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "post_history_entries",
+    "conname": "post_history_entries_post_comment_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "search_runs",
+    "conname": "search_runs_post_comment_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "spammer_avatar_embeddings",
+    "conname": "spammer_avatar_embeddings_chat_id_telegram_user_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (chat_id, telegram_user_id) REFERENCES telegram_chat_users(chat_id, telegram_user_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "sticker_message_embeddings",
+    "conname": "sticker_message_embeddings_chat_id_message_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "telegram_message_embeddings",
+    "conname": "telegram_message_embeddings_chat_id_message_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "telegram_message_embeddings_gemma",
+    "conname": "telegram_message_embeddings_gemma_chat_id_message_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "telegram_profile_identity_observations",
+    "conname": "telegram_profile_identity_observations_telegram_user_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "telegram_user_notes",
+    "conname": "telegram_user_notes_telegram_user_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  }
+]

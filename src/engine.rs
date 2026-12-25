@@ -11,13 +11,18 @@ use anatase_engine_api::{Failure, Statistics, StatsPeriod};
 pub(crate) struct Invocation<'a> {
     failure: std::sync::Mutex<Option<anyhow::Error>>,
     config: &'a Config,
-    pool: &'a sqlx::PgPool,
+    pool: Option<&'a sqlx::PgPool>,
     chat: i64,
     private: bool,
-    #[cfg(feature = "ask")]
+    #[cfg(any(feature = "ask", feature = "turso-ops"))]
     human: Option<i64>,
     #[cfg(feature = "ask")]
     reply: Option<i32>,
+    native_archive: bool,
+    #[cfg(feature = "turso-ops")]
+    native_topword: Option<&'a crate::features::stats::native_topword::NativeTopWordStage>,
+    #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    native_ask: Option<&'a crate::features::ask::native_stage::NativeAskStage>,
 }
 
 impl<'a> Invocation<'a> {
@@ -25,10 +30,10 @@ impl<'a> Invocation<'a> {
         Self {
             failure: Default::default(),
             config: &state.config,
-            pool: &state.pool,
+            pool: state.archive_ingress.postgres_pool(),
             chat: msg.chat.id.0,
             private: msg.chat.is_private(),
-            #[cfg(feature = "ask")]
+            #[cfg(any(feature = "ask", feature = "turso-ops"))]
             human: msg
                 .from
                 .as_ref()
@@ -36,6 +41,11 @@ impl<'a> Invocation<'a> {
                 .and_then(|u| i64::try_from(u.id.0).ok()),
             #[cfg(feature = "ask")]
             reply: msg.reply_to_message().map(|m| m.id.0),
+            native_archive: state.archive_ingress.is_native(),
+            #[cfg(feature = "turso-ops")]
+            native_topword: state.native_topword.as_deref(),
+            #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+            native_ask: state.native_ask.as_deref(),
         }
     }
 }
@@ -44,11 +54,33 @@ impl Statistics for Invocation<'_> {
     type Report = (i64, ChatStatsReportData);
     async fn report(&self, period: StatsPeriod) -> Result<Self::Report, Failure> {
         let id = self.stats_scope()?;
+        if self.native_archive {
+            #[cfg(feature = "turso-ops")]
+            if let Some(stage) = self.native_topword {
+                if self.private || self.chat != id || self.human.is_none_or(|u| u <= 0) {
+                    return Err(Failure::Denied);
+                }
+                if self.comments_enabled(id) {
+                    return Err(Failure::Unavailable);
+                }
+                return stage
+                    .chat_stats(id, period)
+                    .await
+                    .map(|report| (id, report))
+                    .map_err(|cause| self.unavailable("native_chat_report", cause));
+            }
+            return Err(Failure::Unavailable);
+        }
         let comments = self.comments_enabled(id);
-        service::chat_stats_report_data(self.pool, id, period, comments)
-            .await
-            .map(|report| (id, report))
-            .map_err(|cause| self.unavailable("chat_report", cause))
+        service::chat_stats_report_data(
+            self.pool.ok_or(Failure::Unavailable)?,
+            id,
+            period,
+            comments,
+        )
+        .await
+        .map(|report| (id, report))
+        .map_err(|cause| self.unavailable("chat_report", cause))
     }
 }
 
@@ -81,9 +113,45 @@ impl Conversation for Invocation<'_> {
         let Some(profile) = config.agent_profile.as_ref() else {
             return Err(Failure::Denied);
         };
+        if self.native_archive {
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            if let Some(stage) = self.native_ask {
+                if self.private || stage.scope.discussion_chat_id() != self.chat {
+                    return Err(Failure::Denied);
+                }
+                // Native reply-thread projection is not qualified. Never
+                // query PostgreSQL or silently reset the no-reply bucket.
+                if self.reply.is_some() {
+                    return Ok(Forgotten::UnknownThread);
+                }
+                let mut scope = crate::features::ask::conversation_memory::ConversationScope {
+                    instance_id: config.community.instance.id.clone(),
+                    profile_key: profile.key.clone(),
+                    chat_id: self.chat,
+                    thread_root_message_id: 0,
+                    participant_user_id: actor,
+                    memory_epoch: 0,
+                };
+                let memory = stage
+                    .memory_for(&scope, actor)
+                    .await
+                    .map_err(|cause| self.unavailable("native_forget_scope", cause))?;
+                scope.memory_epoch = memory
+                    .capture_epoch(&scope)
+                    .await
+                    .map_err(|cause| self.unavailable("native_capture_epoch", cause))?;
+                memory
+                    .forget_conversation(&scope)
+                    .await
+                    .map_err(|cause| self.unavailable("native_forget", cause))?;
+                return Ok(Forgotten::Done);
+            }
+            return Err(Failure::Unavailable);
+        }
         // Private messages are never ingested into the group read model. Their
         // memory is scoped to the actual DM chat with root 0, so /forget can never
         // resolve a coincidentally equal group message ID.
+        let pool = self.pool.ok_or(Failure::Unavailable)?;
         let thread_root_message_id = if self.private {
             0
         } else if let Some(reply) = self.reply {
@@ -101,7 +169,7 @@ impl Conversation for Invocation<'_> {
         )
         .bind(retrieval_scope_chat_id)
         .bind(reply)
-        .fetch_optional(self.pool)
+        .fetch_optional(pool)
         .await;
             match root {
                 Ok(Some(root)) => root,
@@ -122,11 +190,10 @@ impl Conversation for Invocation<'_> {
             participant_user_id: actor,
             memory_epoch: 0,
         };
-        scope.memory_epoch =
-            crate::features::ask::conversation_memory::capture_epoch(self.pool, &scope)
-                .await
-                .map_err(|cause| self.unavailable("capture_epoch", cause))?;
-        crate::features::ask::conversation_memory::forget_conversation(self.pool, &scope)
+        scope.memory_epoch = crate::features::ask::conversation_memory::capture_epoch(pool, &scope)
+            .await
+            .map_err(|cause| self.unavailable("capture_epoch", cause))?;
+        crate::features::ask::conversation_memory::forget_conversation(pool, &scope)
             .await
             .map_err(|cause| self.unavailable("forget", cause))?;
         Ok(Forgotten::Done)
@@ -180,7 +247,50 @@ impl Rankings for RankingService<'_> {
     async fn ranking(&self, query: Ranking<'_>) -> Result<Self::Report, Failure> {
         use service::STATS_TOP_LIMIT;
         let id = self.0.stats_scope()?;
-        let pool = self.0.pool;
+        if self.0.native_archive {
+            #[cfg(feature = "turso-ops")]
+            if let Some(stage) = self.0.native_topword {
+                if self.0.private || self.0.chat != id || self.0.human.is_none_or(|u| u <= 0) {
+                    return Err(Failure::Denied);
+                }
+                return match query {
+                    Ranking::Word(word) => stage
+                        .rows(id, word, 20)
+                        .await
+                        .map(|rows| RankingReport::Word(service::top_word_report(rows, word)))
+                        .map_err(|cause| self.0.unavailable("native_topword", cause)),
+                    Ranking::TopMessages | Ranking::BottomMessages => {
+                        let ascending = query == Ranking::BottomMessages;
+                        stage
+                            .ranked_all_rows(id, STATS_TOP_LIMIT, ascending, self.1, self.0.config)
+                            .await
+                            .map(|rows| {
+                                let report = service::ranked_message_report(rows, None);
+                                if ascending {
+                                    RankingReport::Bottom(report)
+                                } else {
+                                    RankingReport::Top(report)
+                                }
+                            })
+                            .map_err(|cause| self.0.unavailable("native_alltime_ranking", cause))
+                    }
+                    Ranking::TopMessagesSince(period) => stage
+                        .ranked_period_rows(id, period, STATS_TOP_LIMIT)
+                        .await
+                        .map(|rows| {
+                            RankingReport::Top(service::ranked_message_report(rows, Some(period)))
+                        })
+                        .map_err(|cause| self.0.unavailable("native_topmsg_period", cause)),
+                    Ranking::Reactions => stage
+                        .reacted_rows(id, STATS_TOP_LIMIT, self.1, self.0.config)
+                        .await
+                        .map(|rows| RankingReport::Reactions(id, service::top_reacted_report(rows)))
+                        .map_err(|cause| self.0.unavailable("native_topreact", cause)),
+                };
+            }
+            return Err(Failure::Unavailable);
+        }
+        let pool = self.0.pool.ok_or(Failure::Unavailable)?;
         match query {
             Ranking::TopMessages | Ranking::BottomMessages => {
                 service::refresh_top_message_users(self.1, pool, id).await;
@@ -224,7 +334,10 @@ pub(crate) struct UserStatsService<'a> {
 
 // A username is resolved by the scoped alias lookup in the report.  Until
 // then never hydrate the sender/reply author in place of that explicit target.
-fn user_stats_refresh_target(target: Option<&str>, fallback: Option<i64>) -> Option<i64> {
+pub(crate) fn user_stats_refresh_target(
+    target: Option<&str>,
+    fallback: Option<i64>,
+) -> Option<i64> {
     match target {
         None => fallback,
         Some(explicit) => explicit.trim().trim_start_matches('@').parse().ok(),
@@ -246,7 +359,53 @@ impl anatase_engine_api::UserStatistics for UserStatsService<'_> {
     );
     async fn user_report(&self, target: Option<&str>) -> Result<Self::Report, Failure> {
         let stats_scope_chat_id = self.engine.stats_scope()?;
-        let pool = self.engine.pool;
+        let metrics = service::UserMetrics {
+            comments: self.engine.comments_enabled(stats_scope_chat_id),
+            #[cfg(feature = "manual-moderation")]
+            moderation: self
+                .engine
+                .config
+                .manual_moderation_enabled_for_chat(stats_scope_chat_id),
+            #[cfg(not(feature = "manual-moderation"))]
+            moderation: false,
+        };
+        if self.engine.native_archive {
+            #[cfg(feature = "turso-ops")]
+            if let Some(stage) = self
+                .engine
+                .native_topword
+                .filter(|s| s.supports_personal_reports())
+            {
+                if self.engine.private
+                    || self.engine.chat != stats_scope_chat_id
+                    || self.engine.human.is_none_or(|u| u <= 0)
+                {
+                    return Err(Failure::Denied);
+                }
+                let started = Instant::now();
+                let report = stage
+                    .user_report(
+                        stats_scope_chat_id,
+                        target,
+                        self.reply_user_id,
+                        self.bot,
+                        self.engine.config,
+                        metrics,
+                    )
+                    .await;
+                log_user_stats_stage(
+                    self.trace_id,
+                    "native_report_data",
+                    started,
+                    if report.is_ok() { "ok" } else { "error" },
+                );
+                return report
+                    .map(|data| (stats_scope_chat_id, data))
+                    .map_err(|cause| self.engine.unavailable("native_user_report", cause));
+            }
+            return Err(Failure::Unavailable);
+        }
+        let pool = self.engine.pool.ok_or(Failure::Unavailable)?;
         let (bot, reply_user_id, trace_id) = (self.bot, self.reply_user_id, self.trace_id);
         let profile_refresh_started = Instant::now();
         let refresh_user_id = user_stats_refresh_target(target, reply_user_id);
@@ -271,16 +430,7 @@ impl anatase_engine_api::UserStatistics for UserStatsService<'_> {
             target,
             reply_user_id,
             trace_id,
-            service::UserMetrics {
-                comments: self.engine.comments_enabled(stats_scope_chat_id),
-                #[cfg(feature = "manual-moderation")]
-                moderation: self
-                    .engine
-                    .config
-                    .manual_moderation_enabled_for_chat(stats_scope_chat_id),
-                #[cfg(not(feature = "manual-moderation"))]
-                moderation: false,
-            },
+            metrics,
         )
         .await;
         log_user_stats_stage(
@@ -392,6 +542,7 @@ mod tests {
         let state = crate::state::AppState::new(pool, config);
         let msg=serde_json::from_value(serde_json::json!({"message_id":7,"date":1,"chat":{"id":-1002,"type":"supergroup","title":"fixture"},"from":{"id":123,"is_bot":false,"first_name":"test"},"text":"/forget","reply_to_message":{"message_id":5,"date":1,"chat":{"id":-1002,"type":"supergroup"},"text":"test"}})).unwrap();
         let invocation = Invocation::bind(&state, &msg);
+        assert!(invocation.pool.is_some_and(|pool| pool.is_closed()));
         assert!(matches!(
             invocation.forget().await,
             Ok(Forgotten::UnknownThread)
@@ -409,6 +560,7 @@ mod tests {
         let state = crate::state::AppState::new(pool, crate::config::test_config());
         let msg=serde_json::from_value(serde_json::json!({"message_id":7,"date":1,"chat":{"id":-1002,"type":"supergroup","title":"fixture"},"text":"/status"})).unwrap();
         let invocation = Invocation::bind(&state, &msg);
+        assert!(invocation.pool.is_some_and(|pool| pool.is_closed()));
         assert!(matches!(
             invocation.report(StatsPeriod::Day).await,
             Err(Failure::Unavailable)

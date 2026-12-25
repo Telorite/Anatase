@@ -1794,9 +1794,12 @@ mod tests {
             return Json(json!({"ok":true,"result":true}));
         }
         let user_id = payload["user_id"].as_i64().expect("user id");
-        if matches!(method.as_str(), "banchatmember" | "restrictchatmember") {
+        if matches!(
+            method.as_str(),
+            "banchatmember" | "restrictchatmember" | "unbanchatmember"
+        ) {
             stub.effects.lock().unwrap().push((method, user_id));
-            return Json(json!({"ok":true,"result":true}));
+            return Json(json!({"ok":true,"result":! *stub.ack_false.lock().unwrap()}));
         }
         if matches!(user_id, 9001 | 9002) {
             return Json(
@@ -1823,6 +1826,76 @@ mod tests {
         Bot::new("fixture-token")
             .set_api_url(format!("http://{address}/").parse().unwrap())
             .parse_mode(teloxide::types::ParseMode::Html)
+    }
+
+    /// Telorite's generated `True` response type refuses false before the
+    /// adapter can erase the successful payload. Keep uncertain outcomes
+    /// distinct from positive acknowledgements across apply/undo/reapply.
+    #[tokio::test]
+    async fn member_effect_boolean_acknowledgment_contract() {
+        use teloxide_moderation::{EffectOutcome, PreviousAction, TelegramEffectPort};
+        let stub = Arc::new(MemberStub::default());
+        let bot = fake_member_bot(stub.clone()).await;
+        let chat = ChatId(-1004242);
+        let target = 7301;
+        let expiry = Utc::now() + ChronoDuration::hours(1);
+        let port = UndoTelegram {
+            bot: &bot,
+            chat_id: chat,
+            default_permissions: Some(ChatPermissions::empty()),
+        };
+        let previous = PreviousAction {
+            action: "mute".into(),
+            expires_at: Some(expiry),
+        };
+        for (false_ack, expected) in [
+            (true, EffectOutcome::Unknown),
+            (false, EffectOutcome::Applied),
+        ] {
+            *stub.ack_false.lock().unwrap() = false_ack;
+            stub.effects.lock().unwrap().clear();
+            for outcome in [
+                apply_ban(&bot, chat, target, None).await,
+                apply_ban(&bot, chat, target, Some(expiry)).await,
+                apply_mute(&bot, chat, target, None).await,
+                apply_mute(&bot, chat, target, Some(expiry)).await,
+                clear_restriction(&bot, chat, target, "ban", None).await,
+                clear_restriction(&bot, chat, target, "mute", Some(ChatPermissions::empty())).await,
+            ] {
+                if false_ack {
+                    let error = outcome.expect_err("false is not confirmed");
+                    assert!(matches!(error, teloxide::RequestError::InvalidJson { .. }));
+                    assert!(telegram_outcome_unknown(&error));
+                } else {
+                    outcome.unwrap();
+                }
+            }
+            for outcome in [
+                port.apply_ban(target, None).await,
+                port.apply_mute(target, Some(expiry)).await,
+                port.restore_restriction(target, "ban", None).await,
+                port.restore_restriction(target, "mute", None).await,
+                port.reapply_restriction(target, "ban", None).await,
+                port.reapply_restriction(target, "mute", Some(expiry)).await,
+                port.restore_restriction(target, "ban", Some(&previous))
+                    .await,
+            ] {
+                assert_eq!(outcome, expected);
+            }
+            // Restoring a previous mute can only proceed past unban if
+            // acknowledgement is positive; false must stop the sequence.
+            let calls = stub.effects.lock().unwrap();
+            assert_eq!(calls.len(), if false_ack { 13 } else { 14 });
+            assert!(calls.iter().all(|(_, id)| *id == target));
+            assert_eq!(
+                calls.last().unwrap().0,
+                if false_ack {
+                    "unbanchatmember"
+                } else {
+                    "restrictchatmember"
+                }
+            );
+        }
     }
 
     async fn assert_manual_channel_path(pool: &PgPool) {
@@ -2711,3 +2784,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "turso-ops"))]
+mod native_staged;

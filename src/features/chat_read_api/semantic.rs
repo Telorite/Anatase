@@ -102,11 +102,7 @@ async fn notes(
     limit: i64,
     offset: i64,
 ) -> anyhow::Result<NotePage> {
-    anyhow::ensure!(
-        (1..=MAX_NOTE_PAGE_SIZE).contains(&limit),
-        "note page limit must be between 1 and {MAX_NOTE_PAGE_SIZE}"
-    );
-    anyhow::ensure!(offset >= 0, "note page offset must not be negative");
+    validate_note_page(limit, offset)?;
     let sql = if user_id.is_some() {
         "select id, note, created_by_user_id, created_at::text as created_at from mcp_public.telegram_user_notes where chat_id = $1 and telegram_user_id = $2 and status = 'active' order by created_at desc, id desc limit $3 offset $4"
     } else {
@@ -128,8 +124,20 @@ async fn notes(
             .fetch_all(pool)
             .await?
     };
-    let has_more = rows.len() > limit as usize;
-    let mut notes = rows;
+    note_page(rows, limit, offset)
+}
+
+pub(crate) fn validate_note_page(limit: i64, offset: i64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=MAX_NOTE_PAGE_SIZE).contains(&limit),
+        "note page limit must be between 1 and {MAX_NOTE_PAGE_SIZE}"
+    );
+    anyhow::ensure!(offset >= 0, "note page offset must not be negative");
+    Ok(())
+}
+
+pub(crate) fn note_page(mut notes: Vec<Note>, limit: i64, offset: i64) -> anyhow::Result<NotePage> {
+    let has_more = notes.len() > limit as usize;
     if has_more {
         notes.pop();
     }

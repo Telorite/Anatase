@@ -72,14 +72,34 @@ checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
 name = "anatase-turso-migration"
 version = "0.1.0"
 dependencies = [
+ "anatase-turso-migration-core",
  "anyhow",
  "chrono",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
+ "tempfile",
  "tokio",
  "turso",
+]
+
+[[package]]
+name = "anatase-turso-migration-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "turso",
+ "turso_ast",
+ "turso_parser",
 ]
 
 [[package]]

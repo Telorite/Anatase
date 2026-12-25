@@ -130,6 +130,8 @@ pub struct WorkerSupervisor {
     tasks: JoinSet<WorkerId>,
     worker_ids: HashMap<Id, WorkerId>,
     drain_timeout: Duration,
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    selected_abnormal_exits: usize,
 }
 
 impl Default for WorkerSupervisor {
@@ -146,6 +148,8 @@ impl WorkerSupervisor {
             tasks: JoinSet::new(),
             worker_ids: HashMap::new(),
             drain_timeout: WORKER_DRAIN_TIMEOUT,
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            selected_abnormal_exits: 0,
         }
     }
 
@@ -197,6 +201,68 @@ impl WorkerSupervisor {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Selected-local fixture lifecycle phase. Observe an already-ready
+    /// worker exit before starting/restarting intake. Keep successful phases
+    /// alive for the next phase; on refusal release the owned future before
+    /// signalling/draining siblings. This is not a physical process or ACK
+    /// fence, and does not change ordinary production supervision.
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) async fn supervise_selected_phase<F, T>(&mut self, future: F) -> anyhow::Result<T>
+    where
+        F: Future<Output = T>,
+    {
+        let result = {
+            // Move the future into this scope: dropping a Pin<&mut F> alone
+            // would leave the underlying future alive during worker drain.
+            let future = future;
+            tokio::pin!(future);
+            let mut stop = self.shutdown.subscribe();
+            loop {
+                if *stop.borrow() {
+                    break Err(anyhow::anyhow!("selected lifecycle already stopping"));
+                }
+                tokio::select! {
+                    biased;
+                    joined=self.tasks.join_next_with_id(),if !self.tasks.is_empty()=>{
+                        if let Some(joined)=joined && let Some(failure)=self.record_exit(joined) {
+                            break Err(failure.into());
+                        }
+                    }
+                    _=stop.changed()=>break Err(anyhow::anyhow!("selected lifecycle stopped")),
+                    value=&mut future=>{
+                        // A worker can become ready as the foreground returns.
+                        // Recheck the actually observable ready queue before
+                        // handing a successful phase to the next owner step.
+                        let mut failure=None;
+                        while let Some(joined)=self.tasks.try_join_next_with_id() {
+                            if let Some(exit)=self.record_exit(joined) { failure=Some(exit); break; }
+                        }
+                        if let Some(failure)=failure { break Err(failure.into()); }
+                        if *stop.borrow() { break Err(anyhow::anyhow!("selected lifecycle stopped")); }
+                        break Ok(value);
+                    }
+                }
+            }
+        };
+        if result.is_err() {
+            self.shutdown_and_drain().await;
+        }
+        result
+    }
+
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) async fn supervise_selected_foreground<F>(
+        &mut self,
+        foreground: F,
+    ) -> anyhow::Result<()>
+    where
+        F: Future<Output = ()>,
+    {
+        self.supervise_selected_phase(foreground).await?;
+        self.shutdown_and_drain().await;
+        Ok(())
+    }
+
     /// Requests shutdown of all spawned workers without draining.
     /// `shutdown_and_drain` remains the bounded terminal path used by
     /// `supervise_until`; this is the shared cancellation signal for
@@ -226,6 +292,36 @@ impl WorkerSupervisor {
                 "aborted background workers after bounded shutdown drain"
             );
         }
+    }
+
+    #[cfg(all(
+        test,
+        feature = "turso-ops",
+        feature = "search-turso",
+        feature = "voice"
+    ))]
+    pub(crate) fn selected_registration_fresh(&self) -> bool {
+        self.worker_ids.is_empty() && self.tasks.is_empty() && !*self.shutdown.borrow()
+    }
+
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) fn selected_registered_total(&self) -> usize {
+        self.worker_ids.len()
+    }
+
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) fn selected_drained_cleanly(&self) -> bool {
+        *self.shutdown.borrow()
+            && self.worker_ids.is_empty()
+            && self.tasks.is_empty()
+            && self.selected_abnormal_exits == 0
+    }
+    #[cfg(test)]
+    pub(crate) fn registered_count(&self, id: WorkerId) -> usize {
+        self.worker_ids
+            .values()
+            .filter(|&&worker| worker == id)
+            .count()
     }
 
     #[cfg(test)]
@@ -269,6 +365,10 @@ impl WorkerSupervisor {
     fn record_exit(&mut self, joined: Result<(Id, WorkerId), JoinError>) -> Option<WorkerFailure> {
         let shutting_down = *self.shutdown.borrow();
         let (worker, exit) = self.classify_join(joined);
+        #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+        if exit != WorkerTaskExit::Completed {
+            self.selected_abnormal_exits += 1;
+        }
         health::worker_exited(worker.as_str());
         match exit {
             WorkerTaskExit::Completed if shutting_down => {
@@ -493,6 +593,196 @@ mod tests {
         .expect(
             "supervision must terminate after an unexpected worker exit instead of waiting forever",
         )
+    }
+
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    #[tokio::test]
+    async fn selected_drained_cleanly_distinguishes_panics_during_shutdown() {
+        let mut clean = WorkerSupervisor::new();
+        clean.spawn(WorkerId::ChatRetrievalEmbedding, |mut stop| async move {
+            if !*stop.borrow() {
+                stop.changed().await.unwrap();
+            }
+        });
+        clean.shutdown_and_drain().await;
+        assert!(clean.selected_drained_cleanly());
+        let mut abnormal = WorkerSupervisor::new();
+        abnormal.spawn(WorkerId::ChatRetrievalEmbedding, |mut stop| async move {
+            if !*stop.borrow() {
+                stop.changed().await.unwrap();
+            }
+            panic!("expected selected drain test panic");
+        });
+        abnormal.shutdown_and_drain().await;
+        assert_eq!(abnormal.selected_registered_total(), 0);
+        assert!(!abnormal.selected_drained_cleanly());
+    }
+
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    struct SelectedDrop(Arc<std::sync::atomic::AtomicBool>);
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    impl Drop for SelectedDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    #[tokio::test]
+    async fn selected_phase_ready_worker_refuses_before_foreground_first_poll() {
+        use std::sync::atomic::AtomicBool;
+        let mut supervisor = WorkerSupervisor::new();
+        let (exited, observed) = tokio::sync::oneshot::channel();
+        supervisor.spawn(WorkerId::PollInbox, move |_| async move {
+            exited.send(()).unwrap();
+        });
+        // Current-thread runtime: send and return occur in the same worker poll.
+        observed.await.unwrap();
+        let polled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = SelectedDrop(dropped.clone());
+        let f_polled = polled.clone();
+        let result = supervisor
+            .supervise_selected_phase(async move {
+                let _guard = guard;
+                f_polled.store(true, Ordering::SeqCst);
+                7
+            })
+            .await;
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<WorkerFailure>(),
+            Some(&WorkerFailure {
+                worker: WorkerId::PollInbox,
+                exit: WorkerTaskExit::Completed
+            })
+        );
+        assert!(!polled.load(Ordering::SeqCst) && dropped.load(Ordering::SeqCst));
+        assert!(
+            supervisor.tasks.is_empty()
+                && supervisor.worker_ids.is_empty()
+                && *supervisor.shutdown.borrow()
+        );
+    }
+
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    #[tokio::test]
+    async fn selected_phase_fatal_drops_pending_foreground_before_sibling_shutdown() {
+        use std::sync::atomic::AtomicBool;
+        let mut supervisor = WorkerSupervisor::new();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        supervisor.spawn(WorkerId::PostHistory, move |_| async move {
+            wait.await.unwrap();
+        });
+        let dropped = Arc::new(AtomicBool::new(false));
+        let sibling_observed = Arc::new(AtomicBool::new(false));
+        let (d, seen) = (dropped.clone(), sibling_observed.clone());
+        supervisor.spawn(WorkerId::ProfileRefresh, move |mut stop| async move {
+            if !*stop.borrow() {
+                stop.changed().await.unwrap();
+            }
+            seen.store(d.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        let guard = SelectedDrop(dropped.clone());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            supervisor.supervise_selected_phase(async move {
+                let _guard = guard;
+                release.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<WorkerFailure>(),
+            Some(&WorkerFailure {
+                worker: WorkerId::PostHistory,
+                exit: WorkerTaskExit::Completed
+            })
+        );
+        assert!(dropped.load(Ordering::SeqCst) && sibling_observed.load(Ordering::SeqCst));
+        assert!(supervisor.tasks.is_empty() && supervisor.worker_ids.is_empty());
+        let polled = AtomicBool::new(false);
+        assert!(
+            supervisor
+                .supervise_selected_phase(async { polled.store(true, Ordering::SeqCst) })
+                .await
+                .is_err()
+        );
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    #[tokio::test]
+    async fn selected_phase_success_keeps_workers_but_fatal_between_phases_refuses_intake() {
+        use std::sync::atomic::AtomicBool;
+        let mut supervisor = WorkerSupervisor::new();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (exited, observed) = tokio::sync::oneshot::channel();
+        supervisor.spawn(WorkerId::ChatRetrievalEmbedding, move |_| async move {
+            wait.await.unwrap();
+            exited.send(()).unwrap();
+        });
+        assert_eq!(
+            supervisor
+                .supervise_selected_phase(async { 17 })
+                .await
+                .unwrap(),
+            17
+        );
+        assert_eq!(
+            supervisor.registered_count(WorkerId::ChatRetrievalEmbedding),
+            1
+        );
+        assert!(!*supervisor.shutdown.borrow());
+        release.send(()).unwrap();
+        observed.await.unwrap();
+        let intake = AtomicBool::new(false);
+        let err = supervisor
+            .supervise_selected_foreground(async { intake.store(true, Ordering::SeqCst) })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<WorkerFailure>(),
+            Some(&WorkerFailure {
+                worker: WorkerId::ChatRetrievalEmbedding,
+                exit: WorkerTaskExit::Completed
+            })
+        );
+        assert!(!intake.load(Ordering::SeqCst) && supervisor.tasks.is_empty());
+    }
+
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    #[tokio::test]
+    async fn selected_foreground_normal_end_drops_before_shutdown_and_preexisting_stop_refuses() {
+        use std::sync::atomic::AtomicBool;
+        let mut supervisor = WorkerSupervisor::new();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let sibling_observed = Arc::new(AtomicBool::new(false));
+        let (d, seen) = (dropped.clone(), sibling_observed.clone());
+        supervisor.spawn(WorkerId::HealthArchive, move |mut stop| async move {
+            if !*stop.borrow() {
+                stop.changed().await.unwrap();
+            }
+            seen.store(d.load(Ordering::SeqCst), Ordering::SeqCst);
+        });
+        let guard = SelectedDrop(dropped.clone());
+        supervisor
+            .supervise_selected_foreground(async move {
+                let _guard = guard;
+            })
+            .await
+            .unwrap();
+        assert!(dropped.load(Ordering::SeqCst) && sibling_observed.load(Ordering::SeqCst));
+        let started = AtomicBool::new(false);
+        assert!(
+            supervisor
+                .supervise_selected_phase(async { started.store(true, Ordering::SeqCst) })
+                .await
+                .is_err()
+        );
+        assert!(!started.load(Ordering::SeqCst) && supervisor.tasks.is_empty());
     }
 
     #[tokio::test]

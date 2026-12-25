@@ -3,10 +3,30 @@ use std::collections::HashSet;
 
 pub mod inbox;
 pub mod membership;
+#[cfg(feature = "turso-origin-audit")]
+mod native_import_origin;
+#[cfg(feature = "turso-ops")]
+pub mod native_stage;
+#[cfg(feature = "turso-ops")]
+mod personal_reactions;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod personal_words;
 pub mod polls;
+#[cfg(all(
+    unix,
+    any(
+        feature = "turso-origin-audit",
+        all(test, feature = "turso-ops", feature = "search-turso")
+    )
+))]
+pub(crate) mod private_owner_lock;
 pub mod telegram;
 #[cfg(feature = "turso-ops")]
+pub(crate) mod turso_native;
+#[cfg(feature = "turso-ops")]
 pub mod turso_ops;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod turso_time;
 pub mod url_evidence;
 pub mod username_aliases;
 

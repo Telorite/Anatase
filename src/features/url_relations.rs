@@ -169,14 +169,19 @@ async fn persist_chat_username_aliases(
             TelegramPeerType::Channel
         }
     });
-    let usernames = chat
-        .active_usernames()
+    let usernames = chat_username_observation(chat);
+    replace_current_telegram_username_aliases(pool, chat.id.0, peer_type, source, &usernames).await
+}
+
+/// Shared typed Bot API username extraction used by the PG writer and
+/// selected native repository qualification. No URL/username lookup.
+pub(crate) fn chat_username_observation(chat: &ChatFullInfo) -> Vec<String> {
+    chat.active_usernames()
         .unwrap_or_default()
         .iter()
         .cloned()
         .chain(chat.username().map(str::to_owned))
-        .collect::<Vec<_>>();
-    replace_current_telegram_username_aliases(pool, chat.id.0, peer_type, source, &usernames).await
+        .collect()
 }
 
 async fn refresh_known_bot_aliases(bot: &Bot, pool: &PgPool) -> anyhow::Result<()> {
@@ -288,20 +293,63 @@ pub async fn recent_link_relationship_summary(
     telegram_user_id: i64,
     feed: Option<&FeedSnapshot>,
 ) -> anyhow::Result<Value> {
+    recent_link_relationship_summary_from(
+        &RelationReadSource::Pg(pool),
+        config,
+        chat_id,
+        telegram_user_id,
+        feed,
+    )
+    .await
+}
+
+mod relation_read_source;
+use relation_read_source::RelationReadSource;
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) async fn staged_native_link_relationship_summary(
+    conn: &turso::Connection,
+    now: chrono::DateTime<chrono::Utc>,
+    config: &Config,
+    chat_id: i64,
+    telegram_user_id: i64,
+    feed: Option<&FeedSnapshot>,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(telegram_user_id > 0, "invalid native relationship subject");
+    let source = RelationReadSource::native(conn, now).await?;
+    recent_link_relationship_summary_from(&source, config, chat_id, telegram_user_id, feed).await
+}
+
+/// Private synthetic seam only. It does not admit a worker/observation
+/// writer or change the shared relation algorithm.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn staged_revision_link_relationship_summary_for_test(
+    conn: &turso::Connection,
+    now: chrono::DateTime<chrono::Utc>,
+    config: &Config,
+    chat_id: i64,
+    telegram_user_id: i64,
+    feed: Option<&FeedSnapshot>,
+    gate: &crate::features::search_turso::native_revision::RevisionGate,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(telegram_user_id > 0, "invalid native relationship subject");
+    gate.require_audited_shadow_scope_for_test(chat_id)?;
+    let source = RelationReadSource::native_revision_for_test(conn, now, gate).await?;
+    recent_link_relationship_summary_from(&source, config, chat_id, telegram_user_id, feed).await
+}
+
+async fn recent_link_relationship_summary_from(
+    source: &RelationReadSource<'_>,
+    config: &Config,
+    chat_id: i64,
+    telegram_user_id: i64,
+    feed: Option<&FeedSnapshot>,
+) -> anyhow::Result<Value> {
     const MAX_MESSAGES: i64 = 64;
     const MAX_TARGETS: usize = 128;
-    let affiliated = load_affiliated_peer_ids(pool, config, chat_id).await?;
-    let rows: Vec<(Option<String>, Value)> = sqlx::query_as(
-        r#"select text, raw_json from telegram_messages
-           where chat_id = $1 and user_id = $2 and source_channel_id is null
-             and created_at >= now() - interval '24 hours'
-           order by created_at desc, message_id desc limit $3"#,
-    )
-    .bind(chat_id)
-    .bind(telegram_user_id)
-    .bind(MAX_MESSAGES)
-    .fetch_all(pool)
-    .await?;
+    let affiliated = source.affiliated(config, chat_id).await?;
+    let rows = source
+        .recent_messages(chat_id, telegram_user_id, MAX_MESSAGES)
+        .await?;
 
     let mut affiliated_message_links = 0u16;
     let mut external_message_links = 0u16;
@@ -350,7 +398,7 @@ pub async fn recent_link_relationship_summary(
                 && parse_telegram_link(&target).is_none()
             {
                 verified_threat_feed_hit |= feed
-                    .and_then(|snapshot| snapshot.lookup(&target, unix_now()))
+                    .and_then(|snapshot| snapshot.lookup(&target, source.unix_now()))
                     .is_some();
                 continue;
             }
@@ -419,7 +467,7 @@ pub async fn recent_link_relationship_summary(
     // Resolve only fresh aliases from authoritative current snapshots. History is
     // deliberately excluded because Telegram may reassign usernames.
     let usernames = username_targets.into_iter().collect::<Vec<_>>();
-    let resolved_names = resolve_current_username_aliases(pool, &usernames).await?;
+    let resolved_names = source.resolve_aliases(&usernames).await?;
     let mut resolved_username_count = 0u16;
     let mut confirmed_bot_candidate_count = 0u16;
     let mut resolved_bot_count = 0u16;
@@ -475,35 +523,7 @@ pub async fn recent_link_relationship_summary(
         .into_iter()
         .take(MAX_TARGETS)
         .collect::<Vec<_>>();
-    let user_rows: Vec<LinkedUserSnapshot> = if user_ids.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_as(
-            r#"select user_row.telegram_user_id,
-                      case when member_observed_at >= now() - make_interval(secs => $3)
-                           then member_status else null end,
-                      case when member_observed_at >= now() - make_interval(secs => $3)
-                           then is_present else null end,
-                      membership_first_confirmed_at is not null,
-                      coalesce(user_row.is_spammer, false), human_label.label
-               from telegram_chat_users user_row
-               left join lateral (
-                    select event.label
-                      from public.spam_label_events event
-                     where event.chat_id = user_row.chat_id
-                       and event.telegram_user_id = user_row.telegram_user_id
-                       and event.source in ('owner_review', 'owner_manual', 'legacy_backfill')
-                     order by event.created_at desc, event.id desc
-                     limit 1
-               ) human_label on true
-               where user_row.chat_id = $1 and user_row.telegram_user_id = any($2)"#,
-        )
-        .bind(chat_id)
-        .bind(&user_ids)
-        .bind((30_i64 * 24 * 60 * 60) as f64)
-        .fetch_all(pool)
-        .await?
-    };
+    let user_rows = source.linked_user_rows(chat_id, &user_ids).await?;
     let mut currently_flagged_spammer_user_links = 0u16;
     let mut operator_confirmed_spammer_user_links = 0u16;
     let mut operator_confirmed_normal_user_links = 0u16;
@@ -552,26 +572,7 @@ pub async fn recent_link_relationship_summary(
         }
     }
 
-    let url_target_rows: Vec<(String, Option<String>, String, bool)> = sqlx::query_as(
-        r#"select evidence.target_sha256::text,
-                  min(evidence.host),
-                  min(evidence.display_hint),
-                  bool_or(evidence.source = 'qr' and evidence.qr_relation = 'external')
-           from public.telegram_message_url_evidence evidence
-           join public.telegram_messages message
-             on message.chat_id = evidence.chat_id and message.message_id = evidence.message_id
-           where message.chat_id = $1 and message.user_id = $2
-             and message.created_at >= now() - interval '24 hours'
-             and evidence.parser_version = $3 and evidence.kind = 'url'
-           group by evidence.target_sha256
-           order by max(message.created_at) desc
-           limit 128"#,
-    )
-    .bind(chat_id)
-    .bind(telegram_user_id)
-    .bind(crate::db::url_evidence::URL_EVIDENCE_PARSER_VERSION)
-    .fetch_all(pool)
-    .await?;
+    let url_target_rows = source.url_target_rows(chat_id, telegram_user_id).await?;
     let unique_external_url_count = url_target_rows
         .iter()
         .filter(|(_, host, display_hint, _)| {
@@ -587,26 +588,10 @@ pub async fn recent_link_relationship_summary(
         .min(u16::MAX as usize) as u16;
 
     if let Some(feed) = feed {
-        let qr_hashes: Vec<String> = sqlx::query_scalar(
-            r#"select evidence.target_sha256::text
-               from public.telegram_message_url_evidence evidence
-               join public.telegram_messages message
-                 on message.chat_id = evidence.chat_id and message.message_id = evidence.message_id
-               where message.chat_id = $1 and message.user_id = $2
-                 and message.created_at >= now() - interval '24 hours'
-                 and evidence.parser_version = $3
-                 and evidence.source = 'qr' and evidence.kind = 'url'
-               order by message.created_at desc, message.message_id desc
-               limit 128"#,
-        )
-        .bind(chat_id)
-        .bind(telegram_user_id)
-        .bind(crate::db::url_evidence::URL_EVIDENCE_PARSER_VERSION)
-        .fetch_all(pool)
-        .await?;
+        let qr_hashes = source.qr_hashes(chat_id, telegram_user_id).await?;
         verified_threat_feed_hit |= qr_hashes
             .iter()
-            .any(|hash| feed.contains_evidence_hash(hash, unix_now()));
+            .any(|hash| feed.contains_evidence_hash(hash, source.unix_now()));
     }
     Ok(json!({
         "mode": "observational_only",
@@ -642,7 +627,7 @@ pub async fn recent_link_relationship_summary(
             "revision": snapshot.revision,
             "upstream_commit_unix": snapshot.loaded_unix,
             "max_age_seconds": snapshot.max_age_seconds,
-            "fresh": snapshot.is_fresh(unix_now()),
+            "fresh": snapshot.is_fresh(source.unix_now()),
             "entry_count": snapshot.entry_count(),
         })),
         "linked_user_id_targets": {

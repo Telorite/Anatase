@@ -58,27 +58,7 @@ pub(crate) async fn load_post_topic(
         where depth>0 and source_channel_id=any($3) and is_automatic_forward and deleted_by_bot_at is null
         order by depth limit 1"#)
         .bind(chat).bind(message).bind(channels).bind(MAX_ANCESTORS).fetch_optional(pool).await?;
-    Ok(post.and_then(|p| {
-        let override_topic = config
-            .community
-            .moderation
-            .decision
-            .post_topics
-            .iter()
-            .find(|o| o.discussion_chat_id == chat && o.post_message_id == p.message_id);
-        let topic = crate::features::new_user_analysis::bounded_audit_text_with_limit(
-            Some(override_topic.map_or(p.text.as_str(), |o| o.topic.as_str())),
-            MAX_TOPIC_CHARS,
-        )?;
-        Some((
-            topic,
-            PostSnapshot {
-                message_id: p.message_id,
-                source_channel_id: p.source_channel_id,
-                source_hash: hash_bytes(p.text.as_bytes()),
-            },
-        ))
-    }))
+    Ok(post.and_then(|p| format_post(config, chat, p)))
 }
 
 /// Использует уже занятую connection, включая односоединительные captcha pools.
@@ -99,4 +79,52 @@ pub(crate) async fn snapshot_is_current(
     let text:Option<String>=sqlx::query_scalar("select coalesce(text,'') from telegram_messages where chat_id=$1 and message_id=$2 and source_channel_id=$3 and is_automatic_forward and deleted_by_bot_at is null for share")
         .bind(chat).bind(snapshot.message_id).bind(snapshot.source_channel_id).fetch_optional(connection).await?;
     Ok(text.is_some_and(|text| hash_bytes(text.as_bytes()) == snapshot.source_hash))
+}
+
+fn format_post(config: &Config, chat: i64, p: Post) -> Option<(String, PostSnapshot)> {
+    let override_topic = config
+        .community
+        .moderation
+        .decision
+        .post_topics
+        .iter()
+        .find(|o| o.discussion_chat_id == chat && o.post_message_id == p.message_id);
+    let topic = crate::features::new_user_analysis::bounded_audit_text_with_limit(
+        Some(override_topic.map_or(p.text.as_str(), |o| o.topic.as_str())),
+        MAX_TOPIC_CHARS,
+    )?;
+    Some((
+        topic,
+        PostSnapshot {
+            message_id: p.message_id,
+            source_channel_id: p.source_channel_id,
+            source_hash: hash_bytes(p.text.as_bytes()),
+        },
+    ))
+}
+
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn load_native(
+    c: &turso::Connection,
+    config: &Config,
+    chat: i64,
+    message: i32,
+) -> anyhow::Result<Option<(String, PostSnapshot)>> {
+    let channels = source_channels(config, chat);
+    if channels.is_empty() {
+        return Ok(None);
+    }
+    let mut rows=c.query("WITH RECURSIVE ancestors AS (SELECT message_id,reply_to_message_id,source_channel_id,is_automatic_forward,text,deleted_by_bot_at,0 AS depth FROM telegram_messages WHERE chat_id=?1 AND message_id=?2 UNION ALL SELECT p.message_id,p.reply_to_message_id,p.source_channel_id,p.is_automatic_forward,p.text,p.deleted_by_bot_at,c.depth+1 FROM telegram_messages p JOIN ancestors c ON p.chat_id=?1 AND p.message_id=c.reply_to_message_id WHERE c.depth<?4 AND p.message_id<c.message_id) SELECT message_id,source_channel_id,coalesce(text,'') FROM ancestors WHERE depth>0 AND source_channel_id IN (SELECT value FROM json_each(?3)) AND is_automatic_forward=1 AND deleted_by_bot_at IS NULL ORDER BY depth LIMIT 1",turso::params![chat,i64::from(message),serde_json::to_string(&channels)?,i64::from(MAX_ANCESTORS)]).await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    Ok(format_post(
+        config,
+        chat,
+        Post {
+            message_id: i32::try_from(row.get::<i64>(0)?)?,
+            source_channel_id: row.get(1)?,
+            text: row.get(2)?,
+        },
+    ))
 }

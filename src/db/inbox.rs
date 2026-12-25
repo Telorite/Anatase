@@ -17,6 +17,16 @@ pub enum InboxDecision {
     AlreadyDone,
 }
 
+/// Commit-confirmed storage state only; deliberately not an InboxDecision
+/// (which authorizes actual processing). No attempt or claim is consumed.
+#[cfg(feature = "turso-ops")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Preadmission {
+    InsertedPending,
+    ExistingPending,
+    ExistingTerminal,
+}
+
 pub async fn record_update(
     pool: &PgPool,
     bot_id: i64,
@@ -166,6 +176,97 @@ pub async fn prune_done(pool: &PgPool, retention_days: i64) -> anyhow::Result<u6
     .await?;
     Ok(result.rows_affected() + dead.rows_affected())
 }
+
+/// Runtime seam for the actual Telegram ingress, replay and retention paths.
+/// The application still constructs PostgreSQL by default. A staged caller
+/// can inject Turso explicitly; a missing backend never falls back to PG.
+#[derive(Clone)]
+pub enum InboxStore {
+    Postgres(PgPool),
+    #[cfg(feature = "turso-ops")]
+    Turso(std::sync::Arc<TursoInbox>),
+}
+
+impl InboxStore {
+    pub async fn record_update(
+        &self,
+        bot: i64,
+        update: i64,
+        kind: &str,
+        payload: serde_json::Value,
+    ) -> anyhow::Result<InboxDecision> {
+        match self {
+            Self::Postgres(pool) => record_update(pool, bot, update, kind, payload).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.record_update(bot, update, kind, payload).await,
+        }
+    }
+
+    pub async fn mark_done(&self, bot: i64, update: i64) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(pool) => mark_done(pool, bot, update).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.mark_done(bot, update).await,
+        }
+    }
+
+    pub async fn record_failure(
+        &self,
+        bot: i64,
+        update: i64,
+        error_class: &str,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(pool) => record_failure(pool, bot, update, error_class).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.record_failure(bot, update, error_class).await,
+        }
+    }
+
+    pub async fn pending_updates(
+        &self,
+        bot: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<PendingUpdate>> {
+        match self {
+            Self::Postgres(pool) => pending_updates(pool, bot, limit).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.pending_updates(bot, limit).await,
+        }
+    }
+
+    pub async fn prune_done(&self, retention_days: i64) -> anyhow::Result<u64> {
+        match self {
+            Self::Postgres(pool) => prune_done(pool, retention_days).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.prune_done(retention_days).await,
+        }
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+mod embedded;
+#[cfg(any(all(test, feature = "turso-ops"), feature = "turso-origin-audit"))]
+pub(crate) mod receipt_schema;
+#[cfg(feature = "turso-ops")]
+pub use embedded::TursoInbox;
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "voice",
+    feature = "ask"
+))]
+pub(crate) use embedded::claim_stage::StatsReceiptCheckpoint;
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) use embedded::claim_stage::{
+    Claim, TextClaimStage, selected_ingress_objects, selected_v9_objects, selected_v10_objects,
+    selected_v11_objects, selected_v12_objects,
+};
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) use embedded::claim_stage::{
+    LegacyInbox, ReceiptCheckpoint, selected_legacy_source_fixture,
+};
 
 #[cfg(test)]
 mod tests {

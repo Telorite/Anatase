@@ -5,10 +5,108 @@ use teloxide::types::{Message, MessageEntity, MessageEntityKind};
 use crate::state::TelegramBotIdentity;
 use sqlx::PgPool;
 
-/// Drops an in-flight generation immediately when its database lease is lost.
+#[cfg(feature = "turso-ops")]
+pub mod embedded;
+
+#[allow(dead_code)]
+pub(crate) mod delivery;
+
+/// Bound gateway selection shared by generation, renewal and finalization.
+/// A native archive cannot silently use a Postgres claim.
+#[derive(Clone)]
+pub(crate) enum GatewayStore {
+    Postgres {
+        pool: PgPool,
+        instance: String,
+        chat: i64,
+    },
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    Native(std::sync::Arc<embedded::TursoAskGateway>),
+}
+impl GatewayStore {
+    pub(crate) fn for_state(state: &crate::state::AppState, chat: i64) -> anyhow::Result<Self> {
+        if state.archive_ingress.is_native() {
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            if let Some(stage) = state.native_ask.as_ref() {
+                anyhow::ensure!(
+                    stage.scope.discussion_chat_id() == chat,
+                    "native Ask gateway chat mismatch"
+                );
+                return Ok(Self::Native(stage.gateway.clone()));
+            }
+            anyhow::bail!("native Ask gateway is not selected");
+        }
+        #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+        anyhow::ensure!(
+            state.native_ask.is_none(),
+            "native Ask stage paired with non-native archive"
+        );
+        Ok(Self::Postgres {
+            pool: state.pool.clone(),
+            instance: state.config.community.instance.id.clone(),
+            chat,
+        })
+    }
+    pub(crate) async fn claim(&self, message: i32) -> anyhow::Result<Option<uuid::Uuid>> {
+        match self {
+            Self::Postgres {
+                pool,
+                instance,
+                chat,
+            } => claim_update(pool, instance, *chat, message).await,
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            Self::Native(repo) => repo.claim_update(message).await,
+        }
+    }
+    pub(crate) async fn renew(&self, message: i32, token: uuid::Uuid) -> anyhow::Result<bool> {
+        match self {
+            Self::Postgres {
+                pool,
+                instance,
+                chat,
+            } => renew_update(pool, instance, *chat, message, token).await,
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            Self::Native(repo) => repo.renew_update(message, token).await,
+        }
+    }
+    pub(crate) async fn complete(&self, message: i32, token: uuid::Uuid) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres {
+                pool,
+                instance,
+                chat,
+            } => complete_update(pool, instance, *chat, message, token).await,
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            Self::Native(repo) => repo.complete_update(message, token).await,
+        }
+    }
+    pub(crate) async fn release(&self, message: i32, token: uuid::Uuid) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres {
+                pool,
+                instance,
+                chat,
+            } => release_update(pool, instance, *chat, message, token).await,
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            Self::Native(repo) => repo.release_update(message, token).await,
+        }
+    }
+}
+
+/// Heartbeat termination is explicit. Unexpected sender drop before a
+/// terminal fence remains a failure, never an implicit authorization to send.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeartbeatStop {
+    LeaseLost,
+    TerminalDelivery,
+}
+
+/// Drops an in-flight generation immediately upon actual lease loss. A
+/// terminal delivery owner must finish the ack/persistence, rather than
+/// interpreting the heartbeat's deliberate exit as a signal to cancel.
 pub async fn run_while_claimed<F>(
     future: F,
-    mut lease_lost: tokio::sync::oneshot::Receiver<()>,
+    mut lease_lost: tokio::sync::oneshot::Receiver<HeartbeatStop>,
 ) -> Option<F::Output>
 where
     F: Future,
@@ -16,7 +114,10 @@ where
     tokio::pin!(future);
     tokio::select! {
         biased;
-        _ = &mut lease_lost => None,
+        signal = &mut lease_lost => match signal {
+            Ok(HeartbeatStop::TerminalDelivery) => Some(future.await),
+            Ok(HeartbeatStop::LeaseLost) | Err(_) => None,
+        },
         result = &mut future => Some(result),
     }
 }
@@ -222,7 +323,7 @@ fn ranges_overlap(left: &std::ops::Range<usize>, right: &std::ops::Range<usize>)
 
 #[cfg(test)]
 mod tests {
-    use super::{invocation_question, run_while_claimed, utf16_range};
+    use super::{HeartbeatStop, invocation_question, run_while_claimed, utf16_range};
     use crate::state::TelegramBotIdentity;
     use std::sync::{
         Arc,
@@ -254,9 +355,25 @@ mod tests {
         let (lease_lost_tx, lease_lost_rx) = tokio::sync::oneshot::channel();
         let execution = tokio::spawn(run_while_claimed(future, lease_lost_rx));
         started_rx.await.unwrap();
-        lease_lost_tx.send(()).unwrap();
+        lease_lost_tx.send(HeartbeatStop::LeaseLost).unwrap();
         assert!(execution.await.unwrap().is_none());
         assert!(was_dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn terminal_heartbeat_exit_does_not_cancel_ack_finalization() {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        sender.send(HeartbeatStop::TerminalDelivery).unwrap();
+        assert_eq!(
+            run_while_claimed(async { "confirmed fixture ack" }, receiver).await,
+            Some("confirmed fixture ack")
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        drop(sender);
+        assert_eq!(
+            run_while_claimed(async { "unexpected closed sender" }, receiver).await,
+            None
+        );
     }
 
     fn identity() -> TelegramBotIdentity {

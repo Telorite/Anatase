@@ -17,11 +17,71 @@ const GROQ_TRANSCRIPTIONS_URL: &str = "https://api.groq.com/openai/v1/audio/tran
 const GEMINI_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(180);
 const GEMINI_TOTAL_ASR_TIMEOUT: Duration = Duration::from_secs(420);
 
+/// Production endpoints and credentials remain unchanged. The only other
+/// capability is test-only, constructed from an explicit loopback endpoint;
+/// it never reads provider secret environment variables.
+pub(crate) enum AsrExecution {
+    Production,
+    #[cfg(test)]
+    Loopback(LoopbackAsrEndpoints),
+}
+#[cfg(test)]
+pub(crate) struct LoopbackAsrEndpoints {
+    groq: String,
+    gemini: Option<String>,
+}
+impl AsrExecution {
+    #[cfg(test)]
+    pub(crate) fn loopback(groq: String, gemini: Option<String>) -> anyhow::Result<Self> {
+        for endpoint in std::iter::once(groq.as_str()).chain(gemini.as_deref()) {
+            let url = reqwest::Url::parse(endpoint)?;
+            anyhow::ensure!(
+                url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.port().is_some(),
+                "ASR fixture endpoint must be explicit HTTP loopback"
+            );
+        }
+        Ok(Self::Loopback(LoopbackAsrEndpoints { groq, gemini }))
+    }
+
+    pub(crate) async fn transcribe(
+        &self,
+        config: &Config,
+        path: &Path,
+        filename: &str,
+        mime_type: Option<&str>,
+    ) -> anyhow::Result<(AsrTranscript, Vec<AsrTranscript>)> {
+        match self {
+            Self::Production => {
+                transcribe_audio_with_shadow(config, path, filename, mime_type).await
+            }
+            #[cfg(test)]
+            Self::Loopback(_) => {
+                transcribe_audio_with_shadow_using(config, path, filename, mime_type, self).await
+            }
+        }
+    }
+}
+
 pub async fn transcribe_audio_with_shadow(
     config: &Config,
     path: &Path,
     filename: &str,
     mime_type: Option<&str>,
+) -> anyhow::Result<(AsrTranscript, Vec<AsrTranscript>)> {
+    transcribe_audio_with_shadow_using(config, path, filename, mime_type, &AsrExecution::Production)
+        .await
+}
+
+async fn transcribe_audio_with_shadow_using(
+    config: &Config,
+    path: &Path,
+    filename: &str,
+    mime_type: Option<&str>,
+    execution: &AsrExecution,
 ) -> anyhow::Result<(AsrTranscript, Vec<AsrTranscript>)> {
     let primary_provider = config.voice.asr_provider.trim().to_ascii_lowercase();
     let shadow_provider = shadow_provider_for(&primary_provider);
@@ -36,12 +96,21 @@ pub async fn transcribe_audio_with_shadow(
             mime_type,
             "groq",
             &config.voice.asr_shadow_model,
+            execution,
         )
         .await?;
         return Ok((transcript, Vec::new()));
     }
     let shadow_enabled = config.voice.asr_shadow_enabled && shadow_provider.is_some();
-    let primary = transcribe_audio(config, path, filename, mime_type);
+    let primary = async {
+        match execution {
+            AsrExecution::Production => transcribe_audio(config, path, filename, mime_type).await,
+            #[cfg(test)]
+            AsrExecution::Loopback(_) => {
+                transcribe_audio_using(config, path, filename, mime_type, execution).await
+            }
+        }
+    };
     let shadow = async {
         if !shadow_enabled {
             return Ok(None);
@@ -57,6 +126,7 @@ pub async fn transcribe_audio_with_shadow(
             mime_type,
             shadow_provider,
             &config.voice.asr_shadow_model,
+            execution,
         )
         .await
         .map(Some)
@@ -107,6 +177,15 @@ pub async fn transcribe_audio(
     filename: &str,
     mime_type: Option<&str>,
 ) -> anyhow::Result<AsrTranscript> {
+    transcribe_audio_using(config, path, filename, mime_type, &AsrExecution::Production).await
+}
+async fn transcribe_audio_using(
+    config: &Config,
+    path: &Path,
+    filename: &str,
+    mime_type: Option<&str>,
+    execution: &AsrExecution,
+) -> anyhow::Result<AsrTranscript> {
     let started = std::time::Instant::now();
     let result = transcribe_configured_audio(
         config,
@@ -115,6 +194,7 @@ pub async fn transcribe_audio(
         mime_type,
         config.voice.asr_provider.trim(),
         &config.voice.asr_model,
+        execution,
     )
     .await;
     crate::features::health::observe("asr", result.is_ok(), started.elapsed());
@@ -128,6 +208,7 @@ async fn transcribe_configured_audio(
     mime_type: Option<&str>,
     provider: &str,
     model: &str,
+    execution: &AsrExecution,
 ) -> anyhow::Result<AsrTranscript> {
     let provider = provider.trim().to_ascii_lowercase();
     let model = model.trim();
@@ -137,28 +218,51 @@ async fn transcribe_configured_audio(
 
     match provider.as_str() {
         "groq" => {
-            if config.groq_api_key.trim().is_empty() {
-                anyhow::bail!("GROQ_API_KEY is empty");
+            let (api_key, endpoint) = match execution {
+                AsrExecution::Production => (config.groq_api_key.trim(), GROQ_TRANSCRIPTIONS_URL),
+                #[cfg(test)]
+                AsrExecution::Loopback(endpoints) => ("local-fixture-key", endpoints.groq.as_str()),
+            };
+            if api_key.is_empty() {
+                anyhow::bail!("GROQ_API_KEY is empty")
             }
             transcribe_groq_audio(GroqTranscriptionRequest {
                 path,
                 filename,
                 mime_type,
-                api_key: config.groq_api_key.trim(),
+                api_key,
                 model,
                 language: &config.voice.language,
                 temperature: config.voice.asr_temperature,
-                endpoint: GROQ_TRANSCRIPTIONS_URL,
+                endpoint,
             })
             .await
         }
         "gemini" => {
             let mime_type = shadow_audio_mime_type(filename, mime_type)
                 .ok_or_else(|| anyhow::anyhow!("Gemini ASR requires an audio MIME type"))?;
-            tokio::time::timeout(
-                GEMINI_TOTAL_ASR_TIMEOUT,
-                transcribe_gemini_audio(config, path, &mime_type, model),
-            )
+            tokio::time::timeout(GEMINI_TOTAL_ASR_TIMEOUT, async {
+                match execution {
+                    AsrExecution::Production => {
+                        transcribe_gemini_audio(config, path, &mime_type, model).await
+                    }
+                    #[cfg(test)]
+                    AsrExecution::Loopback(endpoints) => {
+                        let endpoint = endpoints.gemini.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!("Gemini loopback endpoint not configured")
+                        })?;
+                        let bytes = tokio::fs::read(path).await?;
+                        transcribe_gemini_bytes(
+                            &config.voice.language,
+                            model,
+                            "local-fixture-key",
+                            Some(endpoint),
+                            bytes,
+                        )
+                        .await
+                    }
+                }
+            })
             .await
             .map_err(|_| anyhow::anyhow!("Gemini ASR total deadline exceeded"))?
         }
@@ -202,7 +306,21 @@ async fn transcribe_groq_audio(
         .text("timestamp_granularities[]", "segment")
         .part("file", file_part);
 
-    let response = http::client(Duration::from_secs(120))?
+    // Fixture endpoint access cannot inherit an external HTTP proxy or
+    // follow a redirect. Production keeps the original cached client.
+    #[cfg(test)]
+    let client = if request.endpoint.starts_with("http://127.0.0.1:") {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+    } else {
+        http::client(Duration::from_secs(120))?
+    };
+    #[cfg(not(test))]
+    let client = http::client(Duration::from_secs(120))?;
+    let response = client
         .post(request.endpoint)
         .bearer_auth(request.api_key)
         .multipart(form)
@@ -399,6 +517,45 @@ fn gemini_language_codes(language: &str) -> Vec<String> {
         _ => language,
     };
     vec![code.to_string()]
+}
+
+/// Native staged Gemini follows the already existing source routing:
+/// audio uses SpeechKit, a typed video note goes to Groq with the fallback
+/// model even when shadow comparison is disabled. Other MIME fallbacks
+/// remain outside the qualified stage (no synthetic reinterpretation).
+#[cfg(feature = "turso-ops")]
+pub(crate) fn staged_media_supported(
+    config: &Config,
+    media: &crate::features::voice::types::VoiceMedia,
+) -> bool {
+    staged_media_format_supported(config, media.kind, media.mime_type.as_deref())
+}
+#[cfg(feature = "turso-ops")]
+pub(crate) fn staged_media_format_supported(
+    config: &Config,
+    kind: crate::features::voice::types::VoiceMediaKind,
+    mime: Option<&str>,
+) -> bool {
+    use crate::features::voice::types::{VIDEO_NOTE_MIME_TYPE, VoiceMediaKind};
+    if !config
+        .voice
+        .asr_provider
+        .trim()
+        .eq_ignore_ascii_case("gemini")
+    {
+        return true;
+    }
+    match kind {
+        VoiceMediaKind::Voice | VoiceMediaKind::Audio => {
+            mime.is_none_or(|m| m.starts_with("audio/") || m == "application/ogg")
+        }
+        // Historical SQL rows may have no MIME; the original downloader
+        // assigns .mp4 by media kind in that case, also invoking Groq.
+        VoiceMediaKind::VideoNote => {
+            mime.is_none_or(|m| m == VIDEO_NOTE_MIME_TYPE)
+                && !config.voice.asr_shadow_model.trim().is_empty()
+        }
+    }
 }
 
 fn shadow_audio_mime_type(filename: &str, mime_type: Option<&str>) -> Option<String> {
@@ -669,6 +826,43 @@ mod tests {
             shadow_audio_mime_type("telegram-audio.bin", Some("audio/mpeg")).as_deref(),
             Some("audio/mpeg")
         );
+    }
+
+    #[cfg(feature = "turso-ops")]
+    #[test]
+    fn staged_gemini_manual_video_gate_is_typed_and_requires_fallback_model() {
+        use crate::features::voice::types::VoiceMediaKind::*;
+        let mut cfg = crate::config::test_config();
+        cfg.voice.asr_provider = "gemini".into();
+        cfg.voice.asr_shadow_enabled = false;
+        cfg.voice.asr_shadow_model = "fixture-groq-model".into();
+        for (kind, mime, expected) in [
+            (VideoNote, Some("video/mp4"), true),
+            (VideoNote, None, true),
+            (VideoNote, Some("video/webm"), false),
+            (VideoNote, Some("audio/mp4"), false),
+            (Audio, Some("audio/mp4"), true),
+            (Audio, Some("video/mp4"), false),
+            (Voice, Some("application/ogg"), true),
+            (Voice, Some("application/octet-stream"), false),
+        ] {
+            assert_eq!(
+                staged_media_format_supported(&cfg, kind, mime),
+                expected,
+                "{kind:?} {mime:?}"
+            );
+        }
+        cfg.voice.asr_shadow_model = " ".into();
+        assert!(!staged_media_format_supported(
+            &cfg,
+            VideoNote,
+            Some("video/mp4")
+        ));
+        assert!(staged_media_format_supported(
+            &cfg,
+            Audio,
+            Some("audio/wav")
+        ));
     }
 
     #[test]

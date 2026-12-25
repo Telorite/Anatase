@@ -8,6 +8,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgPool};
 
+#[cfg(feature = "turso-ops")]
+pub mod embedded;
+
 pub const MAX_ATTEMPTS: i32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

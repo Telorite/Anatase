@@ -1,7 +1,7 @@
 use sqlx::PgPool;
 
 use crate::features::stats::types::{
-    ChatStatsSummary, RankingLookback, ReportWindow, StatsPeriod, UserActivity,
+    ChatStatsSummary, PersonalWordOrder, RankingLookback, ReportWindow, StatsPeriod, UserActivity,
     UserModerationSummary,
 };
 
@@ -23,7 +23,7 @@ const USER_ACTIVITY_MESSAGE_AGGREGATES: &str = r#"
 const USER_ACTIVITY_REACTIONS_RECEIVED_AGGREGATE: &str =
     "coalesce(sum(rc.total_count), 0)::bigint as reactions_received";
 
-fn with_human_message_filter(sql: &str, service_user_id_param: &str) -> String {
+pub(super) fn with_human_message_filter(sql: &str, service_user_id_param: &str) -> String {
     sql.replace("{human_message_filter}", HUMAN_DISCUSSION_MESSAGE_FILTER)
         .replace("{service_user_id}", service_user_id_param)
 }
@@ -110,7 +110,7 @@ pub struct BotCommentStatsRow {
     pub reactions: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct TopMessage {
     pub user_id: i64,
     pub username: Option<String>,
@@ -128,7 +128,7 @@ pub struct TopMessage {
     pub reactions_received: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct TopWordUserRow {
     pub user_id: i64,
     pub username: Option<String>,
@@ -200,7 +200,7 @@ pub struct ChatUserStats {
     pub voices: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserActivityExtras {
     pub active_days: i64,
     pub reactions_given: i64,
@@ -208,7 +208,7 @@ pub struct UserActivityExtras {
     pub post_comments: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserActivitySummary {
     pub activity: UserActivity,
     pub extras: UserActivityExtras,
@@ -290,6 +290,15 @@ pub async fn rolling_ranking_window(
     )
     .fetch_one(pool)
     .await?;
+    rolling_ranking_window_at(end_at, chat_day_index, lookback)
+}
+
+/// Shared rolling ranking bounds from one sampled backend clock.
+pub(super) fn rolling_ranking_window_at(
+    end_at: chrono::DateTime<chrono::Utc>,
+    chat_day_index: i64,
+    lookback: RankingLookback,
+) -> anyhow::Result<ReportWindow> {
     let start_at = end_at
         .checked_sub_days(chrono::Days::new(u64::from(lookback.days())))
         .ok_or_else(|| anyhow::anyhow!("ranking lookback outside representable timestamps"))?;
@@ -601,7 +610,7 @@ const STATS_COMMAND_PREFIX: &str = "'^[[:space:]]*/[a-z0-9_]+(@[a-z0-9_]+)?([[:s
 // behavior, and the archive itself is unchanged.
 const STATS_WORD_SEARCH_COMMAND: &str = "'^[[:space:]]*/topword(@[a-z0-9_]+)?([[:space:]]+|$)'";
 
-fn stats_word_sql(sql: &str) -> String {
+pub(super) fn stats_word_sql(sql: &str) -> String {
     sql.replace("{word_url}", STATS_WORD_URL)
         .replace("{command_prefix}", STATS_COMMAND_PREFIX)
         .replace("{word_search_command}", STATS_WORD_SEARCH_COMMAND)
@@ -1154,6 +1163,25 @@ pub async fn user_top_words(
     stop_words: &[String],
     limit: i64,
 ) -> anyhow::Result<Vec<(String, i64)>> {
+    user_top_words_with_order(
+        pool,
+        discussion_chat_id,
+        user_id,
+        stop_words,
+        limit,
+        PersonalWordOrder::SourceLocale,
+    )
+    .await
+}
+
+pub(crate) async fn user_top_words_with_order(
+    pool: &PgPool,
+    discussion_chat_id: i64,
+    user_id: i64,
+    stop_words: &[String],
+    limit: i64,
+    order: PersonalWordOrder,
+) -> anyhow::Result<Vec<(String, i64)>> {
     let sql = r#"
         select word, count(*)::bigint as usage_count
         from telegram_messages m
@@ -1166,9 +1194,10 @@ pub async fn user_top_words(
           and lower(coalesce(m.text, '')) !~ {word_search_command}
           and char_length(word) >= 3 and word !~ '^[0-9]+$'
           and not (word = any($3::text[]))
-        group by word order by usage_count desc, word asc limit $4
+        group by word order by usage_count desc, {word_order} asc limit $4
         "#;
-    let sql = with_human_message_filter(&stats_word_sql(sql), "$5");
+    let sql = with_human_message_filter(&stats_word_sql(sql), "$5")
+        .replace("{word_order}", order.pg_word_expression());
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
@@ -1237,6 +1266,6 @@ fn period_start_sql(period: StatsPeriod) -> &'static str {
     }
 }
 
-fn clean_target_arg(target: &str) -> &str {
+pub(super) fn clean_target_arg(target: &str) -> &str {
     target.trim().trim_start_matches('@')
 }

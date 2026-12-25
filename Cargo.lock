@@ -99,6 +99,24 @@ name = "anatase-engine-api"
 version = "0.1.0"
 
 [[package]]
+name = "anatase-turso-migration-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "turso",
+ "turso_ast",
+ "turso_parser",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5281,6 +5299,7 @@ dependencies = [
  "agent-runtime",
  "anatase-commands",
  "anatase-engine-api",
+ "anatase-turso-migration-core",
  "anyhow",
  "async-trait",
  "axum",
@@ -5289,6 +5308,7 @@ dependencies = [
  "decision-rs",
  "dotenvy",
  "emojis",
+ "futures-util",
  "genai",
  "icu_properties",
  "icu_segmenter",

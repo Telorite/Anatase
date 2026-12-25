@@ -26,7 +26,7 @@ fn public_candidate(sent: &Message, audience: MessageAudience) -> bool {
         && !sent.chat.is_private()
 }
 
-fn eligible(
+pub(crate) fn eligible(
     sent: &Message,
     expected_chat: i64,
     bot: Option<i64>,
@@ -95,18 +95,33 @@ impl Drop for Pending {
 
 enum Write {
     Message(Pending),
-    #[cfg(any(feature = "auto-comment", feature = "ask", feature = "voice", test))]
+    #[cfg(any(
+        feature = "auto-comment",
+        feature = "ask",
+        feature = "voice",
+        feature = "turso-ops",
+        test
+    ))]
     Fence(tokio::sync::oneshot::Sender<bool>),
     Unverified,
 }
 
 const WRITE_BUDGET: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+pub(crate) mod probe;
+
 // Only durable job transitions need a commit acknowledgement. Report pages
 // can continue sending while earlier writes complete.
-#[cfg(any(feature = "auto-comment", feature = "ask", feature = "voice", test))]
+#[cfg(any(
+    feature = "auto-comment",
+    feature = "ask",
+    feature = "voice",
+    feature = "turso-ops",
+    test
+))]
 pub(crate) async fn committed() -> bool {
-    let Ok((_, writer)) = OUTBOX.try_with(Clone::clone) else {
+    let Ok((_, _, writer)) = OUTBOX.try_with(Clone::clone) else {
         return false;
     };
     let (ack, wait) = tokio::sync::oneshot::channel();
@@ -114,7 +129,7 @@ pub(crate) async fn committed() -> bool {
 }
 
 tokio::task_local! {
-    static OUTBOX: (Option<i64>, mpsc::Sender<Write>);
+    static OUTBOX: (Option<i64>, bool, mpsc::Sender<Write>);
     static REPLY: Reply;
 }
 
@@ -123,36 +138,98 @@ tokio::task_local! {
 pub(crate) async fn scope<T>(state: &AppState, work: impl Future<Output = T> + Send) -> T {
     let work: std::pin::Pin<Box<dyn Future<Output = T> + Send + '_>> = Box::pin(work);
     let (tx, mut rx) = mpsc::channel::<Write>(32);
-    let send = async move { OUTBOX.scope((state.archive_bot_id, tx), work).await };
+    let native = state.archive_ingress.is_native();
+    let send = async move { OUTBOX.scope((state.archive_bot_id, native, tx), work).await };
     let store = async {
         let mut budget = WRITE_BUDGET;
         let mut ok = true;
+        #[cfg(any(
+            feature = "auto-comment",
+            feature = "ask",
+            feature = "voice",
+            feature = "turso-ops",
+            test
+        ))]
+        let mut confirmed = false;
         while let Some(write) = rx.recv().await {
             match write {
-                #[cfg(any(feature = "auto-comment", feature = "ask", feature = "voice", test))]
+                #[cfg(any(
+                    feature = "auto-comment",
+                    feature = "ask",
+                    feature = "voice",
+                    feature = "turso-ops",
+                    test
+                ))]
                 Write::Fence(ack) => {
-                    let _ = ack.send(ok);
+                    let successful = ok && (!native || confirmed);
+                    #[cfg(test)]
+                    probe::record(probe::Event::Fence {
+                        successful,
+                        native,
+                        confirmed,
+                        remaining_ms: budget.as_millis(),
+                    });
+                    let _ = ack.send(successful);
+                    confirmed = false;
                 }
-                Write::Unverified => ok = false,
+                Write::Unverified => {
+                    #[cfg(test)]
+                    probe::record(probe::Event::ArchiveUnverified);
+                    ok = false;
+                }
                 Write::Message(pending) => {
+                    #[cfg(test)]
+                    let document = pending.sent.document().is_some();
                     // Charge DB time, never Telegram latency. Once exhausted,
                     // Pending::drop diagnoses every remaining confirmation.
                     if budget.is_zero() {
+                        #[cfg(test)]
+                        probe::record(probe::Event::ArchiveSkippedBudget { document });
                         ok = false;
                         continue;
                     }
                     let started = tokio::time::Instant::now();
-                    let stored = tokio::time::timeout(
-                        budget,
-                        store_pending(&state.pool, &state.config, pending),
-                    )
-                    .await;
-                    budget = budget.saturating_sub(started.elapsed());
+                    let store = store_pending(ArchiveWriteTarget::State(state), pending);
+                    #[cfg(test)]
+                    let store = async {
+                        if probe::take_document_delay(document) {
+                            probe::record(probe::Event::InjectDocumentDelay);
+                            // The actual existing timeout must expire before
+                            // the confirmed document can be persisted.
+                            tokio::time::sleep(WRITE_BUDGET + Duration::from_secs(1)).await;
+                        }
+                        store.await
+                    };
+                    let stored = tokio::time::timeout(budget, store).await;
+                    let elapsed = started.elapsed();
+                    budget = budget.saturating_sub(elapsed);
                     if stored.is_err() {
                         tracing::error!("outgoing archive scope exhausted its write budget");
                         budget = Duration::ZERO;
                     }
-                    ok &= stored.unwrap_or(false);
+                    #[cfg(test)]
+                    probe::record(probe::Event::ArchiveWrite {
+                        document,
+                        elapsed_ms: elapsed.as_millis(),
+                        remaining_ms: budget.as_millis(),
+                        outcome: match &stored {
+                            Ok(true) => probe::WriteOutcome::Stored,
+                            Ok(false) => probe::WriteOutcome::Failed,
+                            Err(_) => probe::WriteOutcome::Timeout,
+                        },
+                    });
+                    let stored = stored.unwrap_or(false);
+                    ok &= stored;
+                    #[cfg(any(
+                        feature = "auto-comment",
+                        feature = "ask",
+                        feature = "voice",
+                        feature = "turso-ops",
+                        test
+                    ))]
+                    {
+                        confirmed |= stored;
+                    }
                 }
             }
         }
@@ -163,9 +240,19 @@ pub(crate) async fn scope<T>(state: &AppState, work: impl Future<Output = T> + S
     tokio::join!(send, store).0
 }
 
-async fn store_pending(pool: &PgPool, config: &Config, mut pending: Pending) -> bool {
+// Retries keep the same backend selected for the confirmed send. Native
+// persistence does not need a PostgreSQL handle, even as a placeholder.
+enum ArchiveWriteTarget<'a> {
+    State(&'a AppState),
+    Postgres {
+        pool: &'a PgPool,
+        config: &'a Config,
+    },
+}
+
+async fn store_pending(target: ArchiveWriteTarget<'_>, mut pending: Pending) -> bool {
     for attempt in 1..=2 {
-        match persist(pool, config, &pending).await {
+        match persist(&target, &pending).await {
             Ok(()) => {
                 pending.saved = true;
                 if pending.report_outgoing {
@@ -190,8 +277,36 @@ async fn store_pending(pool: &PgPool, config: &Config, mut pending: Pending) -> 
     false
 }
 
-async fn persist(pool: &PgPool, config: &Config, pending: &Pending) -> anyhow::Result<()> {
+async fn persist(target: &ArchiveWriteTarget<'_>, pending: &Pending) -> anyhow::Result<()> {
     let sent = &pending.sent;
+    let (pool, config) = match target {
+        ArchiveWriteTarget::State(state) => {
+            #[cfg(feature = "turso-ops")]
+            if state.archive_ingress.is_native() {
+                return state
+                    .archive_ingress
+                    .confirm_text(
+                        &state.inbox,
+                        state.archive_bot_id,
+                        sent,
+                        &state.config,
+                        pending
+                            .reply
+                            .as_ref()
+                            .map(|(command, text)| (command.as_ref(), text.as_deref())),
+                    )
+                    .await;
+            }
+            (
+                state
+                    .archive_ingress
+                    .postgres_pool()
+                    .ok_or_else(|| anyhow::anyhow!("PostgreSQL archive backend not selected"))?,
+                state.config.as_ref(),
+            )
+        }
+        ArchiveWriteTarget::Postgres { pool, config } => (*pool, *config),
+    };
     if config.chat_allows(sent.chat.id.0, |c| c.ingest) {
         crate::db::telegram::save_confirmed(
             pool,
@@ -213,12 +328,85 @@ async fn persist(pool: &PgPool, config: &Config, pending: &Pending) -> anyhow::R
 const HEALTH_ARCHIVE_CAPACITY: usize = 32;
 const HEALTH_ARCHIVE_WRITE_BUDGET: Duration = Duration::from_secs(2);
 
+enum HealthWrite {
+    Confirmation(Pending),
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    NativeCommand(Box<Message>),
+}
+#[cfg(test)]
+impl HealthWrite {
+    fn into_test_confirmation(self) -> Pending {
+        match self {
+            Self::Confirmation(pending) => pending,
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            Self::NativeCommand(_) => panic!("expected health confirmation"),
+        }
+    }
+}
+enum HealthSink {
+    Postgres {
+        pool: PgPool,
+        config: Arc<Config>,
+    },
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    Native(Box<AppState>),
+}
 #[derive(Clone)]
-pub(crate) struct HealthArchive(mpsc::Sender<Pending>);
+pub(crate) struct HealthArchive {
+    tx: mpsc::Sender<HealthWrite>,
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    native_owner: Option<crate::db::telegram::ingress_store::ArchiveIngressStore>,
+}
 
 impl HealthArchive {
     pub(crate) fn spawn(workers: &mut WorkerSupervisor, pool: PgPool, config: Arc<Config>) -> Self {
+        Self::spawn_sink(workers, HealthSink::Postgres { pool, config })
+    }
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) fn spawn_selected_staged(
+        workers: &mut WorkerSupervisor,
+        state: &AppState,
+    ) -> anyhow::Result<Self> {
+        state.archive_ingress.staged_health_owner(
+            &state.inbox,
+            state.archive_bot_id,
+            &state.config,
+        )?;
+        anyhow::ensure!(
+            state.health_archive.is_none(),
+            "native health archive already registered"
+        );
+        // Clone before installing lane sender so consumer never owns its
+        // own queue. All persistence uses the existing selected owner.
+        Ok(Self::spawn_sink(
+            workers,
+            HealthSink::Native(Box::new(state.clone())),
+        ))
+    }
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) fn require_selected_staged(&self, state: &AppState) -> anyhow::Result<()> {
+        state.archive_ingress.staged_health_owner(
+            &state.inbox,
+            state.archive_bot_id,
+            &state.config,
+        )?;
+        anyhow::ensure!(
+            !self.tx.is_closed()
+                && self
+                    .native_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.same_selected_owner(&state.archive_ingress)),
+            "native health queue closed or belongs to a different owner"
+        );
+        Ok(())
+    }
+    fn spawn_sink(workers: &mut WorkerSupervisor, sink: HealthSink) -> Self {
         let (tx, mut rx) = mpsc::channel(HEALTH_ARCHIVE_CAPACITY);
+        #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+        let native_owner = match &sink {
+            HealthSink::Native(state) => Some(state.archive_ingress.clone()),
+            _ => None,
+        };
         workers.spawn(WorkerId::HealthArchive, move |mut shutdown| async move {
             health::worker_polled(
                 WorkerId::HealthArchive.as_str(),
@@ -234,24 +422,28 @@ impl HealthArchive {
                     }
                     next = rx.recv() => {
                         let Some(pending) = next else { return };
-                        store_health(&pool, &config, pending).await;
+                        store_health(&sink,pending).await;
                     }
                 }
             }
             // No new producers after close; each admitted record has its own
             // budget and the supervisor also bounds the overall drain.
             while let Some(pending) = rx.recv().await {
-                store_health(&pool, &config, pending).await;
+                store_health(&sink, pending).await;
             }
         });
-        Self(tx)
+        Self {
+            tx,
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            native_owner,
+        }
     }
 
     fn enqueue(&self, mut pending: Pending) {
         let chat_id = pending.sent.chat.id.0;
         let message_id = pending.sent.id.0;
         pending.report_outgoing = false;
-        if let Err(error) = self.0.try_send(pending) {
+        if let Err(error) = self.tx.try_send(HealthWrite::Confirmation(pending)) {
             health::worker_polled(
                 WorkerId::HealthArchive.as_str(),
                 WorkerOutcome::Failed,
@@ -270,22 +462,81 @@ impl HealthArchive {
             // Its Pending value logs the unarchived confirmation on drop.
         }
     }
+
+    /// Keep native /ping command ingestion best effort after the real
+    /// response, but use the existing bounded owned lane rather than a
+    /// detached native ingest task that could outlive supervisor shutdown.
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) fn enqueue_selected_command(
+        &self,
+        state: &AppState,
+        message: &Message,
+    ) -> anyhow::Result<()> {
+        self.require_selected_staged(state)?;
+        anyhow::ensure!(
+            state.config.chat_allows(message.chat.id.0, |c| c.ingest)
+                && !message.chat.is_private()
+                && message.ephemeral_message_id.is_none(),
+            "native health command outside public managed scope"
+        );
+        if self
+            .tx
+            .try_send(HealthWrite::NativeCommand(Box::new(message.clone())))
+            .is_err()
+        {
+            health::worker_polled(
+                WorkerId::HealthArchive.as_str(),
+                WorkerOutcome::Failed,
+                Duration::ZERO,
+            );
+            tracing::warn!("native health command could not enter bounded archive queue");
+        }
+        Ok(())
+    }
 }
 
-async fn store_health(pool: &PgPool, config: &Config, pending: Pending) {
-    let chat_id = pending.sent.chat.id.0;
-    let message_id = pending.sent.id.0;
+async fn store_health(sink: &HealthSink, write: HealthWrite) {
+    let ids = match &write {
+        HealthWrite::Confirmation(pending) => (pending.sent.chat.id.0, pending.sent.id.0),
+        #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+        HealthWrite::NativeCommand(message) => (message.chat.id.0, message.id.0),
+    };
     let started = Instant::now();
-    let outcome = match tokio::time::timeout(
-        HEALTH_ARCHIVE_WRITE_BUDGET,
-        store_pending(pool, config, pending),
-    )
-    .await
-    {
+    let result = tokio::time::timeout(HEALTH_ARCHIVE_WRITE_BUDGET, async {
+        match (sink, write) {
+            (HealthSink::Postgres { pool, config }, HealthWrite::Confirmation(pending)) => {
+                store_pending(ArchiveWriteTarget::Postgres { pool, config }, pending).await
+            }
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            (HealthSink::Native(state), HealthWrite::Confirmation(pending)) => {
+                store_pending(ArchiveWriteTarget::State(state), pending).await
+            }
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            (HealthSink::Native(state), HealthWrite::NativeCommand(msg)) => {
+                state
+                    .archive_ingress
+                    .check_staged_profile(&state.config)
+                    .is_ok()
+                    && state
+                        .archive_ingress
+                        .ingest_message(&msg, &state.config, None)
+                        .await
+                        .is_ok()
+            }
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            (_, HealthWrite::NativeCommand(_)) => false,
+        }
+    })
+    .await;
+    let outcome = match result {
         Ok(true) => WorkerOutcome::Processed,
         Ok(false) => WorkerOutcome::Failed,
         Err(_) => {
-            tracing::warn!(chat_id, message_id, "health reply archive write timed out");
+            tracing::warn!(
+                chat_id = ids.0,
+                message_id = ids.1,
+                "health reply archive write timed out"
+            );
             WorkerOutcome::Failed
         }
     };
@@ -333,22 +584,21 @@ pub(crate) async fn deliver<E>(
     request: impl Future<Output = Result<Message, E>>,
 ) -> Result<Message, E> {
     let sent = request.await?;
-    if public_candidate(&sent, audience) {
-        match OUTBOX.try_with(Clone::clone) {
-            Ok((bot, tx)) => {
-                if let Some(pending) = Pending::capture(&sent, chat, bot, audience) {
-                    // Dropping a failed enqueue also runs Pending's diagnostic.
-                    let _ = tx.send(Write::Message(pending)).await;
-                } else {
-                    let _ = tx.send(Write::Unverified).await;
-                }
+    match OUTBOX.try_with(Clone::clone) {
+        Ok((bot, native, tx)) if native || public_candidate(&sent, audience) => {
+            if let Some(pending) = Pending::capture(&sent, chat, bot, audience) {
+                // Dropping a failed enqueue also runs Pending's diagnostic.
+                let _ = tx.send(Write::Message(pending)).await;
+            } else {
+                let _ = tx.send(Write::Unverified).await;
             }
-            Err(_) => tracing::error!(
-                chat_id = chat.0,
-                message_id = sent.id.0,
-                "missing outgoing archive scope"
-            ),
         }
+        Err(_) if public_candidate(&sent, audience) => tracing::error!(
+            chat_id = chat.0,
+            message_id = sent.id.0,
+            "missing outgoing archive scope"
+        ),
+        _ => {}
     }
     Ok(sent)
 }
@@ -497,7 +747,11 @@ mod tests {
         let mut state = AppState::new(pool, crate::config::test_config());
         state.archive_bot_id = Some(777001);
         let (tx, mut stalled_rx) = mpsc::channel(1);
-        state.health_archive = Some(HealthArchive(tx));
+        state.health_archive = Some(HealthArchive {
+            tx,
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            native_owner: None,
+        });
 
         let calls = Arc::new(AtomicI32::new(0));
         let sent = Arc::clone(&calls);
@@ -539,7 +793,7 @@ mod tests {
         .await;
         handlers.expect("health handler waited for a saturated archive")?;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let mut first = stalled_rx.try_recv()?;
+        let mut first = stalled_rx.try_recv()?.into_test_confirmation();
         assert_eq!(first.sent.id.0, 1700000300);
         first.saved = true;
         assert!(matches!(
@@ -563,7 +817,7 @@ mod tests {
         .await??;
         server.abort();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        let mut final_edit = stalled_rx.try_recv()?;
+        let mut final_edit = stalled_rx.try_recv()?.into_test_confirmation();
         assert_eq!(final_edit.sent.id.0, 1700000302);
         assert!(final_edit.sent.edit_date().is_some());
         final_edit.saved = true;
@@ -591,7 +845,7 @@ mod tests {
             );
         }
         tokio::time::timeout(Duration::from_secs(8), workers.shutdown_and_drain()).await?;
-        assert!(archive.0.is_closed());
+        assert!(archive.tx.is_closed());
         Ok(())
     }
 

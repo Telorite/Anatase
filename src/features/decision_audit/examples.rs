@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgPool};
 
-const MAX_EXAMPLES: usize = 5;
+pub(crate) const MAX_EXAMPLES: usize = 5;
 const MAX_CANDIDATE_AUTHORS: i64 = 25;
 const MAX_MESSAGES_PER_AUTHOR: i64 = 100;
-const MAX_SOURCE_CHARS: i32 = 4096;
-const MAX_EXAMPLE_CHARS: usize = 280;
+pub(crate) const MAX_SOURCE_CHARS: i32 = 4096;
+pub(crate) const MAX_EXAMPLE_CHARS: usize = 280;
 
 const LOAD_SQL: &str = r#"
 with latest as (
@@ -112,29 +112,7 @@ pub async fn load_for_message(
         .bind(crate::telegram::identity::CHANNEL_SENDER_PROXY_ID)
         .fetch_all(pool)
         .await?;
-    let mut context = Context::default();
-    for row in rows {
-        if crate::telegram::identity::is_channel_sender_proxy(row.author_id) {
-            continue;
-        }
-        let Some(text) = crate::features::new_user_analysis::bounded_audit_text_with_limit(
-            Some(&row.text),
-            MAX_EXAMPLE_CHARS,
-        ) else {
-            continue;
-        };
-        context.texts.push(text);
-        context.sources.push(ExampleSource {
-            author_id: row.author_id,
-            label_event_id: row.label_event_id,
-            message_id: row.message_id,
-            source_hash: hash_bytes(row.text.as_bytes()),
-        });
-        // Keep these selected only to make the event/message-time boundary explicit.
-        debug_assert!(row.message_at <= row.label_at);
-        debug_assert!(row.edited_at.is_none_or(|edited| edited <= row.label_at));
-    }
-    Ok(context)
+    Ok(context_from_rows(rows))
 }
 
 /// Invalid or revoked example provenance makes the saved Decision snapshot stale.
@@ -280,4 +258,75 @@ mod tests {
         malformed["unexpected"] = json!(true);
         assert!(serde_json::from_value::<ExampleSource>(malformed).is_err());
     }
+}
+
+fn context_from_rows(rows: Vec<CorpusRow>) -> Context {
+    let mut context = Context::default();
+    for row in rows {
+        if crate::telegram::identity::is_channel_sender_proxy(row.author_id) {
+            continue;
+        }
+        let Some(text) = crate::features::new_user_analysis::bounded_audit_text_with_limit(
+            Some(&row.text),
+            MAX_EXAMPLE_CHARS,
+        ) else {
+            continue;
+        };
+        context.texts.push(text);
+        context.sources.push(ExampleSource {
+            author_id: row.author_id,
+            label_event_id: row.label_event_id,
+            message_id: row.message_id,
+            source_hash: hash_bytes(row.text.as_bytes()),
+        });
+        // Keep these selected only to make the event/message-time boundary explicit.
+        debug_assert!(row.message_at <= row.label_at);
+        debug_assert!(row.edited_at.is_none_or(|edited| edited <= row.label_at));
+    }
+    context
+}
+
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn load_native(
+    c: &turso::Connection,
+    chat: i64,
+    author: i64,
+) -> anyhow::Result<Context> {
+    use anyhow::Context as _;
+    let mut r=c.query("SELECT l.telegram_user_id,l.id,l.created_at FROM spam_label_events l WHERE l.chat_id=?1 AND l.telegram_user_id<>?2 AND l.telegram_user_id<>?3 AND l.label='spam' AND l.source IN ('owner_manual','owner_review') AND NOT EXISTS(SELECT 1 FROM spam_label_events newer WHERE newer.chat_id=l.chat_id AND newer.telegram_user_id=l.telegram_user_id AND (newer.created_at>l.created_at OR (newer.created_at=l.created_at AND newer.id>l.id))) AND NOT EXISTS(SELECT 1 FROM telegram_user_profiles p WHERE p.telegram_user_id=l.telegram_user_id AND p.is_bot=1) ORDER BY l.created_at DESC,l.telegram_user_id LIMIT ?4",turso::params![chat,author,crate::telegram::identity::CHANNEL_SENDER_PROXY_ID,MAX_CANDIDATE_AUTHORS]).await?;
+    let mut authors = Vec::new();
+    while let Some(row) = r.next().await? {
+        authors.push((
+            row.get::<i64>(0)?,
+            row.get::<i64>(1)?,
+            row.get::<String>(2)?,
+        ));
+    }
+    drop(r);
+    let mut result = Vec::new();
+    let parse = |s: &str| {
+        crate::db::turso_time::parse_canonical_timestamp(s)
+            .context("noncanonical example timestamp")
+    };
+    for (author_id, label_event_id, label_at) in authors {
+        let mut r=c.query("SELECT message_id,created_at,edited_at,text FROM (SELECT m.message_id,m.created_at,m.edited_at,substr(m.text,1,?4) AS text,m.sender_chat_id,m.deleted_by_bot_at,m.spam_marked_at,m.spam_source FROM telegram_messages m WHERE m.chat_id=?1 AND m.user_id=?2 AND m.source_channel_id IS NULL AND m.created_at<=?3 ORDER BY m.created_at DESC,m.message_id DESC LIMIT ?5) recent WHERE sender_chat_id IS NULL AND deleted_by_bot_at IS NULL AND spam_marked_at IS NOT NULL AND spam_source='manual_owner_confirmation' AND (edited_at IS NULL OR edited_at<=?3) AND nullif(trim(text),'') IS NOT NULL ORDER BY length(text) DESC,created_at DESC,message_id DESC LIMIT 1",turso::params![chat,author_id,label_at.as_str(),i64::from(MAX_SOURCE_CHARS),MAX_MESSAGES_PER_AUTHOR]).await?;
+        if let Some(row) = r.next().await? {
+            result.push(CorpusRow {
+                author_id,
+                label_event_id,
+                message_id: i32::try_from(row.get::<i64>(0)?)?,
+                label_at: parse(&label_at)?,
+                message_at: parse(&row.get::<String>(1)?)?,
+                edited_at: row
+                    .get::<Option<String>>(2)?
+                    .map(|s| parse(&s))
+                    .transpose()?,
+                text: row.get(3)?,
+            });
+        }
+        if result.len() == MAX_EXAMPLES {
+            break;
+        }
+    }
+    Ok(context_from_rows(result))
 }

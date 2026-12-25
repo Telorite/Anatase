@@ -1,0 +1,20 @@
+CREATE TABLE spam_review_requests (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,telegram_user_id INTEGER NOT NULL,
+ risk_score INTEGER NOT NULL CHECK(risk_score BETWEEN -2147483648 AND 2147483647),
+ risk_signals TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(risk_signals)),
+ status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed_spam','confirmed_not_spam')),
+ notified_at TEXT NOT NULL,reviewed_at TEXT,reviewed_by_user_id INTEGER,
+ notification_status TEXT NOT NULL DEFAULT 'pending' CHECK(notification_status IN ('pending','processing','retry_wait','sent','failed')),
+ notification_attempts INTEGER NOT NULL DEFAULT 0 CHECK(notification_attempts BETWEEN -2147483648 AND 2147483647),
+ notification_next_attempt_at TEXT NOT NULL, notification_processing_started_at TEXT,notification_lease_expires_at TEXT,
+ notification_error_kind TEXT,notification_message_id INTEGER CHECK(notification_message_id BETWEEN -2147483648 AND 2147483647),
+ notified_risk_score INTEGER CHECK(notified_risk_score BETWEEN -2147483648 AND 2147483647),
+ notified_risk_signals TEXT CHECK(notified_risk_signals IS NULL OR json_valid(notified_risk_signals)),
+ notification_consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK(notification_consecutive_failures BETWEEN -2147483648 AND 2147483647),
+ notification_lease_reclaim_count INTEGER NOT NULL DEFAULT 0 CHECK(notification_lease_reclaim_count >= 0) CHECK(notification_lease_reclaim_count <= 2147483647),
+ notification_delivery_risk_score INTEGER CHECK(notification_delivery_risk_score BETWEEN -2147483648 AND 2147483647),
+ notification_delivery_risk_signals TEXT CHECK(notification_delivery_risk_signals IS NULL OR json_valid(notification_delivery_risk_signals)),
+ review_threshold INTEGER NOT NULL DEFAULT 70 CHECK(review_threshold BETWEEN -2147483648 AND 2147483647),
+ notification_delivery_review_threshold INTEGER CHECK(notification_delivery_review_threshold BETWEEN -2147483648 AND 2147483647),
+ UNIQUE(chat_id,telegram_user_id)
+);

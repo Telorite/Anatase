@@ -13,5 +13,7 @@ pub mod llm;
 pub mod mcp;
 pub mod state;
 pub mod telegram;
+#[cfg(test)]
+mod telegram_fixture;
 pub mod url_history;
 pub use teloxide_antispam::text;

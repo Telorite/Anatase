@@ -19,15 +19,19 @@
 //! or aborted before the snapshot is taken.
 
 use crate::model::{
-    compute_rows_sha256, normalize_float_text, normalize_json_for_column, normalize_timestamp_text,
-    quote_identifier, validate_identifier, ColumnSchema, ForeignKey, LogicalValue, SnapshotData,
-    SnapshotHeader, SnapshotRow, TableSchema, TargetKind, CAPTURE_LOCK_KEY, CAPTURE_SCHEMA,
+    normalize_float_text, normalize_json_for_column, normalize_timestamp_text, quote_identifier,
+    validate_identifier, ColumnSchema, ForeignKey, LogicalValue, SnapshotData, SnapshotHeader,
+    SnapshotRow, SnapshotRowOrder, TableSchema, TargetKind, CAPTURE_LOCK_KEY, CAPTURE_SCHEMA,
     SNAPSHOT_FORMAT,
 };
 use anyhow::{bail, Context, Result};
+use futures_util::TryStreamExt;
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnection;
 use sqlx::{Connection, Row};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufReader, BufWriter, Seek, Write};
+use std::path::Path;
 
 pub async fn connect_pg(url: &str) -> Result<PgConnection> {
     let mut conn = PgConnection::connect(url)
@@ -67,6 +71,26 @@ pub async fn discover_schema(
     let unique_tables: BTreeSet<&str> = tables.iter().map(|s| s.as_str()).collect();
     if unique_tables.len() != tables.len() {
         bail!("duplicate table selection");
+    }
+
+    // A partition/inheritance child can be targeted directly, bypassing
+    // both the parent's statement trigger and its capture-table identity.
+    let unsupported: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = ANY($2) \
+           AND (c.relkind <> 'r' OR EXISTS (SELECT 1 FROM pg_inherits i \
+                WHERE i.inhrelid = c.oid OR i.inhparent = c.oid)) ORDER BY c.relname",
+    )
+    .bind(schema)
+    .bind(tables.to_vec())
+    .fetch_all(&mut *conn)
+    .await
+    .context("check selected PostgreSQL relation kinds")?;
+    if !unsupported.is_empty() {
+        bail!(
+            "migration requires ordinary tables without inheritance: {}",
+            unsupported.join(", ")
+        );
     }
 
     // Columns, in catalog ordinal order.
@@ -278,13 +302,13 @@ pub async fn capture_missing_tables(
 
     let rows = sqlx::query(
         "SELECT c.relname, t.tgenabled::text, t.tgtype::int, \
-                p.pronamespace::regnamespace::text, p.proname, encode(t.tgargs, 'hex') \
+                p.pronamespace::regnamespace::text, p.proname, encode(t.tgargs, 'hex'), t.tgname::text \
          FROM pg_trigger t \
          JOIN pg_class c ON c.oid = t.tgrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          JOIN pg_proc p ON p.oid = t.tgfoid \
          WHERE NOT t.tgisinternal \
-           AND t.tgname = 'turso_migration_capture' \
+           AND t.tgname IN ('turso_migration_capture', 'turso_migration_reject_truncate') \
            AND n.nspname = $1 \
            AND c.relname = ANY($2)",
     )
@@ -294,7 +318,8 @@ pub async fn capture_missing_tables(
     .await
     .context("check migration capture triggers")?;
 
-    let mut valid: BTreeSet<String> = BTreeSet::new();
+    let mut row_capture = BTreeSet::new();
+    let mut truncate_guard = BTreeSet::new();
     for row in rows {
         let table: String = row.try_get(0)?;
         let enabled: String = row.try_get(1)?;
@@ -302,6 +327,19 @@ pub async fn capture_missing_tables(
         let func_schema: String = row.try_get(3)?;
         let func_name: String = row.try_get(4)?;
         let args_hex: String = row.try_get(5)?;
+        let name: String = row.try_get(6)?;
+        if name == "turso_migration_reject_truncate" {
+            // 34 = BEFORE(2) | TRUNCATE(32), statement trigger, ALWAYS.
+            if enabled == "A"
+                && tgtype == 34
+                && func_schema == CAPTURE_SCHEMA
+                && func_name == "reject_truncate"
+                && args_hex.is_empty()
+            {
+                truncate_guard.insert(table);
+            }
+            continue;
+        }
         // tgtype 29 = ROW(1) | INSERT(4) | DELETE(8) | UPDATE(16), i.e.
         // AFTER row triggers for exactly the captured events. BEFORE (2)
         // and INSTEAD OF (64) bits must be absent; tgtype equality covers it.
@@ -319,12 +357,12 @@ pub async fn capture_missing_tables(
             && func_name == "capture_change"
             && args == expected
         {
-            valid.insert(table);
+            row_capture.insert(table);
         }
     }
     Ok(tables
         .iter()
-        .filter(|t| !valid.contains(*t))
+        .filter(|t| !row_capture.contains(*t) || !truncate_guard.contains(*t))
         .cloned()
         .collect())
 }
@@ -379,6 +417,18 @@ END;
 $$;
 "#;
 
+const TRUNCATE_GUARD_SQL: &str = r#"
+CREATE OR REPLACE FUNCTION turso_migration_capture.reject_truncate()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    RAISE EXCEPTION 'TRUNCATE is unsupported on captured migration table %.%', TG_TABLE_SCHEMA, TG_TABLE_NAME
+        USING ERRCODE = '0A000';
+END;
+$$;
+"#;
+
 /// Install the opt-in capture schema, function, and per-table triggers.
 /// This mutates only the explicitly targeted local/source database and
 /// only migration-owned objects. It does not switch writers.
@@ -420,10 +470,22 @@ pub async fn install_capture(url: &str, schema: &str, tables: &[String]) -> Resu
     .execute(&mut conn)
     .await
     .context("create migration change log index")?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS turso_migration_capture_txid_seq_idx \
+         ON turso_migration_capture.change_log (txid, change_seq)",
+    )
+    .execute(&mut conn)
+    .await
+    .context("create migration transaction index")?;
     sqlx::query(CAPTURE_FUNCTION_SQL)
         .execute(&mut conn)
         .await
         .context("install migration capture function")?;
+
+    sqlx::query(TRUNCATE_GUARD_SQL)
+        .execute(&mut conn)
+        .await
+        .context("install TRUNCATE guard function")?;
 
     for table in &discovered {
         let qualified = format!(
@@ -453,6 +515,21 @@ pub async fn install_capture(url: &str, schema: &str, tables: &[String]) -> Resu
         .execute(&mut conn)
         .await
         .with_context(|| format!("install capture trigger on {}", table.name))?;
+        for sql in [
+            format!("DROP TRIGGER IF EXISTS turso_migration_reject_truncate ON {qualified}"),
+            format!(
+                "CREATE TRIGGER turso_migration_reject_truncate BEFORE TRUNCATE ON {qualified} \
+                 FOR EACH STATEMENT EXECUTE FUNCTION turso_migration_capture.reject_truncate()"
+            ),
+            format!(
+                "ALTER TABLE {qualified} ENABLE ALWAYS TRIGGER turso_migration_reject_truncate"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut conn)
+                .await
+                .with_context(|| format!("install TRUNCATE guard on {}", table.name))?;
+        }
     }
     sqlx::query("COMMIT")
         .execute(&mut conn)
@@ -590,7 +667,58 @@ pub fn row_from_json_object(
     Ok(out)
 }
 
-fn snapshot_select_sql(table: &TableSchema) -> Result<String> {
+/// Actual application array columns are Rust Vec fields. A PostgreSQL
+/// array can encode non-1 lower bounds, multiple dimensions and NULL
+/// elements; to_jsonb alone loses lower bounds. Refuse out-of-domain rows
+/// in the same RR transaction BEFORE constructing a direct-final snapshot.
+/// No source data is returned by this preflight. Existing generic replay
+/// does not carry dimensions in its change log; these actual relations
+/// remain direct-final only until a lossless array replay contract exists.
+async fn validate_actual_source_array_domain(
+    conn: &mut PgConnection,
+    table: &TableSchema,
+) -> Result<()> {
+    if table.schema != "public" {
+        return Ok(());
+    }
+    let field = match table.name.as_str() {
+        "chat_research_runs" | "llm_generations" => "used_chat_message_ids",
+        "post_history_entries" => "entities",
+        _ => return Ok(()),
+    };
+    let column = table
+        .column(field)
+        .context("missing actual source array field")?;
+    if !column.is_array() {
+        bail!(
+            "actual source array type drift for {}.{}",
+            table.name,
+            field
+        );
+    }
+    let name = quote_identifier(field)?;
+    let table_sql = format!(
+        "{}.{}",
+        quote_identifier(&table.schema)?,
+        quote_identifier(&table.name)?
+    );
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM {table_sql} WHERE CASE          WHEN {name} IS NULL OR cardinality({name})=0 THEN false          WHEN array_ndims({name})<>1 OR array_lower({name},1)<>1 THEN true          ELSE array_position({name},NULL) IS NOT NULL END)"
+    );
+    let incompatible: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(conn)
+        .await?;
+    if incompatible {
+        bail!(
+            "unsupported source array shape or NULL element in {}.{}",
+            table.name,
+            field
+        );
+    }
+    Ok(())
+}
+
+fn snapshot_select_sql(table: &TableSchema, order: SnapshotRowOrder) -> Result<String> {
     let mut cols = Vec::with_capacity(table.columns.len());
     for col in &table.columns {
         let q = quote_identifier(&col.name)?;
@@ -603,10 +731,21 @@ fn snapshot_select_sql(table: &TableSchema) -> Result<String> {
         };
         cols.push(format!("{expr} AS {q}"));
     }
+    let numeric = order == SnapshotRowOrder::IntegerPkNumericV1 && table.has_integer_primary_key();
     let order = table
         .primary_key
         .iter()
-        .map(|c| quote_identifier(c))
+        .map(|c| {
+            if numeric {
+                Ok(format!(
+                    "{}.{}",
+                    quote_identifier(&table.name)?,
+                    quote_identifier(c)?
+                ))
+            } else {
+                quote_identifier(c)
+            }
+        })
         .collect::<Result<Vec<_>>>()?
         .join(", ");
     Ok(format!(
@@ -617,10 +756,125 @@ fn snapshot_select_sql(table: &TableSchema) -> Result<String> {
     ))
 }
 
-/// Export one consistent snapshot. See the module docs for the lock and
-/// watermark protocol. The returned snapshot is in-memory; use
-/// `crate::write_snapshot_file` to persist it for resumable import.
+/// Export one consistent snapshot into memory for existing API users.
 pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Result<SnapshotData> {
+    let mut rows_by_table: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
+    let (header, _) = export_snapshot_rows(
+        url,
+        schema,
+        tables,
+        SnapshotRowOrder::Legacy,
+        |table, row| {
+            let rows = rows_by_table.entry(table.to_string()).or_default();
+            if let Some(row) = row {
+                rows.push(row);
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(SnapshotData {
+        header,
+        rows_by_table,
+    })
+}
+
+/// Re-read an exact PostgreSQL snapshot and compute only its header/digest,
+/// using the same streaming capture protocol without storing payload rows.
+pub(crate) async fn export_snapshot_header(
+    url: &str,
+    schema: &str,
+    tables: &[String],
+    order: SnapshotRowOrder,
+) -> Result<SnapshotHeader> {
+    let (header, _) = export_snapshot_rows(url, schema, tables, order, |_, _| Ok(())).await?;
+    Ok(header)
+}
+
+/// Stream an identical v2 snapshot to a private spool, then atomically publish
+/// the header followed by the body only after the source RR transaction succeeds.
+/// Memory scales with the largest row and SQLx buffers, not total row count.
+pub async fn export_snapshot_to_file(
+    url: &str,
+    schema: &str,
+    tables: &[String],
+    path: &str,
+) -> Result<(SnapshotHeader, usize)> {
+    export_snapshot_to_file_with_order(url, schema, tables, path, SnapshotRowOrder::Legacy).await
+}
+
+/// Explicit numeric integer-PK ordering, bound to the snapshot ID.
+/// Non-integer or mixed primary keys retain the legacy ordering.
+pub async fn export_snapshot_to_file_ordered(
+    url: &str,
+    schema: &str,
+    tables: &[String],
+    path: &str,
+) -> Result<(SnapshotHeader, usize)> {
+    export_snapshot_to_file_with_order(
+        url,
+        schema,
+        tables,
+        path,
+        SnapshotRowOrder::IntegerPkNumericV1,
+    )
+    .await
+}
+
+async fn export_snapshot_to_file_with_order(
+    url: &str,
+    schema: &str,
+    tables: &[String],
+    path: &str,
+    order: SnapshotRowOrder,
+) -> Result<(SnapshotHeader, usize)> {
+    let path = Path::new(path);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut spool = BufWriter::new(tempfile::tempfile_in(parent)?);
+    let (header, rows) = export_snapshot_rows(url, schema, tables, order, |_, row| {
+        if let Some(row) = row {
+            serde_json::to_writer(&mut spool, &row)?;
+            spool.write_all(b"\n")?;
+        }
+        Ok(())
+    })
+    .await?;
+    spool.flush()?;
+    let mut spool = spool.into_inner()?;
+    spool.rewind()?;
+    let mut complete = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut output = BufWriter::new(complete.as_file_mut());
+        serde_json::to_writer(&mut output, &header)?;
+        output.write_all(b"\n")?;
+        std::io::copy(&mut spool, &mut output)?;
+        output.flush()?;
+    }
+    complete.as_file().sync_all()?;
+    complete.as_file_mut().rewind()?;
+    let checked = crate::validate_streamed_snapshot(BufReader::new(complete.as_file_mut()))?;
+    if checked != (header.clone(), rows) {
+        bail!("completed spool readback differs from captured snapshot");
+    }
+    complete
+        .persist(path)
+        .context("publish complete snapshot")?;
+    Ok((header, rows))
+}
+
+/// Shared capture lock / RR protocol and streaming digest. The sink is called
+/// once per table with None (including empty tables), then once per row.
+async fn export_snapshot_rows(
+    url: &str,
+    schema: &str,
+    tables: &[String],
+    order: SnapshotRowOrder,
+    mut sink: impl FnMut(&str, Option<SnapshotRow>) -> Result<()>,
+) -> Result<(SnapshotHeader, usize)> {
     validate_identifier(schema, "schema")?;
     // Capture must exist before any lock/snapshot work.
     {
@@ -706,16 +960,20 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
 
         let discovered = discover_schema(&mut snap_conn, schema, tables).await?;
 
-        let mut rows_by_table = BTreeMap::new();
+        let mut digest = Sha256::new();
+        let mut count = 0usize;
         for table in &discovered {
-            let sql = snapshot_select_sql(table)?;
-            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .fetch_all(&mut snap_conn)
+            validate_actual_source_array_domain(&mut snap_conn, table).await?;
+            digest.update(table.name.as_bytes());
+            digest.update(b"\0");
+            sink(&table.name, None)?;
+            let sql = snapshot_select_sql(table, order)?;
+            let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(&mut snap_conn);
+            while let Some(row) = rows
+                .try_next()
                 .await
-                .with_context(|| format!("export snapshot table {}", table.name))?;
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                // Rebuild by column name using the aliases emitted above.
+                .with_context(|| format!("export snapshot table {}", table.name))?
+            {
                 let mut values = BTreeMap::new();
                 for col in &table.columns {
                     let raw: Option<String> =
@@ -724,12 +982,19 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
                         })?;
                     values.insert(col.name.clone(), logical_from_snapshot_text(col, raw)?);
                 }
-                out.push(SnapshotRow {
-                    table: table.name.clone(),
-                    values,
-                });
+                digest.update(serde_json::to_vec(&values)?);
+                digest.update(b"\0");
+                sink(
+                    &table.name,
+                    Some(SnapshotRow {
+                        table: table.name.clone(),
+                        values,
+                    }),
+                )?;
+                count = count
+                    .checked_add(1)
+                    .context("snapshot row count overflow")?;
             }
-            rows_by_table.insert(table.name.clone(), out);
         }
 
         sqlx::query("COMMIT")
@@ -737,12 +1002,18 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
             .await
             .context("commit snapshot read transaction")?;
 
-        let snapshot_id =
-            crate::model::compute_snapshot_id(schema, watermark, &wal_lsn, &discovered)?;
-        let rows_sha256 = compute_rows_sha256(&discovered, &rows_by_table);
-        Ok(SnapshotData {
-            header: SnapshotHeader {
+        let snapshot_id = crate::model::compute_snapshot_id_with_order(
+            schema,
+            watermark,
+            &wal_lsn,
+            &discovered,
+            order,
+        )?;
+        let rows_sha256 = crate::model::hex_encode(&digest.finalize());
+        Ok((
+            SnapshotHeader {
                 format: SNAPSHOT_FORMAT.to_string(),
+                row_order: order,
                 snapshot_id,
                 source_schema: schema.to_string(),
                 watermark_change_seq: watermark,
@@ -750,8 +1021,8 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
                 rows_sha256,
                 tables: discovered,
             },
-            rows_by_table,
-        })
+            count,
+        ))
     }
     .await;
 
@@ -769,6 +1040,7 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawChange {
     pub seq: i64,
+    pub txid: i64,
     pub table: String,
     pub operation: String,
     pub old_row: Option<serde_json::Value>,
@@ -783,8 +1055,18 @@ pub async fn fetch_changes(
     limit: i64,
 ) -> Result<Vec<RawChange>> {
     let mut conn = connect_pg(url).await?;
+    fetch_changes_on(&mut conn, schema, tables, after_seq, limit).await
+}
+
+pub(crate) async fn fetch_changes_on(
+    conn: &mut PgConnection,
+    schema: &str,
+    tables: &[String],
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<RawChange>> {
     let rows = sqlx::query(
-        "SELECT change_seq, table_name, operation, old_row_json::text, new_row_json::text \
+        "SELECT change_seq, table_name, operation, old_row_json::text, new_row_json::text, txid \
          FROM turso_migration_capture.change_log \
          WHERE table_schema = $1 AND table_name = ANY($2) AND change_seq > $3 \
          ORDER BY change_seq \
@@ -794,7 +1076,7 @@ pub async fn fetch_changes(
     .bind(tables.to_vec())
     .bind(after_seq)
     .bind(limit.max(1))
-    .fetch_all(&mut conn)
+    .fetch_all(conn)
     .await
     .context("fetch migration changes")?;
 
@@ -807,6 +1089,7 @@ pub async fn fetch_changes(
         let new_text: Option<String> = row.try_get(4)?;
         out.push(RawChange {
             seq,
+            txid: row.try_get(5)?,
             table,
             operation,
             old_row: old_text.as_deref().map(serde_json::from_str).transpose()?,
@@ -814,4 +1097,52 @@ pub async fn fetch_changes(
         });
     }
     Ok(out)
+}
+
+pub(crate) async fn source_tx_has_later_change(
+    conn: &mut PgConnection,
+    schema: &str,
+    tables: &[String],
+    txid: i64,
+    seq: i64,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM turso_migration_capture.change_log \
+         WHERE txid = $1 AND change_seq > $2 AND table_schema = $3 AND table_name = ANY($4))",
+    )
+    .bind(txid)
+    .bind(seq)
+    .bind(schema)
+    .bind(tables.to_vec())
+    .fetch_one(conn)
+    .await
+    .context("verify final source transaction row")
+}
+
+#[cfg(test)]
+pub(crate) async fn recovery_read_rows_on(
+    conn: &mut PgConnection,
+    table: &TableSchema,
+) -> Result<BTreeMap<String, BTreeMap<String, LogicalValue>>> {
+    validate_actual_source_array_domain(conn, table).await?;
+    let sql = snapshot_select_sql(table, SnapshotRowOrder::Legacy)?;
+    let mut found = BTreeMap::new();
+    for row in sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(conn)
+        .await?
+    {
+        let values = table
+            .columns
+            .iter()
+            .map(|col| {
+                let text = row.try_get::<Option<String>, _>(col.name.as_str())?;
+                Ok((col.name.clone(), logical_from_snapshot_text(col, text)?))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        anyhow::ensure!(
+            found.insert(table.pk_json(&values)?, values).is_none(),
+            "duplicate PG key"
+        );
+    }
+    Ok(found)
 }

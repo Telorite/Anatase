@@ -36,6 +36,118 @@ pub async fn handle(
     state: &AppState,
     args: &str,
 ) -> ResponseResult<()> {
+    // Ordinary production route cannot fall through to PG probes with a
+    // selected native owner. The separate local fixture proves components
+    // before native command admission and durable send/edit replay.
+    if state.archive_ingress.is_native() {
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("native ping not qualified for ordinary route").into(),
+        ));
+    }
+    handle_inner(bot, msg, state, args).await
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn handle_selected_staged(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+    args: &str,
+) -> ResponseResult<()> {
+    require_selected_ping(state, msg).map_err(|_| native_unavailable())?;
+    handle_inner(bot, msg, state, args).await
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+fn native_unavailable() -> teloxide::RequestError {
+    teloxide::RequestError::Io(std::io::Error::other("unqualified local native ping").into())
+}
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+fn require_selected_ping(state: &AppState, msg: &Message) -> anyhow::Result<()> {
+    state
+        .health_archive
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("native health archive missing"))?
+        .require_selected_staged(state)?;
+    anyhow::ensure!(
+        !msg.chat.is_private()
+            && msg.sender_chat.is_none()
+            && msg.id.0 > 0
+            && msg.ephemeral_message_id.is_none()
+            && msg
+                .from
+                .as_ref()
+                .is_some_and(|u| !u.is_bot && i64::try_from(u.id.0).is_ok_and(|id| id > 0))
+            && state.config.chat_allows(msg.chat.id.0, |c| c.ingest),
+        "native health actor outside managed public scope"
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn require_durable_selected_ping(
+    state: &AppState,
+    msg: &Message,
+    args: &str,
+) -> anyhow::Result<()> {
+    require_selected_ping(state, msg)?;
+    anyhow::ensure!(
+        args.trim().is_empty()
+            && !msg.is_automatic_forward()
+            && state
+                .archive_ingress
+                .staged_profile_worker(&state.inbox, state.archive_bot_id, &state.config)?
+                .is_some(),
+        "native durable ping requires the registered V9 local public owner"
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+struct PingFence<'a> {
+    stage: &'a crate::features::stats::native_topword::NativeTopWordStage,
+    key: &'a crate::features::stats::native_topword::Key,
+    tracker: crate::telegram::ask_drafter::PreviewTracker,
+}
+
+#[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn handle_selected_durable_ping(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+    args: &str,
+    stage: &crate::features::stats::native_topword::NativeTopWordStage,
+    key: &crate::features::stats::native_topword::Key,
+) -> ResponseResult<()> {
+    require_durable_selected_ping(state, msg, args).map_err(|_| native_unavailable())?;
+    let tracker = crate::telegram::ask_drafter::PreviewTracker::default();
+    let backend = crate::telegram::ask_drafter::AskDrafterBackend::selected_ping(
+        bot.inner().clone(),
+        msg.chat.id,
+        ReplyParameters::new(msg.id).allow_sending_without_reply(),
+        msg.thread_id,
+        tracker.clone(),
+    );
+    drive_ping(
+        backend,
+        msg,
+        state,
+        Mode::Public,
+        Some(PingFence {
+            stage,
+            key,
+            tracker,
+        }),
+    )
+    .await
+}
+
+async fn handle_inner(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+    args: &str,
+) -> ResponseResult<()> {
     let owner_dm = msg.chat.is_private()
         && msg.sender_chat.is_none()
         && msg.from.as_ref().is_some_and(|user| {
@@ -61,16 +173,41 @@ pub async fn handle(
         return Ok(());
     };
 
-    let health = &state.health;
-    let initial_snapshot = health.snapshot();
-    let first = render(&initial_snapshot, state, mode, false, None);
-
     let mut backend = RichEditInPlaceBackend::new(bot.inner().clone(), msg.chat.id)
         .reply_parameters(ReplyParameters::new(msg.id).allow_sending_without_reply())
         .abort_policy(EditAbortPolicy::KeepPreview);
     if let Some(thread_id) = msg.thread_id {
         backend = backend.message_thread_id(thread_id);
     }
+    drive_ping(
+        backend,
+        msg,
+        state,
+        mode,
+        #[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+        None,
+    )
+    .await
+}
+
+async fn drive_ping<B>(
+    backend: B,
+    msg: &Message,
+    state: &AppState,
+    mode: Mode,
+    #[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    fence: Option<PingFence<'_>>,
+) -> ResponseResult<()>
+where
+    B: teloxide::drafter::DrafterBackend<
+            Preview = InputRichMessage,
+            Final = InputRichMessage,
+            Output = Message,
+        >,
+{
+    let health = &state.health;
+    let initial_snapshot = health.snapshot();
+    let first = render(&initial_snapshot, state, mode, false, None);
     let schedule = DraftConfig {
         coalesce_window: Duration::from_millis(1),
         min_update_interval: Duration::from_millis(650),
@@ -87,45 +224,113 @@ pub async fn handle(
         Ok(value) => value,
         Err(_) => {
             tracing::warn!("failed to initialize /ping edit-in-place delivery");
+            #[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+            if fence.is_some() {
+                return Err(native_unavailable());
+            }
             return Ok(());
         }
     };
+    #[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    let attempt = match &fence {
+        Some(f) => Some(
+            f.stage
+                .begin_sending(f.key)
+                .await
+                .map_err(|_| native_unavailable())?,
+        ),
+        None => None,
+    };
     if sink.update(rich(first.clone())).is_err() {
+        #[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+        if let (Some(f), Some(attempt)) = (&fence, attempt) {
+            f.stage
+                .finish(
+                    f.key,
+                    attempt,
+                    crate::features::stats::native_topword::Receipt::Rejected,
+                )
+                .await
+                .map_err(|_| native_unavailable())?;
+        }
         tracing::warn!("failed to enqueue /ping initial real message");
         return Ok(());
     }
     let started_send = Instant::now();
     // flush must acknowledge the real send before any further work. No
     // message_id = no safe edit, and no speculative resend on unknown delivery.
-    match tokio::time::timeout(Duration::from_secs(2), drafter.flush()).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(_)) | Err(_) => {
-            tracing::warn!("initial /ping delivery not confirmed; no duplicate send");
-            return Ok(());
-        }
-    }
+    let flushed = matches!(
+        tokio::time::timeout(Duration::from_secs(2), drafter.flush()).await,
+        Ok(Ok(_))
+    );
     let send_ms = crate::features::health::milliseconds(started_send.elapsed());
-
+    // A selected ping's durable meaning is first real public address,
+    // not final render/archive. Commit its terminal inbox status before
+    // any health refresh or same-address edit. Crash in Sending is
+    // recovered as Unknown by the existing intent, never a new send.
+    #[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    let selected_address = if let (Some(f), Some(attempt)) = (&fence, attempt) {
+        use crate::features::ask::gateway::delivery::PreviewReceipt as Preview;
+        use crate::features::stats::native_topword::Receipt;
+        let receipt = match f.tracker.receipt() {
+            Some(Preview::PublicAddressable(id)) => Receipt::Confirmed(id),
+            Some(Preview::AcceptedWithoutId) => Receipt::AcceptedUnaddressable,
+            Some(Preview::Rejected | Preview::NotAttempted) => Receipt::Rejected,
+            _ => Receipt::Unknown,
+        };
+        f.stage
+            .finish(f.key, attempt, receipt)
+            .await
+            .map_err(|_| native_unavailable())?;
+        match receipt {
+            Receipt::Confirmed(id) => Some(id),
+            _ => return Ok(()),
+        }
+    } else {
+        None
+    };
+    if !flushed {
+        tracing::warn!("initial /ping delivery not confirmed; no duplicate send");
+        return Ok(());
+    }
     // Persist the command only after acknowledging the real Telegram reply;
     // a broken database must never prevent /ping itself from answering.
     if crate::features::ingest::is_managed_chat(&state.config, msg.chat.id.0) {
-        let recorded_message = (*msg).clone();
-        let pool = state.pool.clone();
-        let config = state.config.clone();
-        tokio::spawn(async move {
-            let result = tokio::time::timeout(
-                Duration::from_secs(2),
-                crate::features::ingest::ingest_message(&pool, &recorded_message, &config),
-            )
-            .await;
-            if let Ok(Err(_)) | Err(_) = result {
-                tracing::warn!("best-effort /ping ingestion failed or timed out");
+        if state.archive_ingress.is_native() {
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            if state
+                .health_archive
+                .as_ref()
+                .is_none_or(|archive| archive.enqueue_selected_command(state, msg).is_err())
+            {
+                tracing::warn!("best-effort native /ping ingestion unavailable");
             }
-        });
+        } else {
+            let recorded_message = (*msg).clone();
+            let pool = state.pool.clone();
+            let config = state.config.clone();
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    crate::features::ingest::ingest_message(&pool, &recorded_message, &config),
+                )
+                .await;
+                if let Ok(Err(_)) | Err(_) = result {
+                    tracing::warn!("best-effort /ping ingestion failed or timed out");
+                }
+            });
+        }
     }
     // The initial message was delivered before a single probe started.
     let mut changes = health.subscribe();
-    health.refresh(state.pool.clone(), state.config.clone());
+    if state.archive_ingress.is_native() {
+        #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+        if health.refresh_selected_staged(state).is_err() {
+            tracing::warn!("native /ping selected health probe unavailable");
+        }
+    } else {
+        health.refresh(state.pool.clone(), state.config.clone());
+    }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut last_rendered = first;
@@ -153,6 +358,21 @@ pub async fn handle(
 
     let final_snapshot = health.snapshot();
     let final_text = render(&final_snapshot, state, mode, true, Some(send_ms));
+    #[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    if let Some(id) = selected_address {
+        match tokio::time::timeout(Duration::from_secs(2), drafter.finish(rich(final_text))).await {
+            Ok(Ok(sent)) if sent.id.0 == id && sent.chat.id == msg.chat.id => {
+                let _ = crate::telegram::archive::public_health(state, msg.chat.id, async {
+                    Ok::<_, std::convert::Infallible>(sent)
+                })
+                .await;
+            }
+            _ => tracing::warn!("final selected /ping edit unconfirmed; first address retained"),
+        }
+        // Terminal first-address receipt already committed; no second
+        // reply even if the final edit or its best-effort archive failed.
+        return Ok(());
+    }
     match tokio::time::timeout(
         Duration::from_secs(2),
         crate::telegram::archive::public_health(
@@ -243,9 +463,15 @@ fn render(
         lines.push(format!("Первый ответ: {ms} мс"));
     }
 
+    let (database_name, database_id) = if state.archive_ingress.is_native() {
+        ("Turso", "turso")
+    } else {
+        ("PostgreSQL", "postgres")
+    };
+    let core = [database_id, "queues"];
     lines.push(sample_line(
-        "PostgreSQL",
-        "postgres",
+        database_name,
+        database_id,
         snapshot,
         full,
         final_frame,
@@ -321,7 +547,7 @@ fn render(
         .values()
         .any(|w| w.stopped || w.consecutive_failures >= 3)
         || snapshot.checks.iter().any(|(id, s)| {
-            matches!(*id, "postgres" | "queues" | "moderation")
+            (*id == database_id || matches!(*id, "queues" | "moderation"))
                 && matches!(s.status, HealthStatus::Unavailable | HealthStatus::TimedOut)
         });
     let has_warning = snapshot.checks.values().any(|s| {
@@ -330,10 +556,8 @@ fn render(
             HealthStatus::Degraded | HealthStatus::Unavailable | HealthStatus::TimedOut
         )
     });
-    let missing_core = ["postgres", "queues"]
-        .iter()
-        .any(|id| !snapshot.checks.contains_key(id));
-    let stale_core = ["postgres", "queues"].iter().any(|id| {
+    let missing_core = core.iter().any(|id| !snapshot.checks.contains_key(id));
+    let stale_core = core.iter().any(|id| {
         snapshot.checks.get(id).is_some_and(|sample| {
             sample.status == HealthStatus::Unknown
                 || (sample.status == HealthStatus::Healthy
@@ -341,7 +565,7 @@ fn render(
         })
     });
     let timed_out_core = final_frame
-        && ["postgres", "queues"].iter().any(|id| {
+        && core.iter().any(|id| {
             snapshot
                 .checks
                 .get(id)

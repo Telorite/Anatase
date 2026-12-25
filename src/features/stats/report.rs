@@ -28,16 +28,46 @@ pub(crate) async fn send_chat_stats(
     strings: &StatsStrings,
     audience: MessageAudience,
 ) -> ResponseResult<()> {
-    data.member_count = chat_member_count(bot, stats_scope_chat_id).await;
+    prepare_chat_member_count(bot, stats_scope_chat_id, &mut data).await;
+    send_chat_stats_receipt(
+        bot,
+        chat_id,
+        (stats_scope_chat_id, data),
+        render_time,
+        render,
+        strings,
+        audience,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The ordinary and staged command both sample the same best-effort member
+/// count. Staged callers perform this read before committing the send fence.
+pub(crate) async fn prepare_chat_member_count(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    scope: i64,
+    data: &mut ChatStatsReportData,
+) {
+    data.member_count = chat_member_count(bot, scope).await;
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_chat_stats_receipt(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    chat_id: ChatId,
+    (stats_scope_chat_id, data): (i64, ChatStatsReportData),
+    render_time: &TimeContext,
+    render: StatsRender,
+    strings: &StatsStrings,
+    audience: MessageAudience,
+) -> ResponseResult<Message> {
     let report = match render {
         StatsRender::Html => render_html::chat_stats(&data, render_time, strings),
         StatsRender::Rich => {
             render_rich::chat_stats(&data, stats_scope_chat_id, render_time, strings)
         }
     };
-    send_stats_report(bot, chat_id, report, render, audience)
-        .await
-        .map(|_| ())
+    send_stats_report(bot, chat_id, report, render, audience).await
 }
 
 pub(crate) async fn send_ranking(
@@ -48,8 +78,19 @@ pub(crate) async fn send_ranking(
     render: StatsRender,
     audience: MessageAudience,
 ) -> ResponseResult<()> {
+    let reports = render_ranking_reports(strings, data, render);
+    for report in reports {
+        send_stats_report(bot, chat_id, report, render, audience).await?;
+    }
+    Ok(())
+}
+pub(crate) fn render_ranking_reports(
+    strings: &StatsStrings,
+    data: crate::engine::RankingReport,
+    render: StatsRender,
+) -> Vec<String> {
     use crate::engine::RankingReport::*;
-    let reports = match (data, render) {
+    match (data, render) {
         (Top(d), StatsRender::Html) => vec![render_html::top_messages(&d, strings)],
         (Top(d), StatsRender::Rich) => vec![render_rich::top_messages(&d, strings)],
         (Bottom(d), StatsRender::Html) => vec![render_html::bottom_messages(&d, strings)],
@@ -58,18 +99,51 @@ pub(crate) async fn send_ranking(
         (Word(d), StatsRender::Rich) => vec![render_rich::top_word(&d, strings)],
         (Reactions(id, d), StatsRender::Html) => render_html::top_reacted_pages(&d, id, strings),
         (Reactions(id, d), StatsRender::Rich) => vec![render_rich::top_reacted(&d, id, strings)],
-    };
-    for report in reports {
-        send_stats_report(bot, chat_id, report, render, audience).await?;
     }
-    Ok(())
+}
+
+/// The exact single-page public qualified ranking renderer and existing transport;
+/// staged caller must retain the actual returned address for its receipt.
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn send_native_ranking_receipt(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    chat_id: ChatId,
+    strings: &StatsStrings,
+    data: crate::engine::RankingReport,
+    render: StatsRender,
+) -> ResponseResult<Message> {
+    if !matches!(
+        &data,
+        crate::engine::RankingReport::Word(_)
+            | crate::engine::RankingReport::Top(_)
+            | crate::engine::RankingReport::Bottom(_)
+    ) && !matches!(&data,crate::engine::RankingReport::Reactions(id,_) if *id==chat_id.0 && render==StatsRender::Rich)
+    {
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("not a qualified single ranking report").into(),
+        ));
+    }
+    let mut reports = render_ranking_reports(strings, data, render);
+    if reports.len() != 1 {
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("ranking output not a single receipt").into(),
+        ));
+    }
+    send_stats_report(
+        bot,
+        chat_id,
+        reports.pop().unwrap(),
+        render,
+        MessageAudience::Public,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_user_stats(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     chat_id: ChatId,
-    (stats_scope_chat_id, mut data): (i64, Option<UserStatsReportData>),
+    (stats_scope_chat_id, data): (i64, Option<UserStatsReportData>),
     config: &Config,
     target: Option<&str>,
     reply_user_id: Option<i64>,
@@ -84,53 +158,20 @@ pub(crate) async fn send_user_stats(
     let span = tracing::info_span!("userstatus", trace_id, render = render_name, target_kind);
     let mut timer = UserStatsCommandTimer::new(trace_id);
     let result = async {
-        let avatar_started = Instant::now();
-        let avatar_skipped = render != StatsRender::Rich || data.is_none();
-        if let (StatsRender::Rich, Some(data)) = (render, data.as_mut()) {
-            service::enrich_user_stats_avatar(bot, config, data).await;
-        }
-        log_user_stats_stage(
+        let report = prepare_user_stats_report(
+            bot,
+            (stats_scope_chat_id, data),
+            config,
+            target,
+            render,
+            strings,
             trace_id,
-            "avatar_enrichment",
-            avatar_started,
-            if avatar_skipped {
-                "skipped"
-            } else {
-                "best_effort"
-            },
-        );
-
-        let render_started = Instant::now();
-        let report = match render {
-            StatsRender::Html => render_html::user_stats(
-                data.as_ref(),
-                target,
-                stats_scope_chat_id,
-                render_time,
-                strings,
-            ),
-            StatsRender::Rich => render_rich::user_stats(
-                data.as_ref(),
-                target,
-                stats_scope_chat_id,
-                render_time,
-                strings,
-            ),
-        };
-        log_user_stats_stage(trace_id, "render", render_started, "ok");
-
-        let delivery_started = Instant::now();
-        let delivery_result = send_stats_report(bot, chat_id, report, render, audience).await;
-        log_user_stats_stage(
-            trace_id,
-            "telegram_delivery",
-            delivery_started,
-            if delivery_result.is_ok() {
-                "ok"
-            } else {
-                "error"
-            },
-        );
+            render_time,
+        )
+        .await;
+        let delivery_result =
+            send_prepared_user_stats_receipt(bot, chat_id, report, render, audience, trace_id)
+                .await;
         delivery_result?;
         Ok(())
     }
@@ -138,6 +179,79 @@ pub(crate) async fn send_user_stats(
     .await;
     timer.set_outcome(if result.is_ok() { "ok" } else { "error" });
     result
+}
+
+/// Shared existing renderer and optional avatar preparation. For a staged
+/// native receipt caller, prepare *before* transitioning to sending.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_user_stats_report(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    (stats_scope_chat_id, mut data): (i64, Option<UserStatsReportData>),
+    config: &Config,
+    target: Option<&str>,
+    render: StatsRender,
+    strings: &StatsStrings,
+    trace_id: u64,
+    render_time: &TimeContext,
+) -> String {
+    let avatar_started = Instant::now();
+    let avatar_skipped = render != StatsRender::Rich || data.is_none();
+    if let (StatsRender::Rich, Some(data)) = (render, data.as_mut()) {
+        service::enrich_user_stats_avatar(bot, config, data).await;
+    }
+    log_user_stats_stage(
+        trace_id,
+        "avatar_enrichment",
+        avatar_started,
+        if avatar_skipped {
+            "skipped"
+        } else {
+            "best_effort"
+        },
+    );
+
+    let render_started = Instant::now();
+    let report = match render {
+        StatsRender::Html => render_html::user_stats(
+            data.as_ref(),
+            target,
+            stats_scope_chat_id,
+            render_time,
+            strings,
+        ),
+        StatsRender::Rich => render_rich::user_stats(
+            data.as_ref(),
+            target,
+            stats_scope_chat_id,
+            render_time,
+            strings,
+        ),
+    };
+    log_user_stats_stage(trace_id, "render", render_started, "ok");
+
+    report
+}
+pub(crate) async fn send_prepared_user_stats_receipt(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    chat_id: ChatId,
+    report: String,
+    render: StatsRender,
+    audience: MessageAudience,
+    trace_id: u64,
+) -> ResponseResult<Message> {
+    let delivery_started = Instant::now();
+    let delivery_result = send_stats_report(bot, chat_id, report, render, audience).await;
+    log_user_stats_stage(
+        trace_id,
+        "telegram_delivery",
+        delivery_started,
+        if delivery_result.is_ok() {
+            "ok"
+        } else {
+            "error"
+        },
+    );
+    delivery_result
 }
 
 pub(crate) fn next_trace() -> u64 {

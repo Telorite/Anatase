@@ -1,0 +1,402 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "native_scope": "verified synthetic actual storage-only manual-moderation-v1; no runtime parity",
+  "tables": {
+    "manual_moderation_actions": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('manual_moderation_actions_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "automatic",
+          "postgres": "false",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "manual_moderation_actions_action_check",
+          "postgres": "CHECK ((action = ANY (ARRAY['mute'::text, 'ban'::text, 'warn'::text, 'auto_mute'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(action IN ('mute','ban','warn','auto_mute'))"
+        },
+        {
+          "name": "manual_moderation_actions_batch_id_fkey",
+          "postgres": "FOREIGN KEY (batch_id) REFERENCES manual_moderation_batches(id)",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "manual_moderation_actions_check",
+          "postgres": "CHECK (((expires_at IS NULL) OR (expires_at > created_at)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(expires_at IS NULL OR expires_at > created_at)"
+        },
+        {
+          "name": "manual_moderation_actions_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "manual_moderation_actions_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'applied'::text, 'failed'::text, 'unknown'::text, 'revoked'::text, 'superseded'::text, 'expired'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','applied','failed','unknown','revoked','superseded','expired'))"
+        },
+        {
+          "name": "manual_moderation_actions_supersedes_action_id_fkey",
+          "postgres": "FOREIGN KEY (supersedes_action_id) REFERENCES manual_moderation_actions(id)",
+          "disposition": "native_immediate_fk_direct_final_only"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "manual_moderation_actions_pkey",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_actions_pkey ON public.manual_moderation_actions USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "manual_moderation_actions_target_idx",
+          "postgres": "CREATE INDEX manual_moderation_actions_target_idx ON public.manual_moderation_actions USING btree (chat_id, target_user_id, created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX manual_moderation_actions_target_idx ON manual_moderation_actions(chat_id,target_user_id,created_at DESC)"
+        },
+        {
+          "name": "manual_moderation_active_warns_idx",
+          "postgres": "CREATE INDEX manual_moderation_active_warns_idx ON public.manual_moderation_actions USING btree (chat_id, target_user_id, expires_at) WHERE ((action = 'warn'::text) AND (status = 'applied'::text))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX manual_moderation_active_warns_idx ON manual_moderation_actions(chat_id,target_user_id,expires_at) WHERE \"action\"='warn' AND status='applied'"
+        },
+        {
+          "name": "manual_moderation_one_applied_restriction_idx",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_one_applied_restriction_idx ON public.manual_moderation_actions USING btree (chat_id, target_user_id) WHERE ((status = 'applied'::text) AND (action = ANY (ARRAY['mute'::text, 'ban'::text, 'auto_mute'::text])))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE UNIQUE INDEX manual_moderation_one_applied_restriction_idx ON manual_moderation_actions(chat_id,target_user_id) WHERE status='applied' AND \"action\" IN ('mute','ban','auto_mute')"
+        },
+        {
+          "name": "manual_moderation_one_inflight_action_idx",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_one_inflight_action_idx ON public.manual_moderation_actions USING btree (chat_id, target_user_id) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE UNIQUE INDEX manual_moderation_one_inflight_action_idx ON manual_moderation_actions(chat_id,target_user_id) WHERE status IN ('pending','processing')"
+        },
+        {
+          "name": "manual_moderation_one_restriction_per_batch_target_idx",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_one_restriction_per_batch_target_idx ON public.manual_moderation_actions USING btree (batch_id, target_user_id, action) WHERE (action = ANY (ARRAY['mute'::text, 'ban'::text, 'auto_mute'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE UNIQUE INDEX manual_moderation_one_restriction_per_batch_target_idx ON manual_moderation_actions(batch_id,target_user_id,\"action\") WHERE \"action\" IN ('mute','ban','auto_mute')"
+        },
+        {
+          "name": "manual_moderation_one_warning_per_batch_target_idx",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_one_warning_per_batch_target_idx ON public.manual_moderation_actions USING btree (batch_id, target_user_id) WHERE (action = 'warn'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE UNIQUE INDEX manual_moderation_one_warning_per_batch_target_idx ON manual_moderation_actions(batch_id,target_user_id) WHERE \"action\"='warn'"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(automatic IN (0,1))"
+      ]
+    },
+    "manual_moderation_batches": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('manual_moderation_batches_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "request_json",
+          "postgres": "'{}'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'{}'"
+        },
+        {
+          "column": "status",
+          "postgres": "'completed'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'completed'"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "manual_moderation_batches_chat_id_source_message_id_key",
+          "postgres": "UNIQUE (chat_id, source_message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "manual_moderation_batches_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "manual_moderation_batches_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['accepted'::text, 'prepared'::text, 'running'::text, 'completed'::text, 'unknown'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('accepted','prepared','running','completed','unknown'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "manual_moderation_batches_chat_id_source_message_id_key",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_batches_chat_id_source_message_id_key ON public.manual_moderation_batches USING btree (chat_id, source_message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "manual_moderation_batches_pkey",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_batches_pkey ON public.manual_moderation_batches USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "manual_moderation_batches_recovery_idx",
+          "postgres": "CREATE INDEX manual_moderation_batches_recovery_idx ON public.manual_moderation_batches USING btree (status, processing_lease_expires_at) WHERE (status = ANY (ARRAY['accepted'::text, 'prepared'::text, 'running'::text, 'unknown'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX manual_moderation_batches_recovery_idx ON manual_moderation_batches(status,processing_lease_expires_at) WHERE status IN ('accepted','prepared','running','unknown')"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(source_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(json_valid(request_json))"
+      ]
+    },
+    "manual_moderation_events": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('manual_moderation_events_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "manual_moderation_events_action_id_fkey",
+          "postgres": "FOREIGN KEY (action_id) REFERENCES manual_moderation_actions(id)",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "manual_moderation_events_batch_id_fkey",
+          "postgres": "FOREIGN KEY (batch_id) REFERENCES manual_moderation_batches(id)",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "manual_moderation_events_event_check",
+          "postgres": "CHECK ((event = ANY (ARRAY['requested'::text, 'applied'::text, 'failed'::text, 'unknown'::text, 'revoked'::text, 'superseded'::text, 'undo_skipped'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(event IN ('requested','applied','failed','unknown','revoked','superseded','undo_skipped'))"
+        },
+        {
+          "name": "manual_moderation_events_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "manual_moderation_events_pkey",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_events_pkey ON public.manual_moderation_events USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "manual_moderation_events_target_idx",
+          "postgres": "CREATE INDEX manual_moderation_events_target_idx ON public.manual_moderation_events USING btree (chat_id, target_user_id, created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX manual_moderation_events_target_idx ON manual_moderation_events(chat_id,target_user_id,created_at DESC)"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "manual_moderation_operations": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('manual_moderation_operations_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "manual_moderation_operations_action_id_fkey",
+          "postgres": "FOREIGN KEY (action_id) REFERENCES manual_moderation_actions(id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "manual_moderation_operations_batch_id_action_id_operation_k_key",
+          "postgres": "UNIQUE (batch_id, action_id, operation_kind)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "manual_moderation_operations_batch_id_fkey",
+          "postgres": "FOREIGN KEY (batch_id) REFERENCES manual_moderation_batches(id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "manual_moderation_operations_operation_kind_check",
+          "postgres": "CHECK ((operation_kind = ANY (ARRAY['apply'::text, 'revoke'::text, 'undo'::text, 'restore'::text, 'legacy'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(operation_kind IN ('apply','revoke','undo','restore','legacy'))"
+        },
+        {
+          "name": "manual_moderation_operations_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "manual_moderation_operations_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'succeeded'::text, 'failed'::text, 'unknown'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','succeeded','failed','unknown'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "manual_moderation_one_inflight_operation_idx",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_one_inflight_operation_idx ON public.manual_moderation_operations USING btree (chat_id, target_user_id) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE UNIQUE INDEX manual_moderation_one_inflight_operation_idx ON manual_moderation_operations(chat_id,target_user_id) WHERE status IN ('pending','processing')"
+        },
+        {
+          "name": "manual_moderation_operations_batch_id_action_id_operation_k_key",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_operations_batch_id_action_id_operation_k_key ON public.manual_moderation_operations USING btree (batch_id, action_id, operation_kind)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "manual_moderation_operations_pkey",
+          "postgres": "CREATE UNIQUE INDEX manual_moderation_operations_pkey ON public.manual_moderation_operations USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "manual_moderation_operations_recovery_idx",
+          "postgres": "CREATE INDEX manual_moderation_operations_recovery_idx ON public.manual_moderation_operations USING btree (batch_id, status, lease_expires_at) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text, 'unknown'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX manual_moderation_operations_recovery_idx ON manual_moderation_operations(batch_id,status,lease_expires_at) WHERE status IN ('pending','processing','unknown')"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "manual_sender_chat_operations": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('manual_sender_chat_operations_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "manual_sender_chat_operations_action_check",
+          "postgres": "CHECK ((action = ANY (ARRAY['ban'::text, 'unban'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(action IN ('ban','unban'))"
+        },
+        {
+          "name": "manual_sender_chat_operations_actor_user_id_check",
+          "postgres": "CHECK ((actor_user_id > 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(actor_user_id > 0)"
+        },
+        {
+          "name": "manual_sender_chat_operations_chat_id_command_message_id_key",
+          "postgres": "UNIQUE (chat_id, command_message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "manual_sender_chat_operations_check",
+          "postgres": "CHECK (((sender_chat_id < 0) AND (sender_chat_id <> chat_id)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(sender_chat_id < 0 AND sender_chat_id <> chat_id)"
+        },
+        {
+          "name": "manual_sender_chat_operations_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "manual_sender_chat_operations_reconciled_by_check",
+          "postgres": "CHECK ((reconciled_by > 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(reconciled_by > 0)"
+        },
+        {
+          "name": "manual_sender_chat_operations_reconciliation_check",
+          "postgres": "CHECK ((((reconciled_at IS NULL) = (reconciled_by IS NULL)) AND ((reconciled_at IS NULL) = (resolution IS NULL)) AND ((reconciled_at IS NOT NULL) OR (reconciliation_note IS NULL)) AND ((reconciled_at IS NULL) OR ((status = 'succeeded'::text) AND (resolution = 'applied'::text)) OR ((status = 'failed'::text) AND (resolution = 'not_applied'::text)))))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK((reconciled_at IS NULL)=(reconciled_by IS NULL) AND (reconciled_at IS NULL)=(resolution IS NULL) AND (reconciled_at IS NOT NULL OR reconciliation_note IS NULL) AND (reconciled_at IS NULL OR (status='succeeded' AND resolution='applied') OR (status='failed' AND resolution='not_applied')))"
+        },
+        {
+          "name": "manual_sender_chat_operations_resolution_check",
+          "postgres": "CHECK ((resolution = ANY (ARRAY['applied'::text, 'not_applied'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(resolution IN ('applied','not_applied'))"
+        },
+        {
+          "name": "manual_sender_chat_operations_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['started'::text, 'succeeded'::text, 'unknown'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('started','succeeded','unknown','failed'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "manual_sender_chat_operations_chat_id_command_message_id_key",
+          "postgres": "CREATE UNIQUE INDEX manual_sender_chat_operations_chat_id_command_message_id_key ON public.manual_sender_chat_operations USING btree (chat_id, command_message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "manual_sender_chat_operations_chat_id_sender_chat_id_idx",
+          "postgres": "CREATE INDEX manual_sender_chat_operations_chat_id_sender_chat_id_idx ON public.manual_sender_chat_operations USING btree (chat_id, sender_chat_id)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX manual_sender_chat_operations_chat_id_sender_chat_id_idx ON manual_sender_chat_operations(chat_id,sender_chat_id)"
+        },
+        {
+          "name": "manual_sender_chat_operations_pending_idx",
+          "postgres": "CREATE INDEX manual_sender_chat_operations_pending_idx ON public.manual_sender_chat_operations USING btree (chat_id, id) WHERE (status = ANY (ARRAY['started'::text, 'unknown'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX manual_sender_chat_operations_pending_idx ON manual_sender_chat_operations(chat_id,id) WHERE status IN ('started','unknown')"
+        },
+        {
+          "name": "manual_sender_chat_operations_pkey",
+          "postgres": "CREATE UNIQUE INDEX manual_sender_chat_operations_pkey ON public.manual_sender_chat_operations USING btree (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(command_message_id BETWEEN -2147483648 AND 2147483647)"
+      ]
+    }
+  }
+}

@@ -31,6 +31,17 @@ pub(super) async fn dispatch(
     }
 }
 
+#[cfg(feature = "turso-ops")]
+pub(super) async fn dispatch_native_topword(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+    command: Command,
+    key: &crate::features::stats::native_topword::Key,
+) -> ResponseResult<()> {
+    stats::dispatch_native_topword(bot, msg, state, command, key).await
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadOnlyRoute {
     Utility,

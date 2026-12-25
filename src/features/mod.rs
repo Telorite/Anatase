@@ -27,6 +27,8 @@ pub mod ingest;
 pub mod jobs;
 #[cfg(feature = "moderation")]
 pub mod labels;
+#[cfg(any(feature = "turso-ops", feature = "search-turso"))]
+pub mod lexical_profile;
 #[cfg(feature = "manual-moderation")]
 pub mod manual_moderation;
 pub mod member_greetings;

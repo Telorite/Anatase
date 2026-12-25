@@ -4,14 +4,8 @@ use teloxide::{
 };
 
 use crate::{
-    db::telegram::{
-        save_chat_member_event, save_edited_telegram_message, save_message_reaction,
-        save_message_reaction_count,
-    },
     features::{
-        ingest::{
-            IngressOutcome, is_managed_chat, managed_chat_allows, service::ingest_update_message,
-        },
+        ingest::{IngressOutcome, is_managed_chat, managed_chat_allows},
         member_greetings::handle_chat_member_update,
         service_message_cleanup::maybe_delete_join_leave_message,
         user_profiles::enrichment::{ProfileRefreshEnqueueResult, ProfileRefreshQueue},
@@ -33,13 +27,32 @@ use teloxide::types::BotFullInfo;
 /// already processed successfully (redelivery is a no-op);
 /// `NoRecord` means no verified bot identity is bound (operator/test
 /// contexts), so processing continues without an inbox row.
-enum InboxGate {
+pub(crate) enum InboxGate {
     Tracked(i64),
     Skip,
     NoRecord,
 }
 
-async fn inbox_gate(
+pub(crate) async fn archive_delivery_guard(
+    state: &AppState,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, teloxide::RequestError> {
+    async {
+        state.archive_ingress.check_staged_profile(&state.config)?;
+        state
+            .archive_ingress
+            .delivery_guard(&state.inbox, state.archive_bot_id)
+            .await
+    }
+    .await
+    .map_err(|err| {
+        crate::engine::diagnose("archive_delivery_guard", &err);
+        teloxide::RequestError::Io(
+            std::io::Error::other("archive repository identity unavailable").into(),
+        )
+    })
+}
+
+pub(crate) async fn inbox_gate(
     state: &AppState,
     update: &Update,
     kind: &str,
@@ -50,7 +63,9 @@ async fn inbox_gate(
     let payload = serde_json::to_value(update).map_err(|_| {
         teloxide::RequestError::Io(std::io::Error::other("update serialization failed").into())
     })?;
-    match crate::db::inbox::record_update(&state.pool, bot_id, update.id.0 as i64, kind, payload)
+    match state
+        .inbox
+        .record_update(bot_id, update.id.0 as i64, kind, payload)
         .await
     {
         Ok(crate::db::inbox::InboxDecision::AlreadyDone) => Ok(InboxGate::Skip),
@@ -65,7 +80,7 @@ async fn inbox_gate(
     }
 }
 
-async fn inbox_finish(
+pub(crate) async fn inbox_finish(
     state: &AppState,
     gate: &InboxGate,
     update_id: u32,
@@ -76,9 +91,7 @@ async fn inbox_finish(
     };
     match result {
         Ok(()) => {
-            if let Err(err) =
-                crate::db::inbox::mark_done(&state.pool, *bot_id, update_id as i64).await
-            {
+            if let Err(err) = state.inbox.mark_done(*bot_id, update_id as i64).await {
                 // Row stays pending and will be replayed idempotently.
                 tracing::warn!(%err, update_id, "failed to mark inbox update done; will replay");
             }
@@ -89,9 +102,10 @@ async fn inbox_finish(
                 teloxide::RequestError::Api(_) => "api",
                 _ => "io",
             };
-            if let Err(mark_err) =
-                crate::db::inbox::record_failure(&state.pool, *bot_id, update_id as i64, class)
-                    .await
+            if let Err(mark_err) = state
+                .inbox
+                .record_failure(*bot_id, update_id as i64, class)
+                .await
             {
                 tracing::warn!(%mark_err, update_id, "failed to record inbox failure");
             }
@@ -104,6 +118,7 @@ pub async fn handle_message_reaction(
     reaction: MessageReactionUpdated,
     state: AppState,
 ) -> ResponseResult<()> {
+    let _archive_delivery = archive_delivery_guard(&state).await?;
     // Record only managed-ingest traffic (same check the inner
     // handler runs first); unmanaged updates leave no inbox trace.
     if !managed_chat_allows(&state.config, reaction.chat.id.0, |chat| chat.ingest) {
@@ -129,7 +144,11 @@ async fn handle_message_reaction_inner(
     // transient failures, then surface the error like message ingest.
     let mut attempt = 0u32;
     loop {
-        match save_message_reaction(&state.pool, &reaction).await {
+        match state
+            .archive_ingress
+            .reaction(&reaction, &state.config)
+            .await
+        {
             Ok(()) => return Ok(()),
             Err(err) => {
                 attempt += 1;
@@ -151,6 +170,7 @@ pub async fn handle_message_reaction_count(
     reaction_count: MessageReactionCountUpdated,
     state: AppState,
 ) -> ResponseResult<()> {
+    let _archive_delivery = archive_delivery_guard(&state).await?;
     if !managed_chat_allows(&state.config, reaction_count.chat.id.0, |chat| chat.ingest) {
         return handle_message_reaction_count_inner(reaction_count, state).await;
     }
@@ -174,7 +194,11 @@ async fn handle_message_reaction_count_inner(
     // durable write as success.
     let mut attempt = 0u32;
     loop {
-        match save_message_reaction_count(&state.pool, &reaction_count).await {
+        match state
+            .archive_ingress
+            .reaction_count(&reaction_count, &state.config)
+            .await
+        {
             Ok(()) => return Ok(()),
             Err(err) => {
                 attempt += 1;
@@ -197,6 +221,7 @@ pub async fn handle_chat_member(
     state: AppState,
     update: Update,
 ) -> ResponseResult<()> {
+    let _archive_delivery = archive_delivery_guard(&state).await?;
     if !is_managed_chat(&state.config, member.chat.id.0) {
         return crate::telegram::archive::scope(
             &state.clone(),
@@ -231,7 +256,7 @@ async fn handle_chat_member_scoped(
         // masking it as success.
         let mut attempt = 0u32;
         loop {
-            match save_chat_member_event(&state.pool, &member).await {
+            match state.archive_ingress.member(&member, &state.config).await {
                 Ok(()) => break,
                 Err(err) => {
                     attempt += 1;
@@ -248,6 +273,10 @@ async fn handle_chat_member_scoped(
             }
         }
     }
+    // Native staging admission disables unported welcome/farewell effects.
+    if state.archive_ingress.is_native() {
+        return Ok(());
+    }
     if let Err(err) = handle_chat_member_update(&bot, &member, &state.config).await {
         tracing::warn!(%err, chat_id = member.chat.id.0, "failed to send configured welcome or farewell message");
     }
@@ -256,14 +285,15 @@ async fn handle_chat_member_scoped(
 }
 
 pub async fn handle_poll_update(update: Update, state: AppState) -> ResponseResult<()> {
+    let _archive_delivery = archive_delivery_guard(&state).await?;
     let Some(bot) = state.archive_bot_id else {
         return Ok(());
     };
     for attempt in 0..3 {
-        match crate::db::polls::apply_update(&state.pool, &update, bot, |chat| {
-            managed_chat_allows(&state.config, chat, |c| c.ingest)
-        })
-        .await
+        match state
+            .archive_ingress
+            .poll(&update, bot, &state.config)
+            .await
         {
             Ok(changed) => {
                 tracing::debug!(update_id = update.id.0, changed, "poll event processed");
@@ -318,6 +348,21 @@ async fn handle_message_scoped(
     profile_refresh_queue: ProfileRefreshQueue,
     #[cfg(feature = "ask")] me: BotFullInfo,
 ) -> ResponseResult<()> {
+    let _archive_delivery = archive_delivery_guard(&state).await?;
+    if state.archive_ingress.rejects_update(&update) {
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("unsupported staged archive route").into(),
+        ));
+    }
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    crate::features::user_profiles::enrichment::require_selected_profile_queue(
+        &state,
+        &profile_refresh_queue,
+    )
+    .map_err(|err| {
+        crate::engine::diagnose("native_profile_queue_admission", &err);
+        teloxide::RequestError::Io(std::io::Error::other("native profile queue unavailable").into())
+    })?;
     let private_gateway_allowed = msg.chat.is_private()
         && state.config.community.ask.gateway.private_messages_enabled
         && msg.from.as_ref().is_some_and(|user| {
@@ -363,15 +408,48 @@ async fn handle_message_processing(
 ) -> ResponseResult<()> {
     #[cfg(not(feature = "ask"))]
     let _ = private_gateway_allowed;
+    #[cfg(all(feature = "voice", feature = "turso-ops"))]
+    let native_voice_ingress = crate::features::voice::pipeline::staged_voice_ingress_candidate(
+        &msg, &state,
+    )
+    .map_err(|err| {
+        crate::engine::diagnose("native_voice_admission", &err);
+        teloxide::RequestError::Io(
+            std::io::Error::other("native voice admission unavailable").into(),
+        )
+    })?;
     let mut message_ingested = false;
     if !msg.chat.is_private() {
-        maybe_delete_join_leave_message(&bot, &msg, &state.config).await;
+        if !state.archive_ingress.is_native() {
+            maybe_delete_join_leave_message(&bot, &msg, &state.config).await;
+        }
         // Transient DB failures retry before giving up: swallowing the
         // first error here silently drops the update for every downstream
         // pipeline (ask/voice/stats) because the handler returns Ok.
         let mut attempt = 0u32;
         loop {
-            match ingest_update_message(&state.pool, &msg, &state.config, Some(update_id)).await {
+            let archive_result = {
+                #[cfg(all(feature = "voice", feature = "turso-ops"))]
+                {
+                    if native_voice_ingress {
+                        state
+                            .archive_ingress
+                            .ingest_message_for_native_voice(&msg, &state.config, Some(update_id))
+                            .await
+                    } else {
+                        state
+                            .archive_ingress
+                            .ingest_message(&msg, &state.config, Some(update_id))
+                            .await
+                    }
+                }
+                #[cfg(not(all(feature = "voice", feature = "turso-ops")))]
+                state
+                    .archive_ingress
+                    .ingest_message(&msg, &state.config, Some(update_id))
+                    .await
+            };
+            match archive_result {
                 Ok(IngressOutcome::Persisted(_)) => {
                     message_ingested = true;
                     break;
@@ -394,7 +472,56 @@ async fn handle_message_processing(
                 }
             }
         }
-        if message_ingested {
+        // A selected native stage has no PG fallthrough. The optional
+        // voice queue is durably enqueued after archive commit and before
+        // inbox acknowledgement. Failure leaves the inbox pending; replay
+        // sees idempotent archive and unique (chat,message) queue admission.
+        if state.archive_ingress.is_native() {
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            if message_ingested
+                && crate::features::user_profiles::enrichment::require_selected_profile_queue(
+                    &state,
+                    &profile_refresh_queue,
+                )
+                .map_err(|err| {
+                    crate::engine::diagnose("native_profile_queue_admission", &err);
+                    teloxide::RequestError::Io(
+                        std::io::Error::other("native profile queue unavailable").into(),
+                    )
+                })?
+            {
+                enqueue_message_author_profile_refresh(&msg, &state, &profile_refresh_queue);
+            }
+
+            #[cfg(all(feature = "voice", feature = "turso-ops"))]
+            if native_voice_ingress && state.config.voice.auto_transcribe {
+                if !message_ingested {
+                    return Err(teloxide::RequestError::Io(
+                        std::io::Error::other("native voice source was not archived").into(),
+                    ));
+                }
+                match maybe_transcribe_voice(&msg, &state).await {
+                    Ok(outcome) if outcome.consumes_update() => {}
+                    Ok(_) => {
+                        return Err(teloxide::RequestError::Io(
+                            std::io::Error::other("native voice admission was lost").into(),
+                        ));
+                    }
+                    Err(err) => {
+                        crate::engine::diagnose("native_voice_enqueue", &err);
+                        return Err(teloxide::RequestError::Io(
+                            std::io::Error::other("native voice queue unavailable").into(),
+                        ));
+                    }
+                }
+            }
+            #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+            if state.native_ask.is_none() {
+                return Ok(());
+            }
+            #[cfg(not(all(feature = "ask", feature = "turso-ops", feature = "search-turso")))]
+            return Ok(());
+        } else if message_ingested {
             enqueue_message_author_profile_refresh(&msg, &state, &profile_refresh_queue);
         }
     }
@@ -428,6 +555,12 @@ async fn handle_message_processing(
         }
     }
 
+    // Explicit native Ask never falls through to the historical PG-only
+    // post-ingress workers, even when a normal message is not an Ask trigger.
+    if state.archive_ingress.is_native() {
+        return Ok(());
+    }
+
     if !message_ingested {
         return Ok(());
     }
@@ -454,7 +587,7 @@ async fn handle_message_processing(
     Ok(())
 }
 
-fn enqueue_message_author_profile_refresh(
+pub(crate) fn enqueue_message_author_profile_refresh(
     msg: &Message,
     state: &AppState,
     profile_refresh_queue: &ProfileRefreshQueue,
@@ -501,6 +634,12 @@ pub async fn handle_edited_message(
     msg: Message,
     state: AppState,
 ) -> ResponseResult<()> {
+    let _archive_delivery = archive_delivery_guard(&state).await?;
+    if state.archive_ingress.rejects_update(&update) {
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("unsupported staged archive route").into(),
+        ));
+    }
     if !managed_chat_allows(&state.config, msg.chat.id.0, |chat| chat.ingest) {
         return handle_edited_message_inner(msg, state).await;
     }
@@ -521,7 +660,11 @@ async fn handle_edited_message_inner(msg: Message, state: AppState) -> ResponseR
     // safely retried here instead of silently losing the edit.
     let mut attempt = 0u32;
     let saved = loop {
-        match save_edited_telegram_message(&state.pool, &msg, &state.config).await {
+        match state
+            .archive_ingress
+            .edited_message(&msg, &state.config, None)
+            .await
+        {
             Ok(result) => break result,
             Err(err) => {
                 attempt += 1;
@@ -536,6 +679,9 @@ async fn handle_edited_message_inner(msg: Message, state: AppState) -> ResponseR
             }
         }
     };
+    if state.archive_ingress.is_native() {
+        return Ok(());
+    }
     match saved {
         result if !result.applied => return Ok(()),
         _ => {
@@ -589,10 +735,17 @@ pub async fn replay_pending_inbox(
     profile_refresh_queue: ProfileRefreshQueue,
     #[cfg(feature = "ask")] me: BotFullInfo,
 ) -> anyhow::Result<usize> {
+    state
+        .archive_ingress
+        .check_binding(&state.inbox, state.archive_bot_id)?;
+    // Validate the immutable selected V8 profile before even retention
+    // or pending enumeration; do not let an invalid clone mutate the inbox
+    // before each eventual handler rejects it. PG/older modes are unchanged.
+    state.archive_ingress.check_staged_profile(&state.config)?;
     let Some(bot_id) = state.archive_bot_id else {
         return Ok(0);
     };
-    match crate::db::inbox::prune_done(&state.pool, 7).await {
+    match state.inbox.prune_done(7).await {
         Ok(pruned) if pruned > 0 => {
             tracing::info!(pruned, "pruned done inbox rows past retention");
         }
@@ -601,7 +754,7 @@ pub async fn replay_pending_inbox(
     }
     // Bounded per startup: rows beyond the cap stay pending for the
     // next restart instead of delaying polling indefinitely here.
-    let pending = crate::db::inbox::pending_updates(&state.pool, bot_id, 1000).await?;
+    let pending = state.inbox.pending_updates(bot_id, 1000).await?;
     if pending.is_empty() {
         return Ok(0);
     }
@@ -611,7 +764,9 @@ pub async fn replay_pending_inbox(
         let update: Update = match serde_json::from_value(row.payload.clone()) {
             Ok(update) => update,
             Err(_) => {
-                crate::db::inbox::record_failure(&state.pool, bot_id, row.update_id, "deserialize")
+                state
+                    .inbox
+                    .record_failure(bot_id, row.update_id, "deserialize")
                     .await
                     .ok();
                 tracing::warn!(update_id = row.update_id, kind = %row.kind, "inbox payload does not deserialize; skipping");
@@ -620,7 +775,12 @@ pub async fn replay_pending_inbox(
         };
         let result = match (row.kind.as_str(), update.kind.clone()) {
             ("message", teloxide::types::UpdateKind::Message(msg)) => {
-                handle_message(
+                // Sequential replay is a natural async ownership boundary:
+                // do not embed the entire command/message dispatcher state
+                // in the startup task. Await the same handler directly, one
+                // allocation per pending message, no changes to ordering,
+                // cancellation, or durable acknowledgment.
+                Box::pin(replay_message_update(
                     update,
                     bot.clone(),
                     msg,
@@ -628,7 +788,7 @@ pub async fn replay_pending_inbox(
                     profile_refresh_queue.clone(),
                     #[cfg(feature = "ask")]
                     me.clone(),
-                )
+                ))
                 .await
             }
             ("edited_message", teloxide::types::UpdateKind::EditedMessage(msg)) => {
@@ -645,14 +805,11 @@ pub async fn replay_pending_inbox(
                 handle_chat_member(bot.clone(), member, state.clone(), update).await
             }
             _ => {
-                crate::db::inbox::record_failure(
-                    &state.pool,
-                    bot_id,
-                    row.update_id,
-                    "kind_mismatch",
-                )
-                .await
-                .ok();
+                state
+                    .inbox
+                    .record_failure(bot_id, row.update_id, "kind_mismatch")
+                    .await
+                    .ok();
                 tracing::warn!(update_id = row.update_id, kind = %row.kind, "inbox kind does not match payload; skipping");
                 continue;
             }
@@ -667,10 +824,71 @@ pub async fn replay_pending_inbox(
     Ok(done)
 }
 
+async fn replay_message_update(
+    update: Update,
+    bot: teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: Message,
+    state: AppState,
+    profile_refresh_queue: ProfileRefreshQueue,
+    #[cfg(feature = "ask")] me: BotFullInfo,
+) -> ResponseResult<()> {
+    #[cfg(all(feature = "ask", feature = "voice", feature = "turso-ops"))]
+    if state.archive_ingress.is_native()
+        && state.native_voice.is_some()
+        && let Some(cmd @ crate::telegram::commands::Command::Transcribe) =
+            crate::telegram::router::parse_bot_command(msg.clone(), me.clone())
+    {
+        return crate::telegram::command_handler::handle_command_update(
+            update, bot, msg, cmd, state,
+        )
+        .await;
+    }
+    #[cfg(feature = "turso-ops")]
+    if state.archive_ingress.is_native()
+        && state.native_topword.is_some()
+        && let Some(cmd) = crate::telegram::router::parse_bot_command_with_usernames(
+            &msg,
+            state.command_usernames.iter().map(String::as_str),
+        )
+    {
+        return crate::telegram::command_handler::handle_command_update(
+            update, bot, msg, cmd, state,
+        )
+        .await;
+    }
+    #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    if state.archive_ingress.is_native()
+        && state.native_ask.is_some()
+        && let Some(cmd) = crate::telegram::router::parse_bot_command(msg.clone(), me.clone())
+    {
+        // Same actual command parser/identity/action endpoint on startup
+        // replay; preserve reviewed source inbox kind.
+        return crate::telegram::command_handler::handle_command_update(
+            update, bot, msg, cmd, state,
+        )
+        .await;
+    }
+    handle_message(
+        update,
+        bot,
+        msg,
+        state,
+        profile_refresh_queue,
+        #[cfg(feature = "ask")]
+        me,
+    )
+    .await
+}
+
 pub async fn handle_bot_membership_change(
     member: ChatMemberUpdated,
     state: AppState,
 ) -> ResponseResult<()> {
+    if state.archive_ingress.is_native() {
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("unsupported staged archive route").into(),
+        ));
+    }
     let chat_id = member.chat.id.0;
     if !is_managed_chat(&state.config, chat_id) {
         return Ok(());
@@ -708,6 +926,10 @@ fn bot_membership_lost_capabilities(member: &ChatMemberUpdated) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    mod native_ask;
+    #[cfg(feature = "turso-ops")]
+    mod turso_mock_archive;
     use teloxide::types::UpdateKind;
 
     fn bot_membership_update(old: serde_json::Value, new: serde_json::Value) -> ChatMemberUpdated {
@@ -787,6 +1009,28 @@ mod tests {
         state
     }
 
+    #[tokio::test]
+    async fn archive_and_inbox_share_the_constructed_postgres_pool() {
+        let state = dead_pool_state();
+        let archive_pool = match &state.archive_ingress {
+            crate::db::telegram::ingress_store::ArchiveIngressStore::Postgres(pool) => pool,
+            #[cfg(feature = "turso-ops")]
+            _ => panic!("expected PostgreSQL archive"),
+        };
+        let inbox_pool = match &state.inbox {
+            crate::db::inbox::InboxStore::Postgres(pool) => pool,
+            #[cfg(feature = "turso-ops")]
+            _ => panic!("expected PostgreSQL inbox"),
+        };
+        assert!(!state.pool.is_closed());
+        assert!(!archive_pool.is_closed());
+        assert!(!inbox_pool.is_closed());
+        // Closing any clone closes the same pool without contacting a server.
+        archive_pool.close().await;
+        assert!(state.pool.is_closed());
+        assert!(inbox_pool.is_closed());
+    }
+
     fn reaction_update(chat_id: i64) -> Update {
         serde_json::from_value(serde_json::json!({
             "update_id": 9002,
@@ -800,6 +1044,51 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[cfg(feature = "turso-ops")]
+    #[tokio::test]
+    async fn staged_embedded_ingress_gate_uses_real_update_and_finish() {
+        let path = std::env::temp_dir().join(format!(
+            "anatase-gate-{}-{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let mut state = dead_pool_state();
+        state.inbox = crate::db::inbox::InboxStore::Turso(
+            crate::db::inbox::TursoInbox::open(&path).await.unwrap(),
+        );
+        let update = reaction_update(-1001234567890);
+        let gate = inbox_gate(&state, &update, "message_reaction")
+            .await
+            .unwrap();
+        assert!(matches!(gate, InboxGate::Tracked(889_900_777)));
+        assert_eq!(
+            state
+                .inbox
+                .pending_updates(889_900_777, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        inbox_finish(&state, &gate, update.id.0, &Ok(())).await;
+        assert!(matches!(
+            inbox_gate(&state, &update, "message_reaction")
+                .await
+                .unwrap(),
+            InboxGate::Skip
+        ));
+        assert!(
+            state
+                .inbox
+                .pending_updates(889_900_777, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        drop(state);
+        let _ = std::fs::remove_file(path);
     }
 
     fn reaction_from(update: &Update) -> MessageReactionUpdated {

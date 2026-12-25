@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "turso-ops"))]
+mod native_staged;
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use teloxide::{
@@ -261,18 +263,7 @@ async fn review_from_row(
         .and_then(|config| config.community.moderation.review_chat.as_deref())
         .and_then(|key| config.and_then(|config| config.chat_by_key(key)))
         .map_or(chat_id, |chat| chat.config.id);
-    let reasons = human_signals(&signals);
-    let profile_url = format!("tg://user?id={user_id}");
-    let profile_link = html::link(&name, &profile_url).into_string();
-    let id_link = html::link(format!("id={user_id}"), &profile_url).into_string();
-    let username = username
-        .filter(|value| is_valid_telegram_username(value))
-        .map(|value| html::link(format!("@{value}"), format!("https://t.me/{value}")).into_string())
-        .unwrap_or_else(|| "без username".into());
-    let text = format!(
-        "<b>Проверка нового участника</b>\n\n{}\n{} · {} · риск: <b>{}</b>\n\n<b>Сигналы:</b>\n{}",
-        profile_link, username, id_link, score, reasons
-    );
+    let text = render_review_text(&name, username, user_id, score, &signals);
     Ok(SpamReview {
         id,
         chat_id,
@@ -286,6 +277,29 @@ async fn review_from_row(
         risk_signals: signals,
         text,
     })
+}
+
+/// Shared pure card rendering: both staged native and PG worker use the
+/// same escaping, reviewer-only wording and signal presentation.
+fn render_review_text(
+    name: &str,
+    username: Option<String>,
+    user_id: i64,
+    score: i32,
+    signals: &Value,
+) -> String {
+    let reasons = human_signals(signals);
+    let profile_url = format!("tg://user?id={user_id}");
+    let profile_link = html::link(name, &profile_url).into_string();
+    let id_link = html::link(format!("id={user_id}"), &profile_url).into_string();
+    let username = username
+        .filter(|value| is_valid_telegram_username(value))
+        .map(|value| html::link(format!("@{value}"), format!("https://t.me/{value}")).into_string())
+        .unwrap_or_else(|| "без username".into());
+    format!(
+        "<b>Проверка нового участника</b>\n\n{}\n{} · {} · риск: <b>{}</b>\n\n<b>Сигналы:</b>\n{}",
+        profile_link, username, id_link, score, reasons
+    )
 }
 
 async fn mark_review_payload_build_failed(
@@ -398,6 +412,17 @@ async fn send_review_message(
     bot: &Bot,
     review: &SpamReview,
 ) -> Result<i32, teloxide::RequestError> {
+    send_review_message_receipt(bot, review)
+        .await
+        .map(|sent| sent.id.0)
+}
+
+/// Shared Telegram request path, retaining the actual receipt for native
+/// destination/identity validation. PG's existing caller still uses its ID.
+async fn send_review_message_receipt(
+    bot: &Bot,
+    review: &SpamReview,
+) -> Result<teloxide::types::Message, teloxide::RequestError> {
     // Temporary reviewer controls carry sensitive risk signals. Never
     // publish a review card or its edits in the public read model.
     async {
@@ -471,7 +496,6 @@ async fn send_review_message(
         }
     }
     .await
-    .map(|sent| sent.id.0)
 }
 
 async fn confirm_review_delivery_payload(
@@ -648,18 +672,15 @@ fn classify_delivery_error(
     }
 }
 
-async fn mark_review_delivery_failed(
-    pool: &PgPool,
-    review: &SpamReview,
+type DeliveryFailurePlan = (&'static str, &'static str, bool, Option<i64>, bool);
+fn delivery_failure_plan(
     failure: DeliveryFailure,
-) -> anyhow::Result<CasResult> {
-    let (status, error_kind, clear_message_id, delay_seconds, increment_failures) = match failure {
+    consecutive_failures: i32,
+) -> anyhow::Result<DeliveryFailurePlan> {
+    Ok(match failure {
         DeliveryFailure::Retryable {
             retry_after_seconds,
-        } => match ANALYSIS_RETRY.delay_seconds(
-            review.notification_consecutive_failures + 1,
-            retry_after_seconds,
-        ) {
+        } => match ANALYSIS_RETRY.delay_seconds(consecutive_failures + 1, retry_after_seconds) {
             Some(delay) => (
                 "retry_wait",
                 "telegram_send_failed",
@@ -680,7 +701,16 @@ async fn mark_review_delivery_failed(
         DeliveryFailure::AlreadyApplied => {
             anyhow::bail!("already-applied delivery must be finalized as success")
         }
-    };
+    })
+}
+
+async fn mark_review_delivery_failed(
+    pool: &PgPool,
+    review: &SpamReview,
+    failure: DeliveryFailure,
+) -> anyhow::Result<CasResult> {
+    let (status, error_kind, clear_message_id, delay_seconds, increment_failures) =
+        delivery_failure_plan(failure, review.notification_consecutive_failures)?;
     let rows = sqlx::query(
         r#"
         update spam_review_requests

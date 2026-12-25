@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/commands", "crates/engine-api", ".", "crates/agent-runtime", "crates/provider-access", "crates/nedobot-qr"]
+members = ["crates/commands", "crates/engine-api", ".", "crates/agent-runtime", "crates/provider-access", "crates/nedobot-qr", "crates/turso-migration-core"]
+# The unpublished migration tool retains its own independent workspace/lock.
+exclude = ["tools/turso-migration"]
 
 [package]
 name = "tg_ai_bot_teloxide"
@@ -35,6 +37,8 @@ flood = ["teloxide-antispam/flood"]
 # Embedded experiments only; the bot still uses PostgreSQL.
 turso-ops = ["dep:turso"]
 search-turso = ["dep:turso", "turso/fts"]
+# Explicit immutable origin evidence only; not a runtime backend choice.
+turso-origin-audit = ["turso-ops", "search-turso", "dep:anatase-turso-migration"]
 
 [[bin]]
 name = "chat_db_mcp"
@@ -121,6 +125,7 @@ name = "bench_emoji_analyzer"
 required-features = ["emoji"]
 
 [dependencies]
+anatase-turso-migration = { package = "anatase-turso-migration-core", path = "crates/turso-migration-core", optional = true }
 turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false, optional = true }
 anatase-engine-api = { path = "crates/engine-api" }
 anatase-commands = { path = "crates/commands" }
@@ -153,7 +158,7 @@ opus-pure = "0.2"
 reqwest = { version = "0.13", features = ["json", "multipart", "query", "socks"] }
 rmcp = { version = "=3.13.0", default-features = false, features = ["server", "client", "macros", "schemars", "transport-io", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite", "chrono", "uuid", "macros", "migrate", "json"] }
 teloxide = { version = "=0.21.0", package = "telorite", default-features = false, features = ["ctrlc_handler", "rustls-native-roots", "macros", "drafter", "rich-text", "time-rendering"] }
@@ -168,9 +173,16 @@ url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+# Finite in-memory UpdateListener fixture; reuse already locked identity.
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 
 [[bin]]
 name = "turso_shadow_prepare"
 path = "src/bin/turso_shadow_prepare.rs"
 required-features = ["search-turso"]
+
+[[bin]]
+name = "turso_cutover_control"
+path = "src/bin/turso_cutover_control.rs"
+required-features = ["turso-origin-audit"]

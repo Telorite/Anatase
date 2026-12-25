@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{internal_error, invalid_params};
-use crate::features::chat_read_api::{ChatReadApi, query};
+use crate::features::chat_read_api::{ChatReadApi, catalog::PublicCatalog, query};
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -56,7 +56,7 @@ pub async fn list_content(
     let (limit, offset) = content_page(input.limit, input.cursor.as_deref())?;
     let request = query::SelectRequest {
         table: table.into(),
-        columns: list_view_columns(api, table, "created_at")?,
+        columns: list_view_columns(api.catalog(), table, "created_at")?,
         filters,
         order_by: vec![query::OrderBy {
             column: "created_at".into(),
@@ -170,7 +170,7 @@ pub async fn list_user_notes(
     Ok(json!({"notes": page.notes, "has_more": page.has_more, "next_cursor": page.next_cursor}))
 }
 
-fn note_page_request(
+pub(super) fn note_page_request(
     limit: Option<i64>,
     cursor: Option<&str>,
 ) -> Result<(i64, i64), crate::mcp::tools::ToolError> {
@@ -189,31 +189,63 @@ pub async fn list_view(
     order_column: &'static str,
     filters: Vec<query::Filter>,
 ) -> Result<Value, crate::mcp::tools::ToolError> {
-    let columns = list_view_columns(api, table, order_column)?;
+    let request = list_view_request(api.catalog(), table, order_column, filters)?;
     let page = api
-        .select_public(query::SelectRequest {
-            table: table.into(),
-            columns,
-            filters,
-            order_by: vec![query::OrderBy {
-                column: order_column.into(),
-                direction: query::OrderDirection::Desc,
-            }],
-            limit: Some(100),
-            offset: 0,
-        })
+        .select_public(request)
         .await
         .map_err(|_| internal_error("public list failed"))?;
     Ok(query::page_json(page))
 }
 
+pub(super) fn spammers_request(catalog: &PublicCatalog) -> super::ToolResult<query::SelectRequest> {
+    list_view_request(
+        catalog,
+        "telegram_chat_users",
+        "spam_score",
+        vec![query::Filter {
+            column: "is_spammer".into(),
+            op: query::FilterOp::Eq,
+            value: Some(Value::Bool(true)),
+            values: vec![],
+            case_sensitive: false,
+        }],
+    )
+}
+
+pub async fn list_spammers(api: &ChatReadApi) -> super::ToolResult<Value> {
+    let request = spammers_request(api.catalog())?;
+    let page = api
+        .select_public(request)
+        .await
+        .map_err(|_| internal_error("public list failed"))?;
+    Ok(query::page_json(page))
+}
+
+fn list_view_request(
+    catalog: &PublicCatalog,
+    table: &'static str,
+    order_column: &'static str,
+    filters: Vec<query::Filter>,
+) -> super::ToolResult<query::SelectRequest> {
+    Ok(query::SelectRequest {
+        table: table.into(),
+        columns: list_view_columns(catalog, table, order_column)?,
+        filters,
+        order_by: vec![query::OrderBy {
+            column: order_column.into(),
+            direction: query::OrderDirection::Desc,
+        }],
+        limit: Some(100),
+        offset: 0,
+    })
+}
+
 fn list_view_columns(
-    api: &ChatReadApi,
+    catalog: &PublicCatalog,
     table_name: &str,
     order_column: &str,
 ) -> Result<Vec<String>, crate::mcp::tools::ToolError> {
-    let table = api
-        .catalog()
+    let table = catalog
         .tables
         .get(table_name)
         .ok_or_else(|| internal_error("invalid public list catalog"))?;

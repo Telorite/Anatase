@@ -1,0 +1,249 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "native_scope": "authored storage-only configuration and identity; existing profile DDL; non-PK public observation sequence unsupported allocator; no runtime activation",
+  "tables": {
+    "telegram_user_profiles": {
+      "defaults": [
+        {
+          "column": "is_bot",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "last_seen_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "personal_channel_has_adult_links",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "profile_refresh_failure_count",
+          "postgres": "0",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_user_profiles_pkey",
+          "postgres": "PRIMARY KEY (telegram_user_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_user_profiles_personal_channel_adult_idx",
+          "postgres": "CREATE INDEX telegram_user_profiles_personal_channel_adult_idx ON public.telegram_user_profiles USING btree (personal_channel_has_adult_links, personal_channel_refreshed_at DESC) WHERE personal_channel_has_adult_links",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_user_profiles_personal_channel_idx",
+          "postgres": "CREATE INDEX telegram_user_profiles_personal_channel_idx ON public.telegram_user_profiles USING btree (personal_channel_chat_id) WHERE (personal_channel_chat_id IS NOT NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_user_profiles_photo_unique_idx",
+          "postgres": "CREATE INDEX telegram_user_profiles_photo_unique_idx ON public.telegram_user_profiles USING btree (profile_photo_file_unique_id) WHERE (profile_photo_file_unique_id IS NOT NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_user_profiles_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_user_profiles_pkey ON public.telegram_user_profiles USING btree (telegram_user_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_user_profiles_profile_refreshed_idx",
+          "postgres": "CREATE INDEX telegram_user_profiles_profile_refreshed_idx ON public.telegram_user_profiles USING btree (profile_refreshed_at NULLS FIRST)",
+          "disposition": "unported_query_performance_index"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "bot_settings": {
+      "defaults": [
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "bot_settings_pkey",
+          "postgres": "PRIMARY KEY (key)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "bot_settings_pkey",
+          "postgres": "CREATE UNIQUE INDEX bot_settings_pkey ON public.bot_settings USING btree (key)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "telegram_chats": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('telegram_chats_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_chats_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_chats_telegram_chat_id_key",
+          "postgres": "UNIQUE (telegram_chat_id)",
+          "disposition": "native_unique"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_chats_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_chats_pkey ON public.telegram_chats USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_chats_telegram_chat_id_key",
+          "postgres": "CREATE UNIQUE INDEX telegram_chats_telegram_chat_id_key ON public.telegram_chats USING btree (telegram_chat_id)",
+          "disposition": "native_unique"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "telegram_profile_identity_observations": {
+      "defaults": [
+        {
+          "column": "first_seen_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "last_seen_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_profile_identity_observations_pkey",
+          "postgres": "PRIMARY KEY (telegram_user_id, snapshot_key)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_profile_identity_observations_telegram_user_id_fkey",
+          "postgres": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_profile_identity_observations_avatar_idx",
+          "postgres": "CREATE INDEX telegram_profile_identity_observations_avatar_idx ON public.telegram_profile_identity_observations USING btree (profile_photo_file_unique_id) WHERE (profile_photo_file_unique_id IS NOT NULL)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_profile_identity_observations_avatar_idx ON telegram_profile_identity_observations(profile_photo_file_unique_id) WHERE profile_photo_file_unique_id IS NOT NULL"
+        },
+        {
+          "name": "telegram_profile_identity_observations_display_name_idx",
+          "postgres": "CREATE INDEX telegram_profile_identity_observations_display_name_idx ON public.telegram_profile_identity_observations USING btree (display_name_normalized) WHERE (display_name_normalized IS NOT NULL)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_profile_identity_observations_display_name_idx ON telegram_profile_identity_observations(display_name_normalized) WHERE display_name_normalized IS NOT NULL"
+        },
+        {
+          "name": "telegram_profile_identity_observations_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_profile_identity_observations_pkey ON public.telegram_profile_identity_observations USING btree (telegram_user_id, snapshot_key)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_profile_identity_observations_public_id_idx",
+          "postgres": "CREATE UNIQUE INDEX telegram_profile_identity_observations_public_id_idx ON public.telegram_profile_identity_observations USING btree (observation_id)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE UNIQUE INDEX telegram_profile_identity_observations_public_id_idx ON telegram_profile_identity_observations(observation_id)"
+        },
+        {
+          "name": "telegram_profile_identity_observations_username_idx",
+          "postgres": "CREATE INDEX telegram_profile_identity_observations_username_idx ON public.telegram_profile_identity_observations USING btree (username_normalized) WHERE (username_normalized IS NOT NULL)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_profile_identity_observations_username_idx ON telegram_profile_identity_observations(username_normalized) WHERE username_normalized IS NOT NULL"
+        }
+      ],
+      "target_only_checks": [],
+      "non_pk_sequence_disposition": "retain actual observation_id and source sequence evidence, native allocator unavailable; reject generic ID-floor application to entire closure"
+    },
+    "telegram_users": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('telegram_users_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "is_admin",
+          "postgres": "false",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_users_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_users_telegram_user_id_key",
+          "postgres": "UNIQUE (telegram_user_id)",
+          "disposition": "native_unique"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_users_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_users_pkey ON public.telegram_users USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_users_telegram_user_id_key",
+          "postgres": "CREATE UNIQUE INDEX telegram_users_telegram_user_id_key ON public.telegram_users USING btree (telegram_user_id)",
+          "disposition": "native_unique"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(is_admin IN (0,1))"
+      ]
+    }
+  }
+}

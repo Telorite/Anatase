@@ -7,6 +7,8 @@ use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
+#[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+pub use crate::features::ask::native_stage::{NativeAskFloors, NativeAskSearchSpec};
 use crate::features::ask_metrics::AskDeliveryMetrics;
 use crate::features::health::HealthRegistry;
 #[cfg(feature = "spam-sync")]
@@ -15,13 +17,27 @@ use crate::features::spam_reputation::SpamReputationStore;
 #[derive(Clone)]
 pub struct AppState {
     pub health: Arc<HealthRegistry>,
+    /// Legacy PostgreSQL callers still use this handle. Construct a new state
+    /// to select another pool: replacing this field directly does not replace
+    /// the repositories already bound to the original pool.
     pub pool: PgPool,
+    pub(crate) inbox: crate::db::inbox::InboxStore,
+    pub(crate) archive_ingress: crate::db::telegram::ingress_store::ArchiveIngressStore,
+    #[cfg(all(feature = "voice", feature = "turso-ops"))]
+    pub(crate) native_voice: Option<crate::features::voice::staging::NativeVoiceBinding>,
+    #[cfg(feature = "turso-ops")]
+    pub(crate) native_topword:
+        Option<Arc<crate::features::stats::native_topword::NativeTopWordStage>>,
+    #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) native_ask: Option<Arc<crate::features::ask::native_stage::NativeAskStage>>,
     pub config: Arc<Config>,
     pub render_time: Arc<TimeContext>,
     pub llm_formatter: Arc<LlmMarkdownFormatter>,
     pub ask_slots: Arc<Semaphore>,
     pub drafter_limiter: InProcessRateLimiter,
     pub ask_delivery_metrics: Arc<AskDeliveryMetrics>,
+    #[cfg(feature = "ask")]
+    pub(crate) staged_ask_delivery_fence: bool,
     pub telegram_bot_identity: Option<TelegramBotIdentity>,
     pub(crate) command_usernames: Arc<[String]>,
     pub(crate) archive_bot_id: Option<i64>,
@@ -40,6 +56,16 @@ impl AppState {
         let time_context = Arc::new(time_context);
         Self {
             health: Arc::new(HealthRegistry::new()),
+            inbox: crate::db::inbox::InboxStore::Postgres(pool.clone()),
+            archive_ingress: crate::db::telegram::ingress_store::ArchiveIngressStore::Postgres(
+                pool.clone(),
+            ),
+            #[cfg(all(feature = "voice", feature = "turso-ops"))]
+            native_voice: None,
+            #[cfg(feature = "turso-ops")]
+            native_topword: None,
+            #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+            native_ask: None,
             pool,
             config: Arc::new(config),
             render_time: Arc::clone(&time_context),
@@ -47,6 +73,8 @@ impl AppState {
             ask_slots: Arc::new(Semaphore::new(ask_concurrency)),
             drafter_limiter: InProcessRateLimiter::default(),
             ask_delivery_metrics: Arc::new(AskDeliveryMetrics::default()),
+            #[cfg(feature = "ask")]
+            staged_ask_delivery_fence: false,
             telegram_bot_identity: None,
             command_usernames: Arc::default(),
             archive_bot_id: None,
@@ -56,6 +84,267 @@ impl AppState {
             #[cfg(feature = "spam-sync")]
             spam_reputation: None,
         }
+    }
+
+    /// Local revision selector; never loaded from process configuration.
+    /// Existing PG/default/native-v1 tests retain their old route until the
+    /// explicit delivery-ledger revision and real mock gate are qualified.
+    #[cfg(feature = "ask")]
+    #[allow(dead_code)]
+    pub(crate) fn with_staged_ask_delivery_fence(mut self) -> Self {
+        self.staged_ask_delivery_fence = true;
+        self
+    }
+
+    /// Explicit archive-only staging selector. No production config switch;
+    /// call only after verified identity, offline native import and stage
+    /// admission checks. General pool/other domains remain PostgreSQL and
+    /// the staged router refuses all unsupported branches.
+    #[cfg(feature = "turso-ops")]
+    pub async fn with_staged_archive(
+        self,
+        path: &std::path::Path,
+        chat_id: i64,
+        floors: crate::db::telegram::NativeArchiveFloors,
+    ) -> anyhow::Result<Self> {
+        self.with_staged_archive_mode(path, chat_id, floors, None, None)
+            .await
+    }
+
+    /// Explicit offline-imported QR/Gemma2 revision stage. All worker and
+    /// feature admission remains archive-only; this does not enable QR
+    /// scans, providers, search generation or a production backend switch.
+    #[cfg(feature = "turso-ops")]
+    pub async fn with_staged_archive_derived(
+        self,
+        path: &std::path::Path,
+        chat_id: i64,
+        floors: crate::db::telegram::NativeArchiveFloors,
+        qr_floor: i64,
+    ) -> anyhow::Result<Self> {
+        self.with_staged_archive_mode(path, chat_id, floors, Some(qr_floor), None)
+            .await
+    }
+
+    /// Explicit synthetic projection only: the exact full unified import
+    /// is refused, not activated by dropping or ignoring unsupported tables.
+    #[cfg(feature = "turso-ops")]
+    pub async fn with_staged_native_projection(
+        self,
+        path: &std::path::Path,
+        chat_id: i64,
+        plan: crate::db::native_stage::NativeProjectionPlan,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !plan.topword_reply_intents,
+            "topword intent layout requires explicit scoped topword binding"
+        );
+        self.with_staged_native_projection_with_clock(path, chat_id, plan, chrono::Utc::now)
+            .await
+    }
+
+    #[cfg(feature = "turso-ops")]
+    pub(crate) async fn with_staged_native_projection_with_clock(
+        self,
+        path: &std::path::Path,
+        chat_id: i64,
+        plan: crate::db::native_stage::NativeProjectionPlan,
+        _clock: impl Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !self.archive_ingress.is_native(),
+            "native projection requires a fresh state"
+        );
+        if let Some(voice_floor) = plan.voice_queue_floor {
+            #[cfg(feature = "voice")]
+            return self
+                .with_staged_voice_archive_mode_with_clock(
+                    path,
+                    chat_id,
+                    plan.archive,
+                    voice_floor,
+                    Some(plan),
+                    _clock,
+                )
+                .await;
+            #[cfg(not(feature = "voice"))]
+            {
+                let _ = voice_floor;
+                anyhow::bail!("native projection voice feature not compiled")
+            }
+        }
+        self.with_staged_archive_mode(
+            path,
+            chat_id,
+            plan.archive,
+            plan.qr_revision_floor,
+            Some(plan),
+        )
+        .await
+    }
+
+    #[cfg(feature = "turso-ops")]
+    pub(crate) async fn with_staged_archive_mode(
+        self,
+        path: &std::path::Path,
+        chat_id: i64,
+        floors: crate::db::telegram::NativeArchiveFloors,
+        qr_floor: Option<i64>,
+        projection: Option<crate::db::native_stage::NativeProjectionPlan>,
+    ) -> anyhow::Result<Self> {
+        self.with_staged_archive_mode_inner(path, chat_id, floors, qr_floor, projection, None)
+            .await
+    }
+
+    #[cfg(feature = "turso-ops")]
+    pub(crate) async fn with_staged_personal_archive_mode(
+        self,
+        path: &std::path::Path,
+        chat_id: i64,
+        activation: crate::db::personal_words::Activation,
+    ) -> anyhow::Result<Self> {
+        let plan = activation.base_plan();
+        self.with_staged_archive_mode_inner(
+            path,
+            chat_id,
+            plan.archive,
+            plan.qr_revision_floor,
+            Some(plan),
+            Some(activation),
+        )
+        .await
+    }
+
+    #[cfg(feature = "turso-ops")]
+    async fn with_staged_archive_mode_inner(
+        mut self,
+        path: &std::path::Path,
+        chat_id: i64,
+        floors: crate::db::telegram::NativeArchiveFloors,
+        qr_floor: Option<i64>,
+        projection: Option<crate::db::native_stage::NativeProjectionPlan>,
+        personal: Option<crate::db::personal_words::Activation>,
+    ) -> anyhow::Result<Self> {
+        #[cfg(feature = "voice")]
+        anyhow::ensure!(
+            self.native_voice.is_none(),
+            "cannot replace an archive with a bound native voice queue"
+        );
+        anyhow::ensure!(
+            self.native_topword.is_none(),
+            "cannot replace archive of bound native topword stage"
+        );
+        let bot_id = self.archive_bot_id.ok_or_else(|| {
+            anyhow::anyhow!("verified bot identity required for native archive staging")
+        })?;
+        anyhow::ensure!(
+            self.health_archive.is_none(),
+            "native archive stage must be selected before any PG worker/archive binding"
+        );
+        #[cfg(all(feature = "ask", feature = "search-turso"))]
+        anyhow::ensure!(
+            self.native_ask.is_none(),
+            "cannot replace archive handle of a bound native Ask stage"
+        );
+        #[cfg(feature = "spam-sync")]
+        anyhow::ensure!(
+            self.spam_reputation.is_none(),
+            "native archive stage does not accept a live spam reputation store"
+        );
+        use crate::db::telegram::ingress_store::ArchiveIngressStore;
+        let (archive, inbox) = if let Some(activation) = personal {
+            ArchiveIngressStore::open_native_personal_projection(
+                path,
+                chat_id,
+                bot_id,
+                &self.config,
+                activation,
+            )
+            .await?
+        } else if let Some(plan) = projection {
+            ArchiveIngressStore::open_native_projection(path, chat_id, bot_id, &self.config, plan)
+                .await?
+        } else {
+            match qr_floor {
+                Some(qr_floor) => {
+                    ArchiveIngressStore::open_native_derived(
+                        path,
+                        chat_id,
+                        bot_id,
+                        floors,
+                        &self.config,
+                        qr_floor,
+                    )
+                    .await?
+                }
+                None => {
+                    ArchiveIngressStore::open_native(path, chat_id, bot_id, floors, &self.config)
+                        .await?
+                }
+            }
+        };
+        self.archive_ingress = archive;
+        self.inbox = inbox;
+        Ok(self)
+    }
+
+    /// Explicit same-handle Ask/Archive stage, not a process config switch.
+    /// No state is returned unless both archive and the qualified native Ask
+    /// projection bind to the same instance and managed chat.
+    #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    pub async fn with_staged_native_ask(
+        mut self,
+        path: &std::path::Path,
+        chat_id: i64,
+        archive_floors: crate::db::telegram::NativeArchiveFloors,
+        ask_floors: NativeAskFloors,
+        search_spec: NativeAskSearchSpec,
+        catalog_manifest: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        let bot_id = self.archive_bot_id.ok_or_else(|| {
+            anyhow::anyhow!("verified bot identity required for native Ask staging")
+        })?;
+        anyhow::ensure!(
+            self.health_archive.is_none() && !self.archive_ingress.is_native(),
+            "native Ask must bind before any archive worker"
+        );
+        #[cfg(feature = "spam-sync")]
+        anyhow::ensure!(
+            self.spam_reputation.is_none(),
+            "native Ask cannot accept live spam reputation store"
+        );
+        let (archive, inbox) =
+            crate::db::telegram::ingress_store::ArchiveIngressStore::open_native_ask(
+                path,
+                chat_id,
+                bot_id,
+                archive_floors,
+                &self.config,
+            )
+            .await?;
+        let db = archive
+            .native_database()
+            .ok_or_else(|| anyhow::anyhow!("native Ask requires shared archive handle"))?;
+        let stage = crate::features::ask::native_stage::NativeAskStage::open(
+            db,
+            &self.config,
+            chat_id,
+            search_spec,
+            catalog_manifest,
+            ask_floors,
+        )
+        .await?;
+        self.archive_ingress = archive;
+        self.inbox = inbox;
+        self.native_ask = Some(Arc::new(stage));
+        Ok(self)
+    }
+
+    /// Share the same embedded file handle for explicitly selected staged
+    /// workers; never open a second independent WAL engine on this file.
+    #[cfg(feature = "turso-ops")]
+    pub(crate) fn native_archive_database(&self) -> Option<turso::Database> {
+        self.archive_ingress.native_database()
     }
 
     /// Operator jobs bypass the dispatcher's preflight.

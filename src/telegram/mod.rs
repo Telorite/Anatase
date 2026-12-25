@@ -30,3 +30,6 @@ mod manual_sender_chat;
 
 #[cfg(test)]
 pub(crate) mod type_inventory_tests;
+
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) mod test_wire;

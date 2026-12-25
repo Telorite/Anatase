@@ -110,6 +110,40 @@ pub async fn refresh_profiles(
 }
 
 pub async fn refresh_profile(bot: &Bot, pool: &PgPool, user_id: i64) -> anyhow::Result<()> {
+    update_user_profile_details(pool, fetch_profile_details(bot, user_id).await?).await
+}
+
+/// Shared typed Telegram fetch and partial-result construction; storage
+/// choice remains explicit in the caller.
+pub(crate) async fn fetch_profile_details(
+    bot: &Bot,
+    user_id: i64,
+) -> anyhow::Result<UserProfileDetails> {
+    fetch_profile_details_inner(bot, user_id, false).await
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn fetch_selected_profile_details(
+    bot: &Bot,
+    user_id: i64,
+) -> anyhow::Result<UserProfileDetails> {
+    fetch_profile_details_inner(bot, user_id, true).await
+}
+
+#[derive(Debug)]
+pub(crate) struct SelectedProfileIdentityMismatch;
+impl std::fmt::Display for SelectedProfileIdentityMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("profile response identity mismatch")
+    }
+}
+impl std::error::Error for SelectedProfileIdentityMismatch {}
+
+async fn fetch_profile_details_inner(
+    bot: &Bot,
+    user_id: i64,
+    verify_identity: bool,
+) -> anyhow::Result<UserProfileDetails> {
     let user_id_u64 = u64::try_from(user_id).context("negative user id")?;
     let user_id = UserId(user_id_u64);
 
@@ -121,6 +155,11 @@ pub async fn refresh_profile(bot: &Bot, pool: &PgPool, user_id: i64) -> anyhow::
     );
 
     let chat = chat_result.as_ref().ok();
+    if verify_identity && let Some(chat) = chat {
+        if chat.id.0 != user_id.0 as i64 || !chat.is_private() {
+            return Err(SelectedProfileIdentityMismatch.into());
+        }
+    }
     let photos = photos_result.as_ref().ok();
     let personal_channel = personal_channel_result.as_ref().ok();
     let chat_error = chat_result.as_ref().err().map(|err| err.to_string());
@@ -138,16 +177,14 @@ pub async fn refresh_profile(bot: &Bot, pool: &PgPool, user_id: i64) -> anyhow::
         );
     }
 
-    let details = build_details(
+    Ok(build_details(
         user_id.0 as i64,
         chat,
         photos,
         personal_channel,
         chat_error,
         personal_channel_error,
-    );
-    update_user_profile_details(pool, details).await?;
-    Ok(())
+    ))
 }
 
 fn build_details(

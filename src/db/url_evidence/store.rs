@@ -19,56 +19,7 @@ async fn materialize_message_url_evidence(
     message: &Message,
     qr_urls: Option<&[QrUrlEvidence]>,
 ) -> anyhow::Result<usize> {
-    let mut found = crate::telegram::url_targets::extract_message_evidence(message);
-    let mut qr_relations = std::collections::HashMap::<String, &'static str>::new();
-    if let Some(qr_urls) = qr_urls {
-        for qr_url in qr_urls.iter().take(MAX_QR_URLS_PER_MESSAGE) {
-            for mut url in teloxide_url::find_urls(&qr_url.target)
-                .into_iter()
-                .filter(|item| item.kind != teloxide_url::Kind::Email)
-            {
-                if found
-                    .iter()
-                    .filter(|item| item.source == Source::Qr)
-                    .count()
-                    >= MAX_QR_URLS_PER_MESSAGE
-                {
-                    break;
-                }
-                url.source = Source::Qr;
-                let canonical_url = canonical_url_identity(&url.value);
-                qr_relations.insert(canonical_url.clone(), qr_url.relation.as_str());
-                if !found.iter().any(|known| {
-                    known.source == Source::Qr
-                        && canonical_url_identity(&known.value) == canonical_url
-                }) {
-                    found.push(url);
-                }
-            }
-        }
-    }
-    found.truncate(teloxide_url::MAX_ITEMS + MAX_QR_URLS_PER_MESSAGE);
-    let mut source_indices = std::collections::HashMap::<&'static str, usize>::new();
-    let rows = found
-        .iter()
-        .map(|item| {
-            let source = source_name(item.source);
-            let index = source_indices.get(source).copied().unwrap_or_default();
-            let row = encode(
-                item,
-                index,
-                (item.source == Source::Qr)
-                    .then(|| {
-                        qr_relations
-                            .get(&canonical_url_identity(&item.value))
-                            .copied()
-                    })
-                    .flatten(),
-            )?;
-            *source_indices.entry(source).or_default() += 1;
-            Ok(row)
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let rows = project_rows(message, qr_urls)?;
 
     let mut delete = sqlx::query(
         "delete from public.telegram_message_url_evidence where chat_id = $1 and message_id = $2 and parser_version <= $3",
@@ -162,4 +113,62 @@ async fn materialize_message_url_evidence(
     .execute(&mut **tx)
     .await?;
     Ok(usize::try_from(total_count)?)
+}
+
+/// Shared evidence projection: PostgreSQL and the staged native writer use
+/// identical parser labels, redaction, ordering and hashing.
+pub(super) fn project_rows(
+    message: &Message,
+    qr_urls: Option<&[QrUrlEvidence]>,
+) -> anyhow::Result<Vec<EvidenceRow>> {
+    let mut found = crate::telegram::url_targets::extract_message_evidence(message);
+    let mut qr_relations = std::collections::HashMap::<String, &'static str>::new();
+    if let Some(qr_urls) = qr_urls {
+        for qr_url in qr_urls.iter().take(MAX_QR_URLS_PER_MESSAGE) {
+            for mut url in teloxide_url::find_urls(&qr_url.target)
+                .into_iter()
+                .filter(|item| item.kind != teloxide_url::Kind::Email)
+            {
+                if found
+                    .iter()
+                    .filter(|item| item.source == Source::Qr)
+                    .count()
+                    >= MAX_QR_URLS_PER_MESSAGE
+                {
+                    break;
+                }
+                url.source = Source::Qr;
+                let canonical_url = canonical_url_identity(&url.value);
+                qr_relations.insert(canonical_url.clone(), qr_url.relation.as_str());
+                if !found.iter().any(|known| {
+                    known.source == Source::Qr
+                        && canonical_url_identity(&known.value) == canonical_url
+                }) {
+                    found.push(url);
+                }
+            }
+        }
+    }
+    found.truncate(teloxide_url::MAX_ITEMS + MAX_QR_URLS_PER_MESSAGE);
+    let mut source_indices = std::collections::HashMap::<&'static str, usize>::new();
+    found
+        .iter()
+        .map(|item| {
+            let source = source_name(item.source);
+            let index = source_indices.get(source).copied().unwrap_or_default();
+            let row = encode(
+                item,
+                index,
+                (item.source == Source::Qr)
+                    .then(|| {
+                        qr_relations
+                            .get(&canonical_url_identity(&item.value))
+                            .copied()
+                    })
+                    .flatten(),
+            )?;
+            *source_indices.entry(source).or_default() += 1;
+            Ok(row)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
 }
