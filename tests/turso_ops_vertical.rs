@@ -315,3 +315,84 @@ async fn ack_rejections_boundaries_and_restart_lease() {
         .unwrap();
     assert_eq!(l7.payload, None);
 }
+
+#[cfg(not(feature = "moderation"))]
+#[path = "../src/db/native_decision_change.rs"]
+#[allow(dead_code)]
+mod no_moderation_decision_change;
+
+#[cfg(not(feature = "moderation"))]
+#[tokio::test]
+async fn archive_only_edit_without_moderation_accepts_no_decision_closure() -> anyhow::Result<()> {
+    use no_moderation_decision_change as change;
+    let db = turso::Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
+    conn.execute(
+        "CREATE TABLE telegram_messages(chat_id INTEGER, message_id INTEGER, text TEXT)",
+        (),
+    )
+    .await?;
+    conn.execute("INSERT INTO telegram_messages VALUES(1,2,'before')", ())
+        .await?;
+    let tx = conn
+        .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+        .await?;
+    assert!(!change::has_closure(&tx).await?);
+    let old = change::before_message_change(&tx, 1, 2).await?;
+    assert!(old.is_none());
+    tx.execute("UPDATE telegram_messages SET text='after'", ())
+        .await?;
+    change::after_message_change(&tx, old, chrono::Utc::now()).await?;
+    tx.commit().await?;
+    let mut rows = conn.query("SELECT text FROM telegram_messages", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "after");
+    Ok(())
+}
+
+#[cfg(not(feature = "moderation"))]
+#[tokio::test]
+async fn archive_edit_without_moderation_refuses_any_decision_closure_shape() -> anyhow::Result<()>
+{
+    use no_moderation_decision_change as change;
+    let names = [
+        "moderation_decision_jobs",
+        "spam_label_events",
+        "telegram_new_user_profile_audits",
+        "telegram_risk_captcha_challenges",
+    ];
+    // Every individual sentinel is enough; the four together are not an
+    // admission proof either. SQLite identifier case must not hide a table.
+    for selected in names
+        .iter()
+        .map(|name| vec![*name])
+        .chain([names.to_vec(), vec!["SPAM_LABEL_EVENTS"]])
+    {
+        let db = turso::Builder::new_local(":memory:").build().await?;
+        let mut conn = db.connect()?;
+        conn.execute(
+            "CREATE TABLE telegram_messages(chat_id INTEGER, message_id INTEGER, text TEXT)",
+            (),
+        )
+        .await?;
+        conn.execute("INSERT INTO telegram_messages VALUES(1,2,'before')", ())
+            .await?;
+        for name in selected {
+            conn.execute(&format!("CREATE TABLE {name}(id INTEGER)"), ())
+                .await?;
+        }
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await?;
+        assert!(change::has_closure(&tx).await.is_err());
+        assert!(change::before_message_change(&tx, 1, 2).await.is_err());
+        assert!(
+            change::after_message_change(&tx, None, chrono::Utc::now())
+                .await
+                .is_err()
+        );
+        tx.rollback().await?;
+        let mut rows = conn.query("SELECT text FROM telegram_messages", ()).await?;
+        assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "before");
+    }
+    Ok(())
+}

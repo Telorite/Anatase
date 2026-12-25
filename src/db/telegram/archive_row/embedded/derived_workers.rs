@@ -7,7 +7,7 @@ use crate::db::url_evidence::{
     UrlShadowRefreshJob, qr_media_candidate,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "moderation"))]
 pub(super) mod shadow_materialization_fixture;
 
 fn now_micros() -> anyhow::Result<DateTime<Utc>> {
@@ -83,7 +83,7 @@ async fn validate_shadow_queue_scope(
 /// the other relationship/context inputs are materialized or that a job
 /// may be acknowledged. `now` is the same transaction cutoff used by a
 /// future complete source loader.
-#[allow(dead_code)]
+#[cfg(all(test, feature = "moderation"))]
 async fn latest_shadow_link_evidence(
     conn: &Connection,
     chat_id: i64,
@@ -145,7 +145,7 @@ async fn latest_shadow_link_evidence(
 /// no queue completion. A direct edit refresh and a claimed QR wakeup can
 /// share this current-source kernel; the profile-audit producer has a
 /// different trigger fingerprint and remains a separate transaction.
-#[cfg(test)]
+#[cfg(all(test, feature = "moderation"))]
 async fn materialize_link_shadow_in_transaction(
     conn: &Connection,
     config: &Config,
@@ -178,7 +178,7 @@ async fn materialize_link_shadow_in_transaction(
 /// Shared exact claimed-job fence. Call only while holding admitted owner
 /// transaction after validating its full scope/typed token. The historical
 /// evidence_revision is a wakeup key, not the current source fingerprint.
-#[cfg(test)]
+#[cfg(all(test, feature = "moderation"))]
 async fn require_current_shadow_lease_in_transaction(
     conn: &Connection,
     job: &UrlShadowRefreshJob,
@@ -193,7 +193,7 @@ async fn require_current_shadow_lease_in_transaction(
 
 /// No direct refresh invokes this CAS. It must follow a successful current
 /// source observation upsert in the same transaction, before commit.
-#[cfg(test)]
+#[cfg(all(test, feature = "moderation"))]
 async fn complete_shadow_lease_in_transaction(
     conn: &Connection,
     job: &UrlShadowRefreshJob,
@@ -210,7 +210,7 @@ impl TursoArchiveRepository {
     /// Narrow source census for a future complete same-owner materializer.
     /// The caller cannot supply an evidence payload or a cutoff. No queue
     /// status or observation is changed by this read.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "moderation"))]
     pub(crate) async fn staged_latest_shadow_link_evidence(
         &self,
         telegram_user_id: i64,
@@ -240,7 +240,7 @@ impl TursoArchiveRepository {
 
     /// Second actual source input, using the existing scoped owner and one
     /// read transaction for every relation/alias/label/feed source fact.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "moderation"))]
     pub(crate) async fn staged_shadow_relationship_summary(
         &self,
         config: &Config,
@@ -290,7 +290,7 @@ impl TursoArchiveRepository {
 
     /// Third exact input, same scoped owner/read transaction. The output is
     /// internal synthetic source evidence, never queue completion authority.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "moderation"))]
     pub(crate) async fn staged_shadow_promo_inputs(
         &self,
         config: &Config,

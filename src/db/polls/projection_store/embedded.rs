@@ -236,7 +236,7 @@ async fn refresh_options(store: &Transaction<'_, '_>, chat: i64, message: i32) -
         )
         .await?;
     crate::db::personal_words::after(store.conn, personal_change).await?;
-    crate::features::decision_audit::repo::embedded::revocation::after_message_change(
+    crate::db::native_decision_change::after_message_change(
         store.conn,
         decision_source,
         store.now,
@@ -357,7 +357,7 @@ impl PollProjectionStore for Transaction<'_, '_> {
             ) THEN poll_delta_at END WHERE chat_id=?1 AND message_id=?2",
             turso::params![chat,i64::from(message),serde_json::to_string(&raw)?,poll_text(&p,None),seq,canonical_timestamp(self.now)]).await?;
         crate::db::personal_words::after(self.conn, personal_change).await?;
-        crate::features::decision_audit::repo::embedded::revocation::after_message_change(
+        crate::db::native_decision_change::after_message_change(
             self.conn,
             decision_source,
             self.now,

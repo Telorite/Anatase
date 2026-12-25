@@ -1071,6 +1071,7 @@ async fn native_shadow_queue_actual_pg_failure_lifecycle_differential() {
 /// a successful job acknowledgement is produced by this fixture.
 #[tokio::test]
 #[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
 async fn staged_latest_shadow_link_source_pg_differential() {
     let ds = std::env::var("TEST_DATABASE_URL").unwrap();
     let url: url::Url = ds.parse().unwrap();
@@ -1188,6 +1189,7 @@ async fn staged_latest_shadow_link_source_pg_differential() {
 
 #[tokio::test]
 #[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
 async fn staged_native_shadow_relationship_source_pg_differential() {
     use crate::db::telegram::linked_refresh_native::{LINK_DDL, LINK_INDEX};
     use crate::features::{
@@ -1463,6 +1465,7 @@ async fn staged_native_shadow_relationship_source_pg_differential() {
 
 #[tokio::test]
 #[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
 async fn staged_native_shadow_promotional_source_pg_differential() {
     use crate::features::decision_audit::repo::embedded::authored_age_seconds;
     use crate::features::new_user_analysis::shadow_context_native::{self, ShadowPromoInputs};
@@ -1763,6 +1766,7 @@ async fn staged_native_shadow_promotional_source_pg_differential() {
 
 #[tokio::test]
 #[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
 async fn staged_native_shadow_atomic_observation_owner_pg_differential() {
     use super::super::derived_workers::shadow_materialization_fixture::{
         FIXTURE_DB, ShadowMaterializationOwner, SyntheticShadowReceipt,
@@ -2159,6 +2163,7 @@ async fn staged_native_shadow_atomic_observation_owner_pg_differential() {
 
 #[tokio::test]
 #[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
 async fn staged_native_shadow_mutable_observation_owner_pg_differential() {
     use super::super::derived_workers::shadow_materialization_fixture::{
         FIXTURE_DB, MutableShadowFixture, MutableShadowOwner,

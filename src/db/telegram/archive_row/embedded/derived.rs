@@ -234,7 +234,12 @@ impl DerivedRevisionEffects {
             )
             .await?;
         }
-        #[cfg(test)]
+        #[cfg(all(test, not(feature = "moderation")))]
+        ensure!(
+            !self.shadow_observation_fixture,
+            "native shadow observation fixture requires the moderation feature"
+        );
+        #[cfg(all(test, feature = "moderation"))]
         if self.shadow_observation_fixture {
             use crate::db::telegram::linked_refresh_native::{LINK_DDL, LINK_INDEX};
             use crate::features::decision_audit::repo::embedded::{

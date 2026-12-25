@@ -3,6 +3,8 @@ use std::collections::HashSet;
 
 pub mod inbox;
 pub mod membership;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod native_decision_change;
 #[cfg(feature = "turso-origin-audit")]
 mod native_import_origin;
 #[cfg(all(feature = "turso-origin-audit", unix))]

@@ -786,7 +786,7 @@ impl TursoArchiveRepository {
                         ],
                     )
                     .await?;
-                    crate::features::decision_audit::repo::embedded::revocation::require_revision_closure_for_test(conn,self.chat_id,gate).await?;
+                    crate::db::native_decision_change::require_revision_closure_for_test(conn,self.chat_id,gate).await?;
                     plan.validate_shadow_retention(conn, false).await?;
                 }
             }
@@ -1234,12 +1234,12 @@ impl TursoArchiveRepository {
             } else {
                 #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
                 let decision_source = if let Some(gate) = self.shadow_retention_gate_for_test()? {
-                    crate::features::decision_audit::repo::embedded::revocation::before_revision_message_change_for_test(tx,self.chat_id,msg.id.0,gate).await?
+                    crate::db::native_decision_change::before_revision_message_change_for_test(tx,self.chat_id,msg.id.0,gate).await?
                 } else {
-                    crate::features::decision_audit::repo::embedded::revocation::before_message_change(tx,self.chat_id,msg.id.0).await?
+                    crate::db::native_decision_change::before_message_change(tx,self.chat_id,msg.id.0).await?
                 };
                 #[cfg(not(all(test,feature="search-turso",feature="turso-ops")))]
-                let decision_source = crate::features::decision_audit::repo::embedded::revocation::before_message_change(tx,self.chat_id,msg.id.0).await?;
+                let decision_source = crate::db::native_decision_change::before_message_change(tx,self.chat_id,msg.id.0).await?;
                 tx.execute("UPDATE telegram_messages SET text=?,raw_json=?,reply_to_message_id=COALESCE(?,reply_to_message_id),
                     reply_to_user_id=COALESCE(?,reply_to_user_id),sender_chat_id=?,via_bot_id=?,has_photo=?,has_video=?,
                     has_document=?,has_audio=?,has_voice=?,has_sticker=?,has_animation=?,has_links=?,is_forwarded=?,
@@ -1251,7 +1251,7 @@ impl TursoArchiveRepository {
                     Value::Integer(i64::from(p.has_animation)),Value::Integer(i64::from(p.has_links)),Value::Integer(i64::from(p.is_forwarded)),
                     nullable_text(edited_text.as_deref()),text_value(&time_text(now)),Value::Integer(self.chat_id),
                     Value::Integer(i64::from(msg.id.0))])).await?;
-                crate::features::decision_audit::repo::embedded::revocation::after_message_change(
+                crate::db::native_decision_change::after_message_change(
                     tx,
                     decision_source,
                     now,
@@ -2005,7 +2005,7 @@ impl TursoArchiveRepository {
         self.require_layout(tx).await?;
         if !selected {
             ensure!(
-                !crate::features::decision_audit::repo::embedded::revocation::has_closure(tx)
+                !crate::db::native_decision_change::has_closure(tx)
                     .await?,
                 "first text effect refuses Decision closure"
             );

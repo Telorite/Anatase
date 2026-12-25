@@ -369,41 +369,45 @@ async fn actual_synthetic_passive_historical_owner_pg_retention() -> anyhow::Res
     let conn = db.connect()?;
     conn.execute("BEGIN", ()).await?;
     let now = Utc::now();
+    #[cfg(feature = "moderation")]
     let absent = i64::MAX - 1;
-    use crate::features::new_user_analysis::shadow_context_native::{
-        native_inputs, native_inputs_for_revision_test,
-    };
-    ensure!(
-        native_inputs(&conn, CHAT, absent, now).await.is_err(),
-        "ordinary promo loader accepted source triggers"
-    );
-    ensure!(
-        native_inputs_for_revision_test(&conn, CHAT, absent, now, &gate)
-            .await?
-            .is_none(),
-        "exact gated promo loader returned nonexistent subject"
-    );
-    ensure!(
-        native_inputs_for_revision_test(&conn, CHAT + 1, absent, now, &gate)
+    #[cfg(feature = "moderation")]
+    {
+        use crate::features::new_user_analysis::shadow_context_native::{
+            native_inputs, native_inputs_for_revision_test,
+        };
+        ensure!(
+            native_inputs(&conn, CHAT, absent, now).await.is_err(),
+            "ordinary promo loader accepted source triggers"
+        );
+        ensure!(
+            native_inputs_for_revision_test(&conn, CHAT, absent, now, &gate)
+                .await?
+                .is_none(),
+            "exact gated promo loader returned nonexistent subject"
+        );
+        ensure!(
+            native_inputs_for_revision_test(&conn, CHAT + 1, absent, now, &gate)
+                .await
+                .is_err(),
+            "foreign promo scope accepted"
+        );
+        ensure!(
+            native_inputs_for_revision_test(&conn, CHAT, absent, now, &old_gate)
+                .await
+                .is_err(),
+            "different source epoch admitted to promo loader"
+        );
+        ensure!(
+            crate::features::url_relations::staged_revision_link_relationship_summary_for_test(
+                &conn, now, &cfg, CHAT, absent, None, &gate
+            )
             .await
             .is_err(),
-        "foreign promo scope accepted"
-    );
-    ensure!(
-        native_inputs_for_revision_test(&conn, CHAT, absent, now, &old_gate)
-            .await
-            .is_err(),
-        "different source epoch admitted to promo loader"
-    );
-    ensure!(
-        crate::features::url_relations::staged_revision_link_relationship_summary_for_test(
-            &conn, now, &cfg, CHAT, absent, None, &gate
-        )
-        .await
-        .is_err(),
-        "missing relationship closure accepted"
-    );
-    ensure!(crate::features::decision_audit::repo::embedded::revocation::before_revision_message_change_for_test(&conn,CHAT,201,&gate).await.is_err(), "missing Decision closure accepted");
+            "missing relationship closure accepted"
+        );
+    }
+    ensure!(crate::db::native_decision_change::before_revision_message_change_for_test(&conn,CHAT,201,&gate).await.is_err(), "missing Decision closure accepted");
     conn.execute("ROLLBACK", ()).await?;
     drop(conn);
     let mut conn = db.connect()?;
@@ -462,6 +466,7 @@ async fn actual_synthetic_passive_historical_owner_pg_retention() -> anyhow::Res
         &baseline, CHAT, &cfg,
     )
     .await?;
+    #[cfg(feature = "moderation")]
     ensure!(
         repo.staged_latest_shadow_link_evidence(absent)
             .await?

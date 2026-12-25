@@ -35,13 +35,13 @@ mod profile_refresh;
 mod rag_empty;
 #[cfg(feature = "search-turso")]
 mod rag_history;
-#[cfg(feature = "search-turso")]
+#[cfg(all(feature = "search-turso", feature = "moderation"))]
 mod revision_shadow_inputs;
 #[cfg(feature = "search-turso")]
 mod revision_shadow_owner;
 #[cfg(feature = "search-turso")]
 mod revision_writer;
-#[cfg(feature = "search-turso")]
+#[cfg(all(feature = "search-turso", feature = "moderation"))]
 mod shadow_retention_owner;
 
 const CHAT: i64 = CORRECTIVE_SYNTHETIC_CHAT;
