@@ -207,7 +207,10 @@ pub mod embedded {
             chat: i64,
             gate: &'a crate::features::search_turso::native_revision::RevisionGate,
         ) -> Result<Self> {
-            crate::db::native_decision_change::require_revision_closure_for_test(self.conn,chat,gate).await?;
+            crate::db::native_decision_change::require_revision_closure_for_test(
+                self.conn, chat, gate,
+            )
+            .await?;
             self.decision_revision = Some(gate);
             Ok(self)
         }
@@ -215,9 +218,7 @@ pub mod embedded {
             &self,
             chat: i64,
             message: i32,
-        ) -> Result<
-            Option<crate::db::native_decision_change::OldMessageSource>,
-        > {
+        ) -> Result<Option<crate::db::native_decision_change::OldMessageSource>> {
             use crate::db::native_decision_change as revocation;
             #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
             if let Some(gate) = self.decision_revision {

@@ -1,6 +1,8 @@
 //! Exact nullable self-FK restoration shared with the isolated runtime copy.
 //! No FK disable/deferral or alternate pointer semantics.
-use anyhow::{Context, Result, bail};
+use anyhow::bail;
+
+use anyhow::{Context, Result};
 use turso::{Connection, Statement};
 
 pub(super) async fn prepare(conn: &Connection) -> Result<Statement> {

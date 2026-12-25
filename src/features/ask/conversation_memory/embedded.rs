@@ -459,8 +459,7 @@ mod tests {
     async fn isolated_owner_expiry_worker_uses_shared_registration() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let owner = db(&temp.path().join("expiry-worker.db")).await?;
-        let now = DateTime::parse_from_rfc3339("2026-01-15T12:00:00.123456Z")?
-            .with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-01-15T12:00:00.123456Z")?.with_timezone(&Utc);
         let conn = owner.connect()?;
         seed_expiry(&conn, now).await?;
         let before = expiry_bags(&conn).await?;
@@ -485,7 +484,10 @@ mod tests {
         supervisor.shutdown_and_drain().await;
         assert_eq!(result?, Some(3));
         assert_eq!(expiry_bags(&conn).await?, expected);
-        assert!(seen_rx.recv().await.is_none(), "expiry worker retained after drain");
+        assert!(
+            seen_rx.recv().await.is_none(),
+            "expiry worker retained after drain"
+        );
         Ok(())
     }
 

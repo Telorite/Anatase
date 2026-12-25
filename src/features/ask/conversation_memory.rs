@@ -386,7 +386,10 @@ where
                 async move {
                     match operation.await {
                         Ok(deleted) if deleted > 0 => {
-                            tracing::info!(deleted, "purged expired /ask conversation memory turns");
+                            tracing::info!(
+                                deleted,
+                                "purged expired /ask conversation memory turns"
+                            );
                             None
                         }
                         Ok(_) => None,
@@ -408,7 +411,9 @@ mod tests {
         let mut supervisor = WorkerSupervisor::new();
         let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
         spawn_memory_expiry_worker_with(&mut supervisor, move || {
-            seen_tx.send(()).expect("fixture observes every expiry tick");
+            seen_tx
+                .send(())
+                .expect("fixture observes every expiry tick");
             async { Ok(0) }
         });
 
@@ -419,7 +424,10 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         seen_rx.recv().await.expect("hourly expiry tick");
         supervisor.shutdown_and_drain().await;
-        assert!(seen_rx.recv().await.is_none(), "expiry worker retained after drain");
+        assert!(
+            seen_rx.recv().await.is_none(),
+            "expiry worker retained after drain"
+        );
     }
 
     #[test]

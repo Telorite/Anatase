@@ -407,7 +407,14 @@ async fn actual_synthetic_passive_historical_owner_pg_retention() -> anyhow::Res
             "missing relationship closure accepted"
         );
     }
-    ensure!(crate::db::native_decision_change::before_revision_message_change_for_test(&conn,CHAT,201,&gate).await.is_err(), "missing Decision closure accepted");
+    ensure!(
+        crate::db::native_decision_change::before_revision_message_change_for_test(
+            &conn, CHAT, 201, &gate
+        )
+        .await
+        .is_err(),
+        "missing Decision closure accepted"
+    );
     conn.execute("ROLLBACK", ()).await?;
     drop(conn);
     let mut conn = db.connect()?;

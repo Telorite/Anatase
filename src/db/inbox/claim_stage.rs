@@ -1371,8 +1371,7 @@ impl TextClaimStage {
         }
         if self.is_archive_effects_v6() {
             ensure!(
-                !crate::db::native_decision_change::has_closure(conn)
-                    .await?,
+                !crate::db::native_decision_change::has_closure(conn).await?,
                 "first text effect refuses Decision closure"
             );
         }

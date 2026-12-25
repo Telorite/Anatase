@@ -15,7 +15,9 @@ pub(crate) use offline_projection_audit::audit_selected_scope_projection;
 #[path = "offline_index_capacity_audit.rs"]
 mod offline_index_capacity_audit;
 #[cfg(test)]
-pub(crate) use offline_index_capacity_audit::{CapacityFtsMode, audit_private_index_capacity, audit_private_index_score_recheck};
+pub(crate) use offline_index_capacity_audit::{
+    CapacityFtsMode, audit_private_index_capacity, audit_private_index_score_recheck,
+};
 #[cfg(test)]
 #[path = "deferred_fts_synthetic.rs"]
 mod deferred_fts_synthetic;

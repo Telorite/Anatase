@@ -236,12 +236,8 @@ async fn refresh_options(store: &Transaction<'_, '_>, chat: i64, message: i32) -
         )
         .await?;
     crate::db::personal_words::after(store.conn, personal_change).await?;
-    crate::db::native_decision_change::after_message_change(
-        store.conn,
-        decision_source,
-        store.now,
-    )
-    .await?;
+    crate::db::native_decision_change::after_message_change(store.conn, decision_source, store.now)
+        .await?;
     Ok(())
 }
 

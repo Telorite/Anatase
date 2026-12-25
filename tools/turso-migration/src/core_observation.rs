@@ -1,5 +1,7 @@
 //! Shared typed non-PK public identity observation allocator.
-use anyhow::{Context, Result, bail};
+use anyhow::bail;
+
+use anyhow::{Context, Result};
 use turso::Value;
 
 /// The ordinary source writer supplies no public ID; imported explicit IDs
