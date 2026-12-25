@@ -1,0 +1,936 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "native_scope": "authored storage-only draft plus staged parent and provisional URL pair; vectors textual not ANN, no runtime parity",
+  "tables": {
+    "telegram_messages": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('telegram_messages_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "is_automatic_forward",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "raw_json",
+          "postgres": "'{}'::jsonb",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "has_photo",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "has_video",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "has_document",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "has_audio",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "has_voice",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "has_sticker",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "has_animation",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "has_links",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "edit_count",
+          "postgres": "0",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "is_forwarded",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_messages_chat_id_message_id_key",
+          "postgres": "UNIQUE (chat_id, message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "telegram_messages_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_messages_ask_russian_fts_idx",
+          "postgres": "CREATE INDEX telegram_messages_ask_russian_fts_idx ON public.telegram_messages USING gin (to_tsvector('russian'::regconfig, COALESCE(text, ''::text))) WHERE ((text IS NOT NULL) AND (deleted_by_bot_at IS NULL))",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_ask_simple_fts_idx",
+          "postgres": "CREATE INDEX telegram_messages_ask_simple_fts_idx ON public.telegram_messages USING gin (to_tsvector('simple'::regconfig, COALESCE(text, ''::text))) WHERE ((text IS NOT NULL) AND (deleted_by_bot_at IS NULL))",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_ask_trgm_idx",
+          "postgres": "CREATE INDEX telegram_messages_ask_trgm_idx ON public.telegram_messages USING gin (lower(text) gin_trgm_ops) WHERE ((text IS NOT NULL) AND (deleted_by_bot_at IS NULL))",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_chat_id_message_id_key",
+          "postgres": "CREATE UNIQUE INDEX telegram_messages_chat_id_message_id_key ON public.telegram_messages USING btree (chat_id, message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "telegram_messages_created_at_idx",
+          "postgres": "CREATE INDEX telegram_messages_created_at_idx ON public.telegram_messages USING btree (created_at)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_deleted_by_bot_idx",
+          "postgres": "CREATE INDEX telegram_messages_deleted_by_bot_idx ON public.telegram_messages USING btree (deleted_by_bot_at) WHERE (deleted_by_bot_at IS NOT NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_mcp_media_group_idx",
+          "postgres": "CREATE INDEX telegram_messages_mcp_media_group_idx ON public.telegram_messages USING btree (chat_id, ((raw_json ->> 'media_group_id'::text)), message_id) WHERE (((raw_json ->> 'media_group_id'::text) IS NOT NULL) AND (deleted_by_bot_at IS NULL) AND (spam_marked_at IS NULL))",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_messages_pkey ON public.telegram_messages USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_messages_reply_idx",
+          "postgres": "CREATE INDEX telegram_messages_reply_idx ON public.telegram_messages USING btree (chat_id, reply_to_message_id)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_source_channel_root_idx",
+          "postgres": "CREATE INDEX telegram_messages_source_channel_root_idx ON public.telegram_messages USING btree (chat_id, message_id) WHERE (source_channel_id IS NOT NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_spam_marked_idx",
+          "postgres": "CREATE INDEX telegram_messages_spam_marked_idx ON public.telegram_messages USING btree (spam_marked_at DESC) WHERE (spam_marked_at IS NOT NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_spam_type_idx",
+          "postgres": "CREATE INDEX telegram_messages_spam_type_idx ON public.telegram_messages USING btree (spam_type, spam_marked_at DESC) WHERE (spam_type IS NOT NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_updated_at_idx",
+          "postgres": "CREATE INDEX telegram_messages_updated_at_idx ON public.telegram_messages USING btree (updated_at DESC)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_user_created_idx",
+          "postgres": "CREATE INDEX telegram_messages_user_created_idx ON public.telegram_messages USING btree (user_id, created_at)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_messages_userstatus_totals_idx",
+          "postgres": "CREATE INDEX telegram_messages_userstatus_totals_idx ON public.telegram_messages USING btree (chat_id, user_id, created_at) INCLUDE (reply_to_message_id, has_links, has_photo, has_video, has_document, has_audio, has_voice, has_sticker, has_animation) WHERE (source_channel_id IS NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_poll_identity",
+          "postgres": "CREATE INDEX telegram_poll_identity ON public.telegram_messages USING btree (((raw_json #>> '{poll,id}'::text[])), chat_id) WHERE (raw_json ? 'poll'::text)",
+          "disposition": "unported_query_performance_index"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "sticker_message_embeddings": {
+      "defaults": [
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "lease_reclaim_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "sticker_message_embeddings_chat_id_message_id_fkey",
+          "postgres": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "sticker_message_embeddings_check",
+          "postgres": "CHECK (((status = 'ready'::text) = ((embedding IS NOT NULL) AND (embedding_model IS NOT NULL))))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK((status='ready')=(embedding IS NOT NULL AND embedding_model IS NOT NULL))"
+        },
+        {
+          "name": "sticker_message_embeddings_lease_reclaim_count_check",
+          "postgres": "CHECK ((lease_reclaim_count >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(lease_reclaim_count >= 0)"
+        },
+        {
+          "name": "sticker_message_embeddings_pkey",
+          "postgres": "PRIMARY KEY (chat_id, message_id, sticker_file_unique_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "sticker_message_embeddings_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'retry_wait'::text, 'ready'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','retry_wait','ready','failed'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "sticker_message_embeddings_claim_idx",
+          "postgres": "CREATE INDEX sticker_message_embeddings_claim_idx ON public.sticker_message_embeddings USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX sticker_message_embeddings_claim_idx ON sticker_message_embeddings(next_attempt_at,created_at) WHERE status IN ('pending','retry_wait')"
+        },
+        {
+          "name": "sticker_message_embeddings_pkey",
+          "postgres": "CREATE UNIQUE INDEX sticker_message_embeddings_pkey ON public.sticker_message_embeddings USING btree (chat_id, message_id, sticker_file_unique_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "sticker_message_embeddings_ready_model_created_idx",
+          "postgres": "CREATE INDEX sticker_message_embeddings_ready_model_created_idx ON public.sticker_message_embeddings USING btree (embedding_model, created_at) WHERE (status = 'ready'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX sticker_message_embeddings_ready_model_created_idx ON sticker_message_embeddings(embedding_model,created_at) WHERE status='ready'"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(attempts BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(lease_reclaim_count <= 2147483647)"
+      ]
+    },
+    "telegram_linked_chat_cache": {
+      "defaults": [
+        {
+          "column": "checked_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_linked_chat_cache_pkey",
+          "postgres": "PRIMARY KEY (source_channel_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_linked_chat_cache_fresh_idx",
+          "postgres": "CREATE INDEX telegram_linked_chat_cache_fresh_idx ON public.telegram_linked_chat_cache USING btree (observed_at DESC) WHERE (linked_chat_id IS NOT NULL)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_linked_chat_cache_fresh_idx ON telegram_linked_chat_cache(observed_at DESC) WHERE linked_chat_id IS NOT NULL"
+        },
+        {
+          "name": "telegram_linked_chat_cache_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_linked_chat_cache_pkey ON public.telegram_linked_chat_cache USING btree (source_channel_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "telegram_message_embeddings": {
+      "defaults": [
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "lease_reclaim_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_message_embeddings_chat_id_message_id_fkey",
+          "postgres": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_message_embeddings_check",
+          "postgres": "CHECK (((status = 'ready'::text) = ((embedding IS NOT NULL) AND (embedding_model IS NOT NULL))))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK((status='ready')=(embedding IS NOT NULL AND embedding_model IS NOT NULL))"
+        },
+        {
+          "name": "telegram_message_embeddings_lease_reclaim_count_nonnegative",
+          "postgres": "CHECK ((lease_reclaim_count >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(lease_reclaim_count >= 0)"
+        },
+        {
+          "name": "telegram_message_embeddings_pkey",
+          "postgres": "PRIMARY KEY (chat_id, message_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_embeddings_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'retry_wait'::text, 'failed'::text, 'ignored'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','retry_wait','ready','failed','ignored'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_message_embeddings_claim_idx",
+          "postgres": "CREATE INDEX telegram_message_embeddings_claim_idx ON public.telegram_message_embeddings USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_message_embeddings_claim_idx ON telegram_message_embeddings(next_attempt_at,created_at) WHERE status IN ('pending','retry_wait')"
+        },
+        {
+          "name": "telegram_message_embeddings_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_message_embeddings_pkey ON public.telegram_message_embeddings USING btree (chat_id, message_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_embeddings_ready_hnsw_idx",
+          "postgres": "CREATE INDEX telegram_message_embeddings_ready_hnsw_idx ON public.telegram_message_embeddings USING hnsw (embedding vector_cosine_ops) WHERE (status = 'ready'::text)",
+          "disposition": "unported_query_performance_index"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(attempts BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(lease_reclaim_count <= 2147483647)"
+      ]
+    },
+    "telegram_message_embeddings_gemma": {
+      "defaults": [
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "lease_reclaim_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_message_embeddings_gemma_chat_id_message_id_fkey",
+          "postgres": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma_check",
+          "postgres": "CHECK (((status = 'ready'::text) = ((embedding IS NOT NULL) AND (embedding_model IS NOT NULL))))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK((status='ready')=(embedding IS NOT NULL AND embedding_model IS NOT NULL))"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma_lease_reclaim_count_check",
+          "postgres": "CHECK ((lease_reclaim_count >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(lease_reclaim_count >= 0)"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma_pkey",
+          "postgres": "PRIMARY KEY (chat_id, message_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'retry_wait'::text, 'failed'::text, 'ignored'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','retry_wait','ready','failed','ignored'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_message_embeddings_gemma_claim_idx",
+          "postgres": "CREATE INDEX telegram_message_embeddings_gemma_claim_idx ON public.telegram_message_embeddings_gemma USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_message_embeddings_gemma_claim_idx ON telegram_message_embeddings_gemma(next_attempt_at,created_at) WHERE status IN ('pending','retry_wait')"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_message_embeddings_gemma_pkey ON public.telegram_message_embeddings_gemma USING btree (chat_id, message_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma_ready_hnsw_idx",
+          "postgres": "CREATE INDEX telegram_message_embeddings_gemma_ready_hnsw_idx ON public.telegram_message_embeddings_gemma USING hnsw (embedding halfvec_cosine_ops) WHERE (status = 'ready'::text)",
+          "disposition": "unported_query_performance_index"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(attempts BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(lease_reclaim_count <= 2147483647)"
+      ]
+    },
+    "telegram_message_embeddings_gemma2": {
+      "defaults": [
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "lease_reclaim_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_message_embeddings_gemma2_chat_id_message_id_fkey",
+          "postgres": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma2_check",
+          "postgres": "CHECK (((status = 'ready'::text) = ((embedding IS NOT NULL) AND (embedding_model IS NOT NULL))))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK((status='ready')=(embedding IS NOT NULL AND embedding_model IS NOT NULL))"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma2_lease_reclaim_count_check",
+          "postgres": "CHECK ((lease_reclaim_count >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(lease_reclaim_count >= 0)"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma2_pkey",
+          "postgres": "PRIMARY KEY (chat_id, message_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma2_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'retry_wait'::text, 'failed'::text, 'ignored'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','retry_wait','ready','failed','ignored'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_message_embeddings_gemma2_claim_idx",
+          "postgres": "CREATE INDEX telegram_message_embeddings_gemma2_claim_idx ON public.telegram_message_embeddings_gemma2 USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_message_embeddings_gemma2_claim_idx ON telegram_message_embeddings_gemma2(next_attempt_at,created_at) WHERE status IN ('pending','retry_wait')"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma2_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_message_embeddings_gemma2_pkey ON public.telegram_message_embeddings_gemma2 USING btree (chat_id, message_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_embeddings_gemma2_ready_hnsw_idx",
+          "postgres": "CREATE INDEX telegram_message_embeddings_gemma2_ready_hnsw_idx ON public.telegram_message_embeddings_gemma2 USING hnsw (embedding vector_cosine_ops) WHERE (status = 'ready'::text)",
+          "disposition": "unported_query_performance_index"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(attempts BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(lease_reclaim_count <= 2147483647)"
+      ]
+    },
+    "telegram_message_url_evidence": {
+      "defaults": [
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_message_url_evidence_chat_id_message_id_fkey",
+          "postgres": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_message_url_evidence_kind_check",
+          "postgres": "CHECK ((kind = ANY (ARRAY['url'::text, 'mention'::text, 'user_id'::text, 'hashtag'::text, 'cashtag'::text, 'bot_command'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK (kind IN ('url','mention','user_id','hashtag','cashtag','bot_command'))"
+        },
+        {
+          "name": "telegram_message_url_evidence_pkey",
+          "postgres": "PRIMARY KEY (chat_id, message_id, parser_version, source, item_index)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_url_evidence_qr_relation_check",
+          "postgres": "CHECK (((qr_relation IS NULL) OR (qr_relation = ANY (ARRAY['affiliated'::text, 'external'::text, 'unresolved'::text]))))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK (qr_relation IS NULL OR qr_relation IN ('affiliated','external','unresolved'))"
+        },
+        {
+          "name": "telegram_message_url_evidence_qr_relation_source_check",
+          "postgres": "CHECK (((qr_relation IS NULL) OR ((source = 'qr'::text) AND (kind = 'url'::text))))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK (qr_relation IS NULL OR (source='qr' AND kind='url'))"
+        },
+        {
+          "name": "telegram_message_url_evidence_source_check",
+          "postgres": "CHECK ((source = ANY (ARRAY['visible_text'::text, 'telegram_entity'::text, 'rich_message'::text, 'qr'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK (source IN ('visible_text','telegram_entity','rich_message','qr'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_message_url_evidence_chat_created_idx",
+          "postgres": "CREATE INDEX telegram_message_url_evidence_chat_created_idx ON public.telegram_message_url_evidence USING btree (chat_id, created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_message_url_evidence_chat_created_idx ON telegram_message_url_evidence(chat_id,created_at DESC)"
+        },
+        {
+          "name": "telegram_message_url_evidence_external_qr_idx",
+          "postgres": "CREATE INDEX telegram_message_url_evidence_external_qr_idx ON public.telegram_message_url_evidence USING btree (chat_id, message_id) WHERE ((source = 'qr'::text) AND (kind = 'url'::text) AND (qr_relation = 'external'::text))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_message_url_evidence_external_qr_idx ON telegram_message_url_evidence(chat_id,message_id) WHERE source='qr' AND kind='url' AND qr_relation='external'"
+        },
+        {
+          "name": "telegram_message_url_evidence_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_message_url_evidence_pkey ON public.telegram_message_url_evidence USING btree (chat_id, message_id, parser_version, source, item_index)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_url_evidence_target_sha256_idx",
+          "postgres": "CREATE INDEX telegram_message_url_evidence_target_sha256_idx ON public.telegram_message_url_evidence USING btree (target_sha256)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_message_url_evidence_target_sha256_idx ON telegram_message_url_evidence(target_sha256)"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK (privacy_sensitive IN (0,1))"
+      ]
+    },
+    "telegram_message_url_evidence_runs": {
+      "defaults": [
+        {
+          "column": "processed_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_message_url_evidence_runs_chat_id_message_id_fkey",
+          "postgres": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_message_url_evidence_runs_pkey",
+          "postgres": "PRIMARY KEY (chat_id, message_id, parser_version)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_message_url_evidence_runs_target_count_check",
+          "postgres": "CHECK (((target_count >= 0) AND (target_count <= 128)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK (target_count BETWEEN 0 AND 128)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_message_url_evidence_runs_pending_idx",
+          "postgres": "CREATE INDEX telegram_message_url_evidence_runs_pending_idx ON public.telegram_message_url_evidence_runs USING btree (chat_id, message_id)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_message_url_evidence_runs_pending_idx ON telegram_message_url_evidence_runs(chat_id,message_id)"
+        },
+        {
+          "name": "telegram_message_url_evidence_runs_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_message_url_evidence_runs_pkey ON public.telegram_message_url_evidence_runs USING btree (chat_id, message_id, parser_version)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "telegram_qr_scan_jobs": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('telegram_qr_scan_jobs_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "lease_generation",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "retry_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "reference_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_qr_scan_jobs_attempts_check",
+          "postgres": "CHECK ((attempts >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(attempts >= 0)"
+        },
+        {
+          "name": "telegram_qr_scan_jobs_chat_id_message_id_file_unique_id_key",
+          "postgres": "UNIQUE (chat_id, message_id, file_unique_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "telegram_qr_scan_jobs_chat_id_message_id_fkey",
+          "postgres": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_qr_scan_jobs_lease_generation_check",
+          "postgres": "CHECK ((lease_generation >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(lease_generation >= 0)"
+        },
+        {
+          "name": "telegram_qr_scan_jobs_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_qr_scan_jobs_reference_count_check",
+          "postgres": "CHECK (((reference_count >= 0) AND (reference_count <= 64)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(reference_count BETWEEN 0 AND 64)"
+        },
+        {
+          "name": "telegram_qr_scan_jobs_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'leased'::text, 'succeeded'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','leased','succeeded','failed'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_qr_scan_jobs_chat_id_message_id_file_unique_id_key",
+          "postgres": "CREATE UNIQUE INDEX telegram_qr_scan_jobs_chat_id_message_id_file_unique_id_key ON public.telegram_qr_scan_jobs USING btree (chat_id, message_id, file_unique_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "telegram_qr_scan_jobs_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_qr_scan_jobs_pkey ON public.telegram_qr_scan_jobs USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_qr_scan_jobs_ready_idx",
+          "postgres": "CREATE INDEX telegram_qr_scan_jobs_ready_idx ON public.telegram_qr_scan_jobs USING btree (retry_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'leased'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_qr_scan_jobs_ready_idx ON telegram_qr_scan_jobs(retry_at,id) WHERE status IN ('pending','leased')"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(attempts <= 2147483647)",
+        "CHECK(lease_generation <= 2147483647)"
+      ]
+    },
+    "telegram_url_shadow_observations": {
+      "defaults": [
+        {
+          "column": "observed_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_url_shadow_observations_evidence_check",
+          "postgres": "CHECK ((jsonb_typeof(evidence) = 'object'::text))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(json_type(evidence)='object')"
+        },
+        {
+          "name": "telegram_url_shadow_observations_pkey",
+          "postgres": "PRIMARY KEY (chat_id, telegram_user_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_url_shadow_observations_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_url_shadow_observations_pkey ON public.telegram_url_shadow_observations USING btree (chat_id, telegram_user_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_url_shadow_observations_recent_idx",
+          "postgres": "CREATE INDEX telegram_url_shadow_observations_recent_idx ON public.telegram_url_shadow_observations USING btree (chat_id, observed_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_url_shadow_observations_recent_idx ON telegram_url_shadow_observations(chat_id,observed_at DESC)"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(shadow_score BETWEEN -32768 AND 32767)",
+        "CHECK(json_valid(evidence))"
+      ]
+    },
+    "telegram_url_shadow_refresh_jobs": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('telegram_url_shadow_refresh_jobs_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "lease_generation",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "retry_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_url_shadow_refresh_j_instance_id_chat_id_telegram__key",
+          "postgres": "UNIQUE (instance_id, chat_id, telegram_user_id, evidence_revision)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "telegram_url_shadow_refresh_jobs_attempts_check",
+          "postgres": "CHECK ((attempts >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(attempts >= 0)"
+        },
+        {
+          "name": "telegram_url_shadow_refresh_jobs_instance_id_check",
+          "postgres": "CHECK (((length(instance_id) >= 1) AND (length(instance_id) <= 96)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(length(instance_id) BETWEEN 1 AND 96)"
+        },
+        {
+          "name": "telegram_url_shadow_refresh_jobs_lease_generation_check",
+          "postgres": "CHECK ((lease_generation >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(lease_generation >= 0)"
+        },
+        {
+          "name": "telegram_url_shadow_refresh_jobs_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_url_shadow_refresh_jobs_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'leased'::text, 'completed'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','leased','completed','failed'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_url_shadow_refresh_j_instance_id_chat_id_telegram__key",
+          "postgres": "CREATE UNIQUE INDEX telegram_url_shadow_refresh_j_instance_id_chat_id_telegram__key ON public.telegram_url_shadow_refresh_jobs USING btree (instance_id, chat_id, telegram_user_id, evidence_revision)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "telegram_url_shadow_refresh_jobs_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_url_shadow_refresh_jobs_pkey ON public.telegram_url_shadow_refresh_jobs USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_url_shadow_refresh_jobs_ready_idx",
+          "postgres": "CREATE INDEX telegram_url_shadow_refresh_jobs_ready_idx ON public.telegram_url_shadow_refresh_jobs USING btree (instance_id, retry_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'leased'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_url_shadow_refresh_jobs_ready_idx ON telegram_url_shadow_refresh_jobs(instance_id,retry_at,id) WHERE status IN ('pending','leased')"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(attempts <= 2147483647)",
+        "CHECK(lease_generation <= 2147483647)"
+      ]
+    }
+  }
+}

@@ -95,10 +95,10 @@ use tg_ai_bot_teloxide::{
         user_profiles::service::{RefreshUserProfilesQuery, load_user_ids},
         voice::{
             repo::{
-                VoiceJobPhase, VoiceTransition, claim_next_voice_job, claim_voice_job,
-                enqueue_voice_job, mark_voice_job_delivery_unknown, mark_voice_job_phase,
-                mark_voice_job_retry_or_failed, recover_expired_voice_deliveries,
-                save_progress_message,
+                VoiceJobPhase, VoiceJobRepository, VoiceTransition, claim_next_voice_job,
+                claim_voice_job, enqueue_voice_job, mark_voice_job_delivery_unknown,
+                mark_voice_job_phase, mark_voice_job_retry_or_failed,
+                recover_expired_voice_deliveries, save_progress_message,
             },
             types::{VoiceMedia, VoiceMediaKind},
         },
@@ -1560,6 +1560,11 @@ async fn assert_voice_transcription_job_lifecycle(pool: &PgPool) {
         .expect("the winning voice claim must be present");
 
     assert!(
+        pool.begin_voice_preview(&job)
+            .await
+            .expect("begin preview must commit")
+    );
+    assert!(
         save_progress_message(pool, &job, 9_800_001)
             .await
             .expect("progress message must be persisted")
@@ -1787,15 +1792,31 @@ async fn assert_voice_transcription_job_lifecycle(pool: &PgPool) {
             .expect("crash-only claims must not exhaust retries"),
         VoiceTransition::RetryScheduled
     );
-    query("update voice_transcription_jobs set failure_count = 5 where id = $1")
+    assert_eq!(
+        mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "stale retry claim")
+            .await
+            .expect("stale voice claim must refuse transition"),
+        VoiceTransition::LeaseLost
+    );
+    let previous_attempt = terminal_job.attempts;
+    let updated = query("update voice_transcription_jobs set failure_count = 5, next_attempt_at = now() where id = $1 and status = 'retry_wait'")
         .bind(terminal_id)
         .execute(pool)
         .await
-        .expect("terminal retry fixture must update failure_count");
-    terminal_job.failure_count = 5;
-    mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "retry budget exhausted")
+        .expect("terminal retry fixture must make the exhausted retry due");
+    assert_eq!(updated.rows_affected(), 1);
+    let terminal_job = claim_voice_job(pool, terminal_id)
         .await
-        .expect("exhausted voice retry budget must be finalized");
+        .expect("exhausted retry must be claimable")
+        .expect("exhausted retry claim must be present");
+    assert_eq!(terminal_job.attempts, previous_attempt + 1);
+    assert_eq!(terminal_job.failure_count, 5);
+    assert_eq!(
+        mark_voice_job_retry_or_failed(pool, &terminal_job, "transient", "retry budget exhausted")
+            .await
+            .expect("exhausted voice retry budget must be finalized"),
+        VoiceTransition::TerminalFailed
+    );
     let terminal_status: String =
         query_scalar("select status from voice_transcription_jobs where id = $1")
             .bind(terminal_id)
@@ -2052,6 +2073,9 @@ async fn assert_embedding_job_finalization_requires_current_claim(pool: &PgPool)
         message_id: STALE_MESSAGE_ID,
         text: TEXT.to_string(),
         attempts: 1,
+        claim_generation: 0, // imported legacy lease cannot finalize in new worker
+        revision_raw: "{}".into(),
+        revision_edited_at: None,
     };
     query(
         "update telegram_message_embeddings_gemma2 set status = 'ignored' where status in ('pending', 'retry_wait') and (chat_id, message_id) <> ($1, $2)",
@@ -2121,21 +2145,18 @@ async fn assert_embedding_failure_clears_claim(
     attempts: i32,
     expected_status: &str,
 ) {
-    query(
-        "insert into telegram_message_embeddings_gemma2 (chat_id, message_id, status, attempts, processing_started_at, lease_expires_at) values ($1, $2, 'processing', $3, now(), now() + interval '10 minutes')",
-    )
-    .bind(chat_id)
-    .bind(message_id)
-    .bind(attempts)
-    .execute(pool)
-    .await
-    .expect("processing embedding job must be inserted");
-    let job = EmbeddingJob {
-        chat_id,
-        message_id,
-        text: "embedding finalization CAS".to_string(),
-        attempts,
-    };
+    query("insert into telegram_message_embeddings_gemma2 (chat_id, message_id, status, attempts,next_attempt_at) values ($1,$2,'pending',$3,now())")
+        .bind(chat_id).bind(message_id).bind(attempts-1).execute(pool).await.expect("pending embedding job inserted");
+    let mut jobs = claim_embedding_jobs(pool, 1)
+        .await
+        .expect("actual durable claim must execute");
+    assert_eq!(jobs.len(), 1);
+    let job = jobs.pop().unwrap();
+    assert_eq!(
+        (job.chat_id, job.message_id, job.attempts),
+        (chat_id, message_id, attempts)
+    );
+    assert!(job.claim_generation > 0);
     assert_eq!(
         mark_embedding_failed(pool, &job, "test_failure")
             .await

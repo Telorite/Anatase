@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1] / "src"
 SITES = {
     "bin/dev_bot_smoke_send.rs": {"main": (1, "dev only")},
     "telegram/service_messages.rs": {
-        "html_transport": (3, "private transport"),
+        "html_transport": (1, "private transport"),
         "send_html_reply": (3, "deliver"),
         "send_entities": (1, "deliver"),
         "send_rich_html": (3, "deliver"),
@@ -18,10 +18,10 @@ SITES = {
     },
     "telegram/render.rs": {"send_rich_message": (1, "public"), "send_rich_message_reply": (1, "public")},
     "telegram/delivery.rs": {"send_document_reply": (1, "public")},
-    "telegram/command_handler.rs": {"run_ask_command": (2, "public"), "send_ask_fallback": (1, "public")},
+    "telegram/command_handler.rs": {"run_ask_command": (2, "public"), "send_ask_fallback_message": (1, "public")},
     "telegram/callbacks.rs": {"handle_report_callback": (2, "public")},
-    "telegram/ping.rs": {"handle": (2, "health")},
-    "features/spam_review.rs": {"send_review_message": (4, "temporary review")},
+    "telegram/ping.rs": {"handle_inner": (1, "health"), "drive_ping": (2, "health")},
+    "features/spam_review.rs": {"send_review_message_receipt": (4, "temporary review")},
     "features/voice/pipeline.rs": {"edit_transcription_message": (1, "public")},
     "features/risk_captcha.rs": {"deliver_challenge": (1, "ephemeral")},
     "features/reports/mod.rs": {"send_report_notification": (3, "admin DM")},
@@ -38,8 +38,8 @@ SCOPES = {
     "telegram/updates.rs": ["handle_message", "handle_chat_member"],
     "telegram/callbacks.rs": ["handle_callback_query"],
     "features/spam_review.rs": ["spawn_delivery_worker"],
-    "features/first_comment/pipeline.rs": ["process_claimed_post_comment_job"],
-    "features/voice/pipeline.rs": ["process_next_voice_job"],
+    "features/first_comment/pipeline.rs": ["process_claimed_comment_with_repo"],
+    "features/voice/pipeline.rs": ["process_next_voice_job_with_execution"],
 }
 RAW = re.compile(r"(?:\.|::)\s*(?:send_(?:message|rich_message|document|photo|audio|video|animation|voice|video_note|media_group|location|venue|contact|poll|dice|sticker|invoice|game|paid_media|checklist)|edit_message_\w+|(?:forward|copy)_messages?)\s*\(|\bdrafter\s*\.\s*finish\s*\(")
 FN = re.compile(r"\bfn\s+(\w+)\b")
@@ -47,6 +47,10 @@ FN = re.compile(r"\bfn\s+(\w+)\b")
 
 def audit(path, source):
     src = re.split(r"#\[cfg\(test\)\]\s*mod tests\s*\{", source)[0]
+    if path == "telegram/ask_drafter.rs":
+        # Its trailing local mock test module additionally requires turso-ops.
+        # Do not treat feature-only production code as a test exemption.
+        src = re.split(r'#\[cfg\(all\(test,\s*feature\s*=\s*"turso-ops"\)\)\]\s*mod tests\s*\{', src)[0]
     starts = list(FN.finditer(src))
     calls = Counter()
     deletions = Counter()
@@ -56,27 +60,70 @@ def audit(path, source):
         body = src[match.start():starts[i+1].start() if i+1 < len(starts) else len(src)]
         if name in SCOPES.get(path, []) and "archive::scope(" not in body:
             raise ValueError(f"{path}::{name} lost its archive scope")
-        if name == "send_review_message" and "archive::" in body:
+        if path == "features/spam_review.rs" and name in {"send_review_message", "send_review_message_receipt"} and "archive::" in body:
             raise ValueError("temporary review cards cannot enter public history")
         if name == "handle_spam_review_callback":
             if not 0 <= body.find(".delete_message(message.chat.id, message.id).await") < body.find("mark_message_deleted_by_bot("):
                 raise ValueError("review deletion has no tombstone")
-        if name in {"deliver_prepared_post_comment","process_voice_job"} and "if !crate::telegram::archive::committed().await" not in body:
-            raise ValueError("archive failure must guard job completion")
-        if name == "process_voice_job" and body.find("archive::committed(") >= body.find("save_voice_result("):
-            raise ValueError("voice completed before archive")
+        if path == "features/first_comment/pipeline.rs" and name == "process_claimed_post_comment_job" and "process_claimed_comment_with_repo(" not in body:
+            raise ValueError("comment entry lost its scoped delivery helper")
+        if path == "features/voice/pipeline.rs":
+            if name == "process_next_voice_job" and "process_next_selected_voice_job_with_execution(" not in body:
+                raise ValueError("voice entry lost its selected delivery helper")
+            if name == "process_next_selected_voice_job_with_execution" and body.count("process_next_voice_job_with_execution(") != 2:
+                raise ValueError("voice backend path lost its scoped delivery helper")
+        if path == "features/voice/pipeline.rs" and name in {"send_rendered_transcript_tracked", "send_rich_transcript_with_fallback_tracked", "send_regular_transcript"}:
+            flags = re.findall(r"archive_checked:\s*([^,]+),", body)
+            if flags != (["false", "journal.is_some()"] if name == "send_regular_transcript" else ["false"]):
+                raise ValueError("unverified voice archive_checked flag")
+        if path == "features/voice/pipeline.rs" and name == "send_regular_transcript":
+            compact = re.sub(r"\s+", "", body)
+            address = "letvalid=sent.id.0>0&&sent.chat.id==chat_id&&sent.reply_to_message().is_some_and(|r|r.id==source_message_id&&r.chat.id==chat_id)&&sent.document().is_some_and(|doc|doc.file_name.as_deref()==Some(filename.as_str()))&&file_id.as_ref().is_some_and(|id|!id.is_empty());"
+            committed = "letarchived=valid&&crate::telegram::archive::committed().await;"
+            prior = compact.find("ifletSome(journal)=journal&&(!crate::telegram::archive::committed().await||!journal.begin().await.unwrap_or(false)){returnErr(VoiceDeliveryFailure::Unknown);}")
+            send = compact.find(".send_document_reply(chat_id,source_message_id,filename.clone(),body.clone())")
+            checked = compact.find(address)
+            archived = compact.find(committed)
+            refuse = compact.find("if!archived{", archived)
+            unknown = compact.find(".resolve(super::repo::VoiceFileOutcome::Unknown).await", refuse)
+            stop = compact.find("returnErr(VoiceDeliveryFailure::Unknown);", unknown)
+            confirm = compact.find(".resolve(super::repo::VoiceFileOutcome::Confirmed{message_id:sent.id.0,file_id:file_id.as_deref().unwrap(),}).await", stop)
+            resolved = compact.find("if!resolved.unwrap_or(false){returnErr(VoiceDeliveryFailure::Unknown);}", confirm)
+            flag = compact.find("archive_checked:journal.is_some()", resolved)
+            if not (0 <= prior < send < checked < archived < refuse < unknown < stop < confirm < resolved < flag):
+                raise ValueError("tracked voice document must confirm address, archive and journal before checked flag")
+        if name == "process_voice_job":
+            no_speech = body.find("if !crate::telegram::archive::committed().await")
+            fence = body.find("if !sent.archive_checked && !crate::telegram::archive::committed().await")
+            if not (0 <= no_speech < body.find("mark_voice_job_skipped(") and 0 <= fence < body.find("save_voice_result(")):
+                raise ValueError("voice completion must follow its archive fence")
         if name == "deliver_prepared_post_comment":
-            fence = body.find("archive::committed(")
-            if not 0 <= fence < body.find("finalize_completed_post_comment_job("):
-                raise ValueError("comment completion precedes archive commit")
+            fence = body.find("let archived = crate::telegram::archive::committed().await;")
+            receipt = body.find("let Some(receipt) = ArchivedCommentReceipt::from_confirmed_message(repo, job, &sent, archived)")
+            final = body.find("finalize_completed_post_comment_job(bot, state, repo, job, completed, &receipt, sent.id.0)")
+            if not 0 <= fence < receipt < final or "mark_post_comment_delivery_unknown(repo, job)" not in body[receipt:final]:
+                raise ValueError("comment completion requires confirmed archive receipt")
+        if path == "features/first_comment/repo.rs" and name == "from_confirmed_message" and "if !archive_committed || message.chat.id.0 != job.discussion_chat_id || message.id.0 <= 0" not in body:
+            raise ValueError("comment receipt lost its archive/addressability check")
         if count := len(re.findall(r"(?:\.|::)\s*delete_messages?\s*\(", body)):
             deletions[name] += count
-        if path == "telegram/ping.rs" and name == "handle":
+        if path == "telegram/ping.rs" and name == "handle_inner":
+            if body.count("archive::public_health(") != 1 or not re.search(
+                r"archive::public_health\(\s*state,\s*msg.chat.id,\s*send\s*\)", body
+            ):
+                raise ValueError("ping usage reply must be archived")
+        if path == "telegram/ping.rs" and name == "drive_ping":
             if body.count("archive::public_health(") != 2 or not re.search(
                 r"archive::public_health\(\s*state,\s*msg.chat.id,\s*drafter.finish\(", body
+            ) or not re.search(
+                r"Ok\(Ok\(sent\)\) if sent.id.0 == id && sent.chat.id == msg.chat.id =>\s*\{\s*let _ = crate::telegram::archive::public_health\(\s*state,\s*msg.chat.id,\s*async\s*\{\s*Ok::<_, std::convert::Infallible>\(sent\)", body
             ):
-                raise ValueError("ping must archive its final edit and usage reply")
+                raise ValueError("ping must archive its final edit and selected exact-address edit")
         if path == "telegram/service_messages.rs":
+            if name == "html_transport" and not re.search(
+                r"with_ephemeral_parameters\(\s*request,\s*receiver_user_id,\s*message_thread_id\s*\)", body
+            ):
+                raise ValueError("HTML transport lost its ephemeral scope")
             if len(re.findall(r"archive::deliver\(", body)) != len(re.findall(
                 r"archive::deliver\(\s*[\w.]+,\s*audience,", body
             )):
@@ -99,6 +146,10 @@ def audit(path, source):
         }.get(policy)
         if not required or required not in body:
             raise ValueError(f"unclassified delivery {path}::{name}")
+    if path == "features/voice/pipeline.rs":
+        flag_inventory = Counter(re.findall(r"archive_checked:\s*([^,]+),", src))
+        if flag_inventory != Counter({"bool": 1, "false": 3, "journal.is_some()": 1}):
+            raise ValueError("unexpected voice archive_checked issuance site")
     if deletions != DELETES.get(path, {}):
         raise ValueError(f"review deletion inventory for {path}: {deletions}")
     if calls != {k: v[0] for k, v in expected.items()}:
@@ -115,16 +166,25 @@ def main():
     for path, src in [
         ("telegram/callbacks.rs", (ROOT / "telegram/callbacks.rs").read_text().replace("bot.delete_message(", "mark_message_deleted_by_bot();bot.delete_message(")),
         ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("if !crate::telegram::archive::committed().await", "let _ = crate::telegram::archive::committed().await; if false")),
-        ("features/first_comment/pipeline.rs", (ROOT / "features/first_comment/pipeline.rs").read_text().replace("if !crate::telegram::archive::committed().await", "let _ = crate::telegram::archive::committed().await; if false")),
+        ("features/first_comment/pipeline.rs", (ROOT / "features/first_comment/pipeline.rs").read_text().replace("let archived = crate::telegram::archive::committed().await;", "let archived = true;")),
+        ("features/first_comment/repo.rs", (ROOT / "features/first_comment/repo.rs").read_text().replace("if !archive_committed || message.chat.id.0 != job.discussion_chat_id || message.id.0 <= 0", "if false")),
+        ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("if !sent.archive_checked && !crate::telegram::archive::committed().await", "if false")),
+        ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("archive_checked: false,", "archive_checked: true,")),
+        ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("let archived = valid && crate::telegram::archive::committed().await;", "let archived = true;")),
+        ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("let valid = sent.id.0 > 0", "let valid = true")),
+        ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("!journal.begin().await.unwrap_or(false)", "false")),
         ("telegram/callbacks.rs", (ROOT / "telegram/callbacks.rs").read_text().replace("mark_message_deleted_by_bot(", "lost(")),
         ("features/first_comment/pipeline.rs", (ROOT / "features/first_comment/pipeline.rs").read_text().replace("archive::committed(", "bypass(")),
         ("features/spam_review.rs", (ROOT / "features/spam_review.rs").read_text().replace("bot.edit_message_text(", "archive::public(chat, bot.edit_message_text(")),
         ("other.rs", "async fn bypass(){bot.delete_message(chat,id).await;}"),
         ("telegram/service_messages.rs", (ROOT / "telegram/service_messages.rs").read_text().replace("chat_id, audience, async", "chat_id, MessageAudience::Public, async")),
+        ("telegram/service_messages.rs", (ROOT / "telegram/service_messages.rs").read_text().replace("with_ephemeral_parameters(request, receiver_user_id, message_thread_id)", "request")),
         ("other.rs", "async fn bypass(){bot.send_photo(photo).await;}"),
         ("telegram/render.rs", (ROOT / "telegram/render.rs").read_text().replace("archive::public(", "bypass(")),
         ("telegram/updates.rs", (ROOT / "telegram/updates.rs").read_text().replace("archive::scope(", "ignore(")),
         ("telegram/ping.rs", (ROOT / "telegram/ping.rs").read_text().replace("archive::public_health(", "archive::public(")),
+        ("telegram/ping.rs", (ROOT / "telegram/ping.rs").read_text().replace("sent.id.0 == id && sent.chat.id == msg.chat.id", "true")),
+        ("telegram/ask_drafter.rs", (ROOT / "telegram/ask_drafter.rs").read_text().replace('#[cfg(all(test, feature = "turso-ops"))]', '#[cfg(feature = "turso-ops")]')),
     ]:
         try:
             audit(path, src)

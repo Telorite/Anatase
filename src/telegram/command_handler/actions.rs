@@ -119,6 +119,31 @@ fn reply_target(message: &Message) -> Option<ReplyTarget> {
     })
 }
 
+/// Narrow shared Ask/Forget action dispatch. The owning handlers retain all
+/// actor/authorization/argument checks. Separating this from unrelated action
+/// branches avoids their debug-poll temporaries on the Ask command path.
+#[cfg(feature = "ask")]
+pub(super) async fn dispatch_ask(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    message: &Message,
+    state: &AppState,
+    command: Command,
+) -> ResponseResult<Option<Command>> {
+    match command {
+        Command::Ask(question) => {
+            handle_ask_command(bot, message, state, &question).await?;
+            Ok(None)
+        }
+        Command::Forget(args) => {
+            if args.trim().is_empty() {
+                handle_forget_command(bot, message, state).await?;
+            }
+            Ok(None)
+        }
+        other => Ok(Some(other)),
+    }
+}
+
 /// Dispatch only command actions. Chat access, feature gates, and command
 /// ingestion stay in the outer handler; authorization remains in each owning
 /// service/frontend and is never inferred from menu visibility or chat flags.
@@ -170,22 +195,14 @@ pub(super) async fn dispatch(
             Ok(None)
         }
         #[cfg(feature = "ask")]
-        Command::Ask(question) => {
-            handle_ask_command(
+        command @ (Command::Ask(_) | Command::Forget(_)) => {
+            dispatch_ask(
                 invocation.bot,
                 invocation.message,
                 invocation.state,
-                &question,
+                command,
             )
-            .await?;
-            Ok(None)
-        }
-        #[cfg(feature = "ask")]
-        Command::Forget(args) => {
-            if args.trim().is_empty() {
-                handle_forget_command(invocation.bot, invocation.message, invocation.state).await?;
-            }
-            Ok(None)
+            .await
         }
         #[cfg(feature = "ask")]
         Command::ChatNote(note) => {

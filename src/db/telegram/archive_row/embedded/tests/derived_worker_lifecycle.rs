@@ -1,0 +1,2401 @@
+//! Actual PostgreSQL QR repository versus explicitly staged native worker
+//! repository. Synthetic classified results only, no download/provider.
+use super::*;
+use crate::db::url_evidence::{
+    self, QrScanJob, QrUrlEvidence, QrUrlRelation,
+    embedded::{NATIVE_URL_EVIDENCE_DDL, NATIVE_URL_EVIDENCE_RUNS_DDL},
+};
+use serde_json::Value as Json;
+
+async fn prepare_worker(path: &Path, shadow: bool) {
+    prepare(path).await;
+    let db = turso::Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    for ddl in [
+        NATIVE_URL_EVIDENCE_DDL,
+        NATIVE_URL_EVIDENCE_RUNS_DDL,
+        derived::NATIVE_QR_JOBS_DDL,
+        derived::NATIVE_GEMMA2_DDL,
+    ] {
+        conn.execute(ddl, ()).await.unwrap();
+    }
+    if shadow {
+        conn.execute(derived::NATIVE_URL_SHADOW_JOBS_DDL, ())
+            .await
+            .unwrap();
+    }
+}
+async fn open_worker(path: &Path) -> TursoArchiveRepository {
+    let db = turso::Builder::new_local(path.to_str().unwrap())
+        .experimental_multiprocess_wal(false)
+        .build()
+        .await
+        .unwrap();
+    TursoArchiveRepository::from_database_with_qr_worker(db, CHAT, MSG_FLOOR, EDIT_FLOOR, 0, 0)
+        .await
+        .unwrap()
+}
+pub(super) fn photo(id: i32, unique: &str, caption: &str, edit: Option<i64>) -> Message {
+    let mut wire = json!({"message_id":id,"date":1700000000,"chat":{"id":CHAT,"type":"supergroup"},"from":{"id":7002,"first_name":"fixture user","is_bot":false},"photo":[{"file_id":format!("file-{unique}"),"file_unique_id":unique,"width":64,"height":64}],"caption":caption});
+    if let Some(ts) = edit {
+        wire["edit_date"] = json!(ts);
+    }
+    serde_json::from_value(wire).unwrap()
+}
+fn worker_cfg() -> Config {
+    let mut cfg = fixture_config();
+    cfg.new_user_audit_enabled = false;
+    cfg.community.moderation.qr_evidence_enabled = true;
+    cfg.community.chats.get_mut("main").unwrap().moderation = true;
+    cfg
+}
+async fn save_both(pool: &PgPool, repo: &TursoArchiveRepository, msg: &Message, cfg: &Config) {
+    let pg = if msg.edit_date().is_some() {
+        save_edited_telegram_message(pool, msg, cfg).await.unwrap()
+    } else {
+        save_telegram_message(pool, msg, cfg).await.unwrap()
+    };
+    let native = repo.persist_incoming(msg, cfg, None).await.unwrap();
+    assert_eq!((pg.inserted, pg.applied), (native.inserted, native.applied));
+}
+/// Incoming persistence intentionally stamps arrival time (not wire date).
+/// Install the same synthetic imported/historical timestamp on both sides
+/// when qualifying source windows and equal-time selection boundaries.
+async fn fixture_created_at(
+    pool: &PgPool,
+    repo: &TursoArchiveRepository,
+    id: i32,
+    at: DateTime<Utc>,
+) {
+    assert_eq!(
+        sqlx::query(
+            "UPDATE telegram_messages SET created_at=$3 WHERE chat_id=$1 AND message_id=$2"
+        )
+        .bind(CHAT)
+        .bind(id)
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    assert_eq!(
+        repo.connect()
+            .unwrap()
+            .execute(
+                "UPDATE telegram_messages SET created_at=?3 WHERE chat_id=?1 AND message_id=?2",
+                (CHAT, i64::from(id), time_text(at))
+            )
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+async fn rows(conn: &Connection, sql: &str) -> Vec<Json> {
+    let mut cursor = conn.query(sql, (CHAT,)).await.unwrap();
+    let mut result = Vec::new();
+    while let Some(row) = cursor.next().await.unwrap() {
+        let mut cells = Vec::new();
+        for i in 0..row.column_count() {
+            cells.push(match row.get_value(i).unwrap() {
+                Value::Null => Json::Null,
+                Value::Integer(v) => json!(v),
+                Value::Text(v) => json!(v),
+                other => panic!("unexpected QR worker cell {other:?}"),
+            });
+        }
+        result.push(Json::Array(cells));
+    }
+    result
+}
+pub(super) async fn compare(
+    pool: &PgPool,
+    repo: &TursoArchiveRepository,
+) -> (Vec<Json>, Vec<Json>, Vec<Json>, Vec<Json>) {
+    let pg_qr:Vec<Json>=sqlx::query_scalar("SELECT jsonb_build_array(message_id,file_id,file_unique_id,status,attempts,lease_generation,(lease_expires_at IS NOT NULL)::int,reference_count,error_kind) FROM telegram_qr_scan_jobs WHERE chat_id=$1 ORDER BY message_id,file_unique_id").bind(CHAT).fetch_all(pool).await.unwrap();
+    let pg_ev:Vec<Json>=sqlx::query_scalar("SELECT jsonb_build_array(message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive::int,qr_relation) FROM telegram_message_url_evidence WHERE chat_id=$1 ORDER BY message_id,parser_version,source,item_index").bind(CHAT).fetch_all(pool).await.unwrap();
+    let pg_runs:Vec<Json>=sqlx::query_scalar("SELECT jsonb_build_array(message_id,parser_version,source_fingerprint,target_count) FROM telegram_message_url_evidence_runs WHERE chat_id=$1 ORDER BY message_id,parser_version").bind(CHAT).fetch_all(pool).await.unwrap();
+    let pg_shadow:Vec<Json>=sqlx::query_scalar("SELECT jsonb_build_array(instance_id,telegram_user_id,evidence_revision,status,attempts,lease_generation,(lease_expires_at IS NOT NULL)::int,error_kind) FROM telegram_url_shadow_refresh_jobs WHERE chat_id=$1 ORDER BY evidence_revision").bind(CHAT).fetch_all(pool).await.unwrap();
+    let conn = repo.connect().unwrap();
+    let qr=rows(&conn,"SELECT message_id,file_id,file_unique_id,status,attempts,lease_generation,lease_expires_at IS NOT NULL,reference_count,error_kind FROM telegram_qr_scan_jobs WHERE chat_id=? ORDER BY message_id,file_unique_id").await;
+    let ev=rows(&conn,"SELECT message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive,qr_relation FROM telegram_message_url_evidence WHERE chat_id=? ORDER BY message_id,parser_version,source,item_index").await;
+    let runs=rows(&conn,"SELECT message_id,parser_version,source_fingerprint,target_count FROM telegram_message_url_evidence_runs WHERE chat_id=? ORDER BY message_id,parser_version").await;
+    let shadow=rows(&conn,"SELECT instance_id,telegram_user_id,evidence_revision,status,attempts,lease_generation,lease_expires_at IS NOT NULL,error_kind FROM telegram_url_shadow_refresh_jobs WHERE chat_id=? ORDER BY evidence_revision").await;
+    assert_eq!(qr, pg_qr);
+    assert_eq!(ev, pg_ev);
+    assert_eq!(runs, pg_runs);
+    assert_eq!(shadow, pg_shadow);
+    (qr, ev, runs, shadow)
+}
+pub(super) async fn claim(pool: &PgPool, repo: &TursoArchiveRepository) -> (QrScanJob, QrScanJob) {
+    let pg = url_evidence::claim_next_qr_scan_job(pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let native = repo.claim_qr_scan_job().await.unwrap().unwrap();
+    assert_eq!(
+        (
+            pg.chat_id,
+            pg.message_id,
+            &pg.file_id,
+            &pg.file_unique_id,
+            pg.attempts,
+            pg.lease_generation
+        ),
+        (
+            native.chat_id,
+            native.message_id,
+            &native.file_id,
+            &native.file_unique_id,
+            native.attempts,
+            native.lease_generation
+        )
+    );
+    (pg, native)
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+async fn native_qr_worker_actual_pg_lifecycle_differential() {
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    crate::db::migrate(&pool).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM telegram_messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "fresh test DB only");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("qr-worker.db");
+    prepare_worker(&path, true).await;
+    assert!(
+        TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+            .await
+            .is_err(),
+        "ordinary selector cannot accept shadow queue"
+    );
+    let repo = open_worker(&path).await;
+    let cfg = worker_cfg();
+    let instance = "fixture-worker";
+    save_both(
+        &pool,
+        &repo,
+        &photo(701, "old", "https://example.com/original", None),
+        &cfg,
+    )
+    .await;
+    let (old_pg, old_native) = claim(&pool, &repo).await;
+    assert_eq!(old_pg.attempts, 1);
+    assert_eq!(old_pg.lease_generation, 1);
+    url_evidence::finish_qr_scan_job(&pool, &old_pg, None, Some("fixture_retry"))
+        .await
+        .unwrap();
+    repo.fail_qr_scan_job(&old_native, "fixture_retry")
+        .await
+        .unwrap();
+    let (qr, _, _, shadow) = compare(&pool, &repo).await;
+    assert_eq!(qr[0][3], "pending");
+    assert_eq!(qr[0][8], "fixture_retry");
+    assert!(shadow.is_empty());
+    assert!(
+        url_evidence::claim_next_qr_scan_job(&pool)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(repo.claim_qr_scan_job().await.unwrap().is_none());
+    // Retry deadline is actually scheduled; make it due without sleeping.
+    let retry:i64=sqlx::query_scalar("SELECT extract(epoch from (retry_at-updated_at))::bigint FROM telegram_qr_scan_jobs WHERE message_id=701").fetch_one(&pool).await.unwrap();
+    assert_eq!(retry, 10);
+    let conn = repo.connect().unwrap();
+    let mut retry_rows = conn
+        .query(
+            "SELECT retry_at,updated_at FROM telegram_qr_scan_jobs WHERE message_id=701",
+            (),
+        )
+        .await
+        .unwrap();
+    let row = retry_rows.next().await.unwrap().unwrap();
+    assert_eq!(
+        (parse_time(&row.get::<String>(0).unwrap()).unwrap()
+            - parse_time(&row.get::<String>(1).unwrap()).unwrap())
+        .num_seconds(),
+        10
+    );
+    drop(retry_rows);
+    sqlx::query(
+        "UPDATE telegram_qr_scan_jobs SET retry_at=now()-interval '1 second' WHERE message_id=701",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    conn.execute(
+        "UPDATE telegram_qr_scan_jobs SET retry_at=? WHERE message_id=701",
+        (time_text(Utc::now() - chrono::Duration::seconds(1)),),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    drop(repo);
+    let repo = open_worker(&path).await;
+    let (current_pg, current_native) = claim(&pool, &repo).await;
+    assert_eq!((current_pg.attempts, current_pg.lease_generation), (2, 2));
+    let urls = [QrUrlEvidence {
+        target: "https://example.org/fixture-qr".into(),
+        relation: QrUrlRelation::External,
+    }];
+    assert_eq!(
+        url_evidence::replace_qr_evidence_for_job(&pool, instance, &old_pg, &urls)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        repo.complete_qr_scan_job(instance, &old_native, &urls)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        url_evidence::finish_qr_scan_job(&pool, &old_pg, None, Some("stale"))
+            .await
+            .is_err()
+    );
+    assert!(repo.fail_qr_scan_job(&old_native, "stale").await.is_err());
+    // Same media revision is still valid, but result must materialize the
+    // actual current edited caption, not the stale original content.
+    save_both(
+        &pool,
+        &repo,
+        &photo(701, "old", "https://example.com/revised", Some(1700000010)),
+        &cfg,
+    )
+    .await;
+    let pg_count = url_evidence::replace_qr_evidence_for_job(&pool, instance, &current_pg, &urls)
+        .await
+        .unwrap();
+    let native_count = repo
+        .complete_qr_scan_job(instance, &current_native, &urls)
+        .await
+        .unwrap();
+    assert_eq!(pg_count, native_count);
+    assert_eq!(native_count, Some(2));
+    let (qr, ev, runs, shadow) = compare(&pool, &repo).await;
+    assert_eq!(qr[0][3], "succeeded");
+    assert_eq!(qr[0][7], 2);
+    assert_eq!(ev.len(), 2);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(shadow.len(), 1);
+    assert_eq!(shadow[0][2], runs[0][2]);
+    assert_eq!(
+        url_evidence::replace_qr_evidence_for_job(&pool, instance, &current_pg, &urls)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        repo.complete_qr_scan_job(instance, &current_native, &urls)
+            .await
+            .unwrap(),
+        None
+    );
+    compare(&pool, &repo).await;
+    // Changed media revokes old lease; a legacy imported inconsistency is
+    // also detected by the actual current media check before evidence.
+    save_both(&pool, &repo, &photo(702, "a", "plain", None), &cfg).await;
+    let (a_pg, a_native) = claim(&pool, &repo).await;
+    save_both(
+        &pool,
+        &repo,
+        &photo(702, "b", "plain revised", Some(1700000020)),
+        &cfg,
+    )
+    .await;
+    assert_eq!(
+        url_evidence::replace_qr_evidence_for_job(&pool, instance, &a_pg, &urls)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        repo.complete_qr_scan_job(instance, &a_native, &urls)
+            .await
+            .unwrap(),
+        None
+    );
+    let (b_pg, b_native) = claim(&pool, &repo).await;
+    assert_eq!(b_pg.file_unique_id, "b");
+    let raw = serde_json::to_value(photo(
+        702,
+        "c",
+        "legacy imported media mismatch",
+        Some(1700000030),
+    ))
+    .unwrap();
+    sqlx::query("UPDATE telegram_messages SET raw_json=$1 WHERE chat_id=$2 AND message_id=702")
+        .bind(&raw)
+        .bind(CHAT)
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.connect()
+        .unwrap()
+        .execute(
+            "UPDATE telegram_messages SET raw_json=? WHERE chat_id=? AND message_id=702",
+            (serde_json::to_string(&raw).unwrap(), CHAT),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        url_evidence::replace_qr_evidence_for_job(&pool, instance, &b_pg, &urls)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        repo.complete_qr_scan_job(instance, &b_native, &urls)
+            .await
+            .unwrap(),
+        None
+    );
+    compare(&pool, &repo).await;
+    // Expired terminal lease and terminal failure use the same bounded
+    // attempt/reclaim policy; no scanning or provider invocation.
+    save_both(&pool, &repo, &photo(703, "expired", "plain", None), &cfg).await;
+    sqlx::query("UPDATE telegram_qr_scan_jobs SET status='leased',attempts=5,lease_generation=5,lease_expires_at=now()-interval '1 second' WHERE message_id=703").execute(&pool).await.unwrap();
+    repo.connect().unwrap().execute("UPDATE telegram_qr_scan_jobs SET status='leased',attempts=5,lease_generation=5,lease_expires_at=? WHERE message_id=703",(time_text(Utc::now()-chrono::Duration::seconds(1)),)).await.unwrap();
+    assert!(
+        url_evidence::claim_next_qr_scan_job(&pool)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(repo.claim_qr_scan_job().await.unwrap().is_none());
+    save_both(&pool, &repo, &photo(704, "terminal", "plain", None), &cfg).await;
+    sqlx::query("UPDATE telegram_qr_scan_jobs SET attempts=4 WHERE message_id=704")
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.connect()
+        .unwrap()
+        .execute(
+            "UPDATE telegram_qr_scan_jobs SET attempts=4 WHERE message_id=704",
+            (),
+        )
+        .await
+        .unwrap();
+    let (term_pg, term_native) = claim(&pool, &repo).await;
+    assert_eq!(term_pg.attempts, 5);
+    url_evidence::finish_qr_scan_job(&pool, &term_pg, None, Some("fixture_terminal"))
+        .await
+        .unwrap();
+    repo.fail_qr_scan_job(&term_native, "fixture_terminal")
+        .await
+        .unwrap();
+    compare(&pool, &repo).await;
+    // Invalid downstream enqueue or reference_count must roll back all
+    // materialization and leave the exact claimed lease intact.
+    save_both(
+        &pool,
+        &repo,
+        &photo(705, "atomic", "https://example.com/visible", None),
+        &cfg,
+    )
+    .await;
+    let (atomic_pg, atomic_native) = claim(&pool, &repo).await;
+    let before = compare(&pool, &repo).await;
+    assert!(
+        url_evidence::replace_qr_evidence_for_job(&pool, "", &atomic_pg, &urls)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.complete_qr_scan_job("", &atomic_native, &urls)
+            .await
+            .is_err()
+    );
+    assert_eq!(compare(&pool, &repo).await, before);
+    let over: Vec<_> = (0..64)
+        .map(|i| QrUrlEvidence {
+            target: format!("https://example.org/qr-{i}"),
+            relation: QrUrlRelation::Unresolved,
+        })
+        .collect();
+    assert!(
+        url_evidence::replace_qr_evidence_for_job(&pool, instance, &atomic_pg, &over)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.complete_qr_scan_job(instance, &atomic_native, &over)
+            .await
+            .is_err()
+    );
+    assert_eq!(compare(&pool, &repo).await, before);
+    assert_eq!(
+        url_evidence::replace_qr_evidence_for_job(&pool, instance, &atomic_pg, &urls)
+            .await
+            .unwrap(),
+        repo.complete_qr_scan_job(instance, &atomic_native, &urls)
+            .await
+            .unwrap()
+    );
+    let final_state = compare(&pool, &repo).await;
+    drop(repo);
+    let reopened = open_worker(&path).await;
+    assert_eq!(compare(&pool, &reopened).await, final_state);
+    let old_path = tmp.path().join("no-shadow.db");
+    prepare_worker(&old_path, false).await;
+    let db = turso::Builder::new_local(old_path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let old_repo =
+        TursoArchiveRepository::from_database_with_derived(db, CHAT, MSG_FLOOR, EDIT_FLOOR, 0)
+            .await
+            .unwrap();
+    assert!(
+        old_repo.claim_qr_scan_job().await.is_err(),
+        "QR19 cannot succeed without shadow queue"
+    );
+}
+
+// Full queue row image for the bounded synthetic fixture, including foreign
+// scope and timestamps; no row values are emitted outside this test.
+async fn all_shadow_rows(repo: &TursoArchiveRepository) -> Vec<Json> {
+    rows(&repo.connect().unwrap(), "SELECT id,instance_id,chat_id,telegram_user_id,evidence_revision,status,attempts,lease_generation,lease_expires_at,retry_at,error_kind,created_at,updated_at FROM telegram_url_shadow_refresh_jobs WHERE chat_id=?1 OR chat_id<>?1 ORDER BY id").await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_native_shadow(
+    repo: &TursoArchiveRepository,
+    id: i64,
+    instance: &str,
+    chat: i64,
+    status: &str,
+    attempts: i32,
+    generation: i32,
+    retry: &str,
+    lease: Option<&str>,
+) {
+    let conn = repo.connect().unwrap();
+    let revision = format!("{id:064x}");
+    conn.execute("INSERT INTO telegram_url_shadow_refresh_jobs(id,instance_id,chat_id,telegram_user_id,evidence_revision,status,attempts,lease_generation,retry_at,lease_expires_at,created_at,updated_at) VALUES(?1,?2,?3,7002,?4,?5,?6,?7,?8,?9,?8,?8)", params_from_iter(vec![Value::Integer(id),text_value(instance),Value::Integer(chat),text_value(&revision),text_value(status),Value::Integer(i64::from(attempts)),Value::Integer(i64::from(generation)),text_value(retry),lease.map_or(Value::Null,text_value)])).await.unwrap();
+}
+
+async fn inspect_native_shadow(
+    repo: &TursoArchiveRepository,
+    id: i64,
+) -> (
+    String,
+    i64,
+    i64,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+) {
+    let conn = repo.connect().unwrap();
+    let mut rows=conn.query("SELECT status,attempts,lease_generation,lease_expires_at,retry_at,error_kind,updated_at FROM telegram_url_shadow_refresh_jobs WHERE id=?1",(id,)).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    let result = (
+        row.get(0).unwrap(),
+        row.get(1).unwrap(),
+        row.get(2).unwrap(),
+        row.get(3).unwrap(),
+        row.get(4).unwrap(),
+        row.get(5).unwrap(),
+        row.get(6).unwrap(),
+    );
+    assert!(rows.next().await.unwrap().is_none());
+    result
+}
+
+#[tokio::test]
+async fn native_shadow_queue_scope_order_failure_reclaim_rollback_and_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("shadow-queue.db");
+    prepare_worker(&path, true).await;
+    let repo = open_worker(&path).await;
+    let instance = "fixture-shadow";
+    let foreign = "other-instance";
+    let max = url_evidence::MAX_URL_SHADOW_REFRESH_ATTEMPTS;
+    let now = Utc::now();
+    let old = time_text(now - chrono::Duration::seconds(1000));
+    let due = time_text(now - chrono::Duration::seconds(10));
+    let future = time_text(now + chrono::Duration::hours(1));
+    seed_native_shadow(&repo, 1, instance, CHAT, "pending", 0, 0, &old, None).await;
+    seed_native_shadow(&repo, 2, instance, CHAT, "pending", 0, 0, &old, None).await;
+    seed_native_shadow(
+        &repo,
+        3,
+        instance,
+        CHAT,
+        "leased",
+        max - 1,
+        max - 1,
+        &due,
+        Some(&old),
+    )
+    .await;
+    seed_native_shadow(
+        &repo,
+        4,
+        instance,
+        CHAT,
+        "leased",
+        max,
+        max,
+        &due,
+        Some(&old),
+    )
+    .await;
+    seed_native_shadow(&repo, 5, instance, CHAT, "pending", 0, 0, &future, None).await;
+    seed_native_shadow(&repo, 6, instance, CHAT, "pending", max, max, &due, None).await;
+    seed_native_shadow(
+        &repo,
+        7,
+        instance,
+        CHAT,
+        "leased",
+        1,
+        1,
+        &due,
+        Some(&future),
+    )
+    .await;
+    seed_native_shadow(
+        &repo,
+        8,
+        instance,
+        CHAT - 1,
+        "leased",
+        max,
+        max,
+        &old,
+        Some(&old),
+    )
+    .await;
+    seed_native_shadow(
+        &repo,
+        9,
+        foreign,
+        CHAT,
+        "leased",
+        max,
+        max,
+        &old,
+        Some(&old),
+    )
+    .await;
+    let foreign_before = (
+        inspect_native_shadow(&repo, 8).await,
+        inspect_native_shadow(&repo, 9).await,
+    );
+    assert!(repo.claim_url_shadow_refresh_job("").await.is_err());
+    let first = repo
+        .claim_url_shadow_refresh_job(instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (first.id, first.attempts, first.lease_generation),
+        (1, 1, 1)
+    );
+    let leased = inspect_native_shadow(&repo, 1).await;
+    assert_eq!(
+        (parse_time(leased.3.as_deref().unwrap()).unwrap() - parse_time(&leased.6).unwrap())
+            .num_seconds(),
+        120
+    );
+    assert_eq!(inspect_native_shadow(&repo, 4).await.0, "failed");
+    assert_eq!(
+        inspect_native_shadow(&repo, 4).await.5.as_deref(),
+        Some("lease_exhausted")
+    );
+    repo.fail_url_shadow_refresh_job(instance, &first, "fixture_retry")
+        .await
+        .unwrap();
+    let pending = inspect_native_shadow(&repo, 1).await;
+    assert_eq!(
+        (pending.0.as_str(), pending.3.as_ref(), pending.5.as_deref()),
+        ("pending", None, Some("fixture_retry"))
+    );
+    assert_eq!(
+        (parse_time(&pending.4).unwrap() - parse_time(&pending.6).unwrap()).num_seconds(),
+        10
+    );
+    let before = all_shadow_rows(&repo).await;
+    assert!(
+        repo.fail_url_shadow_refresh_job(instance, &first, "stale")
+            .await
+            .is_err()
+    );
+    assert_eq!(all_shadow_rows(&repo).await, before);
+    let second = repo
+        .claim_url_shadow_refresh_job(instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.id, 2);
+    let before = all_shadow_rows(&repo).await;
+    for wrong in [
+        url_evidence::UrlShadowRefreshJob {
+            instance_id: foreign.into(),
+            ..second.clone()
+        },
+        url_evidence::UrlShadowRefreshJob {
+            chat_id: CHAT - 1,
+            ..second.clone()
+        },
+        url_evidence::UrlShadowRefreshJob {
+            telegram_user_id: 9999,
+            ..second.clone()
+        },
+        url_evidence::UrlShadowRefreshJob {
+            evidence_revision: "a".repeat(64),
+            ..second.clone()
+        },
+        url_evidence::UrlShadowRefreshJob {
+            attempts: 2,
+            ..second.clone()
+        },
+        url_evidence::UrlShadowRefreshJob {
+            lease_generation: 2,
+            ..second.clone()
+        },
+    ] {
+        assert!(
+            repo.fail_url_shadow_refresh_job(instance, &wrong, "wrong")
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(all_shadow_rows(&repo).await, before);
+    repo.fail_url_shadow_refresh_job(instance, &second, "fixture_retry")
+        .await
+        .unwrap();
+    let terminal = repo
+        .claim_url_shadow_refresh_job(instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (terminal.id, terminal.attempts, terminal.lease_generation),
+        (3, max, max)
+    );
+    let deadline = inspect_native_shadow(&repo, 3).await.4;
+    repo.fail_url_shadow_refresh_job(instance, &terminal, "fixture_terminal")
+        .await
+        .unwrap();
+    let failed = inspect_native_shadow(&repo, 3).await;
+    assert_eq!(
+        (failed.0.as_str(), failed.4.as_str(), failed.5.as_deref()),
+        ("failed", deadline.as_str(), Some("fixture_terminal"))
+    );
+    assert!(
+        repo.claim_url_shadow_refresh_job(instance)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(inspect_native_shadow(&repo, 6).await.0, "pending");
+    assert_eq!(inspect_native_shadow(&repo, 7).await.0, "leased");
+    assert_eq!(
+        (
+            inspect_native_shadow(&repo, 8).await,
+            inspect_native_shadow(&repo, 9).await
+        ),
+        foreign_before
+    );
+    repo.connect()
+        .unwrap()
+        .execute(
+            "UPDATE telegram_url_shadow_refresh_jobs SET retry_at=?1 WHERE id=1",
+            (old.as_str(),),
+        )
+        .await
+        .unwrap();
+    drop(repo);
+    let repo = open_worker(&path).await;
+    let again = repo
+        .claim_url_shadow_refresh_job(instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (again.id, again.attempts, again.lease_generation),
+        (1, 2, 2)
+    );
+    assert!(
+        repo.fail_url_shadow_refresh_job(instance, &first, "stale")
+            .await
+            .is_err()
+    );
+    repo.fail_url_shadow_refresh_job(instance, &again, "fixture_retry")
+        .await
+        .unwrap();
+
+    // Claim overflow must roll back terminal cleanup in same transaction.
+    seed_native_shadow(
+        &repo,
+        10,
+        instance,
+        CHAT,
+        "pending",
+        1,
+        i32::MAX,
+        &old,
+        None,
+    )
+    .await;
+    seed_native_shadow(
+        &repo,
+        11,
+        instance,
+        CHAT,
+        "leased",
+        max,
+        max,
+        &old,
+        Some(&old),
+    )
+    .await;
+    let before = all_shadow_rows(&repo).await;
+    assert!(repo.claim_url_shadow_refresh_job(instance).await.is_err());
+    assert_eq!(all_shadow_rows(&repo).await, before);
+    repo.connect()
+        .unwrap()
+        .execute(
+            "UPDATE telegram_url_shadow_refresh_jobs SET status='failed' WHERE id=10",
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.claim_url_shadow_refresh_job(instance)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(inspect_native_shadow(&repo, 11).await.0, "failed");
+
+    // Imported malformed due-time must fail before terminal/claim writes;
+    // a foreign invalid value does not enter the selected scope.
+    seed_native_shadow(
+        &repo,
+        12,
+        foreign,
+        CHAT,
+        "pending",
+        0,
+        0,
+        "invalid-foreign",
+        None,
+    )
+    .await;
+    assert!(
+        repo.claim_url_shadow_refresh_job(instance)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    seed_native_shadow(
+        &repo,
+        13,
+        instance,
+        CHAT,
+        "pending",
+        0,
+        0,
+        "invalid-local",
+        None,
+    )
+    .await;
+    let before = all_shadow_rows(&repo).await;
+    assert!(repo.claim_url_shadow_refresh_job(instance).await.is_err());
+    assert_eq!(all_shadow_rows(&repo).await, before);
+    assert_eq!(
+        (
+            inspect_native_shadow(&repo, 8).await,
+            inspect_native_shadow(&repo, 9).await
+        ),
+        foreign_before
+    );
+    assert!(
+        all_shadow_rows(&repo)
+            .await
+            .iter()
+            .all(|row| row[5] != "completed")
+    );
+
+    let no_shadow = tmp.path().join("no-shadow.db");
+    prepare_worker(&no_shadow, false).await;
+    let db = turso::Builder::new_local(no_shadow.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let repo2 =
+        TursoArchiveRepository::from_database_with_derived(db, CHAT, MSG_FLOOR, EDIT_FLOOR, 0)
+            .await
+            .unwrap();
+    assert!(repo2.claim_url_shadow_refresh_job(instance).await.is_err());
+    assert!(
+        repo2
+            .fail_url_shadow_refresh_job(instance, &again, "not-admitted")
+            .await
+            .is_err()
+    );
+}
+
+pub(super) async fn claim_shadow_both(
+    pool: &PgPool,
+    repo: &TursoArchiveRepository,
+    instance: &str,
+) -> (
+    url_evidence::UrlShadowRefreshJob,
+    url_evidence::UrlShadowRefreshJob,
+) {
+    let pg = url_evidence::claim_next_url_shadow_refresh_job(pool, instance)
+        .await
+        .unwrap()
+        .unwrap();
+    let native = repo
+        .claim_url_shadow_refresh_job(instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            &pg.instance_id,
+            pg.chat_id,
+            pg.telegram_user_id,
+            &pg.evidence_revision,
+            pg.attempts,
+            pg.lease_generation
+        ),
+        (
+            &native.instance_id,
+            native.chat_id,
+            native.telegram_user_id,
+            &native.evidence_revision,
+            native.attempts,
+            native.lease_generation
+        )
+    );
+    let pg_lease:i64=sqlx::query_scalar("SELECT extract(epoch from (lease_expires_at-updated_at))::bigint FROM telegram_url_shadow_refresh_jobs WHERE id=$1").bind(pg.id).fetch_one(pool).await.unwrap();
+    let observed = inspect_native_shadow(repo, native.id).await;
+    assert_eq!(pg_lease, 120);
+    assert_eq!(
+        (parse_time(observed.3.as_deref().unwrap()).unwrap() - parse_time(&observed.6).unwrap())
+            .num_seconds(),
+        pg_lease
+    );
+    (pg, native)
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture; no observation/provider calls"]
+async fn native_shadow_queue_actual_pg_failure_lifecycle_differential() {
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    crate::db::migrate(&pool).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM telegram_messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "fresh test DB only");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("shadow-worker.db");
+    prepare_worker(&path, true).await;
+    let repo = open_worker(&path).await;
+    let cfg = worker_cfg();
+    let instance = "fixture-shadow-diff";
+    let urls = [QrUrlEvidence {
+        target: "https://example.org/synthetic-shadow".into(),
+        relation: QrUrlRelation::External,
+    }];
+    save_both(
+        &pool,
+        &repo,
+        &photo(711, "same", "https://example.com/original", None),
+        &cfg,
+    )
+    .await;
+    let (pg_qr, native_qr) = claim(&pool, &repo).await;
+    assert_eq!(
+        url_evidence::replace_qr_evidence_for_job(&pool, instance, &pg_qr, &urls)
+            .await
+            .unwrap(),
+        repo.complete_qr_scan_job(instance, &native_qr, &urls)
+            .await
+            .unwrap()
+    );
+    let (_, _, _, queued) = compare(&pool, &repo).await;
+    assert_eq!(queued.len(), 1);
+    // PG accepted edit updates evidence but does NOT cancel queued wakeup.
+    // Full shadow observation refresh is a separate handler/worker and is
+    // deliberately not invoked by this isolated queue-only fixture.
+    save_both(
+        &pool,
+        &repo,
+        &photo(711, "same", "https://example.com/edited", Some(1700000010)),
+        &cfg,
+    )
+    .await;
+    let (_, _, _, after_edit) = compare(&pool, &repo).await;
+    assert_eq!(after_edit, queued);
+    let (pg, first) = claim_shadow_both(&pool, &repo, instance).await;
+    url_evidence::finish_url_shadow_refresh_job(&pool, &pg, Some("fixture_retry"))
+        .await
+        .unwrap();
+    repo.fail_url_shadow_refresh_job(instance, &first, "fixture_retry")
+        .await
+        .unwrap();
+    compare(&pool, &repo).await;
+    let pg_delay:i64=sqlx::query_scalar("SELECT extract(epoch from (retry_at-updated_at))::bigint FROM telegram_url_shadow_refresh_jobs WHERE id=$1").bind(pg.id).fetch_one(&pool).await.unwrap();
+    let observed = inspect_native_shadow(&repo, first.id).await;
+    assert_eq!(pg_delay, 10);
+    assert_eq!(
+        (parse_time(&observed.4).unwrap() - parse_time(&observed.6).unwrap()).num_seconds(),
+        pg_delay
+    );
+    assert!(
+        url_evidence::claim_next_url_shadow_refresh_job(&pool, instance)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.claim_url_shadow_refresh_job(instance)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let past = time_text(Utc::now() - chrono::Duration::seconds(10));
+    sqlx::query("UPDATE telegram_url_shadow_refresh_jobs SET retry_at=now()-interval '10 seconds' WHERE id=$1").bind(pg.id).execute(&pool).await.unwrap();
+    repo.connect()
+        .unwrap()
+        .execute(
+            "UPDATE telegram_url_shadow_refresh_jobs SET retry_at=?1 WHERE id=?2",
+            (past.as_str(), first.id),
+        )
+        .await
+        .unwrap();
+    drop(repo);
+    let repo = open_worker(&path).await;
+    let (pg2, native2) = claim_shadow_both(&pool, &repo, instance).await;
+    assert_eq!((native2.attempts, native2.lease_generation), (2, 2));
+    assert!(
+        url_evidence::finish_url_shadow_refresh_job(&pool, &pg, Some("stale"))
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.fail_url_shadow_refresh_job(instance, &first, "stale")
+            .await
+            .is_err()
+    );
+    compare(&pool, &repo).await;
+    let max = url_evidence::MAX_URL_SHADOW_REFRESH_ATTEMPTS;
+    sqlx::query("UPDATE telegram_url_shadow_refresh_jobs SET attempts=$1,lease_generation=$1,lease_expires_at=now()-interval '10 seconds' WHERE id=$2").bind(max-1).bind(pg2.id).execute(&pool).await.unwrap();
+    repo.connect().unwrap().execute("UPDATE telegram_url_shadow_refresh_jobs SET attempts=?1,lease_generation=?1,lease_expires_at=?2 WHERE id=?3",(i64::from(max-1),past.as_str(),native2.id)).await.unwrap();
+    let (pg3, native3) = claim_shadow_both(&pool, &repo, instance).await;
+    assert_eq!((native3.attempts, native3.lease_generation), (max, max));
+    let old_retry = inspect_native_shadow(&repo, native3.id).await.4;
+    url_evidence::finish_url_shadow_refresh_job(&pool, &pg3, Some("fixture_terminal"))
+        .await
+        .unwrap();
+    repo.fail_url_shadow_refresh_job(instance, &native3, "fixture_terminal")
+        .await
+        .unwrap();
+    let observed = inspect_native_shadow(&repo, native3.id).await;
+    assert_eq!(
+        (observed.0.as_str(), observed.4.as_str()),
+        ("failed", old_retry.as_str())
+    );
+    compare(&pool, &repo).await;
+    // Another actual QR enqueue and expired terminal cleanup, with no
+    // observation completion and no fake successful job receipt.
+    save_both(&pool, &repo, &photo(712, "second", "plain", None), &cfg).await;
+    let (pg_qr, native_qr) = claim(&pool, &repo).await;
+    assert_eq!(
+        url_evidence::replace_qr_evidence_for_job(&pool, instance, &pg_qr, &urls)
+            .await
+            .unwrap(),
+        repo.complete_qr_scan_job(instance, &native_qr, &urls)
+            .await
+            .unwrap()
+    );
+    let (ex_pg, ex_native) = claim_shadow_both(&pool, &repo, instance).await;
+    sqlx::query("UPDATE telegram_url_shadow_refresh_jobs SET attempts=$1,lease_generation=$1,lease_expires_at=now()-interval '10 seconds' WHERE id=$2").bind(max).bind(ex_pg.id).execute(&pool).await.unwrap();
+    repo.connect().unwrap().execute("UPDATE telegram_url_shadow_refresh_jobs SET attempts=?1,lease_generation=?1,lease_expires_at=?2 WHERE id=?3",(i64::from(max),past.as_str(),ex_native.id)).await.unwrap();
+    assert!(
+        url_evidence::claim_next_url_shadow_refresh_job(&pool, instance)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        repo.claim_url_shadow_refresh_job(instance)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (_, _, _, final_queue) = compare(&pool, &repo).await;
+    assert_eq!(final_queue.len(), 2);
+    assert!(final_queue.iter().all(|row| row[3] == "failed"));
+    drop(repo);
+    let reopened = open_worker(&path).await;
+    assert_eq!(compare(&pool, &reopened).await.3, final_queue);
+}
+
+/// Qualifies only the first real refresh input. Neither an observation nor
+/// a successful job acknowledgement is produced by this fixture.
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
+async fn staged_latest_shadow_link_source_pg_differential() {
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    crate::db::migrate(&pool).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM telegram_messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "fresh test DB only");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("shadow-link-source.db");
+    prepare_worker(&path, true).await;
+    let repo = open_worker(&path).await;
+    let cfg = worker_cfg();
+    let now = Utc::now().timestamp();
+    let user = 7002_i64;
+    let version = crate::db::url_evidence::URL_EVIDENCE_PARSER_VERSION;
+    async fn compare_source(
+        pool: &PgPool,
+        repo: &TursoArchiveRepository,
+        user: i64,
+    ) -> Option<(i32, Option<String>)> {
+        // Intentionally use the real PG query (not a rewritten oracle).
+        let pg = crate::features::new_user_analysis::load_latest_link_evidence(pool, CHAT, user)
+            .await
+            .unwrap();
+        let native = repo.staged_latest_shadow_link_evidence(user).await.unwrap();
+        assert_eq!(native, pg);
+        native
+    }
+    assert!(compare_source(&pool, &repo, user).await.is_none());
+    // Typed incoming messages, including equal creation times. Old data and
+    // later forwarded source-channel rows must not mask the latest link.
+    for (id, age, caption) in [
+        (701, 30 * 3600, "https://example.org/old"),
+        (702, 3600, "https://example.org/first"),
+        (703, 3600, "https://example.org/second"),
+        (704, 10, "https://example.org/forwarded"),
+        (705, 1, "plain fixture text"),
+    ] {
+        let mut raw =
+            serde_json::to_value(photo(id, &format!("latest-{id}"), caption, None)).unwrap();
+        raw["date"] = json!(now - age);
+        let message: Message = serde_json::from_value(raw).unwrap();
+        save_both(&pool, &repo, &message, &cfg).await;
+        fixture_created_at(
+            &pool,
+            &repo,
+            id,
+            DateTime::from_timestamp(now - age, 0).unwrap(),
+        )
+        .await;
+    }
+    let conn = repo.connect().unwrap();
+    sqlx::query("UPDATE telegram_messages SET source_channel_id=-100001 WHERE chat_id=$1 AND message_id=704").bind(CHAT).execute(&pool).await.unwrap();
+    conn.execute(
+        "UPDATE telegram_messages SET source_channel_id=-100001 WHERE chat_id=? AND message_id=704",
+        (CHAT,),
+    )
+    .await
+    .unwrap();
+    let selected = compare_source(&pool, &repo, user).await.unwrap();
+    assert_eq!(selected.0, 703);
+    // Duplicate target evidence across two parser sources does not change
+    // the canonical target digest; a different parser version is excluded.
+    sqlx::query("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive,qr_relation) SELECT chat_id,message_id,parser_version,125,kind,'qr',target_sha256,host,display_hint,privacy_sensitive,'external' FROM telegram_message_url_evidence WHERE chat_id=$1 AND message_id=703 AND parser_version=$2 AND kind='url' LIMIT 1").bind(CHAT).bind(version).execute(&pool).await.unwrap();
+    conn.execute("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive,qr_relation,created_at) SELECT chat_id,message_id,parser_version,125,kind,'qr',target_sha256,host,display_hint,privacy_sensitive,'external',created_at FROM telegram_message_url_evidence WHERE chat_id=?1 AND message_id=703 AND parser_version=?2 AND kind='url' LIMIT 1",(CHAT,i64::from(version))).await.unwrap();
+    sqlx::query("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,display_hint,privacy_sensitive) VALUES($1,703,$2,126,'url','qr',$3,'https://example.invalid/…',true)").bind(CHAT).bind(version+1).bind("f".repeat(64)).execute(&pool).await.unwrap();
+    conn.execute("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,display_hint,privacy_sensitive,created_at) VALUES(?1,703,?2,126,'url','qr',?3,'https://example.invalid/…',1,?4)",(CHAT,i64::from(version+1),"f".repeat(64),time_text(DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()))).await.unwrap();
+    assert_eq!(compare_source(&pool, &repo, user).await, Some(selected));
+    // Explicitly remove latest qualifying evidence, simulating a committed
+    // source replacement. The query must select the previous current link.
+    sqlx::query("DELETE FROM telegram_message_url_evidence WHERE chat_id=$1 AND message_id=703 AND parser_version=$2").bind(CHAT).bind(version).execute(&pool).await.unwrap();
+    conn.execute("DELETE FROM telegram_message_url_evidence WHERE chat_id=? AND message_id=703 AND parser_version=?",(CHAT,i64::from(version))).await.unwrap();
+    assert_eq!(compare_source(&pool, &repo, user).await.unwrap().0, 702);
+    drop(conn);
+    drop(repo);
+    let repo = open_worker(&path).await;
+    assert_eq!(compare_source(&pool, &repo, user).await.unwrap().0, 702);
+    // A malformed native timestamp is a refusal, not an apparently empty
+    // source or a stale completion. No observation writer is present.
+    let conn = repo.connect().unwrap();
+    assert_eq!(conn.execute("UPDATE telegram_messages SET created_at='not-canonical' WHERE chat_id=? AND message_id=702",(CHAT,)).await.unwrap(),1);
+    assert!(repo.staged_latest_shadow_link_evidence(user).await.is_err());
+    assert!(repo.staged_latest_shadow_link_evidence(0).await.is_err());
+    let mut rows = conn
+        .query(
+            "SELECT count(*) FROM sqlite_schema WHERE name='telegram_url_shadow_observations'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0
+    );
+    // Distinct *relationship summary* source query has no digest tie-break
+    // at LIMIT 128. Demonstrate two legal tie selections with different
+    // counts. No arbitrary tie choice is accepted as native parity.
+    let source_user = 7003_i64;
+    sqlx::query("INSERT INTO telegram_messages(chat_id,message_id,user_id,raw_json,created_at) VALUES($1,721,$2,'{}',now()-interval '1 hour'),($1,722,$2,'{}',now()-interval '1 hour')").bind(CHAT).bind(source_user).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive) SELECT $1,CASE WHEN n < 64 THEN 721 ELSE 722 END,$2,CASE WHEN n < 64 THEN n ELSE n-64 END,'url','visible_text',CASE WHEN n=128 THEN repeat('f',64) ELSE lpad(n::text,64,'0') END,CASE WHEN n=128 THEN 'example.invalid' ELSE 't.me' END,CASE WHEN n=128 THEN 'https://example.invalid/…' ELSE 'https://t.me/…' END,true FROM generate_series(0,128) n").bind(CHAT).bind(version).execute(&pool).await.unwrap();
+    let tie_groups:(i64,i64)=sqlx::query_as("SELECT count(*),count(DISTINCT latest) FROM (SELECT max(message.created_at) latest FROM telegram_message_url_evidence evidence JOIN telegram_messages message ON message.chat_id=evidence.chat_id AND message.message_id=evidence.message_id WHERE message.chat_id=$1 AND message.user_id=$2 AND message.created_at>=now()-interval '24 hours' AND evidence.parser_version=$3 AND evidence.kind='url' GROUP BY evidence.target_sha256) g").bind(CHAT).bind(source_user).bind(version).fetch_one(&pool).await.unwrap();
+    assert_eq!(tie_groups, (129, 1));
+    let asc:i64=sqlx::query_scalar("SELECT count(*) FILTER(WHERE host='example.invalid') FROM (SELECT min(evidence.host) host FROM telegram_message_url_evidence evidence JOIN telegram_messages message ON message.chat_id=evidence.chat_id AND message.message_id=evidence.message_id WHERE message.chat_id=$1 AND message.user_id=$2 AND message.created_at>=now()-interval '24 hours' AND evidence.parser_version=$3 AND evidence.kind='url' GROUP BY evidence.target_sha256 ORDER BY max(message.created_at) DESC,evidence.target_sha256 ASC LIMIT 128) g").bind(CHAT).bind(source_user).bind(version).fetch_one(&pool).await.unwrap();
+    let desc:i64=sqlx::query_scalar("SELECT count(*) FILTER(WHERE host='example.invalid') FROM (SELECT min(evidence.host) host FROM telegram_message_url_evidence evidence JOIN telegram_messages message ON message.chat_id=evidence.chat_id AND message.message_id=evidence.message_id WHERE message.chat_id=$1 AND message.user_id=$2 AND message.created_at>=now()-interval '24 hours' AND evidence.parser_version=$3 AND evidence.kind='url' GROUP BY evidence.target_sha256 ORDER BY max(message.created_at) DESC,evidence.target_sha256 DESC LIMIT 128) g").bind(CHAT).bind(source_user).bind(version).fetch_one(&pool).await.unwrap();
+    assert_eq!((asc, desc), (0, 1));
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
+async fn staged_native_shadow_relationship_source_pg_differential() {
+    use crate::db::telegram::linked_refresh_native::{LINK_DDL, LINK_INDEX};
+    use crate::features::{
+        decision_audit::repo::embedded::NATIVE_SPAM_LABEL_EVENTS_DDL,
+        url_feeds::{FeedSnapshot, MatchScope},
+    };
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    crate::db::migrate(&pool).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM telegram_messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "fresh test DB only");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("shadow-relations.db");
+    prepare_worker(&path, true).await;
+    let repo = open_worker(&path).await;
+    let mut cfg = worker_cfg();
+    let user = 7002_i64;
+    let source = -1_000_000_000_123_i64;
+    let linked = -1_000_000_000_456_i64;
+    let stale_source = -1_000_000_000_777_i64;
+    let stale_linked = -1_000_000_000_789_i64;
+    for id in [source, stale_source] {
+        cfg.community
+            .first_comment
+            .routes
+            .push(crate::config_file::FirstCommentRoute {
+                source_channel_id: id,
+                discussion_chat: "main".into(),
+                post_signature_marker: String::new(),
+                post_signature_aliases: vec![],
+                blocked_post_terms: vec![],
+                invite_label: String::new(),
+                invite_url_env: None,
+                prompt_profile: None,
+            });
+    }
+    assert!(
+        repo.staged_shadow_relationship_summary(&cfg, user, None)
+            .await
+            .is_err(),
+        "missing source tables must not masquerade as empty"
+    );
+    let conn = repo.connect().unwrap();
+    for ddl in [LINK_DDL, LINK_INDEX, NATIVE_SPAM_LABEL_EVENTS_DDL] {
+        conn.execute(ddl, ()).await.unwrap();
+    }
+    async fn pair(
+        pool: &PgPool,
+        repo: &TursoArchiveRepository,
+        cfg: &Config,
+        user: i64,
+        feed: Option<&FeedSnapshot>,
+    ) -> Json {
+        let pg = crate::features::url_relations::recent_link_relationship_summary(
+            pool, cfg, CHAT, user, feed,
+        )
+        .await
+        .unwrap();
+        let native = repo
+            .staged_shadow_relationship_summary(cfg, user, feed)
+            .await
+            .unwrap();
+        assert_eq!(native, pg);
+        native
+    }
+    let empty = pair(&pool, &repo, &cfg, user, None).await;
+    assert_eq!(empty["scanned_target_count"], 0);
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let recent = now - chrono::Duration::hours(1);
+    let aged = now - chrono::Duration::days(31);
+    let stamp = time_text(recent);
+    for (s, l, t) in [(source, linked, recent), (stale_source, stale_linked, aged)] {
+        sqlx::query("INSERT INTO telegram_linked_chat_cache(source_channel_id,linked_chat_id,observed_at,checked_at) VALUES($1,$2,$3,$3)").bind(s).bind(l).bind(t).execute(&pool).await.unwrap();
+        conn.execute("INSERT INTO telegram_linked_chat_cache(source_channel_id,linked_chat_id,observed_at,checked_at) VALUES(?1,?2,?3,?3)",(s,l,time_text(t))).await.unwrap();
+    }
+    // Same typed message ingress populates real archive/chat-user/evidence
+    // relations; synthetic labels and memberships below are source facts.
+    fn text_msg(id: i32, user: i64, text: &str, at: DateTime<Utc>) -> Json {
+        json!({"message_id":id,"date":at.timestamp(),"chat":{"id":CHAT,"type":"supergroup"},"from":{"id":user,"first_name":"synthetic","is_bot":false},"text":text})
+    }
+    for (offset, peer, status, present, observed, spammer) in [
+        (0, 8101, "member", true, recent, false),
+        (1, 8102, "left", false, recent, true),
+        (2, 8103, "banned", false, recent, false),
+        (3, 8104, "member", true, aged, false),
+    ] {
+        let message: Message =
+            serde_json::from_value(text_msg(800 + offset, peer, "fixture member", recent)).unwrap();
+        save_both(&pool, &repo, &message, &cfg).await;
+        sqlx::query("UPDATE telegram_chat_users SET member_status=$3,is_present=$4,member_observed_at=$5,membership_first_confirmed_at=$6,membership_last_confirmed_at=$6,is_spammer=$7 WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(peer).bind(status).bind(present).bind(observed).bind(aged).bind(spammer).execute(&pool).await.unwrap();
+        conn.execute("UPDATE telegram_chat_users SET member_status=?3,is_present=?4,member_observed_at=?5,membership_first_confirmed_at=?6,membership_last_confirmed_at=?6,is_spammer=?7 WHERE chat_id=?1 AND telegram_user_id=?2",turso::params![CHAT,peer,status,i64::from(present),time_text(observed),time_text(aged),i64::from(spammer)]).await.unwrap();
+    }
+    // Same-time operator label tie resolves by ID; system event is excluded.
+    for (peer, label, provider) in [
+        (8102, "not_spam", "owner_review"),
+        (8102, "spam", "owner_manual"),
+        (8102, "not_spam", "system"),
+        (8101, "not_spam", "legacy_backfill"),
+    ] {
+        sqlx::query("INSERT INTO spam_label_events(chat_id,telegram_user_id,label,source,reason,created_at) VALUES($1,$2,$3,$4,'fixture',$5)").bind(CHAT).bind(peer).bind(label).bind(provider).bind(recent).execute(&pool).await.unwrap();
+        conn.execute("INSERT INTO spam_label_events(chat_id,telegram_user_id,label,source,reason,created_at) VALUES(?1,?2,?3,?4,'fixture',?5)",(CHAT,peer,label,provider,stamp.as_str())).await.unwrap();
+    }
+    let mut mention = text_msg(820, user, "Current Former Banned Stale", recent);
+    mention["entities"]=Json::Array([(0,7,8101),(8,6,8102),(15,6,8103),(22,5,8104)].into_iter().map(|(offset,length,peer)|json!({"type":"text_mention","offset":offset,"length":length,"user":{"id":peer,"first_name":"fixture","is_bot":false}})).collect());
+    let links = "https://t.me/c/123/9 https://t.me/c/456/9 https://t.me/c/789/9 https://t.me/freshchan/42 https://t.me/freshbot?start=fixture https://t.me/ambiguousname https://t.me/stalealias https://t.me/inactivealias https://t.me/unknownfixture";
+    for raw in [
+        mention,
+        text_msg(821, user, links, recent),
+        text_msg(822, user, "https://example.invalid/visible", recent),
+        text_msg(823, user, "https://example.invalid/forwarded", recent),
+        text_msg(824, user, "https://example.invalid/old", aged),
+        text_msg(825, 9999, "https://example.invalid/foreign", recent),
+    ] {
+        let id = i32::try_from(raw["message_id"].as_i64().unwrap()).unwrap();
+        let created = DateTime::from_timestamp(raw["date"].as_i64().unwrap(), 0).unwrap();
+        save_both(&pool, &repo, &serde_json::from_value(raw).unwrap(), &cfg).await;
+        fixture_created_at(&pool, &repo, id, created).await;
+    }
+    sqlx::query(
+        "UPDATE telegram_messages SET source_channel_id=$2 WHERE chat_id=$1 AND message_id=823",
+    )
+    .bind(CHAT)
+    .bind(source)
+    .execute(&pool)
+    .await
+    .unwrap();
+    conn.execute(
+        "UPDATE telegram_messages SET source_channel_id=?2 WHERE chat_id=?1 AND message_id=823",
+        (CHAT, source),
+    )
+    .await
+    .unwrap();
+    for (name, peer, kind, provider, observed, active) in [
+        ("freshbot", 8101, "bot", "user_update", recent, true),
+        ("freshbot", 8101, "bot", "known_bot_refresh", recent, true),
+        (
+            "freshchan",
+            linked,
+            "channel",
+            "configured_chat_refresh",
+            recent,
+            true,
+        ),
+        ("ambiguousname", 8102, "user", "user_update", recent, true),
+        (
+            "ambiguousname",
+            8103,
+            "user",
+            "profile_refresh",
+            recent,
+            true,
+        ),
+        ("stalealias", 8104, "user", "user_update", aged, true),
+        ("inactivealias", 8104, "user", "user_update", recent, false),
+    ] {
+        sqlx::query("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES($1,$2,$3,$4,$5,$6)").bind(name).bind(peer).bind(kind).bind(provider).bind(observed).bind(active).execute(&pool).await.unwrap();
+        conn.execute("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES(?1,?2,?3,?4,?5,?6)",(name,peer,kind,provider,time_text(observed),i64::from(active))).await.unwrap();
+    }
+    let feed = FeedSnapshot::from_lines(
+        "fixture",
+        "CC0",
+        "synthetic-relations",
+        u64::try_from(now.timestamp()).unwrap(),
+        3600,
+        MatchScope::ExactUrl,
+        "https://example.invalid/forwarded",
+    )
+    .unwrap();
+    let current = pair(&pool, &repo, &cfg, user, Some(&feed)).await;
+    assert_eq!(current["affiliated_telegram_message_links"], 3);
+    assert_eq!(current["external_telegram_message_links"], 1);
+    assert_eq!(current["locally_resolved_bots"], 1);
+    assert_eq!(current["locally_resolved_chats"], 1);
+    assert_eq!(current["locally_resolved_current_usernames"], 2);
+    assert!(current["unresolved_telegram_links"].as_u64().unwrap() >= 4);
+    assert_eq!(current["linked_user_id_targets"]["current_members"], 1);
+    assert_eq!(current["linked_user_id_targets"]["former_members"], 1);
+    assert_eq!(current["linked_user_id_targets"]["banned_members"], 1);
+    assert_eq!(current["linked_user_id_targets"]["unresolved"], 1);
+    assert_eq!(current["currently_flagged_spammer_user_links"], 1);
+    assert_eq!(current["operator_confirmed_spammer_user_links"], 1);
+    assert_eq!(current["operator_confirmed_normal_user_links"], 1);
+    assert_eq!(current["unique_external_url_count"], 2);
+    assert_eq!(
+        current["verified_threat_feed_hit"], false,
+        "forwarded raw URL must not be scanned"
+    );
+    let version = crate::db::url_evidence::URL_EVIDENCE_PARSER_VERSION;
+    // Same canonical digest in visible and QR does not increase unique
+    // count. QR feed hash lookup intentionally includes source-channel rows.
+    sqlx::query("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive,qr_relation) SELECT chat_id,message_id,parser_version,125,kind,'qr',target_sha256,host,display_hint,privacy_sensitive,'external' FROM telegram_message_url_evidence WHERE chat_id=$1 AND message_id=823 AND parser_version=$2 AND kind='url' LIMIT 1").bind(CHAT).bind(version).execute(&pool).await.unwrap();
+    conn.execute("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive,qr_relation,created_at) SELECT chat_id,message_id,parser_version,125,kind,'qr',target_sha256,host,display_hint,privacy_sensitive,'external',created_at FROM telegram_message_url_evidence WHERE chat_id=?1 AND message_id=823 AND parser_version=?2 AND kind='url' LIMIT 1",(CHAT,i64::from(version))).await.unwrap();
+    let qr = pair(&pool, &repo, &cfg, user, Some(&feed)).await;
+    assert_eq!(qr["unique_external_url_count"], 2);
+    assert_eq!(qr["external_qr_url_count"], 1);
+    assert_eq!(qr["verified_threat_feed_hit"], true);
+    // Different hints for one digest need a reviewed collation policy.
+    conn.execute("UPDATE telegram_message_url_evidence SET display_hint='https://fixture-different.invalid/…' WHERE chat_id=? AND message_id=823 AND source='qr'",(CHAT,)).await.unwrap();
+    assert!(
+        repo.staged_shadow_relationship_summary(&cfg, user, Some(&feed))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("collation")
+    );
+    conn.execute("UPDATE telegram_message_url_evidence SET display_hint=(SELECT display_hint FROM telegram_message_url_evidence v WHERE v.chat_id=?1 AND v.message_id=823 AND v.source='visible_text' LIMIT 1) WHERE chat_id=?1 AND message_id=823 AND source='qr'",(CHAT,)).await.unwrap();
+    assert_eq!(pair(&pool, &repo, &cfg, user, Some(&feed)).await, qr);
+    // Native digest and QR cutoff refusal (different existing source limits).
+    for id in [830, 831, 832, 833] {
+        let cutoff_user = if id < 832 { 7010 } else { 7011 };
+        let at = if id == 833 {
+            now - chrono::Duration::minutes(20)
+        } else {
+            recent
+        };
+        let msg: Message =
+            serde_json::from_value(text_msg(id, cutoff_user, "fixture cutoff", at)).unwrap();
+        repo.persist_incoming(&msg, &cfg, None).await.unwrap();
+        assert_eq!(
+            conn.execute(
+                "UPDATE telegram_messages SET created_at=?3 WHERE chat_id=?1 AND message_id=?2",
+                (CHAT, i64::from(id), time_text(at))
+            )
+            .await
+            .unwrap(),
+            1
+        );
+    }
+    for n in 0..129_i64 {
+        let id = if n < 64 { 830 } else { 831 };
+        let idx = if n < 64 { n } else { n - 64 };
+        conn.execute("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive,created_at) VALUES(?1,?2,?3,?4,'url','visible_text',?5,'example.invalid','https://example.invalid/…',1,?6)",(CHAT,id,i64::from(version),idx,format!("{n:064x}"),stamp.as_str())).await.unwrap();
+    }
+    assert!(
+        repo.staged_shadow_relationship_summary(&cfg, 7010, None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("digest cutoff tie")
+    );
+    for n in 0..129_i64 {
+        let id = if n < 128 { 832 } else { 833 };
+        let idx = if n < 128 { n } else { 0 };
+        conn.execute("INSERT INTO telegram_message_url_evidence(chat_id,message_id,parser_version,item_index,kind,source,target_sha256,host,display_hint,privacy_sensitive,qr_relation,created_at) VALUES(?1,?2,?3,?4,'url','qr',?5,'example.invalid','https://example.invalid/…',1,'external',?6)",(CHAT,id,i64::from(version),idx,"d".repeat(64),stamp.as_str())).await.unwrap();
+    }
+    assert_eq!(
+        repo.staged_shadow_relationship_summary(&cfg, 7011, None)
+            .await
+            .unwrap()["unique_external_url_count"],
+        1
+    );
+    assert!(
+        repo.staged_shadow_relationship_summary(&cfg, 7011, Some(&feed))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("QR evidence cutoff tie")
+    );
+    drop(conn);
+    drop(repo);
+    let repo = open_worker(&path).await;
+    assert_eq!(pair(&pool, &repo, &cfg, user, Some(&feed)).await, qr);
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
+async fn staged_native_shadow_promotional_source_pg_differential() {
+    use crate::features::decision_audit::repo::embedded::authored_age_seconds;
+    use crate::features::new_user_analysis::shadow_context_native::{self, ShadowPromoInputs};
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    crate::db::migrate(&pool).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM telegram_messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "fresh test DB only");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("shadow-promo-source.db");
+    prepare_worker(&path, true).await;
+    let repo = open_worker(&path).await;
+    let cfg = worker_cfg();
+    async fn pair(
+        pool: &PgPool,
+        repo: &TursoArchiveRepository,
+        cfg: &Config,
+        user: i64,
+    ) -> Option<ShadowPromoInputs> {
+        let pg = shadow_context_native::pg_inputs(pool, CHAT, user, &cfg.community.instance.id)
+            .await
+            .unwrap();
+        let native = repo.staged_shadow_promo_inputs(cfg, user).await.unwrap();
+        match (&pg, &native) {
+            (None, None) => {}
+            (Some(p), Some(n)) => {
+                assert_eq!(p.promotional_content(), n.promotional_content());
+                // Both use the same PG rounding; independently pinned times
+                // below test exact half-seconds. Actual loader clocks differ
+                // by the two sequential synthetic transactions.
+                match (p.chat_age_sec, n.chat_age_sec) {
+                    (Some(p), Some(n)) => assert!((p - n).abs() <= 1),
+                    (None, None) => {}
+                    pair => panic!("age presence mismatch {pair:?}"),
+                };
+                let mut p = p.clone();
+                let mut n = n.clone();
+                p.chat_age_sec = None;
+                n.chat_age_sec = None;
+                assert_eq!(p, n);
+            }
+            _ => panic!("promotional source presence mismatch"),
+        }
+        native
+    }
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let base = now - chrono::Duration::hours(1);
+    let old = now - chrono::Duration::days(31);
+    // Real PG numeric -> bigint, including negative values and half ties.
+    let fixed = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+    for (delta, rounded) in [
+        (-1_500_001, -2),
+        (-1_500_000, -2),
+        (-1_499_999, -1),
+        (-500_001, -1),
+        (-500_000, -1),
+        (-499_999, 0),
+        (0, 0),
+        (499_999, 0),
+        (500_000, 1),
+        (500_001, 1),
+        (1_499_999, 1),
+        (1_500_000, 2),
+    ] {
+        let finish = fixed + chrono::Duration::microseconds(delta);
+        let pg: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM ($1::timestamptz-$2::timestamptz))::bigint",
+        )
+        .bind(finish)
+        .bind(fixed)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pg, rounded);
+        assert_eq!(authored_age_seconds(finish, fixed).unwrap(), pg);
+    }
+    assert!(pair(&pool, &repo, &cfg, 7002).await.is_none());
+    assert!(
+        pair(
+            &pool,
+            &repo,
+            &cfg,
+            crate::telegram::identity::CHANNEL_SENDER_PROXY_ID
+        )
+        .await
+        .is_none()
+    );
+    async fn save_text(
+        pool: &PgPool,
+        repo: &TursoArchiveRepository,
+        cfg: &Config,
+        id: i32,
+        user: i64,
+        body: &str,
+        at: DateTime<Utc>,
+    ) {
+        let message:Message=serde_json::from_value(json!({"message_id":id,"date":at.timestamp(),"chat":{"id":CHAT,"type":"supergroup"},"from":{"id":user,"first_name":"fixture","is_bot":false},"text":body})).unwrap();
+        save_both(pool, repo, &message, cfg).await;
+        fixture_created_at(pool, repo, id, at).await;
+    }
+    // Real archive ingress establishes exact profile and chat-user source.
+    // The following raw-source modifications represent synthetic imported
+    // historical/service rows, including explicit key presence with NULL.
+    let user = 7002;
+    let review = "плачу за отзывы, 10к за 10 отзывов💵😉";
+    for (id, body, at) in [
+        (900, "fixture old service", old),
+        (901, "Всем привет", base),
+        (902, "fixture media", base + chrono::Duration::seconds(1)),
+        (
+            903,
+            "fixture raw fallback",
+            base + chrono::Duration::seconds(2),
+        ),
+        (904, review, base + chrono::Duration::seconds(3)),
+        (
+            905,
+            "fixture blank media",
+            base + chrono::Duration::seconds(4),
+        ),
+        (906, "fixture source channel", base),
+        (907, "fixture sender chat", base),
+        (908, "fixture automatic", base),
+        (909, "fixture left event", old),
+        (910, "fixture empty", base),
+    ] {
+        save_text(&pool, &repo, &cfg, id, user, body, at).await;
+    }
+    let conn = repo.connect().unwrap();
+    for (id, text, raw, source, sender, automatic) in [
+        (
+            900,
+            Some("fixture old service"),
+            json!({"new_chat_members":null}),
+            None,
+            None,
+            false,
+        ),
+        (902, None, json!({"photo":null}), None, None, false),
+        (
+            903,
+            None,
+            json!({"text":"raw fallback only"}),
+            None,
+            None,
+            false,
+        ),
+        (905, Some("   "), json!({"photo":null}), None, None, false),
+        (
+            906,
+            Some("fixture source channel"),
+            json!({}),
+            Some(-10077_i64),
+            None,
+            false,
+        ),
+        (
+            907,
+            Some("fixture sender chat"),
+            json!({}),
+            None,
+            Some(-10078_i64),
+            false,
+        ),
+        (908, Some("fixture automatic"), json!({}), None, None, true),
+        (
+            909,
+            Some("fixture left event"),
+            json!({"left_chat_member":null}),
+            None,
+            None,
+            false,
+        ),
+        (910, Some("   "), json!({}), None, None, false),
+    ] {
+        sqlx::query("UPDATE telegram_messages SET text=$3,raw_json=$4,source_channel_id=$5,sender_chat_id=$6,is_automatic_forward=$7 WHERE chat_id=$1 AND message_id=$2").bind(CHAT).bind(id).bind(text).bind(&raw).bind(source).bind(sender).bind(automatic).execute(&pool).await.unwrap();
+        conn.execute("UPDATE telegram_messages SET text=?3,raw_json=?4,source_channel_id=?5,sender_chat_id=?6,is_automatic_forward=?7 WHERE chat_id=?1 AND message_id=?2",turso::params![CHAT,i64::from(id),text,serde_json::to_string(&raw).unwrap(),source,sender,i64::from(automatic)]).await.unwrap();
+    }
+    let current = pair(&pool, &repo, &cfg, user).await.unwrap();
+    assert_eq!(current.message_count, 5);
+    assert_eq!(current.first_message_text.as_deref(), Some("Всем привет"));
+    assert_eq!(
+        current.recent_message_texts,
+        vec!["   ", review, "Всем привет"]
+    );
+    assert!(
+        current
+            .chat_age_sec
+            .is_some_and(|age| (3599..=3660).contains(&age))
+    );
+    assert!(
+        current.promotional_content(),
+        "review-only later message included"
+    );
+    for id in 911..916 {
+        save_text(
+            &pool,
+            &repo,
+            &cfg,
+            id,
+            user,
+            "fixture neutral",
+            base + chrono::Duration::seconds(i64::from(id - 900)),
+        )
+        .await;
+    }
+    let later = pair(&pool, &repo, &cfg, user).await.unwrap();
+    assert_eq!(later.message_count, 10);
+    assert_eq!(later.recent_message_texts, vec!["fixture neutral"; 5]);
+    assert!(
+        !later.promotional_content(),
+        "later campaign outside exact recent five must not survive"
+    );
+    let other = 7003;
+    save_text(&pool, &repo, &cfg, 920, other, "Всем привет", base).await;
+    save_text(
+        &pool,
+        &repo,
+        &cfg,
+        921,
+        other,
+        "ДАМ В ДОЛГ!!!",
+        base + chrono::Duration::seconds(1),
+    )
+    .await;
+    let legacy_late = pair(&pool, &repo, &cfg, other).await.unwrap();
+    assert!(
+        !legacy_late.promotional_content(),
+        "legacy short-circuit classifier not applied to later messages"
+    );
+    for (observed, expected) in [(Some(old), false), (Some(base), true), (None, false)] {
+        sqlx::query("UPDATE telegram_user_profiles SET personal_channel_has_adult_links=true,personal_channel_refreshed_at=$2 WHERE telegram_user_id=$1").bind(other).bind(observed).execute(&pool).await.unwrap();
+        conn.execute("UPDATE telegram_user_profiles SET personal_channel_has_adult_links=1,personal_channel_refreshed_at=?2 WHERE telegram_user_id=?1",(other,observed.map(time_text))).await.unwrap();
+        let actual = pair(&pool, &repo, &cfg, other).await.unwrap();
+        assert_eq!(actual.personal_channel_has_adult_links, expected);
+        assert_eq!(actual.promotional_content(), expected);
+    }
+    // PG first nonblank text tie has no ID tie-break. Refuse distinct
+    // candidate texts; identical text tie remains an exact input.
+    save_text(&pool, &repo, &cfg, 930, 7004, "fixture A", base).await;
+    save_text(&pool, &repo, &cfg, 931, 7004, "fixture B", base).await;
+    assert!(
+        repo.staged_shadow_promo_inputs(&cfg, 7004)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("first authored text tie")
+    );
+    save_text(&pool, &repo, &cfg, 932, 7005, "fixture same", base).await;
+    save_text(&pool, &repo, &cfg, 933, 7005, "fixture same", base).await;
+    assert_eq!(
+        pair(&pool, &repo, &cfg, 7005)
+            .await
+            .unwrap()
+            .first_message_text
+            .as_deref(),
+        Some("fixture same")
+    );
+    drop(conn);
+    drop(repo);
+    let repo = open_worker(&path).await;
+    assert_eq!(
+        pair(&pool, &repo, &cfg, user)
+            .await
+            .unwrap()
+            .recent_message_texts,
+        vec!["fixture neutral"; 5]
+    );
+    let conn = repo.connect().unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE telegram_messages SET raw_json='[]' WHERE chat_id=? AND message_id=933",
+            (CHAT,)
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert!(repo.staged_shadow_promo_inputs(&cfg, 7005).await.is_err());
+    let mut obs = conn
+        .query(
+            "SELECT count(*) FROM sqlite_schema WHERE name='telegram_url_shadow_observations'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
+async fn staged_native_shadow_atomic_observation_owner_pg_differential() {
+    use super::super::derived_workers::shadow_materialization_fixture::{
+        FIXTURE_DB, ShadowMaterializationOwner, SyntheticShadowReceipt,
+    };
+    use crate::db::telegram::linked_refresh_native::{LINK_DDL, LINK_INDEX};
+    use crate::features::{
+        decision_audit::repo::embedded::NATIVE_SPAM_LABEL_EVENTS_DDL,
+        url_feeds::{FeedSnapshot, MatchScope},
+    };
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    crate::db::migrate(&pool).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM telegram_messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "fresh test DB only");
+    let tmp = tempfile::tempdir().unwrap();
+    let reference = tempfile::tempdir().unwrap();
+    let bad_reference = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(FIXTURE_DB);
+    let reference_path = reference.path().join(FIXTURE_DB);
+    let bad_reference_path = bad_reference.path().join(FIXTURE_DB);
+    // Same exact predefined fixture DDL, separately prepared empty reference
+    // and real source fixture. No imported witness or copied runtime file.
+    for path in [&path, &reference_path, &bad_reference_path] {
+        prepare_worker(path, true).await;
+        let repo = open_worker(path).await;
+        // Original archive/QR stage only. The standalone label read table
+        // is installed after the last real edit, because the ordinary edit
+        // writer correctly refuses a partial Decision revocation closure.
+        drop(repo);
+    }
+    let repo = open_worker(&path).await;
+    let cfg = worker_cfg();
+    let instance = cfg.community.instance.id.clone();
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let base = now - chrono::Duration::minutes(10);
+    let feed = FeedSnapshot::from_lines(
+        "fixture",
+        "CC0",
+        "synthetic-owner-revision",
+        u64::try_from(now.timestamp()).unwrap(),
+        3600,
+        MatchScope::ExactUrl,
+        "https://example.invalid/positive\nhttps://example.invalid/obsolete",
+    )
+    .unwrap();
+    fn synthetic_photo(
+        id: i32,
+        user: i64,
+        unique: &str,
+        caption: &str,
+        created: DateTime<Utc>,
+        edit: Option<i64>,
+    ) -> Message {
+        let mut raw = serde_json::to_value(photo(id, unique, caption, edit)).unwrap();
+        raw["from"]["id"] = json!(user);
+        raw["date"] = json!(created.timestamp());
+        serde_json::from_value(raw).unwrap()
+    }
+    // Real QR completion enqueues both shadow jobs; one actor retains
+    // current links, another edits away the old media before handoff.
+    for (id, user, unique, caption, target) in [
+        (
+            950,
+            7002,
+            "positive-photo",
+            "ДАМ В ДОЛГ!!! https://example.invalid/positive",
+            "https://example.invalid/positive",
+        ),
+        (
+            951,
+            7003,
+            "old-photo",
+            "https://example.invalid/obsolete",
+            "https://example.invalid/obsolete",
+        ),
+    ] {
+        save_both(
+            &pool,
+            &repo,
+            &synthetic_photo(id, user, unique, caption, base, None),
+            &cfg,
+        )
+        .await;
+        fixture_created_at(&pool, &repo, id, base).await;
+        let (pg, native) = claim(&pool, &repo).await;
+        let urls = [QrUrlEvidence {
+            target: target.into(),
+            relation: QrUrlRelation::External,
+        }];
+        assert_eq!(
+            url_evidence::replace_qr_evidence_for_job(&pool, &instance, &pg, &urls)
+                .await
+                .unwrap(),
+            repo.complete_qr_scan_job(&instance, &native, &urls)
+                .await
+                .unwrap()
+        );
+    }
+    let old_pg = url_evidence::claim_next_url_shadow_refresh_job(&pool, &instance)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_native = repo
+        .claim_url_shadow_refresh_job(&instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_pg.telegram_user_id, 7002);
+    assert_eq!(old_native.telegram_user_id, 7002);
+    assert_eq!(old_pg.evidence_revision, old_native.evidence_revision);
+    // Accepted source revision changes the second actor's content and media,
+    // retaining the historical queued wakeup but clearing its obsolete URLs.
+    save_both(
+        &pool,
+        &repo,
+        &synthetic_photo(
+            951,
+            7003,
+            "new-photo",
+            "fixture neutral",
+            base,
+            Some(now.timestamp()),
+        ),
+        &cfg,
+    )
+    .await;
+    assert!(
+        repo.staged_latest_shadow_link_evidence(7003)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::features::new_user_analysis::load_latest_link_evidence(&pool, CHAT, 7003)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let conn = repo.connect().unwrap();
+    // Expired lease is a source fixture fact before handoff, not a bypass
+    // through the observation owner. Pin explicit due ordering on both.
+    let expired = now - chrono::Duration::minutes(1);
+    for (user, retry) in [
+        (7002, now - chrono::Duration::hours(2)),
+        (7003, now - chrono::Duration::hours(1)),
+    ] {
+        sqlx::query("UPDATE telegram_url_shadow_refresh_jobs SET retry_at=$3 WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(user).bind(retry).execute(&pool).await.unwrap();
+        conn.execute("UPDATE telegram_url_shadow_refresh_jobs SET retry_at=?3 WHERE chat_id=?1 AND telegram_user_id=?2",(CHAT,user,time_text(retry))).await.unwrap();
+    }
+    sqlx::query("UPDATE telegram_url_shadow_refresh_jobs SET lease_expires_at=$2 WHERE id=$1")
+        .bind(old_pg.id)
+        .bind(expired)
+        .execute(&pool)
+        .await
+        .unwrap();
+    conn.execute(
+        "UPDATE telegram_url_shadow_refresh_jobs SET lease_expires_at=?2 WHERE id=?1",
+        (old_native.id, time_text(expired)),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    drop(repo);
+    // Prepare the exact observation schema offline, then close these fixture
+    // handles. The ordinary and full writer remain forbidden on this file.
+    for path in [&path, &reference_path, &bad_reference_path] {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_multiprocess_wal(false)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for ddl in [LINK_DDL, LINK_INDEX, NATIVE_SPAM_LABEL_EVENTS_DDL] {
+            conn.execute(ddl, ()).await.unwrap();
+        }
+        conn.execute(derived::NATIVE_URL_SHADOW_OBSERVATIONS_DDL, ())
+            .await
+            .unwrap();
+        conn.execute(derived::NATIVE_URL_SHADOW_OBSERVATIONS_INDEX, ())
+            .await
+            .unwrap();
+    }
+    assert!(
+        TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+            .await
+            .is_err()
+    );
+    let ordinary = turso::Builder::new_local(path.to_str().unwrap())
+        .experimental_multiprocess_wal(false)
+        .build()
+        .await
+        .unwrap();
+    assert!(
+        TursoArchiveRepository::from_database_with_qr_worker(
+            ordinary, CHAT, MSG_FLOOR, EDIT_FLOOR, 0, 0
+        )
+        .await
+        .is_err()
+    );
+    let floors = [MSG_FLOOR, EDIT_FLOOR, 0, 0];
+    // A separate deliberately wrong reference never mutates the good
+    // independent fixture or relies on DROP restoring catalogue state.
+    {
+        let db = turso::Builder::new_local(bad_reference_path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("CREATE TABLE wrong_fixture_schema(x INTEGER)", ())
+            .await
+            .unwrap();
+    }
+    assert!(
+        SyntheticShadowReceipt::seal(&tmp, &bad_reference, &cfg, CHAT, floors, Some(feed.clone()))
+            .await
+            .is_err()
+    );
+    let receipt =
+        SyntheticShadowReceipt::seal(&tmp, &reference, &cfg, CHAT, floors, Some(feed.clone()))
+            .await
+            .unwrap();
+    let mut wrong_cfg = cfg.clone();
+    wrong_cfg.community.instance.id = "wrong-fixture-instance".into();
+    assert!(
+        ShadowMaterializationOwner::open(&receipt, &wrong_cfg)
+            .await
+            .is_err()
+    );
+    assert!(
+        ShadowMaterializationOwner::open(&receipt.wrong_schema_for_test(), &cfg)
+            .await
+            .is_err()
+    );
+    let owner = ShadowMaterializationOwner::open(&receipt, &cfg)
+        .await
+        .unwrap();
+    assert!(
+        ShadowMaterializationOwner::open(&receipt, &cfg)
+            .await
+            .is_err(),
+        "second owner must not acquire lock"
+    );
+    assert!(owner.observation(7002).await.unwrap().is_none());
+    let positive = owner.claim().await.unwrap().unwrap();
+    let pg_positive = url_evidence::claim_next_url_shadow_refresh_job(&pool, &instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(positive.telegram_user_id, 7002);
+    assert_eq!(positive.evidence_revision, old_native.evidence_revision);
+    assert!(positive.lease_generation > old_native.lease_generation);
+    assert_eq!(
+        (
+            positive.telegram_user_id,
+            &positive.evidence_revision,
+            positive.attempts,
+            positive.lease_generation
+        ),
+        (
+            pg_positive.telegram_user_id,
+            &pg_positive.evidence_revision,
+            pg_positive.attempts,
+            pg_positive.lease_generation
+        )
+    );
+    assert!(owner.complete(&old_native, false).await.is_err());
+    assert!(owner.fail(&old_native, "stale").await.is_err());
+    let before = owner.queue_state(&positive).await.unwrap();
+    assert_eq!(before.0, "leased");
+    assert!(
+        owner
+            .complete(&positive, true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("rollback after observation upsert")
+    );
+    assert!(owner.observation(7002).await.unwrap().is_none());
+    assert_eq!(owner.queue_state(&positive).await.unwrap(), before);
+    owner.complete(&positive, false).await.unwrap();
+    crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
+        &pool,
+        &cfg,
+        CHAT,
+        7002,
+        Some(&feed),
+    )
+    .await
+    .unwrap();
+    url_evidence::finish_url_shadow_refresh_job(&pool, &pg_positive, None)
+        .await
+        .unwrap();
+    async fn assert_pg(
+        pool: &PgPool,
+        owner: &ShadowMaterializationOwner<'_>,
+        user: i64,
+    ) -> super::super::derived_workers::shadow_materialization_fixture::FixtureObservation {
+        let pg:(String,i16,Json)=sqlx::query_as("SELECT source_fingerprint::text,shadow_score,evidence FROM telegram_url_shadow_observations WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(user).fetch_one(pool).await.unwrap();
+        let native = owner.observation(user).await.unwrap().unwrap();
+        assert_eq!(
+            (&native.fingerprint, native.score, &native.evidence),
+            (&pg.0, pg.1, &pg.2)
+        );
+        native
+    }
+    let observed_positive = assert_pg(&pool, &owner, 7002).await;
+    assert!(observed_positive.score > 0);
+    assert_eq!(owner.queue_state(&positive).await.unwrap().0, "completed");
+    assert!(
+        owner.complete(&positive, false).await.is_err(),
+        "cannot acknowledge twice"
+    );
+    assert_eq!(
+        owner.observation(7002).await.unwrap().unwrap(),
+        observed_positive
+    );
+    let negative = owner.claim().await.unwrap().unwrap();
+    let pg_negative = url_evidence::claim_next_url_shadow_refresh_job(&pool, &instance)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(negative.telegram_user_id, 7003);
+    assert_eq!(negative.evidence_revision, pg_negative.evidence_revision);
+    owner.complete(&negative, false).await.unwrap();
+    crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
+        &pool,
+        &cfg,
+        CHAT,
+        7003,
+        Some(&feed),
+    )
+    .await
+    .unwrap();
+    url_evidence::finish_url_shadow_refresh_job(&pool, &pg_negative, None)
+        .await
+        .unwrap();
+    let observed_zero = assert_pg(&pool, &owner, 7003).await;
+    assert_eq!(observed_zero.score, 0);
+    assert_eq!(
+        observed_zero.evidence["relationships"]["unique_external_url_count"],
+        0
+    );
+    let positive_final = owner.queue_state(&positive).await.unwrap();
+    let negative_final = owner.queue_state(&negative).await.unwrap();
+    assert_eq!(negative_final.0, "completed");
+    assert!(owner.claim().await.unwrap().is_none());
+    drop(owner);
+    let owner = ShadowMaterializationOwner::open(&receipt, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner.observation(7002).await.unwrap().unwrap(),
+        observed_positive
+    );
+    assert_eq!(
+        owner.observation(7003).await.unwrap().unwrap(),
+        observed_zero
+    );
+    assert_eq!(owner.queue_state(&positive).await.unwrap(), positive_final);
+    assert_eq!(owner.queue_state(&negative).await.unwrap(), negative_final);
+    assert!(owner.complete(&old_native, false).await.is_err());
+    assert!(owner.claim().await.unwrap().is_none());
+    drop(owner);
+    // An outside synthetic source change after owner shutdown invalidates
+    // this frozen receipt before any writable builder can be reopened.
+    {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "UPDATE telegram_messages SET text='fixture tamper' WHERE chat_id=? AND message_id=950",
+            (CHAT,),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        ShadowMaterializationOwner::open(&receipt, &cfg)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+#[cfg(feature = "moderation")]
+async fn staged_native_shadow_mutable_observation_owner_pg_differential() {
+    use super::super::derived_workers::shadow_materialization_fixture::{
+        FIXTURE_DB, MutableShadowFixture, MutableShadowOwner,
+    };
+    use crate::db::telegram::linked_refresh_native::{LINK_DDL, LINK_INDEX};
+    use crate::features::decision_audit::repo::embedded::revocation::prepare_revocation_fixture;
+    use crate::features::url_feeds::{FeedSnapshot, MatchScope};
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    crate::db::migrate(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let reference = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(FIXTURE_DB);
+    for path in [&path, &reference.path().join(FIXTURE_DB)] {
+        prepare_worker(path, true).await;
+        // Same initial exact archive/poll schema preparation as the sealed
+        // observation fixture, before installing the Decision complement.
+        drop(open_worker(path).await);
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .experimental_multiprocess_wal(false)
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for ddl in [
+            LINK_DDL,
+            LINK_INDEX,
+            derived::NATIVE_URL_SHADOW_OBSERVATIONS_DDL,
+            derived::NATIVE_URL_SHADOW_OBSERVATIONS_INDEX,
+        ] {
+            conn.execute(ddl, ()).await.unwrap();
+        }
+        prepare_revocation_fixture(&conn).await.unwrap();
+    }
+    let cfg = worker_cfg();
+    let instance = cfg.community.instance.id.clone();
+    let now = Utc::now();
+    let feed = FeedSnapshot::from_lines(
+        "fixture",
+        "CC0",
+        "mutable-fixture",
+        u64::try_from(now.timestamp()).unwrap(),
+        3600,
+        MatchScope::ExactUrl,
+        "https://example.invalid/positive\nhttps://example.invalid/new",
+    )
+    .unwrap();
+    let fixture = MutableShadowFixture::seal_empty(
+        &tmp,
+        &reference,
+        &cfg,
+        CHAT,
+        [MSG_FLOOR, EDIT_FLOOR, 0, 0],
+        Some(feed.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+            .await
+            .is_err()
+    );
+    let owner = MutableShadowOwner::open(&fixture, &cfg).await.unwrap();
+    assert!(MutableShadowOwner::open(&fixture, &cfg).await.is_err());
+    let make = |unique: &str, caption: &str, edit: Option<i64>| {
+        let mut raw = serde_json::to_value(photo(980, unique, caption, edit)).unwrap();
+        raw["date"] = json!(now.timestamp() - 120);
+        serde_json::from_value::<Message>(raw).unwrap()
+    };
+    let msg = make("old", "https://example.invalid/positive", None);
+    let native = owner.persist(&msg, false).await.unwrap();
+    let pg = save_telegram_message(&pool, &msg, &cfg).await.unwrap();
+    assert_eq!(
+        (native.0.inserted, native.0.applied, native.1),
+        (pg.inserted, pg.applied, false)
+    );
+    let qr = owner.claim_qr().await.unwrap().unwrap();
+    let pqr = url_evidence::claim_next_qr_scan_job(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let urls = [QrUrlEvidence {
+        target: "https://example.invalid/positive".into(),
+        relation: QrUrlRelation::External,
+    }];
+    assert_eq!(
+        owner.complete_qr(&qr, &urls).await.unwrap(),
+        url_evidence::replace_qr_evidence_for_job(&pool, &instance, &pqr, &urls)
+            .await
+            .unwrap()
+    );
+    let first = owner.claim().await.unwrap().unwrap();
+    let pfirst = url_evidence::claim_next_url_shadow_refresh_job(&pool, &instance)
+        .await
+        .unwrap()
+        .unwrap();
+    owner.complete(&first, false).await.unwrap();
+    crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
+        &pool,
+        &cfg,
+        CHAT,
+        7002,
+        Some(&feed),
+    )
+    .await
+    .unwrap();
+    url_evidence::finish_url_shadow_refresh_job(&pool, &pfirst, None)
+        .await
+        .unwrap();
+    let initial = owner.observation(7002).await.unwrap().unwrap();
+    assert!(initial.score > 0);
+    // Real accepted edit after observation, followed by new QR wakeup.
+    let edited = make(
+        "next",
+        "https://example.invalid/new",
+        Some(now.timestamp() - 30),
+    );
+    let native = owner.persist(&edited, false).await.unwrap();
+    let pg = save_edited_telegram_message(&pool, &edited, &cfg)
+        .await
+        .unwrap();
+    assert!(native.0.applied && native.1 && pg.applied);
+    crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
+        &pool,
+        &cfg,
+        CHAT,
+        7002,
+        Some(&feed),
+    )
+    .await
+    .unwrap();
+    let qr = owner.claim_qr().await.unwrap().unwrap();
+    let pqr = url_evidence::claim_next_qr_scan_job(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+    let urls = [QrUrlEvidence {
+        target: "https://example.invalid/new".into(),
+        relation: QrUrlRelation::External,
+    }];
+    assert_eq!(
+        owner.complete_qr(&qr, &urls).await.unwrap(),
+        url_evidence::replace_qr_evidence_for_job(&pool, &instance, &pqr, &urls)
+            .await
+            .unwrap()
+    );
+    let old = owner.claim().await.unwrap().unwrap();
+    let pold = url_evidence::claim_next_url_shadow_refresh_job(&pool, &instance)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = owner.observation(7002).await.unwrap().unwrap();
+    // Archive commit remains accepted when the distinct direct refresh fails.
+    let neutral = make("neutral", "fixture neutral", Some(now.timestamp() - 20));
+    let native = owner.persist(&neutral, true).await.unwrap();
+    let pg = save_edited_telegram_message(&pool, &neutral, &cfg)
+        .await
+        .unwrap();
+    assert!(native.0.applied && !native.1 && pg.applied);
+    assert_eq!(owner.observation(7002).await.unwrap().unwrap(), before);
+    let rejected = owner.persist(&edited, false).await.unwrap();
+    let pg = save_edited_telegram_message(&pool, &edited, &cfg)
+        .await
+        .unwrap();
+    assert!(!rejected.0.applied && !rejected.1 && !pg.applied);
+    assert_eq!(owner.observation(7002).await.unwrap().unwrap(), before);
+    // Direct current refresh does not acknowledge the still claimed wakeup.
+    let neutral = make(
+        "neutral",
+        "fixture neutral again",
+        Some(now.timestamp() - 10),
+    );
+    let native = owner.persist(&neutral, false).await.unwrap();
+    let pg = save_edited_telegram_message(&pool, &neutral, &cfg)
+        .await
+        .unwrap();
+    assert!(native.0.applied && native.1 && pg.applied);
+    crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
+        &pool,
+        &cfg,
+        CHAT,
+        7002,
+        Some(&feed),
+    )
+    .await
+    .unwrap();
+    let zero = owner.observation(7002).await.unwrap().unwrap();
+    assert_eq!(zero.score, 0);
+    assert!(owner.complete(&first, false).await.is_err());
+    assert!(
+        owner
+            .complete(&old, true)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("synthetic claimed refresh rollback")
+    );
+    assert_eq!(owner.observation(7002).await.unwrap().unwrap(), zero);
+    owner.complete(&old, false).await.unwrap();
+    crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
+        &pool,
+        &cfg,
+        CHAT,
+        7002,
+        Some(&feed),
+    )
+    .await
+    .unwrap();
+    url_evidence::finish_url_shadow_refresh_job(&pool, &pold, None)
+        .await
+        .unwrap();
+    let expected:(String,i16,Json)=sqlx::query_as("SELECT source_fingerprint::text,shadow_score,evidence FROM telegram_url_shadow_observations WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(7002_i64).fetch_one(&pool).await.unwrap();
+    let committed = owner.observation(7002).await.unwrap().unwrap();
+    assert_eq!(
+        (&committed.fingerprint, committed.score, &committed.evidence),
+        (&expected.0, expected.1, &expected.2)
+    );
+    assert!(owner.complete(&old, false).await.is_err());
+    drop(owner);
+    let owner = MutableShadowOwner::open(&fixture, &cfg).await.unwrap();
+    assert_eq!(owner.observation(7002).await.unwrap().unwrap(), committed);
+}

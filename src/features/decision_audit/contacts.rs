@@ -14,7 +14,7 @@ enum Target {
     Username(String),
     User(i64, bool),
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactFeatures {
     pub version: String,
     pub total: usize,
@@ -108,7 +108,12 @@ fn targets(text: &str, raw: &Value) -> (Vec<Target>, bool, bool) {
     }
     (result, invalid, false)
 }
-fn classify(author: i64, targets: &[Target], known: &[Known]) -> ContactFeatures {
+fn classify_at(
+    author: i64,
+    targets: &[Target],
+    known: &[Known],
+    now: DateTime<Utc>,
+) -> ContactFeatures {
     let mut f = ContactFeatures {
         version: VERSION.into(),
         ..Default::default()
@@ -149,9 +154,9 @@ fn classify(author: i64, targets: &[Target], known: &[Known]) -> ContactFeatures
             f.known_bots += 1;
             continue;
         }
-        let fresh = p.observed_at.is_some_and(|t| {
-            (0..=86_400).contains(&Utc::now().signed_duration_since(t).num_seconds())
-        });
+        let fresh = p
+            .observed_at
+            .is_some_and(|t| (0..=86_400).contains(&now.signed_duration_since(t).num_seconds()));
         let state = MembershipContext::from_snapshot(
             p.member_status.as_deref(),
             p.is_present,
@@ -217,11 +222,85 @@ pub async fn extract(
            left join telegram_chat_member_snapshots s on s.telegram_user_id=t.telegram_user_id and s.chat_id=$1"#)
             .bind(chat).bind(ids).bind(names).fetch_all(pool).await?
     };
-    let mut f = classify(author, &targets, &known);
+    let mut f = classify_at(author, &targets, &known, Utc::now());
     f.invalid_entities = invalid;
     f.truncated = truncated;
     Ok(f)
 }
+/// Staged native lookup against the exact same-file, already validated identity
+/// and membership tables. No network lookup and no provider payload.
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn extract_native(
+    c: &turso::Connection,
+    chat: i64,
+    author: i64,
+    text: &str,
+    entities: &Value,
+    now: DateTime<Utc>,
+) -> anyhow::Result<ContactFeatures> {
+    let (targets, invalid, truncated) = targets(text, entities);
+    let names: Vec<_> = targets
+        .iter()
+        .filter_map(|t| match t {
+            Target::Username(n) => Some(n.as_str()),
+            _ => None,
+        })
+        .collect();
+    let ids: Vec<_> = targets
+        .iter()
+        .filter_map(|t| match t {
+            Target::User(id, _) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut known = Vec::new();
+    if !targets.is_empty() {
+        let mut rows = c.query("WITH targets AS (SELECT telegram_user_id FROM telegram_user_profiles WHERE telegram_user_id IN (SELECT value FROM json_each(?2)) OR lower(username) IN (SELECT value FROM json_each(?3)) UNION SELECT value FROM json_each(?2))
+            SELECT t.telegram_user_id,p.username,coalesce(p.is_bot,0),u.message_count,
+            coalesce(s.status,u.member_status),coalesce(s.is_present,u.is_present),u.membership_first_confirmed_at IS NOT NULL,
+            coalesce(s.observed_at,u.member_observed_at)
+            FROM targets t LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=t.telegram_user_id LEFT JOIN telegram_chat_users u ON u.telegram_user_id=t.telegram_user_id AND u.chat_id=?1 LEFT JOIN telegram_chat_member_snapshots s ON s.telegram_user_id=t.telegram_user_id AND s.chat_id=?1",
+            turso::params![chat,serde_json::to_string(&ids)?,serde_json::to_string(&names)?]).await?;
+        while let Some(row) = rows.next().await? {
+            let time = row
+                .get::<Option<String>>(7)?
+                .map(|s| {
+                    crate::db::turso_time::parse_canonical_timestamp(&s)
+                        .ok_or_else(|| anyhow::anyhow!("invalid native contact timestamp"))
+                })
+                .transpose()?;
+            let is_bot = row.get::<i64>(2)?;
+            let present = row.get::<Option<i64>>(5)?;
+            let confirmed = row.get::<i64>(6)?;
+            anyhow::ensure!(
+                [0, 1].contains(&is_bot)
+                    && present.is_none_or(|v| [0, 1].contains(&v))
+                    && [0, 1].contains(&confirmed),
+                "invalid native contact membership"
+            );
+            known.push(Known {
+                telegram_user_id: row.get(0)?,
+                username: row.get(1)?,
+                is_bot: is_bot == 1,
+                message_count: row.get(3)?,
+                member_status: row.get(4)?,
+                is_present: present.map(|v| v == 1),
+                membership_confirmed: confirmed == 1,
+                observed_at: time,
+            });
+        }
+    }
+    let mut f = classify_at(author, &targets, &known, now);
+    f.invalid_entities = invalid;
+    f.truncated = truncated;
+    Ok(f)
+}
+
+#[cfg(test)]
+fn classify(author: i64, targets: &[Target], known: &[Known]) -> ContactFeatures {
+    classify_at(author, targets, known, Utc::now())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

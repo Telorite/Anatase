@@ -35,18 +35,23 @@ mod audit_materializer;
 mod audit_planner;
 mod audit_snapshot;
 pub(crate) mod profile_context;
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) mod shadow_context_native;
 use profile_context::looks_like_feminine_first_name;
 
+#[cfg(any(test, feature = "turso-ops"))]
+pub(crate) use audit_fingerprint::link_target_fingerprint;
 use audit_fingerprint::{
-    FingerprintCalculator, has_long_first_comment, load_latest_link_evidence,
-    load_latest_long_message_evidence,
+    FingerprintCalculator, has_long_first_comment, load_latest_long_message_evidence,
 };
 #[cfg(test)]
 use audit_fingerprint::{
-    audit_trigger_fingerprint, hex_digest, link_target_fingerprint,
-    project_unified_user_audit_material_revision, project_unified_user_audit_snapshot,
+    audit_trigger_fingerprint, hex_digest, project_unified_user_audit_material_revision,
+    project_unified_user_audit_snapshot,
 };
-pub(crate) use audit_fingerprint::{bounded_audit_text, bounded_audit_text_with_limit};
+pub(crate) use audit_fingerprint::{
+    bounded_audit_text, bounded_audit_text_with_limit, load_latest_link_evidence,
+};
 #[cfg(test)]
 use audit_materializer::best_effort_profile_photo_dc;
 use audit_materializer::save_audit_in_transaction;
@@ -454,30 +459,56 @@ async fn refresh_url_shadow_observation_from_links_locked(
         deterministic_campaign_from_features(&features).is_some()
             || features.personal_channel_has_adult_links
     });
-    let analysis = crate::features::url_shadow_projection::UrlShadowProjection::project(
+    let observation = project_link_shadow_observation(
+        &latest_link_evidence,
         &relationships,
         promotional_content,
-    );
-    let source_fingerprint = FingerprintCalculator::digest(&serde_json::to_vec(&(
-        "url-shadow-links-v2",
-        latest_link_evidence,
-        relationships["feed_snapshot"]["revision"].clone(),
-        relationships.clone(),
-        promotional_content,
-    ))?);
+    )?;
     let mut tx = pool.begin().await?;
     record_url_shadow_observation_in_transaction(
         &mut tx,
         chat_id,
         telegram_user_id,
-        &source_fingerprint,
-        analysis.suggested_delta,
+        &observation.source_fingerprint,
+        observation.shadow_score,
         &relationships,
-        &serde_json::to_value(&analysis)?,
+        &observation.analysis,
     )
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Exact output half of the URL-link refresh. Inputs must come from the
+/// real per-user source loaders; this function is not a completion receipt
+/// and cannot authorize a native worker to acknowledge an incomplete job.
+pub(crate) struct LinkShadowObservation {
+    pub(crate) source_fingerprint: String,
+    pub(crate) shadow_score: i16,
+    pub(crate) analysis: Value,
+}
+
+pub(crate) fn project_link_shadow_observation(
+    latest_link_evidence: &Option<(i32, Option<String>)>,
+    relationships: &Value,
+    promotional_content: bool,
+) -> anyhow::Result<LinkShadowObservation> {
+    let analysis = crate::features::url_shadow_projection::UrlShadowProjection::project(
+        relationships,
+        promotional_content,
+    );
+    let source_fingerprint = FingerprintCalculator::digest(&serde_json::to_vec(&(
+        "url-shadow-links-v2",
+        latest_link_evidence,
+        &relationships["feed_snapshot"]["revision"],
+        relationships,
+        promotional_content,
+    ))?);
+    Ok(LinkShadowObservation {
+        source_fingerprint,
+        shadow_score: analysis.suggested_delta,
+        analysis: serde_json::to_value(&analysis)?,
+    })
 }
 
 #[cfg(test)]
@@ -488,6 +519,52 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use teloxide_antispam::signals::analyze_new_or_low_activity_user;
+
+    #[test]
+    fn link_shadow_output_preserves_exact_refresh_fingerprint_and_zero_projection() {
+        let link = Some((
+            71,
+            Some(link_target_fingerprint(
+                Some("fixture"),
+                vec!["a".repeat(64)],
+            )),
+        ));
+        let empty = None;
+        let positive = json!({"unique_external_url_count": 1,"verified_threat_feed_hit": true,"feed_snapshot":{"revision":"synthetic-a"}});
+        let changed = json!({"unique_external_url_count": 1,"verified_threat_feed_hit": true,"feed_snapshot":{"revision":"synthetic-b"}});
+        let zero = json!({"unique_external_url_count": 0,"verified_threat_feed_hit": false,"feed_snapshot": null});
+        let mut digests = std::collections::BTreeSet::new();
+        for (latest, relationships, promo) in [
+            (&link, &positive, false),
+            (&link, &positive, true),
+            (&link, &changed, false),
+            (&empty, &positive, false),
+            (&empty, &zero, false),
+        ] {
+            let old = FingerprintCalculator::digest(
+                &serde_json::to_vec(&(
+                    "url-shadow-links-v2",
+                    latest.clone(),
+                    relationships["feed_snapshot"]["revision"].clone(),
+                    relationships.clone(),
+                    promo,
+                ))
+                .unwrap(),
+            );
+            let output = project_link_shadow_observation(latest, relationships, promo).unwrap();
+            let expected = crate::features::url_shadow_projection::UrlShadowProjection::project(
+                relationships,
+                promo,
+            );
+            assert_eq!(output.source_fingerprint, old);
+            assert_eq!(output.shadow_score, expected.suggested_delta);
+            assert_eq!(output.analysis, serde_json::to_value(expected).unwrap());
+            assert!(digests.insert(output.source_fingerprint));
+        }
+        let cleared = project_link_shadow_observation(&empty, &zero, false).unwrap();
+        assert_eq!(cleared.shadow_score, 0);
+        assert!(cleared.analysis["signals"].as_array().unwrap().is_empty());
+    }
 
     #[tokio::test]
     #[ignore = "requires a disposable migrated PostgreSQL database"]

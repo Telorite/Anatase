@@ -1,3 +1,5 @@
+#[cfg(all(feature = "turso-origin-audit", unix))]
+use anyhow::Context;
 use std::{
     collections::HashSet,
     sync::{
@@ -60,6 +62,10 @@ pub struct ProfileRefreshQueue {
     sender: mpsc::Sender<ProfileRefreshJob>,
     queued_jobs: Arc<Mutex<HashSet<(i64, i64)>>>,
     full_events: Arc<AtomicU64>,
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    selected_owner: Option<Arc<crate::db::telegram::profile_refresh_native::AuditedProfileProbe>>,
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    selected_recovery_claimed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -80,8 +86,17 @@ impl ProfileRefreshQueue {
             sender,
             queued_jobs: Arc::new(Mutex::new(HashSet::new())),
             full_events: Arc::new(AtomicU64::new(0)),
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            selected_owner: None,
+            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            selected_recovery_claimed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         (queue, Arc::new(tokio::sync::Mutex::new(receiver)))
+    }
+
+    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) fn selected_startup_live(&self) -> bool {
+        !self.sender.is_closed()
     }
 
     pub fn try_enqueue(&self, chat_id: i64, user_id: i64) -> ProfileRefreshEnqueueResult {
@@ -132,14 +147,41 @@ pub fn spawn_profile_refresh_workers(
         tokio::sync::RwLock<Option<Arc<FeedSnapshot>>>,
     >,
 ) -> ProfileRefreshQueue {
-    let (queue, receiver) = ProfileRefreshQueue::new(PROFILE_REFRESH_QUEUE_CAPACITY);
-
-    for worker_index in 0..config.profile_refresh_concurrency {
+    let concurrency = config.profile_refresh_concurrency;
+    spawn_profile_queue(supervisor, concurrency, move |job| {
         let bot = bot.clone();
         let pool = pool.clone();
-        let config = Arc::clone(&config);
+        let config = config.clone();
         #[cfg(feature = "moderation")]
         let url_feed_snapshot = url_feed_snapshot.clone();
+        async move {
+            process_profile_refresh_job(
+                &bot,
+                &pool,
+                &config,
+                #[cfg(feature = "moderation")]
+                url_feed_snapshot,
+                job,
+            )
+            .await;
+        }
+    })
+}
+
+/// Both native and PG queues share the exact bounded coalescing intake,
+/// worker registration, shutdown drain and mark-completed loop.
+fn spawn_profile_queue<F, Fut>(
+    supervisor: &mut WorkerSupervisor,
+    concurrency: usize,
+    process: F,
+) -> ProfileRefreshQueue
+where
+    F: Fn(ProfileRefreshJob) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (queue, receiver) = ProfileRefreshQueue::new(PROFILE_REFRESH_QUEUE_CAPACITY);
+    for worker_index in 0..concurrency {
+        let process = process.clone();
         let queue = queue.clone();
         let receiver = receiver.clone();
         supervisor.spawn(WorkerId::ProfileRefresh, move |mut shutdown| async move {
@@ -147,22 +189,409 @@ pub fn spawn_profile_refresh_workers(
             while let Some(job) =
                 next_profile_refresh_job(&receiver, &mut shutdown, &mut draining).await
             {
-                process_profile_refresh_job(
-                    &bot,
-                    &pool,
-                    &config,
-                    #[cfg(feature = "moderation")]
-                    url_feed_snapshot.clone(),
-                    job,
-                )
-                .await;
+                process(job).await;
                 queue.mark_completed(job);
             }
             tracing::warn!(worker_index, "profile refresh queue worker stopped");
         });
     }
-
     queue
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn require_selected_profile_queue(
+    state: &crate::state::AppState,
+    queue: &ProfileRefreshQueue,
+) -> anyhow::Result<bool> {
+    let repo = state.archive_ingress.staged_profile_worker(
+        &state.inbox,
+        state.archive_bot_id,
+        &state.config,
+    )?;
+    match repo {
+        Some(repo) => {
+            anyhow::ensure!(
+                queue
+                    .selected_owner
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, &repo)),
+                "native profile queue is not bound to selected owner"
+            );
+            Ok(true)
+        }
+        None => {
+            anyhow::ensure!(
+                queue.selected_owner.is_none(),
+                "unexpected native profile queue"
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// A private selected recovery page is an accelerator only; durable work is
+/// derived from the exact scoped archive/profile predicate, not moderation's
+/// audit intent table. No provider call in this phase.
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SelectedProfileRecoveryPage {
+    pub(crate) next_after: i64,
+    pub(crate) scanned: usize,
+    pub(crate) queued: usize,
+    pub(crate) coalesced: usize,
+    pub(crate) full: bool,
+}
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn recover_selected_profile_page(
+    state: &crate::state::AppState,
+    queue: &ProfileRefreshQueue,
+    after: i64,
+    limit: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<SelectedProfileRecoveryPage> {
+    anyhow::ensure!(
+        require_selected_profile_queue(state, queue)? && queue.selected_startup_live(),
+        "selected profile recovery requires live exact owner queue"
+    );
+    let repo = state
+        .archive_ingress
+        .staged_profile_worker(&state.inbox, state.archive_bot_id, &state.config)?
+        .ok_or_else(|| anyhow::anyhow!("missing selected profile recovery owner"))?;
+    let page = {
+        let _archive = state
+            .archive_ingress
+            .delivery_guard(&state.inbox, state.archive_bot_id)
+            .await?;
+        repo.recovery_page(after, limit, now).await?
+    };
+    enqueue_recovery_page(queue, repo.scope_chat(), after, limit, page)
+}
+
+/// Shared original bounded persisted-author recovery queue logic. Every
+/// actual caller first owns its independently verified source page; the
+/// queue is an accelerator, not a second durable ledger or owner.
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
+fn enqueue_recovery_page(
+    queue: &ProfileRefreshQueue,
+    chat: i64,
+    after: i64,
+    limit: usize,
+    page: Vec<(i64, bool)>,
+) -> anyhow::Result<SelectedProfileRecoveryPage> {
+    let mut report = SelectedProfileRecoveryPage {
+        next_after: after,
+        scanned: page.len(),
+        queued: 0,
+        coalesced: 0,
+        full: false,
+    };
+    for (user, due) in page {
+        anyhow::ensure!(
+            !queue.sender.is_closed(),
+            "selected profile recovery queue closed"
+        );
+        if due {
+            match queue.try_enqueue(chat, user) {
+                ProfileRefreshEnqueueResult::Queued => report.queued += 1,
+                ProfileRefreshEnqueueResult::Coalesced => report.coalesced += 1,
+                ProfileRefreshEnqueueResult::Full => {
+                    report.full = true;
+                    break;
+                }
+                ProfileRefreshEnqueueResult::Closed => {
+                    anyhow::bail!("selected profile recovery queue closed")
+                }
+            }
+        }
+        // Do not advance past the rejected Full row. The next interval has
+        // to retry it, and an owner reopen starts from the beginning.
+        report.next_after = user;
+    }
+    anyhow::ensure!(
+        !queue.sender.is_closed(),
+        "selected profile recovery queue closed"
+    );
+    if !report.full && report.scanned < limit {
+        report.next_after = 0;
+    }
+    Ok(report)
+}
+
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) struct ActualProfileRecoveryJob {
+    queue: ProfileRefreshQueue,
+    job: ProfileRefreshJob,
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualProfileRecoveryJob {
+    pub(crate) fn user(&self) -> i64 {
+        self.job.user_id
+    }
+    pub(crate) fn chat(&self) -> i64 {
+        self.job.chat_id
+    }
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'static, ()> {
+        profile_refresh_gate(self.job.user_id).lock().await
+    }
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl Drop for ActualProfileRecoveryJob {
+    fn drop(&mut self) {
+        self.queue.mark_completed(self.job);
+    }
+}
+/// One bounded real recovery/queue step for the sealed authored synthetic
+/// owner. Same queue and Full/coalesced semantics as existing selected worker;
+/// no ordinary worker registration or profile route.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) async fn actual_profile_recovery_job(
+    chat: i64,
+    page: Vec<(i64, bool)>,
+) -> anyhow::Result<ActualProfileRecoveryJob> {
+    let first = page
+        .iter()
+        .find(|(_, due)| *due)
+        .map(|(id, _)| *id)
+        .ok_or_else(|| anyhow::anyhow!("no actual authored due profile"))?;
+    anyhow::ensure!(
+        !page.is_empty() && page.len() <= 256 && page.windows(2).all(|w| w[0].0 < w[1].0),
+        "invalid actual recovery page"
+    );
+    let expected_full = page.iter().filter(|(_, due)| *due).count() > 1;
+    let expected_cursor = if expected_full {
+        let second = page
+            .iter()
+            .filter(|(_, due)| *due)
+            .nth(1)
+            .map(|(id, _)| *id)
+            .context("missing second due profile")?;
+        page.iter()
+            .take_while(|(id, _)| *id < second)
+            .last()
+            .map(|(id, _)| *id)
+            .context("missing previous recovery cursor")?
+    } else if page.len() == 256 {
+        page.last().map(|(id, _)| *id).unwrap_or_default()
+    } else {
+        0
+    };
+    let (queue, receiver) = ProfileRefreshQueue::new(1);
+    let report = enqueue_recovery_page(&queue, chat, 0, 256, page)?;
+    anyhow::ensure!(
+        report.queued == 1
+            && report.full == expected_full
+            && report.next_after == expected_cursor
+            && queue.full_events() == u64::from(expected_full),
+        "actual bounded profile recovery differs"
+    );
+    let (shutdown_tx, mut shutdown) = tokio::sync::watch::channel(false);
+    let mut draining = false;
+    let job = next_profile_refresh_job(&receiver, &mut shutdown, &mut draining)
+        .await
+        .context("actual recovery queue closed")?;
+    anyhow::ensure!(
+        job.user_id == first
+            && job.chat_id == chat
+            && queue.try_enqueue(chat, job.user_id) == ProfileRefreshEnqueueResult::Coalesced,
+        "actual recovery queue lost exact first due job"
+    );
+    drop(shutdown_tx);
+    drop(receiver);
+    Ok(ActualProfileRecoveryJob { queue, job })
+}
+
+/// Explicit selected-only worker, separate from ordinary PG audit intent
+/// reconciler and from older selected lane compositions until registered.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn spawn_selected_staged_profile_recovery<F>(
+    supervisor: &mut WorkerSupervisor,
+    state: &crate::state::AppState,
+    queue: &ProfileRefreshQueue,
+    period: std::time::Duration,
+    limit: usize,
+    clock: F,
+) -> anyhow::Result<()>
+where
+    F: Fn() -> chrono::DateTime<chrono::Utc> + Clone + Send + Sync + 'static,
+{
+    anyhow::ensure!(
+        require_selected_profile_queue(state, queue)?
+            && queue.selected_startup_live()
+            && !period.is_zero()
+            && (1..=256).contains(&limit),
+        "unqualified selected profile recovery registration"
+    );
+    anyhow::ensure!(
+        supervisor.registered_count(WorkerId::ProfileRefreshReconciler) == 0
+            && queue
+                .selected_recovery_claimed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+        "selected profile recovery already registered"
+    );
+    let state = state.clone();
+    let queue = queue.clone();
+    supervisor.spawn(WorkerId::ProfileRefreshReconciler,move |shutdown| async move {
+        let cursor=Arc::new(std::sync::atomic::AtomicI64::new(0));
+        crate::features::jobs::worker::run_interval_worker(WorkerId::ProfileRefreshReconciler,shutdown,period,true,false,move || {
+            let state=state.clone();let queue=queue.clone();let cursor=cursor.clone();let now=clock();
+            async move {let after=cursor.load(Ordering::Acquire);match recover_selected_profile_page(&state,&queue,after,limit,now).await {Ok(report)=>{cursor.store(report.next_after,Ordering::Release);None},Err(err)=>{tracing::warn!(%err,"selected persisted profile recovery unavailable");Some("selected_profile_recovery_failed")}}}
+        }).await;
+    });
+    Ok(())
+}
+/// Deterministic saturation seam: same actual bounded queue implementation
+/// and same selected owner, but no consumer until the test explicitly drains.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn selected_profile_recovery_queue_fixture(
+    state: &crate::state::AppState,
+    capacity: usize,
+) -> anyhow::Result<(
+    ProfileRefreshQueue,
+    Arc<tokio::sync::Mutex<mpsc::Receiver<ProfileRefreshJob>>>,
+)> {
+    anyhow::ensure!(capacity > 0, "fixture capacity must be positive");
+    let repo = state
+        .archive_ingress
+        .staged_profile_worker(&state.inbox, state.archive_bot_id, &state.config)?
+        .ok_or_else(|| anyhow::anyhow!("missing selected profile recovery owner"))?;
+    let (mut queue, rx) = ProfileRefreshQueue::new(capacity);
+    queue.selected_owner = Some(repo);
+    Ok((queue, rx))
+}
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn drain_selected_profile_recovery_fixture(
+    queue: &ProfileRefreshQueue,
+    rx: &Arc<tokio::sync::Mutex<mpsc::Receiver<ProfileRefreshJob>>>,
+) -> Option<(i64, i64)> {
+    let job = rx.lock().await.try_recv().ok()?;
+    queue.mark_completed(job);
+    Some((job.chat_id, job.user_id))
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn validate_selected_profile_registration(
+    bot: &Bot,
+    state: &crate::state::AppState,
+) -> anyhow::Result<Arc<crate::db::telegram::profile_refresh_native::AuditedProfileProbe>> {
+    let repo = state
+        .archive_ingress
+        .staged_profile_worker(&state.inbox, state.archive_bot_id, &state.config)?
+        .ok_or_else(|| anyhow::anyhow!("missing exact composed profile owner"))?;
+    let url = bot.api_url();
+    anyhow::ensure!(
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "profile qualification requires local Telegram transport"
+    );
+    anyhow::ensure!(
+        !state.config.new_user_audit_enabled
+            && !state.config.avatar_embeddings_enabled
+            && !state.config.community.moderation.decision.enabled
+            && state.config.profile_refresh_concurrency > 0,
+        "unqualified profile audit/avatar worker"
+    );
+    Ok(repo)
+}
+
+/// Irrevocable selected queue claim. The same sealed owner binding can be
+/// consumed only once, after startup observations and before workers spawn.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) struct SelectedProfileRegistration {
+    repo: Arc<crate::db::telegram::profile_refresh_native::AuditedProfileProbe>,
+    bot: Bot,
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+impl SelectedProfileRegistration {
+    pub(crate) fn claim(bot: Bot, state: &crate::state::AppState) -> anyhow::Result<Self> {
+        let repo = validate_selected_profile_registration(&bot, state)?;
+        repo.claim_selected_queue()?;
+        Ok(Self { repo, bot })
+    }
+
+    pub(crate) fn spawn(
+        self,
+        supervisor: &mut WorkerSupervisor,
+        state: &crate::state::AppState,
+    ) -> anyhow::Result<ProfileRefreshQueue> {
+        let Self { repo, bot } = self;
+        anyhow::ensure!(
+            Arc::ptr_eq(&repo, &validate_selected_profile_registration(&bot, state)?),
+            "selected profile claim owner changed"
+        );
+        let worker = repo.clone();
+        let state = state.clone();
+        let concurrency = state.config.profile_refresh_concurrency;
+        let mut queue = spawn_profile_queue(supervisor, concurrency, move |job| {
+            let repo = worker.clone();
+            let bot = bot.clone();
+            let state = state.clone();
+            async move {
+                if let Err(err) = process_selected_profile_job(&repo, &bot, &state, job).await {
+                    tracing::warn!(%err,user_id=job.user_id,"selected profile refresh unavailable");
+                }
+            }
+        });
+        queue.selected_owner = Some(repo);
+        Ok(queue)
+    }
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn spawn_selected_staged_profile_refresh_workers(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    state: &crate::state::AppState,
+) -> anyhow::Result<ProfileRefreshQueue> {
+    SelectedProfileRegistration::claim(bot, state)?.spawn(supervisor, state)
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+async fn process_selected_profile_job(
+    repo: &crate::db::telegram::profile_refresh_native::AuditedProfileProbe,
+    bot: &Bot,
+    state: &crate::state::AppState,
+    job: ProfileRefreshJob,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(job.chat_id == repo.scope_chat(), "out-of-scope profile job");
+    let _gate = profile_refresh_gate(job.user_id).lock().await;
+    // Serialize only the short database phases against the same archive
+    // delivery owner. Never retain the shared gate across Telegram I/O.
+    let token = {
+        let _archive = state
+            .archive_ingress
+            .delivery_guard(&state.inbox, state.archive_bot_id)
+            .await?;
+        repo.begin(job.user_id, chrono::Utc::now()).await?
+    };
+    let Some(token) = token else { return Ok(()) };
+    let result =
+        crate::features::user_profiles::service::fetch_selected_profile_details(bot, job.user_id)
+            .await;
+    let _archive = state
+        .archive_ingress
+        .delivery_guard(&state.inbox, state.archive_bot_id)
+        .await?;
+    match result {
+        Ok(details) => repo.finish(token, details, chrono::Utc::now()).await,
+        Err(err)
+            if err
+                .is::<crate::features::user_profiles::service::SelectedProfileIdentityMismatch>(
+                ) =>
+        {
+            Err(err)
+        }
+        Err(err) => repo.fail(token, &err.to_string(), chrono::Utc::now()).await,
+    }
 }
 
 #[cfg(feature = "moderation")]

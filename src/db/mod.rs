@@ -3,10 +3,45 @@ use std::collections::HashSet;
 
 pub mod inbox;
 pub mod membership;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod native_decision_change;
+#[cfg(feature = "turso-origin-audit")]
+mod native_import_origin;
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) use native_import_origin::{
+    ActualCommittedDispatch, ActualFull66RevisionSource, ActualHealthArchiveRequest,
+    ActualMembershipOperation, ActualProfileOperation, ActualSyntheticRuntimeOwner,
+    MockRuntimeAdmission, RetainedSyntheticRequest, commit_actual_synthetic_observation,
+};
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub use native_import_origin::{
+    admit_prepared_genesis_from_file, build_prepared_index_from_file,
+    inspect_initial_context_from_file, mock_runtime_admit_from_file,
+    mock_runtime_plain_final_from_file, mock_runtime_plain_from_file,
+    prepare_consumed_initial_from_file, verify_initialized_owner_from_file,
+};
+#[cfg(feature = "turso-ops")]
+pub mod native_stage;
+#[cfg(feature = "turso-ops")]
+mod personal_reactions;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod personal_words;
 pub mod polls;
+#[cfg(all(
+    unix,
+    any(
+        feature = "turso-origin-audit",
+        all(test, feature = "turso-ops", feature = "search-turso")
+    )
+))]
+pub(crate) mod private_owner_lock;
 pub mod telegram;
 #[cfg(feature = "turso-ops")]
+pub(crate) mod turso_native;
+#[cfg(feature = "turso-ops")]
 pub mod turso_ops;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod turso_time;
 pub mod url_evidence;
 pub mod username_aliases;
 

@@ -17,6 +17,27 @@ pub enum InboxDecision {
     AlreadyDone,
 }
 
+/// Commit-confirmed storage state only; deliberately not an InboxDecision
+/// (which authorizes actual processing). No attempt or claim is consumed.
+#[cfg(feature = "turso-ops")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Preadmission {
+    InsertedPending,
+    ExistingPending,
+    ExistingTerminal,
+}
+
+/// Shared canonical wire serialization for native durable intake. Preserve
+/// serde's existing typed Update -> Value -> compact JSON representation.
+#[cfg(feature = "turso-ops")]
+pub(crate) fn canonical_inbox_update(
+    update: &teloxide::types::Update,
+) -> anyhow::Result<(serde_json::Value, String)> {
+    let canonical = serde_json::to_value(update)?;
+    let payload = serde_json::to_string(&canonical)?;
+    Ok((canonical, payload))
+}
+
 pub async fn record_update(
     pool: &PgPool,
     bot_id: i64,
@@ -166,6 +187,179 @@ pub async fn prune_done(pool: &PgPool, retention_days: i64) -> anyhow::Result<u6
     .await?;
     Ok(result.rows_affected() + dead.rows_affected())
 }
+
+/// Opaque authored-synthetic actual inbox binding. Generic inbox methods
+/// cannot operate on this mode: only the retained owner's observed intake
+/// transaction and checkpoint can record/claim/terminalize its receipts.
+/// The wrapper is public solely because InboxStore is public; fields and
+/// constructor are crate-private, and it exposes no database or authority.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+#[derive(Clone)]
+pub struct ActualReceiptInboxBinding {
+    inner: std::sync::Arc<ActualReceiptInboxInner>,
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+struct ActualReceiptInboxInner {
+    owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+    config: std::sync::Arc<crate::config::Config>,
+    bot: i64,
+    chat: i64,
+}
+#[cfg(all(feature = "turso-origin-audit", unix))]
+impl ActualReceiptInboxBinding {
+    pub(crate) fn new(
+        owner: std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner>,
+        config: std::sync::Arc<crate::config::Config>,
+    ) -> anyhow::Result<Self> {
+        let (bot, chat) = owner.verify_state_binding(&config)?;
+        anyhow::ensure!(
+            bot > 0 && chat < 0 && config.managed_chat_ids().eq([chat]),
+            "actual synthetic state owner scope mismatch"
+        );
+        Ok(Self {
+            inner: std::sync::Arc::new(ActualReceiptInboxInner {
+                owner,
+                config,
+                bot,
+                chat,
+            }),
+        })
+    }
+
+    pub(crate) fn bot(&self) -> i64 {
+        self.inner.bot
+    }
+
+    pub(crate) fn matches(&self, other: &Self, bot: Option<i64>) -> bool {
+        bot == Some(self.inner.bot) && std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(crate) fn require_config(&self, config: &crate::config::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::ptr::eq(config, self.inner.config.as_ref())
+                && config.managed_chat_ids().eq([self.inner.chat]),
+            "actual synthetic state configuration changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn owner(&self) -> &std::sync::Arc<crate::db::ActualSyntheticRuntimeOwner> {
+        &self.inner.owner
+    }
+}
+
+/// Runtime seam for the actual Telegram ingress, replay and retention paths.
+/// The application still constructs PostgreSQL by default. A staged caller
+/// can inject Turso explicitly; a missing backend never falls back to PG.
+#[derive(Clone)]
+pub enum InboxStore {
+    Postgres(PgPool),
+    #[cfg(feature = "turso-ops")]
+    Turso(std::sync::Arc<TursoInbox>),
+    #[cfg(all(feature = "turso-origin-audit", unix))]
+    ActualReceipt(ActualReceiptInboxBinding),
+}
+
+impl InboxStore {
+    pub async fn record_update(
+        &self,
+        bot: i64,
+        update: i64,
+        kind: &str,
+        payload: serde_json::Value,
+    ) -> anyhow::Result<InboxDecision> {
+        match self {
+            Self::Postgres(pool) => record_update(pool, bot, update, kind, payload).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.record_update(bot, update, kind, payload).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualReceipt(_) => {
+                anyhow::bail!("actual receipt owner refuses generic inbox operation")
+            }
+        }
+    }
+
+    pub async fn mark_done(&self, bot: i64, update: i64) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(pool) => mark_done(pool, bot, update).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.mark_done(bot, update).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualReceipt(_) => {
+                anyhow::bail!("actual receipt owner refuses generic inbox operation")
+            }
+        }
+    }
+
+    pub async fn record_failure(
+        &self,
+        bot: i64,
+        update: i64,
+        error_class: &str,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(pool) => record_failure(pool, bot, update, error_class).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.record_failure(bot, update, error_class).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualReceipt(_) => {
+                anyhow::bail!("actual receipt owner refuses generic inbox operation")
+            }
+        }
+    }
+
+    pub async fn pending_updates(
+        &self,
+        bot: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<PendingUpdate>> {
+        match self {
+            Self::Postgres(pool) => pending_updates(pool, bot, limit).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.pending_updates(bot, limit).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualReceipt(_) => {
+                anyhow::bail!("actual receipt owner refuses generic inbox operation")
+            }
+        }
+    }
+
+    pub async fn prune_done(&self, retention_days: i64) -> anyhow::Result<u64> {
+        match self {
+            Self::Postgres(pool) => prune_done(pool, retention_days).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Turso(engine) => engine.prune_done(retention_days).await,
+            #[cfg(all(feature = "turso-origin-audit", unix))]
+            Self::ActualReceipt(_) => {
+                anyhow::bail!("actual receipt owner refuses generic inbox operation")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+mod embedded;
+#[cfg(any(all(test, feature = "turso-ops"), feature = "turso-origin-audit"))]
+pub(crate) mod receipt_schema;
+#[cfg(feature = "turso-ops")]
+pub use embedded::TursoInbox;
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "voice",
+    feature = "ask"
+))]
+pub(crate) use embedded::claim_stage::StatsReceiptCheckpoint;
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) use embedded::claim_stage::{
+    Claim, TextClaimStage, selected_ingress_objects, selected_v9_objects, selected_v10_objects,
+    selected_v11_objects, selected_v12_objects,
+};
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) use embedded::claim_stage::{
+    LegacyInbox, ReceiptCheckpoint, selected_legacy_source_fixture,
+};
 
 #[cfg(test)]
 mod tests {

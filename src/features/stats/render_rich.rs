@@ -546,6 +546,7 @@ pub fn user_stats(
                 )
             ],
         ]),
+        strings.details_extra,
         table_no_header(&[
             vec![
                 strings.first_message.into(),
@@ -571,7 +572,6 @@ pub fn user_stats(
             ],
             vec![strings.frequent_words.into(), top_words],
         ]),
-        strings.details_extra,
     )
 }
 
@@ -776,6 +776,12 @@ mod tests {
 
         assert!(report.contains("Артём"));
         assert!(!report.contains("<img"));
+        assert!(report.contains(&format!(
+            "<details><summary>{}</summary><table bordered striped>",
+            StatsStrings::russian().details_extra
+        )));
+        assert!(!report.contains("<summary><table"));
+
         data.observed_at = chrono::DateTime::from_timestamp(1795523640, 0);
         data.first_seen_at = chrono::DateTime::from_timestamp(1795523601, 0);
         data.last_seen_at = chrono::DateTime::from_timestamp(1795523650, 0);

@@ -526,3 +526,6 @@ mod operator_managed_tests {
         assert!(std::fs::symlink_metadata(sidecar).unwrap().is_symlink());
     }
 }
+
+#[cfg(all(test, feature = "turso-ops", feature = "moderation"))]
+mod native_snapshot_tests;

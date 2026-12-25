@@ -1,0 +1,23 @@
+[package]
+name = "anatase-turso-migration-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Unpublished shared implementation for local Anatase migration verification and CLI."
+
+[lib]
+path = "../../tools/turso-migration/src/shared_lib.rs"
+
+[dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false }
+tempfile = "3"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "chrono"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false }
+turso_ast = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false }
+turso_parser = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false }

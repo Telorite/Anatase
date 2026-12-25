@@ -1,0 +1,1487 @@
+//! Explicit staged PostHistory worker repository. Exact source-authored
+//! schema shared with the first-comment writer, never an observed-DDL
+//! allowlist, and one selected source owner. No production selector yet.
+use super::*;
+use crate::db::{
+    turso_native::{norm_ddl, require_native_identity},
+    turso_time::{canonical_timestamp, parse_canonical_timestamp},
+};
+use anyhow::{Context, ensure};
+use chrono::{DateTime, Utc};
+use std::{collections::BTreeSet, sync::Arc};
+use tokio::sync::Mutex;
+use turso::{Connection, Value as SqlValue, params_from_iter, transaction::TransactionBehavior};
+
+const SCHEMA: &str = include_str!("../../first_comment/repo/native_schema.sql");
+const TABLES: &[&str] = &["post_comment_jobs", "post_history_entries"];
+
+struct Object {
+    table: String,
+    name: String,
+    kind: &'static str,
+    sql: String,
+}
+fn objects() -> anyhow::Result<Vec<Object>> {
+    let source = SCHEMA
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut result = Vec::new();
+    for statement in source.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let t = norm_ddl(statement);
+        let (kind, idx) = match t.get(1).map(String::as_str) {
+            Some("table") => ("table", 2),
+            Some("index") => ("index", 2),
+            Some("unique") if t.get(2).is_some_and(|s| s == "index") => ("index", 3),
+            _ => anyhow::bail!("unexpected authored history DDL"),
+        };
+        let name = t.get(idx).context("missing authored object")?;
+        let table = if kind == "table" {
+            name
+        } else {
+            ensure!(
+                t.get(idx + 1).is_some_and(|s| s == "on"),
+                "invalid authored index parent"
+            );
+            t.get(idx + 2).context("missing index table")?
+        };
+        if TABLES.contains(&table.as_str()) {
+            result.push(Object {
+                table: table.clone(),
+                name: name.clone(),
+                kind,
+                sql: statement.into(),
+            });
+        }
+    }
+    ensure!(
+        result.iter().filter(|o| o.kind == "table").count() == 2,
+        "authored history schema incomplete"
+    );
+    Ok(result)
+}
+
+pub(crate) struct TursoHistoryRepository {
+    db: turso::Database,
+    scope_chat: i64,
+    jobs_floor: i64,
+    history_floor: i64,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    gate: Mutex<()>,
+    #[cfg(feature = "search-turso")]
+    search_revision: Option<Arc<crate::features::search_turso::native_revision::RevisionGate>>,
+}
+impl TursoHistoryRepository {
+    pub(crate) async fn from_database_with_clock(
+        db: turso::Database,
+        scope_chat: i64,
+        jobs_floor: i64,
+        history_floor: i64,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        Self::from_database_inner(
+            db,
+            scope_chat,
+            jobs_floor,
+            history_floor,
+            clock,
+            #[cfg(feature = "search-turso")]
+            None,
+        )
+        .await
+    }
+
+    /// Future exact combined history admission obtains its Database solely
+    /// from a scoped current reader. This cannot initialize or add the
+    /// missing history relation on the existing V3/V4 projections.
+    #[cfg(feature = "search-turso")]
+    pub(crate) async fn from_revision_reader_with_clock(
+        reader: &crate::features::search_turso::readiness::RevisionBoundNativeReader,
+        chat_id: i64,
+        jobs_floor: i64,
+        history_floor: i64,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        Self::from_revision_writer_with_clock(
+            &reader.writer_binding(chat_id)?,
+            jobs_floor,
+            history_floor,
+            clock,
+        )
+        .await
+    }
+
+    #[cfg(feature = "search-turso")]
+    pub(crate) async fn from_revision_writer_with_clock(
+        writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
+        jobs_floor: i64,
+        history_floor: i64,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
+        let gate = writer.current_gate().await?;
+        let chat_id = writer.scope_chat_id();
+        ensure!(
+            gate.personal_activation().is_some_and(|activation| {
+                activation.is_composed()
+                    && activation.supports_activity_days()
+                    && activation.base_plan().is_ok_and(|plan| {
+                        plan.rag
+                            == Some(crate::db::native_stage::NativeRagFloors {
+                                parent: jobs_floor,
+                                history: history_floor,
+                            })
+                    })
+            }),
+            "native history requires exact composed RAG owner/floors"
+        );
+        Self::from_database_inner(
+            gate.database(),
+            chat_id,
+            jobs_floor,
+            history_floor,
+            clock,
+            Some(gate),
+        )
+        .await
+    }
+
+    /// Staged local contract only; the ordinary app registration remains
+    /// PostgreSQL-only. Preserve true shadow/evidence flags, refuse their
+    /// consumers, and never permit a non-loopback provider in this fixture.
+    #[cfg(feature = "search-turso")]
+    pub(crate) fn require_selected_config(&self, config: &Config) -> anyhow::Result<()> {
+        use crate::llm::profiles::{Egress, GenAiAdapter, LlmDriver, RouteRequirements};
+        let loopback = |value: &str| -> anyhow::Result<()> {
+            let url = url::Url::parse(value)?;
+            ensure!(
+                url.scheme() == "http"
+                    && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+                    && url.port().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "staged RAG provider must be explicit credential-free loopback URL"
+            );
+            Ok(())
+        };
+        ensure!(
+            self.search_revision.is_some()
+                && config.rag_enabled
+                && config.chat_retrieval_embeddings_enabled
+                && config.chat_retrieval_shadow_enabled
+                && config.chat_retrieval_evidence_enabled
+                && !config.community.first_comment.enabled
+                && !config.ask_enabled
+                && !config.community.ask.enabled
+                && !config.community.ask.gateway.private_messages_enabled
+                && !config.community.ask.gateway.mention_enabled
+                && !config.community.ask.gateway.reply_to_bot_enabled
+                && config.managed_chat_ids().count() == 1
+                && config.chat_allows(self.scope_chat, |chat| chat.ingest && !chat.ask)
+                && config.rag_embedding_model
+                    == crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID
+                && config.rag_embedding_timeout_sec > 0
+                && config.llm_proxy_url.is_none(),
+            "staged RAG scope, dormant consumers or provider profile mismatch"
+        );
+        loopback(&config.rag_embedding_url)?;
+        let route = config
+            .llm_profiles
+            .as_ref()
+            .context("missing staged memory route")?
+            .resolve_route(
+                "memory",
+                &RouteRequirements {
+                    requires_system_prompt: true,
+                    num_predict: Some(config.memory_llm_max_tokens),
+                    ..RouteRequirements::default()
+                },
+            )?;
+        for selection in route.selections {
+            ensure!(
+                selection.provider.driver == LlmDriver::OpenaiCompatible
+                    && selection.provider.genai_adapter() == GenAiAdapter::OpenAi
+                    && selection.provider.egress == Egress::Direct,
+                "unqualified staged memory transport"
+            );
+            loopback(&selection.provider.base_url)?;
+        }
+        Ok(())
+    }
+    async fn from_database_inner(
+        db: turso::Database,
+        scope_chat: i64,
+        jobs_floor: i64,
+        history_floor: i64,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+        #[cfg(feature = "search-turso")] search_revision: Option<
+            Arc<crate::features::search_turso::native_revision::RevisionGate>,
+        >,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            scope_chat != 0,
+            "native history explicit discussion scope required"
+        );
+        let repo = Self {
+            db,
+            scope_chat,
+            jobs_floor,
+            history_floor,
+            clock: Arc::new(clock),
+            gate: Mutex::new(()),
+            #[cfg(feature = "search-turso")]
+            search_revision,
+        };
+        let conn = repo.connect().await?;
+        repo.require_layout(&conn).await?;
+        repo.validate_rows(&conn).await?;
+        Ok(repo)
+    }
+    async fn connect(&self) -> anyhow::Result<Connection> {
+        let c = self.db.connect()?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.execute("PRAGMA foreign_keys=ON", ()).await?;
+        let mut rows = c.query("PRAGMA foreign_keys", ()).await?;
+        ensure!(
+            rows.next()
+                .await?
+                .context("native history FK mode")?
+                .get::<i64>(0)?
+                == 1,
+            "native history requires foreign keys"
+        );
+        drop(rows);
+        Ok(c)
+    }
+    async fn require_layout(&self, c: &Connection) -> anyhow::Result<()> {
+        #[cfg(feature = "search-turso")]
+        if let Some(gate) = &self.search_revision {
+            // Same snapshot as claim/finalization, no second database and
+            // never a trigger allowlist. History has no revision trigger
+            // in the currently authored program; unexpected ones refuse.
+            gate.require_writer_tables(c, TABLES).await?;
+        }
+        let mut indexes = BTreeSet::new();
+        for object in objects()? {
+            if object.kind == "table" {
+                let floor = if object.name == "post_comment_jobs" {
+                    self.jobs_floor
+                } else {
+                    self.history_floor
+                };
+                require_native_identity(c, &object.name, &object.sql, floor).await?;
+            } else {
+                let mut rows = c
+                    .query(
+                        "SELECT tbl_name,sql FROM sqlite_schema WHERE type='index' AND name=?",
+                        (object.name.as_str(),),
+                    )
+                    .await?;
+                let row = rows
+                    .next()
+                    .await?
+                    .context("missing authored native history index")?;
+                ensure!(
+                    row.get::<String>(0)? == object.table
+                        && norm_ddl(&row.get::<String>(1)?) == norm_ddl(&object.sql)
+                        && rows.next().await?.is_none(),
+                    "native history index drift"
+                );
+                indexes.insert(object.name);
+            }
+        }
+        let mut rows=c.query("SELECT name FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL AND tbl_name IN ('post_comment_jobs','post_history_entries')",()).await?;
+        while let Some(row) = rows.next().await? {
+            ensure!(
+                indexes.remove(&row.get::<String>(0)?),
+                "unexpected native history index"
+            );
+        }
+        ensure!(indexes.is_empty(), "missing native history index");
+        drop(rows);
+        // PG's per-instance worker is globally scoped. This one-chat owner
+        // must not silently skip an imported live history from another chat
+        // or a mismatched source-channel relationship.
+        let mut rows=c.query("SELECT 1 FROM post_history_entries h LEFT JOIN post_comment_jobs j ON j.id=h.post_comment_job_id WHERE j.id IS NULL OR j.discussion_chat_id<>?1 OR j.source_channel_id<>h.source_channel_id OR j.source_message_id<>h.source_message_id LIMIT 1",(self.scope_chat,)).await?;
+        ensure!(
+            rows.next().await?.is_none(),
+            "native history parent/scope mismatch"
+        );
+        Ok(())
+    }
+    async fn validate_rows(&self, c: &Connection) -> anyhow::Result<()> {
+        let mut rows=c.query("SELECT id,source_message_id,attempts,lease_reclaim_count,next_attempt_at,created_at,updated_at,processing_started_at,lease_expires_at,used_search_result,entities,status FROM post_history_entries",()).await?;
+        while let Some(row) = rows.next().await? {
+            ensure!(
+                row.get::<i64>(0)? > 0
+                    && row.get::<i64>(1)? > 0
+                    && row.get::<i64>(2)? >= 0
+                    && row.get::<i64>(3)? >= 0,
+                "invalid native history identity/attempts"
+            );
+            for i in [4, 5, 6] {
+                parse_time(&row.get::<String>(i)?)?;
+            }
+            for i in [7, 8] {
+                if let Some(value) = row.get::<Option<String>>(i)? {
+                    parse_time(&value)?;
+                }
+            }
+            let search = parse_search(row.get(9)?)?;
+            let _: Vec<String> = serde_json::from_str(&row.get::<String>(10)?)?;
+            if matches!(
+                row.get::<String>(11)?.as_str(),
+                "pending" | "retry" | "processing"
+            ) {
+                source_url(&search)?;
+            }
+        }
+        Ok(())
+    }
+    fn now(&self) -> anyhow::Result<DateTime<Utc>> {
+        let now = DateTime::from_timestamp_micros((self.clock)().timestamp_micros())
+            .context("native history clock")?;
+        parse_time(&canonical_timestamp(now))?;
+        Ok(now)
+    }
+    pub(super) async fn claim(&self) -> anyhow::Result<Option<HistoryEntryClaim>> {
+        let _guard = self.gate.lock().await;
+        let mut c = self.connect().await?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        self.require_layout(&tx).await?;
+        let now = self.now()?;
+        let timestamp = canonical_timestamp(now);
+        // PG order by next_attempt_at,created_at. For an otherwise
+        // unspecified tie use stable ID order under one local writer.
+        let mut rows=tx.query("SELECT id,source_message_id,post_text,bot_comment,used_search_result,attempts,summary,entities,used_angle,external_fact,provider,model,status,lease_reclaim_count FROM post_history_entries WHERE (status IN ('pending','retry') AND next_attempt_at<=?1) OR (status='processing' AND (lease_expires_at IS NULL OR lease_expires_at<=?1)) ORDER BY next_attempt_at,created_at,id LIMIT 1",(timestamp.as_str(),)).await?;
+        let Some(row) = rows.next().await? else {
+            drop(rows);
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let attempts = i32::try_from(row.get::<i64>(5)?)?
+            .checked_add(1)
+            .context("native history attempts overflow")?;
+        ensure!(attempts > 0, "invalid native history attempts");
+        let state = row.get::<String>(12)?;
+        let reclaims = i32::try_from(row.get::<i64>(13)?)?
+            .checked_add(i32::from(state == "processing"))
+            .context("native history reclaim overflow")?;
+        ensure!(reclaims >= 0, "invalid native history reclaim count");
+        let search = parse_search(row.get(4)?)?;
+        source_url(&search)?;
+        let entry = HistoryEntryClaim {
+            id: row.get(0)?,
+            source_message_id: i32::try_from(row.get::<i64>(1)?)?,
+            post_text: row.get(2)?,
+            bot_comment: row.get(3)?,
+            used_search_result: search,
+            attempts,
+            stored_summary: row.get(6)?,
+            stored_entities: serde_json::from_str(&row.get::<String>(7)?)?,
+            stored_used_angle: row.get(8)?,
+            stored_external_fact: row.get(9)?,
+            stored_provider: row.get(10)?,
+            stored_model: row.get(11)?,
+        };
+        drop(rows);
+        ensure!(
+            entry.id > 0 && entry.source_message_id > 0,
+            "invalid history claim identity"
+        );
+        let lease = canonical_timestamp(
+            now.checked_add_signed(chrono::Duration::seconds(POST_HISTORY_LEASE.seconds()))
+                .context("history lease overflow")?,
+        );
+        ensure!(tx.execute("UPDATE post_history_entries SET status='processing',attempts=?1,lease_reclaim_count=?2,processing_started_at=?3,lease_expires_at=?4,updated_at=?3 WHERE id=?5",(i64::from(attempts),i64::from(reclaims),timestamp.as_str(),lease.as_str(),entry.id)).await?==1,"native history lost claim candidate");
+        tx.commit().await?;
+        Ok(Some(entry))
+    }
+    async fn owned_search(
+        &self,
+        c: &Connection,
+        claim: &HistoryEntryClaim,
+    ) -> anyhow::Result<Option<Option<Value>>> {
+        let mut rows=c.query("SELECT used_search_result FROM post_history_entries WHERE id=? AND status='processing' AND attempts=?",(claim.id,i64::from(claim.attempts))).await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        let v = parse_search(row.get(0)?)?;
+        ensure!(rows.next().await?.is_none(), "duplicate history claim");
+        Ok(Some(v))
+    }
+    pub(super) async fn ready(
+        &self,
+        claim: &HistoryEntryClaim,
+        completion: HistoryEntryCompletion,
+    ) -> anyhow::Result<CasResult> {
+        let embedding = completion
+            .embedding
+            .as_deref()
+            .map(pgvector_literal)
+            .transpose()?;
+        let status = if completion.summary.is_some() {
+            "ready"
+        } else {
+            "ignored"
+        };
+        let _guard = self.gate.lock().await;
+        let mut c = self.connect().await?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        self.require_layout(&tx).await?;
+        let Some(search) = self.owned_search(&tx, claim).await? else {
+            tx.commit().await?;
+            return Ok(CasResult::LeaseLost);
+        };
+        let url = if completion.external_fact.is_some() {
+            source_url(&search)?
+        } else {
+            None
+        };
+        let model = embedding
+            .as_ref()
+            .map(|_| completion.embedding_model.as_str());
+        let result=tx.execute("UPDATE post_history_entries SET summary=?1,entities=?2,used_angle=?3,external_fact=?4,external_source_url=?5,skip_reason=?6,status=?7,provider=?8,model=?9,embedding_gemma2=?10,embedding_gemma2_model=?11,error_kind=NULL,processing_started_at=NULL,lease_expires_at=NULL,updated_at=?12 WHERE id=?13 AND status='processing' AND attempts=?14",params_from_iter(vec![nullable(completion.summary.as_deref()),text(&serde_json::to_string(&completion.entities)?),nullable(completion.used_angle.as_deref()),nullable(completion.external_fact.as_deref()),nullable(url.as_deref()),nullable(completion.skip_reason.as_deref()),text(status),text(&completion.provider),text(&completion.model),nullable(embedding.as_deref()),nullable(model),text(&canonical_timestamp(self.now()?)),SqlValue::Integer(claim.id),SqlValue::Integer(i64::from(claim.attempts))])).await?;
+        tx.commit().await?;
+        CasResult::from_rows_affected(result)
+    }
+    pub(super) async fn preserve(
+        &self,
+        claim: &HistoryEntryClaim,
+        summary: &MemorySummaryOutput,
+        provider: &str,
+        model: &str,
+        error: &str,
+    ) -> anyhow::Result<CasResult> {
+        let (status, seconds) = match history_retry_action(claim.attempts) {
+            HistoryRetryAction::Retry { delay_seconds } => ("retry", delay_seconds),
+            HistoryRetryAction::Fail => ("failed", 0),
+        };
+        let _guard = self.gate.lock().await;
+        let mut c = self.connect().await?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        self.require_layout(&tx).await?;
+        let Some(search) = self.owned_search(&tx, claim).await? else {
+            tx.commit().await?;
+            return Ok(CasResult::LeaseLost);
+        };
+        let url = if summary.external_fact.is_some() {
+            source_url(&search)?
+        } else {
+            None
+        };
+        let now = self.now()?;
+        let next = now
+            .checked_add_signed(chrono::Duration::seconds(seconds))
+            .context("history retry deadline overflow")?;
+        let result=tx.execute("UPDATE post_history_entries SET summary=?1,entities=?2,used_angle=?3,external_fact=?4,external_source_url=?5,skip_reason=?6,provider=?7,model=?8,status=?9,next_attempt_at=?10,error_kind=?11,processing_started_at=NULL,lease_expires_at=NULL,updated_at=?12 WHERE id=?13 AND status='processing' AND attempts=?14",params_from_iter(vec![nullable(summary.summary.as_deref()),text(&serde_json::to_string(&summary.entities)?),nullable(summary.used_angle.as_deref()),nullable(summary.external_fact.as_deref()),nullable(url.as_deref()),nullable(summary.skip_reason.as_deref()),text(provider),text(model),text(status),text(&canonical_timestamp(next)),text(error),text(&canonical_timestamp(now)),SqlValue::Integer(claim.id),SqlValue::Integer(i64::from(claim.attempts))])).await?;
+        tx.commit().await?;
+        CasResult::from_rows_affected(result)
+    }
+    pub(super) async fn failure(
+        &self,
+        claim: &HistoryEntryClaim,
+        error: &str,
+        retry: bool,
+    ) -> anyhow::Result<CasResult> {
+        let _guard = self.gate.lock().await;
+        let mut c = self.connect().await?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        self.require_layout(&tx).await?;
+        let now = self.now()?;
+        let delay = if retry {
+            POST_HISTORY_RETRY.delay_seconds(claim.attempts, None)
+        } else {
+            None
+        };
+        let result = if let Some(seconds) = delay {
+            let next = now
+                .checked_add_signed(chrono::Duration::seconds(seconds))
+                .context("history retry deadline overflow")?;
+            tx.execute("UPDATE post_history_entries SET status='retry',next_attempt_at=?1,processing_started_at=NULL,lease_expires_at=NULL,error_kind=?2,updated_at=?3 WHERE id=?4 AND status='processing' AND attempts=?5",(canonical_timestamp(next),error,canonical_timestamp(now),claim.id,i64::from(claim.attempts))).await?
+        } else {
+            tx.execute("UPDATE post_history_entries SET status='failed',processing_started_at=NULL,lease_expires_at=NULL,error_kind=?1,updated_at=?2 WHERE id=?3 AND status='processing' AND attempts=?4",(error,canonical_timestamp(now),claim.id,i64::from(claim.attempts))).await?
+        };
+        tx.commit().await?;
+        CasResult::from_rows_affected(result)
+    }
+}
+fn text(v: &str) -> SqlValue {
+    SqlValue::Text(v.into())
+}
+fn nullable(v: Option<&str>) -> SqlValue {
+    v.map(text).unwrap_or(SqlValue::Null)
+}
+fn parse_time(v: &str) -> anyhow::Result<DateTime<Utc>> {
+    parse_canonical_timestamp(v).context("noncanonical history timestamp")
+}
+fn parse_search(v: Option<String>) -> anyhow::Result<Option<Value>> {
+    v.map(|s| serde_json::from_str(&s).map_err(Into::into))
+        .transpose()
+}
+fn source_url(v: &Option<Value>) -> anyhow::Result<Option<String>> {
+    // PG ->> 'url' maps JSON null/missing/non-object to SQL NULL and
+    // strings verbatim. Structured/non-string URL values on live jobs are
+    // outside this explicit native stage; refuse rather than approximate
+    // PG JSONB formatting with SQLite json_extract or invented coercion.
+    match v.as_ref().and_then(|v| v.get("url")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        _ => anyhow::bail!("unsupported live history URL representation"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::features::jobs::{
+        policy::POST_HISTORY_POLL,
+        worker::{PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker},
+    };
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::StatusCode,
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    use std::{
+        sync::{
+            Arc, Mutex as StdMutex,
+            atomic::{AtomicI64, Ordering},
+        },
+        time::Duration as StdDuration,
+    };
+    const CHAT: i64 = -1004242;
+    const CHANNEL: i64 = -1005254;
+    const TEST_KEY: &str = "ANATASE_RAG_HISTORY_LOCAL_FIXTURE_KEY";
+    const SUMMARY: &str = "Synthetic validated memory summary for history worker";
+    const FACT: &str = "Synthetic fact supplied by the search fixture";
+    const URL: &str = "https://example.invalid/fixture";
+    static KEY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    struct Key;
+    impl Key {
+        fn new() -> Self {
+            assert!(std::env::var_os(TEST_KEY).is_none());
+            unsafe {
+                std::env::set_var(TEST_KEY, "fixture-only");
+            }
+            Self
+        }
+    }
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var(TEST_KEY);
+            }
+        }
+    }
+    #[derive(Default)]
+    struct Wire {
+        generation: usize,
+        embedding: usize,
+        fail_embedding: bool,
+        imported_fixture: bool,
+    }
+    struct Local {
+        wire: Arc<StdMutex<Wire>>,
+        addr: std::net::SocketAddr,
+        task: tokio::task::JoinHandle<()>,
+        request_probe: crate::telegram::test_wire::MockRequestProbe,
+    }
+    impl Drop for Local {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+    impl Local {
+        async fn start() -> Self {
+            let wire = Arc::new(StdMutex::new(Wire::default()));
+            let app = Router::new()
+                .route("/v1/chat/completions", post(model))
+                .route("/embed", post(embed))
+                .with_state(wire.clone());
+            let (app, request_probe) =
+                crate::telegram::test_wire::MockRequestProbe::instrument(app);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                wire,
+                addr,
+                task,
+                request_probe,
+            }
+        }
+        fn config(&self) -> Config {
+            let mut c = crate::config::test_config();
+            c.rag_enabled = true;
+            c.rag_embedding_url = format!("http://{}", self.addr);
+            c.rag_embedding_timeout_sec = 3;
+            c.rag_embedding_model =
+                crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID.into();
+            c.llm_proxy_url = None;
+            c.llm_profiles = Some(
+                crate::llm::profiles::LlmProfiles::from_toml(&format!(
+                    r#"
+[providers.fixture]
+driver="openai_compatible"
+base_url="http://{}/v1"
+api_key_env="{TEST_KEY}"
+[models.fixture]
+provider="fixture"
+model="local-history"
+[models.fixture.capabilities]
+supports_images=false
+supports_tools=false
+supports_system_prompt=true
+structured_output="prompt_only"
+context_window_tokens=4096
+max_output_tokens=1024
+request_timeout_sec=3
+thinking="none"
+[routes.memory]
+models=["fixture"]
+[runtime]
+"#,
+                    self.addr
+                ))
+                .unwrap(),
+            );
+            c
+        }
+        #[cfg(feature = "search-turso")]
+        fn composed_config(&self, scope: i64) -> Config {
+            let mut cfg = self.config();
+            cfg.discussion_chat_id = scope;
+            cfg.community.chats.get_mut("main").unwrap().id = scope;
+            cfg.community.chats.get_mut("main").unwrap().ingest = true;
+            cfg.community.chats.get_mut("main").unwrap().ask = false;
+            cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+            cfg.chat_retrieval_embeddings_enabled = true;
+            cfg.chat_retrieval_shadow_enabled = true;
+            cfg.chat_retrieval_evidence_enabled = true;
+            cfg.community.first_comment.enabled = false;
+            cfg.ask_enabled = false;
+            cfg.community.ask.enabled = false;
+            cfg.community.ask.gateway.private_messages_enabled = false;
+            cfg.community.ask.gateway.mention_enabled = false;
+            cfg.community.ask.gateway.reply_to_bot_enabled = false;
+            cfg
+        }
+        fn counts(&self) -> (usize, usize) {
+            let w = self.wire.lock().unwrap();
+            (w.generation, w.embedding)
+        }
+    }
+    async fn model(State(wire): State<Arc<StdMutex<Wire>>>, Json(req): Json<Value>) -> Json<Value> {
+        let input = req.to_string();
+        let imported = {
+            let mut state = wire.lock().unwrap();
+            assert!(
+                input.contains("fixture history")
+                    || (state.imported_fixture && input.contains("synthetic"))
+            );
+            state.generation += 1;
+            state.imported_fixture
+        };
+        let output = if input.contains("skip fixture history") {
+            json!({"summary":null,"entities":[],"used_angle":null,"external_fact":null,"skip_reason":"fixture ignored"})
+        } else {
+            json!({"summary":SUMMARY,"entities":["fixture","ordered"],"used_angle":"fixture angle","external_fact":if imported { None } else { Some(FACT) },"skip_reason":null})
+        };
+        Json(
+            json!({"id":"local-history-response","object":"chat.completion","created":1,"model":"local-history","choices":[{"index":0,"message":{"role":"assistant","content":output.to_string()},"finish_reason":"stop"}]}),
+        )
+    }
+    async fn embed(State(wire): State<Arc<StdMutex<Wire>>>, Json(req): Json<Value>) -> Response {
+        assert_eq!(req["truncate"], true);
+        let input = req["inputs"].as_str().unwrap();
+        assert!(
+            input.starts_with(
+                crate::features::memory::embedding::EMBEDDINGGEMMA2_RAG_DOCUMENT_PREFIX
+            ) && input.contains(SUMMARY)
+        );
+        let mut w = wire.lock().unwrap();
+        w.embedding += 1;
+        if w.fail_embedding {
+            w.fail_embedding = false;
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error":"fixture rate"})),
+            )
+                .into_response()
+        } else {
+            Json(json!(vec![0.25f32; 512])).into_response()
+        }
+    }
+    async fn fixture() -> (tempfile::TempDir, turso::Database, Arc<AtomicI64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = turso::Builder::new_local(dir.path().join("history.db").to_str().unwrap())
+            .experimental_multiprocess_wal(false)
+            .build()
+            .await
+            .unwrap();
+        let c = db.connect().unwrap();
+        c.execute("PRAGMA foreign_keys=ON", ()).await.unwrap();
+        for object in objects().unwrap() {
+            c.execute(&object.sql, ()).await.unwrap();
+        }
+        drop(c);
+        (dir, db, Arc::new(AtomicI64::new(1767225600)))
+    }
+    async fn seed(
+        db: &turso::Database,
+        clock: &AtomicI64,
+        chat: i64,
+        id: i64,
+        body: &str,
+        search: Option<&str>,
+    ) {
+        let c = db.connect().unwrap();
+        c.execute("PRAGMA foreign_keys=ON", ()).await.unwrap();
+        let now = canonical_timestamp(
+            DateTime::<Utc>::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap(),
+        );
+        c.execute("INSERT INTO post_comment_jobs(id,discussion_chat_id,discussion_message_id,source_channel_id,source_message_id,cleaned_post_text,created_at,updated_at,next_attempt_at,status,sent_at,bot_comment_message_id) VALUES(?1,?2,?1,?3,?1,?4,?5,?5,?5,'sent',?5,?1)",(id,chat,CHANNEL,body,now.as_str())).await.unwrap();
+        c.execute("INSERT INTO post_history_entries(id,post_comment_job_id,source_channel_id,source_message_id,post_text,bot_comment,used_search_result,created_at,updated_at,next_attempt_at) VALUES(?1,?1,?2,?1,?3,'fixture comment',?4,?5,?5,?5)",(id,CHANNEL,body,search,now.as_str())).await.unwrap();
+    }
+    async fn selected(db: &turso::Database, clock: Arc<AtomicI64>) -> Arc<TursoHistoryRepository> {
+        Arc::new(
+            TursoHistoryRepository::from_database_with_clock(db.clone(), CHAT, 0, 0, move || {
+                DateTime::<Utc>::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()
+            })
+            .await
+            .unwrap(),
+        )
+    }
+    async fn status(db: &turso::Database, id: i64) -> String {
+        let c = db.connect().unwrap();
+        let mut r = c
+            .query("SELECT status FROM post_history_entries WHERE id=?", (id,))
+            .await
+            .unwrap();
+        r.next().await.unwrap().unwrap().get(0).unwrap()
+    }
+    fn supervisor(repo: Arc<TursoHistoryRepository>, config: Arc<Config>) -> WorkerSupervisor {
+        let mut supervisor = WorkerSupervisor::new();
+        supervisor.spawn(WorkerId::PostHistory, move |shutdown| async move {
+            run_poll_worker(
+                WorkerSpec::new(WorkerId::PostHistory, POST_HISTORY_POLL),
+                shutdown,
+                || async {
+                    match process_history_entry(HistoryStore::Native(&repo), &config).await {
+                        Ok(true) => PollOutcome::Processed,
+                        Ok(false) => PollOutcome::Idle,
+                        Err(_) => PollOutcome::Failed("fixture_history_failed"),
+                    }
+                },
+            )
+            .await;
+        });
+        supervisor
+    }
+
+    #[cfg(feature = "search-turso")]
+    pub(crate) async fn exercise_composed_imported_history(
+        reader: &crate::features::search_turso::readiness::RevisionBoundNativeReader,
+        db: &turso::Database,
+        scope: i64,
+        floors: crate::db::native_stage::NativeRagFloors,
+    ) {
+        let _lock = KEY_LOCK.lock().await;
+        let _key = Key::new();
+        let local = Local::start().await;
+        local.wire.lock().unwrap().imported_fixture = true;
+        local.wire.lock().unwrap().fail_embedding = true;
+        let cfg = local.composed_config(scope);
+        let clock = Arc::new(AtomicI64::new(1767225600));
+        let selected = clock.clone();
+        let repo = Arc::new(
+            TursoHistoryRepository::from_revision_reader_with_clock(
+                reader,
+                scope,
+                floors.parent,
+                floors.history,
+                move || {
+                    DateTime::<Utc>::from_timestamp(selected.load(Ordering::SeqCst), 0).unwrap()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            TursoHistoryRepository::from_revision_reader_with_clock(
+                reader,
+                CHAT,
+                floors.parent,
+                floors.history,
+                Utc::now
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            TursoHistoryRepository::from_revision_reader_with_clock(
+                reader,
+                scope,
+                floors.parent - 1,
+                floors.history,
+                Utc::now
+            )
+            .await
+            .is_err()
+        );
+        for mode in 0..6 {
+            let mut bad = cfg.clone();
+            match mode {
+                0 => bad.community.first_comment.enabled = true,
+                1 => bad.ask_enabled = true,
+                2 => bad.chat_retrieval_shadow_enabled = false,
+                3 => bad.chat_retrieval_evidence_enabled = false,
+                4 => bad.rag_enabled = false,
+                _ => bad.rag_embedding_url = "http://192.0.2.1:1234".into(),
+            }
+            let mut supervisor = WorkerSupervisor::new();
+            assert!(
+                spawn_staged_composed_history_worker(&mut supervisor, repo.clone(), Arc::new(bad))
+                    .is_err()
+            );
+        }
+        assert_eq!(local.counts(), (0, 0));
+        let cfg = Arc::new(cfg);
+        assert_eq!(status(db, 1).await, "pending");
+        let mut supervisor = WorkerSupervisor::new();
+        spawn_staged_composed_history_worker(&mut supervisor, repo.clone(), cfg.clone()).unwrap();
+        supervisor
+            .supervise_until(async {
+                tokio::time::timeout(StdDuration::from_secs(8), async {
+                    loop {
+                        if status(db, 1).await == "retry" {
+                            break;
+                        }
+                        tokio::time::sleep(StdDuration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(local.counts(), (1, 1));
+        let c = db.connect().unwrap();
+        let mut rows = c.query("SELECT summary,error_kind,attempts,lease_expires_at FROM post_history_entries WHERE id=1",()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), SUMMARY);
+        assert_eq!(row.get::<String>(1).unwrap(), "http_429");
+        assert_eq!(row.get::<i64>(2).unwrap(), 1);
+        assert_eq!(row.get::<Option<String>>(3).unwrap(), None);
+        drop(rows);
+        drop(c);
+        clock.fetch_add(16, Ordering::SeqCst);
+        let mut supervisor = WorkerSupervisor::new();
+        spawn_staged_composed_history_worker(&mut supervisor, repo.clone(), cfg).unwrap();
+        supervisor
+            .supervise_until(async {
+                tokio::time::timeout(StdDuration::from_secs(8), async {
+                    loop {
+                        if status(db, 1).await == "ready" {
+                            break;
+                        }
+                        tokio::time::sleep(StdDuration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(local.counts(), (1, 2));
+        let c = db.connect().unwrap();
+        let mut rows = c.query("SELECT summary,embedding_gemma2_model,attempts FROM post_history_entries WHERE id=1",()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), SUMMARY);
+        assert_eq!(
+            row.get::<String>(1).unwrap(),
+            crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID
+        );
+        assert_eq!(row.get::<i64>(2).unwrap(), 2);
+    }
+
+    /// One actual idle poll on the initially empty audited owner; then a
+    /// deliberately synthetic parent/history fact via native allocator.
+    /// No first-comment producer or actual LLM/provider is admitted.
+    #[cfg(feature = "search-turso")]
+    pub(crate) async fn exercise_composed_empty_history(
+        reader: &crate::features::search_turso::readiness::RevisionBoundNativeReader,
+        db: &turso::Database,
+        scope: i64,
+        floors: crate::db::native_stage::NativeRagFloors,
+    ) {
+        let _lock = KEY_LOCK.lock().await;
+        let _key = Key::new();
+        let local = Local::start().await;
+        let cfg = Arc::new(local.composed_config(scope));
+        let clock = Arc::new(AtomicI64::new(1767225600));
+        let selected = clock.clone();
+        let repo = Arc::new(
+            TursoHistoryRepository::from_revision_reader_with_clock(
+                reader,
+                scope,
+                floors.parent,
+                floors.history,
+                move || {
+                    DateTime::<Utc>::from_timestamp(selected.load(Ordering::SeqCst), 0).unwrap()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        exercise_empty_history_on(
+            &local,
+            db,
+            scope,
+            DateTime::<Utc>::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap(),
+            |supervisor| {
+                spawn_staged_composed_history_worker(supervisor, repo.clone(), cfg.clone())
+            },
+        )
+        .await;
+    }
+
+    #[cfg(feature = "search-turso")]
+    async fn seed_empty_history_on(
+        db: &turso::Database,
+        scope: i64,
+        now: DateTime<Utc>,
+    ) -> (i64, i64) {
+        // Later synthetic input on the DISPOSABLE copied fixture; no
+        // production parent creator or archive ingress side-effect claim.
+        // Use the real allocated ID (native floor1 -> 2, no exact PG next-id claim).
+        let mut c = db.connect().unwrap();
+        c.execute("PRAGMA foreign_keys=ON", ()).await.unwrap();
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        let now = canonical_timestamp(now);
+        let mut rows = tx.query("INSERT INTO post_comment_jobs(discussion_chat_id,discussion_message_id,source_channel_id,source_message_id,cleaned_post_text,created_at,updated_at,next_attempt_at,status,sent_at,bot_comment_message_id) VALUES(?1,88003,?2,88003,'normal fixture history',?3,?3,?3,'sent',?3,88004) RETURNING id",(scope,CHANNEL,now.as_str())).await.unwrap();
+        let parent = rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
+        assert!(rows.next().await.unwrap().is_none());
+        drop(rows);
+        assert_eq!(parent, 2);
+        let search = json!({"url":URL,"fixture":true}).to_string();
+        let mut rows=tx.query("INSERT INTO post_history_entries(post_comment_job_id,source_channel_id,source_message_id,post_text,bot_comment,used_search_result,created_at,updated_at,next_attempt_at) VALUES(?1,?2,88003,'normal fixture history','fixture comment',?3,?4,?4,?4) RETURNING id",(parent,CHANNEL,search.as_str(),now.as_str())).await.unwrap();
+        let job = rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
+        assert!(rows.next().await.unwrap().is_none());
+        drop(rows);
+        assert_eq!(job, 2);
+        tx.commit().await.unwrap();
+        drop(c);
+        (parent, job)
+    }
+
+    #[cfg(feature = "search-turso")]
+    async fn exercise_empty_history_on(
+        local: &Local,
+        db: &turso::Database,
+        scope: i64,
+        now: DateTime<Utc>,
+        spawn: impl Fn(&mut WorkerSupervisor) -> anyhow::Result<()>,
+    ) {
+        // Observe real worker registration AND an idle poll, not merely a
+        // deadline with no request. This exact ignored test runs in one process.
+        let health = Arc::new(crate::features::health::HealthRegistry::new());
+        crate::features::health::HealthRegistry::install_global(health.clone());
+        assert!(Arc::ptr_eq(
+            crate::features::health::HealthRegistry::global().unwrap(),
+            &health
+        ));
+        let mut supervisor = WorkerSupervisor::new();
+        spawn(&mut supervisor).unwrap();
+        supervisor
+            .supervise_until(async {
+                tokio::time::timeout(StdDuration::from_secs(8), async {
+                    loop {
+                        let snapshot = health.snapshot();
+                        if snapshot
+                            .workers
+                            .get("post_history")
+                            .is_some_and(|worker| worker.idle > 0)
+                        {
+                            assert_eq!(
+                                snapshot.workers.keys().copied().collect::<Vec<_>>(),
+                                ["post_history"]
+                            );
+                            assert_eq!(snapshot.workers["post_history"].processed, 0);
+                            assert_eq!(snapshot.workers["post_history"].failures, 0);
+                            break;
+                        }
+                        tokio::time::sleep(StdDuration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(local.counts(), (0, 0));
+        let (parent, job) = seed_empty_history_on(db, scope, now).await;
+        let mut supervisor = WorkerSupervisor::new();
+        spawn(&mut supervisor).unwrap();
+        supervisor
+            .supervise_until(async {
+                tokio::time::timeout(StdDuration::from_secs(8), async {
+                    loop {
+                        if status(db, job).await == "ready" {
+                            break;
+                        }
+                        tokio::time::sleep(StdDuration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(local.counts(), (1, 1));
+        let c = db.connect().unwrap();
+        let mut rows=c.query("SELECT post_comment_job_id,summary,embedding_gemma2_model,attempts FROM post_history_entries WHERE id=?",(job,)).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), parent);
+        assert_eq!(row.get::<String>(1).unwrap(), SUMMARY);
+        assert_eq!(
+            row.get::<String>(2).unwrap(),
+            crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID
+        );
+        assert_eq!(row.get::<i64>(3).unwrap(), 1);
+    }
+
+    #[cfg(feature = "search-turso")]
+    pub(crate) struct CursedRagFixture {
+        local: Local,
+        _key: Key,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+    #[cfg(feature = "search-turso")]
+    impl CursedRagFixture {
+        pub(crate) async fn start() -> Self {
+            let lock = KEY_LOCK.lock().await;
+            let key = Key::new();
+            Self {
+                local: Local::start().await,
+                _key: key,
+                _lock: lock,
+            }
+        }
+        pub(crate) fn configure(&self, config: &mut Config) {
+            let mut local = self.local.config();
+            let mut profiles = local.llm_profiles.take().unwrap();
+            // Names deliberately distinct from the existing voice fixture's
+            // local `fixture` provider/model. No route is discarded.
+            let provider = profiles.providers.remove("fixture").unwrap();
+            let mut model = profiles.models.remove("fixture").unwrap();
+            model.provider = "cursed_rag_fixture".into();
+            profiles
+                .providers
+                .insert("cursed_rag_fixture".into(), provider);
+            profiles.models.insert("cursed_rag_fixture".into(), model);
+            profiles.routes.get_mut("memory").unwrap().models = vec!["cursed_rag_fixture".into()];
+            config.llm_profiles = Some(profiles);
+            config.rag_enabled = true;
+            config.rag_embedding_url = local.rag_embedding_url;
+            config.rag_embedding_model = local.rag_embedding_model;
+            config.rag_embedding_timeout_sec = local.rag_embedding_timeout_sec;
+            config.llm_proxy_url = None;
+            config.chat_retrieval_shadow_enabled = true;
+            config.chat_retrieval_evidence_enabled = true;
+        }
+        pub(crate) fn assert_idle_mock_clean(&self) {
+            self.local.request_probe.assert_clean();
+            assert_eq!(
+                self.local.request_probe.requests(),
+                0,
+                "empty RAG wire was not idle"
+            );
+        }
+        pub(crate) fn counts(&self) -> (usize, usize) {
+            self.local.counts()
+        }
+        /// Seed only the same disposable synthetic parent/job already used
+        /// by the isolated empty-source proof; the caller owns the worker.
+        pub(crate) async fn seed_grouped(
+            &self,
+            state: &crate::state::AppState,
+            scope: i64,
+            now: DateTime<Utc>,
+        ) -> i64 {
+            let db = state.native_archive_database().unwrap();
+            let (_, job) = seed_empty_history_on(&db, scope, now).await;
+            job
+        }
+        pub(crate) async fn assert_grouped_ready(&self, state: &crate::state::AppState, job: i64) {
+            let db = state.native_archive_database().unwrap();
+            tokio::time::timeout(StdDuration::from_secs(30), async {
+                loop {
+                    if status(&db, job).await == "ready" {
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(self.local.counts(), (1, 1));
+            let c = db.connect().unwrap();
+            let mut rows=c.query("SELECT post_comment_job_id,summary,embedding_gemma2_model,attempts,lease_expires_at FROM post_history_entries WHERE id=?",(job,)).await.unwrap();
+            let row = rows.next().await.unwrap().unwrap();
+            assert_eq!(row.get::<i64>(0).unwrap(), 2);
+            assert_eq!(row.get::<String>(1).unwrap(), SUMMARY);
+            assert_eq!(
+                row.get::<String>(2).unwrap(),
+                crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID
+            );
+            assert_eq!(row.get::<i64>(3).unwrap(), 1);
+            assert_eq!(row.get::<Option<String>>(4).unwrap(), None);
+        }
+        pub(crate) async fn exercise(
+            &self,
+            state: &crate::state::AppState,
+            scope: i64,
+            now: DateTime<Utc>,
+        ) {
+            let db = state.native_archive_database().unwrap();
+            exercise_empty_history_on(&self.local, &db, scope, now, |supervisor| {
+                spawn_selected_staged_history_worker(supervisor, state)
+            })
+            .await;
+        }
+    }
+
+    #[test]
+    fn native_rag_history_worker_keeps_empty_profile_and_preserves_summary_retry() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(run())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    async fn run() {
+        let _lock = KEY_LOCK.lock().await;
+        let _key = Key::new();
+        let local = Local::start().await;
+        let cfg = Arc::new(local.config());
+        let (_dir, db, clock) = fixture().await;
+        let repo = selected(&db, clock.clone()).await;
+        assert!(cfg.rag_enabled);
+        assert!(
+            !process_history_entry(HistoryStore::Native(&repo), &cfg)
+                .await
+                .unwrap()
+        );
+        assert_eq!(local.counts(), (0, 0));
+        let mut idle = supervisor(repo.clone(), cfg.clone());
+        idle.supervise_until(async { tokio::time::sleep(StdDuration::from_millis(25)).await })
+            .await
+            .unwrap();
+        assert_eq!(local.counts(), (0, 0));
+        seed(
+            &db,
+            &clock,
+            CHAT,
+            1,
+            "normal fixture history",
+            Some(&json!({"url":URL,"fixture":true}).to_string()),
+        )
+        .await;
+        local.wire.lock().unwrap().fail_embedding = true;
+        let mut worker = supervisor(repo.clone(), cfg.clone());
+        worker
+            .supervise_until(async {
+                tokio::time::timeout(StdDuration::from_secs(8), async {
+                    loop {
+                        if status(&db, 1).await == "retry" {
+                            break;
+                        }
+                        tokio::time::sleep(StdDuration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap()
+            })
+            .await
+            .unwrap();
+        assert_eq!(local.counts(), (1, 1));
+        let c = db.connect().unwrap();
+        let mut r=c.query("SELECT status,summary,entities,external_fact,external_source_url,error_kind,provider,model,attempts,next_attempt_at,embedding_gemma2,lease_expires_at FROM post_history_entries WHERE id=1",()).await.unwrap();
+        let row = r.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "retry");
+        assert_eq!(row.get::<String>(1).unwrap(), SUMMARY);
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&row.get::<String>(2).unwrap()).unwrap(),
+            ["fixture", "ordered"]
+        );
+        assert_eq!(row.get::<String>(3).unwrap(), FACT);
+        assert_eq!(row.get::<String>(4).unwrap(), URL);
+        assert_eq!(row.get::<String>(5).unwrap(), "http_429");
+        let provider = row.get::<String>(6).unwrap();
+        let model = row.get::<String>(7).unwrap();
+        assert!(!provider.is_empty() && !model.is_empty());
+        assert_eq!(row.get::<i64>(8).unwrap(), 1);
+        assert_eq!(
+            parse_time(&row.get::<String>(9).unwrap())
+                .unwrap()
+                .timestamp(),
+            clock.load(Ordering::SeqCst) + 15
+        );
+        assert_eq!(row.get::<Option<String>>(10).unwrap(), None);
+        assert_eq!(row.get::<Option<String>>(11).unwrap(), None);
+        drop(r);
+        assert!(
+            !process_history_entry(HistoryStore::Native(&repo), &cfg)
+                .await
+                .unwrap()
+        );
+        clock.fetch_add(15, Ordering::SeqCst);
+        assert!(
+            process_history_entry(HistoryStore::Native(&repo), &cfg)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            local.counts(),
+            (1, 2),
+            "embedding-only retry must not pay for a second summary"
+        );
+        let mut r=c.query("SELECT status,summary,provider,model,embedding_gemma2,embedding_gemma2_model,error_kind,attempts FROM post_history_entries WHERE id=1",()).await.unwrap();
+        let row = r.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "ready");
+        assert_eq!(row.get::<String>(1).unwrap(), SUMMARY);
+        assert_eq!(row.get::<String>(2).unwrap(), provider);
+        assert_eq!(row.get::<String>(3).unwrap(), model);
+        assert_eq!(
+            row.get::<String>(4).unwrap(),
+            pgvector_literal(&vec![0.25; 512]).unwrap()
+        );
+        assert_eq!(
+            row.get::<String>(5).unwrap(),
+            crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID
+        );
+        assert_eq!(row.get::<Option<String>>(6).unwrap(), None);
+        assert_eq!(row.get::<i64>(7).unwrap(), 2);
+        drop(r);
+        seed(&db, &clock, CHAT, 2, "skip fixture history", None).await;
+        assert!(
+            process_history_entry(HistoryStore::Native(&repo), &cfg)
+                .await
+                .unwrap()
+        );
+        assert_eq!(status(&db, 2).await, "ignored");
+        assert_eq!(local.counts(), (2, 2));
+        seed(&db, &clock, CHAT, 3, "fixture history CAS", None).await;
+        let old = repo.claim().await.unwrap().unwrap();
+        assert_eq!(old.attempts, 1);
+        clock.fetch_add(POST_HISTORY_LEASE.seconds() + 1, Ordering::SeqCst);
+        let next = repo.claim().await.unwrap().unwrap();
+        assert_eq!(next.id, old.id);
+        assert_eq!(next.attempts, 2);
+        assert_eq!(
+            repo.failure(&old, "late", false).await.unwrap(),
+            CasResult::LeaseLost
+        );
+        assert_eq!(
+            repo.failure(&next, "fixture terminal", false)
+                .await
+                .unwrap(),
+            CasResult::Applied
+        );
+        assert_eq!(status(&db, 3).await, "failed");
+        seed(&db, &clock, CHAT - 1, 4, "foreign fixture history", None).await;
+        assert!(
+            process_history_entry(HistoryStore::Native(&repo), &cfg)
+                .await
+                .is_err()
+        );
+        assert_eq!(local.counts(), (2, 2));
+        assert_eq!(status(&db, 4).await, "pending");
+    }
+
+    #[test]
+    #[ignore = "requires fresh dedicated disposable PG16 history_worker_fixture database"]
+    fn native_rag_history_worker_actual_pg_lifecycle_parity() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(pg_parity())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    async fn pg_seed(pool: &PgPool, chat: i64, id: i64, body: &str, search: Option<Value>) {
+        let now = Utc::now();
+        sqlx::query("INSERT INTO post_comment_jobs(id,discussion_chat_id,discussion_message_id,source_channel_id,source_message_id,cleaned_post_text,created_at,updated_at,next_attempt_at,status,sent_at,bot_comment_message_id) VALUES($1,$2,$1,$3,$1,$4,$5,$5,$5,'sent',$5,$1)").bind(id).bind(chat).bind(CHANNEL).bind(body).bind(now).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO post_history_entries(id,post_comment_job_id,source_channel_id,source_message_id,post_text,bot_comment,used_search_result,created_at,updated_at,next_attempt_at) VALUES($1,$1,$2,$1,$3,'fixture comment',$4,$5,$5,$5)").bind(id).bind(CHANNEL).bind(body).bind(search).bind(now).execute(pool).await.unwrap();
+    }
+    async fn bag_pg(pool: &PgPool) -> Vec<Value> {
+        sqlx::query_scalar("SELECT jsonb_build_array(id,status,summary,entities,used_angle,external_fact,external_source_url,skip_reason,provider,model,embedding_gemma2::text,embedding_gemma2_model,error_kind,attempts,lease_reclaim_count,processing_started_at IS NOT NULL,lease_expires_at IS NOT NULL) FROM post_history_entries ORDER BY id").fetch_all(pool).await.unwrap()
+    }
+    async fn bag_native(db: &turso::Database) -> Vec<Value> {
+        let c = db.connect().unwrap();
+        let mut rows=c.query("SELECT id,status,summary,entities,used_angle,external_fact,external_source_url,skip_reason,provider,model,embedding_gemma2,embedding_gemma2_model,error_kind,attempts,lease_reclaim_count,processing_started_at IS NOT NULL,lease_expires_at IS NOT NULL FROM post_history_entries ORDER BY id",()).await.unwrap();
+        let mut bag = Vec::new();
+        while let Some(r) = rows.next().await.unwrap() {
+            bag.push(json!([
+                r.get::<i64>(0).unwrap(),
+                r.get::<String>(1).unwrap(),
+                r.get::<Option<String>>(2).unwrap(),
+                serde_json::from_str::<Value>(&r.get::<String>(3).unwrap()).unwrap(),
+                r.get::<Option<String>>(4).unwrap(),
+                r.get::<Option<String>>(5).unwrap(),
+                r.get::<Option<String>>(6).unwrap(),
+                r.get::<Option<String>>(7).unwrap(),
+                r.get::<Option<String>>(8).unwrap(),
+                r.get::<Option<String>>(9).unwrap(),
+                r.get::<Option<String>>(10).unwrap(),
+                r.get::<Option<String>>(11).unwrap(),
+                r.get::<Option<String>>(12).unwrap(),
+                r.get::<i64>(13).unwrap(),
+                r.get::<i64>(14).unwrap(),
+                r.get::<i64>(15).unwrap() != 0,
+                r.get::<i64>(16).unwrap() != 0
+            ]));
+        }
+        bag
+    }
+    async fn pg_parity() {
+        let _lock = KEY_LOCK.lock().await;
+        let _key = Key::new();
+        let dsn = std::env::var("TEST_DATABASE_URL").expect("fresh isolated PG16 fixture");
+        let parsed = url::Url::parse(&dsn).unwrap();
+        assert_eq!(parsed.host_str(), Some("localhost"));
+        assert_eq!(parsed.path(), "/history_worker_fixture");
+        assert!(
+            parsed
+                .query_pairs()
+                .any(|(k, v)| k == "host" && v.starts_with("/srv/cache/tmp/"))
+        );
+        let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT to_regclass('public.post_history_entries') IS NULL"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        );
+        crate::db::migrate(&pool).await.unwrap();
+        let (_dir, db, clock) = fixture().await;
+        let repo = selected(&db, clock.clone()).await;
+        let pg_local = Local::start().await;
+        let native_local = Local::start().await;
+        let pg_cfg = pg_local.config();
+        let native_cfg = native_local.config();
+        let search = json!({"url":URL,"fixture":true});
+        pg_seed(
+            &pool,
+            CHAT,
+            1,
+            "normal fixture history",
+            Some(search.clone()),
+        )
+        .await;
+        seed(
+            &db,
+            &clock,
+            CHAT,
+            1,
+            "normal fixture history",
+            Some(&search.to_string()),
+        )
+        .await;
+        pg_local.wire.lock().unwrap().fail_embedding = true;
+        native_local.wire.lock().unwrap().fail_embedding = true;
+        assert!(process_next_history_entry(&pool, &pg_cfg).await.unwrap());
+        assert!(
+            process_history_entry(HistoryStore::Native(&repo), &native_cfg)
+                .await
+                .unwrap()
+        );
+        assert_eq!(bag_pg(&pool).await, bag_native(&db).await);
+        assert_eq!((pg_local.counts(), native_local.counts()), ((1, 1), (1, 1)));
+        sqlx::query("UPDATE post_history_entries SET next_attempt_at=now()-interval '1 second' WHERE id=1 AND status='retry'").execute(&pool).await.unwrap();
+        clock.fetch_add(15, Ordering::SeqCst);
+        assert!(process_next_history_entry(&pool, &pg_cfg).await.unwrap());
+        assert!(
+            process_history_entry(HistoryStore::Native(&repo), &native_cfg)
+                .await
+                .unwrap()
+        );
+        assert_eq!(bag_pg(&pool).await, bag_native(&db).await);
+        assert_eq!((pg_local.counts(), native_local.counts()), ((1, 2), (1, 2)));
+        pg_seed(&pool, CHAT, 2, "skip fixture history", None).await;
+        seed(&db, &clock, CHAT, 2, "skip fixture history", None).await;
+        assert!(process_next_history_entry(&pool, &pg_cfg).await.unwrap());
+        assert!(
+            process_history_entry(HistoryStore::Native(&repo), &native_cfg)
+                .await
+                .unwrap()
+        );
+        assert_eq!(bag_pg(&pool).await, bag_native(&db).await);
+        pg_seed(&pool, CHAT, 3, "fixture history CAS", None).await;
+        seed(&db, &clock, CHAT, 3, "fixture history CAS", None).await;
+        let old_pg = claim_next_history_entry(&pool).await.unwrap().unwrap();
+        let old_native = repo.claim().await.unwrap().unwrap();
+        assert_eq!(bag_pg(&pool).await, bag_native(&db).await);
+        sqlx::query("UPDATE post_history_entries SET lease_expires_at=now()-interval '1 second' WHERE id=3 AND status='processing'").execute(&pool).await.unwrap();
+        clock.fetch_add(POST_HISTORY_LEASE.seconds() + 1, Ordering::SeqCst);
+        let next_pg = claim_next_history_entry(&pool).await.unwrap().unwrap();
+        let next_native = repo.claim().await.unwrap().unwrap();
+        assert_eq!(bag_pg(&pool).await, bag_native(&db).await);
+        assert_eq!(
+            finalize_history_failed(&pool, &old_pg, "late")
+                .await
+                .unwrap(),
+            CasResult::LeaseLost
+        );
+        assert_eq!(
+            repo.failure(&old_native, "late", false).await.unwrap(),
+            CasResult::LeaseLost
+        );
+        assert_eq!(
+            finalize_history_failed(&pool, &next_pg, "fixture terminal")
+                .await
+                .unwrap(),
+            CasResult::Applied
+        );
+        assert_eq!(
+            repo.failure(&next_native, "fixture terminal", false)
+                .await
+                .unwrap(),
+            CasResult::Applied
+        );
+        assert_eq!(bag_pg(&pool).await, bag_native(&db).await);
+        pool.close().await;
+    }
+}

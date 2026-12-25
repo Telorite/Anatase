@@ -14,7 +14,7 @@ use super::{internal_error, invalid_params};
 
 const DEFAULT_SEARCH_LIMIT: i64 = 10;
 const DEFAULT_RECENT_LIMIT: i64 = 20;
-const DEFAULT_CONTEXT_WINDOW: i64 = 3;
+pub(super) const DEFAULT_CONTEXT_WINDOW: i64 = 3;
 const MAX_BATCH_QUERIES: usize = 6;
 const MAX_BATCH_LIMIT: i64 = 5;
 const MAX_RICH_MESSAGE_LIMIT: i64 =
@@ -269,7 +269,7 @@ fn parse_timestamp_value(
     ))
 }
 
-fn search_request(
+pub(super) fn search_request(
     input: SearchMessagesInput,
 ) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
     if input.query.trim().is_empty() {
@@ -341,7 +341,7 @@ pub async fn count_messages(
     Ok(serde_json::json!({"count": count, "unit": "messages"}))
 }
 
-fn count_request(
+pub(super) fn count_request(
     input: CountMessagesInput,
 ) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
     Ok(MessageSearchRequest {
@@ -372,7 +372,7 @@ fn count_request(
     })
 }
 
-fn word_count_request(
+pub(super) fn word_count_request(
     input: CountMessagesInput,
 ) -> Result<MessageSearchRequest, crate::mcp::tools::ToolError> {
     let mut request = count_request(input)?;
@@ -403,49 +403,68 @@ pub async fn search_messages_batch(
     api: &ChatReadApi,
     input: SearchMessagesBatchInput,
 ) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {
-    let plan = batch_search_plan(input)?;
     let mut results = Vec::new();
-    for query in plan.queries {
+    for request in batch_requests(input)? {
         let messages = api
-            .search_messages(&MessageSearchRequest {
-                query: query.clone(),
-                user_id: plan.user_id,
-                date_from: plan.date_from,
-                date_to: plan.date_to,
-                reply_to_message_id: None,
-                is_automatic_forward: plan.is_automatic_forward,
-                is_forwarded: plan.is_forwarded,
-                has_reply: plan.has_reply,
-                has_links: plan.has_links,
-                has_media: plan.has_media,
-                has_photo: plan.has_photo,
-                has_video: plan.has_video,
-                has_document: plan.has_document,
-                has_audio: plan.has_audio,
-                has_voice: plan.has_voice,
-                has_sticker: plan.has_sticker,
-                has_animation: plan.has_animation,
-                has_video_note: plan.has_video_note,
-                has_live_photo: plan.has_live_photo,
-                match_mode: plan.match_mode.clone(),
-                sort: plan.sort.clone(),
-                limit: plan.limit,
-                offset: plan.offset,
-                include_forwards: plan.include_forwards,
-            })
+            .search_messages(&request)
             .await
             .map_err(|error| search_failure(error, "chat batch search failed"))?;
-        results.push(BatchSearchResult {
-            query,
-            total_count: messages.total_count,
-            has_more: messages.has_more,
-            next_offset: messages.next_offset,
-            scan_limit_reached: messages.scan_limit_reached,
-            messages: serde_json::to_value(messages.messages)
-                .map_err(|_| internal_error("cannot encode chat result"))?,
-        });
+        results.push(batch_result(request.query, messages)?);
     }
     Ok(serde_json::json!({"results": results}))
+}
+
+/// The one canonical batch normalization and typed request expansion, also
+/// consumed by the explicitly qualified native lexical adapter.
+pub(super) fn batch_requests(
+    input: SearchMessagesBatchInput,
+) -> super::ToolResult<Vec<MessageSearchRequest>> {
+    let plan = batch_search_plan(input)?;
+    Ok(plan
+        .queries
+        .into_iter()
+        .map(|query| MessageSearchRequest {
+            query,
+            user_id: plan.user_id,
+            date_from: plan.date_from,
+            date_to: plan.date_to,
+            reply_to_message_id: None,
+            is_automatic_forward: plan.is_automatic_forward,
+            is_forwarded: plan.is_forwarded,
+            has_reply: plan.has_reply,
+            has_links: plan.has_links,
+            has_media: plan.has_media,
+            has_photo: plan.has_photo,
+            has_video: plan.has_video,
+            has_document: plan.has_document,
+            has_audio: plan.has_audio,
+            has_voice: plan.has_voice,
+            has_sticker: plan.has_sticker,
+            has_animation: plan.has_animation,
+            has_video_note: plan.has_video_note,
+            has_live_photo: plan.has_live_photo,
+            match_mode: plan.match_mode.clone(),
+            sort: plan.sort.clone(),
+            limit: plan.limit,
+            offset: plan.offset,
+            include_forwards: plan.include_forwards,
+        })
+        .collect())
+}
+
+pub(super) fn batch_result(
+    query: String,
+    messages: crate::features::chat_read_api::types::MessageSearchPage,
+) -> super::ToolResult<BatchSearchResult> {
+    Ok(BatchSearchResult {
+        query,
+        total_count: messages.total_count,
+        has_more: messages.has_more,
+        next_offset: messages.next_offset,
+        scan_limit_reached: messages.scan_limit_reached,
+        messages: serde_json::to_value(messages.messages)
+            .map_err(|_| internal_error("cannot encode chat result"))?,
+    })
 }
 
 struct BatchSearchPlan {
@@ -555,7 +574,7 @@ fn recent_limit(value: Option<i64>) -> i64 {
         .clamp(1, MAX_RESULT_LIMIT)
 }
 
-fn recent_request(
+pub(super) fn recent_request(
     input: RecentMessagesInput,
 ) -> Result<RecentMessagesRequest, crate::mcp::tools::ToolError> {
     Ok(RecentMessagesRequest {
@@ -582,7 +601,7 @@ fn recent_request(
     })
 }
 
-fn rich_message_page(
+pub(super) fn rich_message_page(
     input: &GetMessageInput,
 ) -> Result<(usize, usize), crate::mcp::tools::ToolError> {
     let offset = input.rich_message_offset.unwrap_or(0);
@@ -681,7 +700,7 @@ pub async fn user_interactions(
     messages_output("interactions", interactions)
 }
 
-fn interaction_limit(
+pub(super) fn interaction_limit(
     first_user_id: i64,
     second_user_id: i64,
     limit: Option<i64>,
@@ -692,7 +711,7 @@ fn interaction_limit(
     Ok(recent_limit(limit))
 }
 
-fn messages_output(
+pub(super) fn messages_output(
     field: &'static str,
     values: impl serde::Serialize,
 ) -> Result<serde_json::Value, crate::mcp::tools::ToolError> {

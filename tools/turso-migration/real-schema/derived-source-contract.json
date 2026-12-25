@@ -1,0 +1,2232 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "tables": [
+    {
+      "name": "sticker_message_embeddings",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "sticker_file_unique_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "sticker_file_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "pack_name",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "vector(512)",
+          "attnum": 7,
+          "attname": "embedding",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "embedding_model",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 9,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 10,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 12,
+          "attname": "processing_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 13,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 14,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 15,
+          "attname": "lease_reclaim_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 16,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 17,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "sticker_message_embeddings_claim_idx",
+          "definition": "CREATE INDEX sticker_message_embeddings_claim_idx ON public.sticker_message_embeddings USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "sticker_message_embeddings_pkey",
+          "definition": "CREATE UNIQUE INDEX sticker_message_embeddings_pkey ON public.sticker_message_embeddings USING btree (chat_id, message_id, sticker_file_unique_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "sticker_message_embeddings_ready_model_created_idx",
+          "definition": "CREATE INDEX sticker_message_embeddings_ready_model_created_idx ON public.sticker_message_embeddings USING btree (embedding_model, created_at) WHERE (status = 'ready'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "sticker_message_embeddings_chat_id_message_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "sticker_message_embeddings_check",
+          "contype": "c",
+          "definition": "CHECK (((status = 'ready'::text) = ((embedding IS NOT NULL) AND (embedding_model IS NOT NULL))))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "sticker_message_embeddings_lease_reclaim_count_check",
+          "contype": "c",
+          "definition": "CHECK ((lease_reclaim_count >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "sticker_message_embeddings_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (chat_id, message_id, sticker_file_unique_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "sticker_message_embeddings_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'retry_wait'::text, 'ready'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_linked_chat_cache",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "source_channel_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "linked_chat_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 3,
+          "attname": "observed_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 4,
+          "attname": "checked_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_linked_chat_cache_fresh_idx",
+          "definition": "CREATE INDEX telegram_linked_chat_cache_fresh_idx ON public.telegram_linked_chat_cache USING btree (observed_at DESC) WHERE (linked_chat_id IS NOT NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_linked_chat_cache_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_linked_chat_cache_pkey ON public.telegram_linked_chat_cache USING btree (source_channel_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_linked_chat_cache_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (source_channel_id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_message_embeddings",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 2,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "vector(312)",
+          "attnum": 3,
+          "attname": "embedding",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "embedding_model",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 6,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 7,
+          "attname": "next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "processing_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 10,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 12,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "integer",
+          "attnum": 13,
+          "attname": "lease_reclaim_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_message_embeddings_claim_idx",
+          "definition": "CREATE INDEX telegram_message_embeddings_claim_idx ON public.telegram_message_embeddings USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_message_embeddings_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_message_embeddings_pkey ON public.telegram_message_embeddings USING btree (chat_id, message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "hnsw",
+          "partial": true,
+          "relname": "telegram_message_embeddings_ready_hnsw_idx",
+          "definition": "CREATE INDEX telegram_message_embeddings_ready_hnsw_idx ON public.telegram_message_embeddings USING hnsw (embedding vector_cosine_ops) WHERE (status = 'ready'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_message_embeddings_chat_id_message_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_check",
+          "contype": "c",
+          "definition": "CHECK (((status = 'ready'::text) = ((embedding IS NOT NULL) AND (embedding_model IS NOT NULL))))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_lease_reclaim_count_nonnegative",
+          "contype": "c",
+          "definition": "CHECK ((lease_reclaim_count >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (chat_id, message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'retry_wait'::text, 'failed'::text, 'ignored'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_message_embeddings_gemma",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 2,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "halfvec(768)",
+          "attnum": 3,
+          "attname": "embedding",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "embedding_model",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 6,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 7,
+          "attname": "next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "processing_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 10,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 11,
+          "attname": "lease_reclaim_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 12,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 13,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_message_embeddings_gemma_claim_idx",
+          "definition": "CREATE INDEX telegram_message_embeddings_gemma_claim_idx ON public.telegram_message_embeddings_gemma USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_message_embeddings_gemma_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_message_embeddings_gemma_pkey ON public.telegram_message_embeddings_gemma USING btree (chat_id, message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "hnsw",
+          "partial": true,
+          "relname": "telegram_message_embeddings_gemma_ready_hnsw_idx",
+          "definition": "CREATE INDEX telegram_message_embeddings_gemma_ready_hnsw_idx ON public.telegram_message_embeddings_gemma USING hnsw (embedding halfvec_cosine_ops) WHERE (status = 'ready'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_message_embeddings_gemma_chat_id_message_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_gemma_check",
+          "contype": "c",
+          "definition": "CHECK (((status = 'ready'::text) = ((embedding IS NOT NULL) AND (embedding_model IS NOT NULL))))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_gemma_lease_reclaim_count_check",
+          "contype": "c",
+          "definition": "CHECK ((lease_reclaim_count >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_gemma_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (chat_id, message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_gemma_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'retry_wait'::text, 'failed'::text, 'ignored'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_message_embeddings_gemma2",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 2,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "vector(512)",
+          "attnum": 3,
+          "attname": "embedding",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "embedding_model",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 6,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 7,
+          "attname": "next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "processing_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 10,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 11,
+          "attname": "lease_reclaim_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 12,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 13,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_message_embeddings_gemma2_claim_idx",
+          "definition": "CREATE INDEX telegram_message_embeddings_gemma2_claim_idx ON public.telegram_message_embeddings_gemma2 USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_message_embeddings_gemma2_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_message_embeddings_gemma2_pkey ON public.telegram_message_embeddings_gemma2 USING btree (chat_id, message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "hnsw",
+          "partial": true,
+          "relname": "telegram_message_embeddings_gemma2_ready_hnsw_idx",
+          "definition": "CREATE INDEX telegram_message_embeddings_gemma2_ready_hnsw_idx ON public.telegram_message_embeddings_gemma2 USING hnsw (embedding vector_cosine_ops) WHERE (status = 'ready'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_message_embeddings_gemma2_chat_id_message_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_gemma2_check",
+          "contype": "c",
+          "definition": "CHECK (((status = 'ready'::text) = ((embedding IS NOT NULL) AND (embedding_model IS NOT NULL))))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_gemma2_lease_reclaim_count_check",
+          "contype": "c",
+          "definition": "CHECK ((lease_reclaim_count >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_gemma2_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (chat_id, message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_embeddings_gemma2_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'retry_wait'::text, 'failed'::text, 'ignored'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_message_url_evidence",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 2,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "smallint",
+          "attnum": 3,
+          "attname": "parser_version",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "smallint",
+          "attnum": 4,
+          "attname": "item_index",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "kind",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "source",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "character(64)",
+          "attnum": 7,
+          "attname": "target_sha256",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "host",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 9,
+          "attname": "display_hint",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 10,
+          "attname": "privacy_sensitive",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "text",
+          "attnum": 12,
+          "attname": "qr_relation",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_message_url_evidence_chat_created_idx",
+          "definition": "CREATE INDEX telegram_message_url_evidence_chat_created_idx ON public.telegram_message_url_evidence USING btree (chat_id, created_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_message_url_evidence_external_qr_idx",
+          "definition": "CREATE INDEX telegram_message_url_evidence_external_qr_idx ON public.telegram_message_url_evidence USING btree (chat_id, message_id) WHERE ((source = 'qr'::text) AND (kind = 'url'::text) AND (qr_relation = 'external'::text))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_message_url_evidence_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_message_url_evidence_pkey ON public.telegram_message_url_evidence USING btree (chat_id, message_id, parser_version, source, item_index)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_message_url_evidence_target_sha256_idx",
+          "definition": "CREATE INDEX telegram_message_url_evidence_target_sha256_idx ON public.telegram_message_url_evidence USING btree (target_sha256)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_message_url_evidence_chat_id_message_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_url_evidence_kind_check",
+          "contype": "c",
+          "definition": "CHECK ((kind = ANY (ARRAY['url'::text, 'mention'::text, 'user_id'::text, 'hashtag'::text, 'cashtag'::text, 'bot_command'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_url_evidence_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (chat_id, message_id, parser_version, source, item_index)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_url_evidence_qr_relation_check",
+          "contype": "c",
+          "definition": "CHECK (((qr_relation IS NULL) OR (qr_relation = ANY (ARRAY['affiliated'::text, 'external'::text, 'unresolved'::text]))))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_url_evidence_qr_relation_source_check",
+          "contype": "c",
+          "definition": "CHECK (((qr_relation IS NULL) OR ((source = 'qr'::text) AND (kind = 'url'::text))))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_url_evidence_source_check",
+          "contype": "c",
+          "definition": "CHECK ((source = ANY (ARRAY['visible_text'::text, 'telegram_entity'::text, 'rich_message'::text, 'qr'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_message_url_evidence_runs",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 2,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "smallint",
+          "attnum": 3,
+          "attname": "parser_version",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "character(64)",
+          "attnum": 4,
+          "attname": "source_fingerprint",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "smallint",
+          "attnum": 5,
+          "attname": "target_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 6,
+          "attname": "processed_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_message_url_evidence_runs_pending_idx",
+          "definition": "CREATE INDEX telegram_message_url_evidence_runs_pending_idx ON public.telegram_message_url_evidence_runs USING btree (chat_id, message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_message_url_evidence_runs_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_message_url_evidence_runs_pkey ON public.telegram_message_url_evidence_runs USING btree (chat_id, message_id, parser_version)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_message_url_evidence_runs_chat_id_message_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_url_evidence_runs_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (chat_id, message_id, parser_version)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_message_url_evidence_runs_target_count_check",
+          "contype": "c",
+          "definition": "CHECK (((target_count >= 0) AND (target_count <= 128)))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_messages",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('telegram_messages_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "source_channel_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 6,
+          "attname": "source_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 7,
+          "attname": "is_automatic_forward",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "text",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 9,
+          "attname": "raw_json",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'{}'::jsonb"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "integer",
+          "attnum": 11,
+          "attname": "reply_to_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 12,
+          "attname": "reply_to_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 13,
+          "attname": "sender_chat_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 14,
+          "attname": "via_bot_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 15,
+          "attname": "has_photo",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "boolean",
+          "attnum": 16,
+          "attname": "has_video",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "boolean",
+          "attnum": 17,
+          "attname": "has_document",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "boolean",
+          "attnum": 18,
+          "attname": "has_audio",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "boolean",
+          "attnum": 19,
+          "attname": "has_voice",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "boolean",
+          "attnum": 20,
+          "attname": "has_sticker",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "boolean",
+          "attnum": 21,
+          "attname": "has_animation",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "boolean",
+          "attnum": 22,
+          "attname": "has_links",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 23,
+          "attname": "edited_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 24,
+          "attname": "edit_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 25,
+          "attname": "deleted_by_bot_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 26,
+          "attname": "deleted_by_bot_reason",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 27,
+          "attname": "deleted_by_bot_actor_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 28,
+          "attname": "spam_marked_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 29,
+          "attname": "spam_reason",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 30,
+          "attname": "spam_source",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 31,
+          "attname": "spam_marked_by_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 32,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "text",
+          "attnum": 33,
+          "attname": "spam_type",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 34,
+          "attname": "is_forwarded",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "text",
+          "attnum": 35,
+          "attname": "poll_previous_text",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 36,
+          "attname": "poll_options",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 37,
+          "attname": "poll_snapshot_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 38,
+          "attname": "poll_update_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 39,
+          "attname": "poll_origin",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 40,
+          "attname": "poll_delta_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "gin",
+          "partial": true,
+          "relname": "telegram_messages_ask_russian_fts_idx",
+          "definition": "CREATE INDEX telegram_messages_ask_russian_fts_idx ON public.telegram_messages USING gin (to_tsvector('russian'::regconfig, COALESCE(text, ''::text))) WHERE ((text IS NOT NULL) AND (deleted_by_bot_at IS NULL))",
+          "expression": true,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "gin",
+          "partial": true,
+          "relname": "telegram_messages_ask_simple_fts_idx",
+          "definition": "CREATE INDEX telegram_messages_ask_simple_fts_idx ON public.telegram_messages USING gin (to_tsvector('simple'::regconfig, COALESCE(text, ''::text))) WHERE ((text IS NOT NULL) AND (deleted_by_bot_at IS NULL))",
+          "expression": true,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "gin",
+          "partial": true,
+          "relname": "telegram_messages_ask_trgm_idx",
+          "definition": "CREATE INDEX telegram_messages_ask_trgm_idx ON public.telegram_messages USING gin (lower(text) gin_trgm_ops) WHERE ((text IS NOT NULL) AND (deleted_by_bot_at IS NULL))",
+          "expression": true,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_messages_chat_id_message_id_key",
+          "definition": "CREATE UNIQUE INDEX telegram_messages_chat_id_message_id_key ON public.telegram_messages USING btree (chat_id, message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_messages_created_at_idx",
+          "definition": "CREATE INDEX telegram_messages_created_at_idx ON public.telegram_messages USING btree (created_at)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_messages_deleted_by_bot_idx",
+          "definition": "CREATE INDEX telegram_messages_deleted_by_bot_idx ON public.telegram_messages USING btree (deleted_by_bot_at) WHERE (deleted_by_bot_at IS NOT NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_messages_mcp_media_group_idx",
+          "definition": "CREATE INDEX telegram_messages_mcp_media_group_idx ON public.telegram_messages USING btree (chat_id, ((raw_json ->> 'media_group_id'::text)), message_id) WHERE (((raw_json ->> 'media_group_id'::text) IS NOT NULL) AND (deleted_by_bot_at IS NULL) AND (spam_marked_at IS NULL))",
+          "expression": true,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_messages_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_messages_pkey ON public.telegram_messages USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_messages_reply_idx",
+          "definition": "CREATE INDEX telegram_messages_reply_idx ON public.telegram_messages USING btree (chat_id, reply_to_message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_messages_source_channel_root_idx",
+          "definition": "CREATE INDEX telegram_messages_source_channel_root_idx ON public.telegram_messages USING btree (chat_id, message_id) WHERE (source_channel_id IS NOT NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_messages_spam_marked_idx",
+          "definition": "CREATE INDEX telegram_messages_spam_marked_idx ON public.telegram_messages USING btree (spam_marked_at DESC) WHERE (spam_marked_at IS NOT NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_messages_spam_type_idx",
+          "definition": "CREATE INDEX telegram_messages_spam_type_idx ON public.telegram_messages USING btree (spam_type, spam_marked_at DESC) WHERE (spam_type IS NOT NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_messages_updated_at_idx",
+          "definition": "CREATE INDEX telegram_messages_updated_at_idx ON public.telegram_messages USING btree (updated_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_messages_user_created_idx",
+          "definition": "CREATE INDEX telegram_messages_user_created_idx ON public.telegram_messages USING btree (user_id, created_at)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_messages_userstatus_totals_idx",
+          "definition": "CREATE INDEX telegram_messages_userstatus_totals_idx ON public.telegram_messages USING btree (chat_id, user_id, created_at) INCLUDE (reply_to_message_id, has_links, has_photo, has_video, has_document, has_audio, has_voice, has_sticker, has_animation) WHERE (source_channel_id IS NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_poll_identity",
+          "definition": "CREATE INDEX telegram_poll_identity ON public.telegram_messages USING btree (((raw_json #>> '{poll,id}'::text[])), chat_id) WHERE (raw_json ? 'poll'::text)",
+          "expression": true,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_messages_chat_id_message_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (chat_id, message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_messages_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_qr_scan_jobs",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('telegram_qr_scan_jobs_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "file_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "file_unique_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 7,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "integer",
+          "attnum": 8,
+          "attname": "lease_generation",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "retry_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "smallint",
+          "attnum": 11,
+          "attname": "reference_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "text",
+          "attnum": 12,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 13,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 14,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_qr_scan_jobs_chat_id_message_id_file_unique_id_key",
+          "definition": "CREATE UNIQUE INDEX telegram_qr_scan_jobs_chat_id_message_id_file_unique_id_key ON public.telegram_qr_scan_jobs USING btree (chat_id, message_id, file_unique_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_qr_scan_jobs_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_qr_scan_jobs_pkey ON public.telegram_qr_scan_jobs USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_qr_scan_jobs_ready_idx",
+          "definition": "CREATE INDEX telegram_qr_scan_jobs_ready_idx ON public.telegram_qr_scan_jobs USING btree (retry_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'leased'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_qr_scan_jobs_attempts_check",
+          "contype": "c",
+          "definition": "CHECK ((attempts >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_qr_scan_jobs_chat_id_message_id_file_unique_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (chat_id, message_id, file_unique_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_qr_scan_jobs_chat_id_message_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_qr_scan_jobs_lease_generation_check",
+          "contype": "c",
+          "definition": "CHECK ((lease_generation >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_qr_scan_jobs_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_qr_scan_jobs_reference_count_check",
+          "contype": "c",
+          "definition": "CHECK (((reference_count >= 0) AND (reference_count <= 64)))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_qr_scan_jobs_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'leased'::text, 'succeeded'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_url_shadow_observations",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "character(64)",
+          "attnum": 3,
+          "attname": "source_fingerprint",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 4,
+          "attname": "observed_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "smallint",
+          "attnum": 5,
+          "attname": "shadow_score",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 6,
+          "attname": "evidence",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_url_shadow_observations_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_url_shadow_observations_pkey ON public.telegram_url_shadow_observations USING btree (chat_id, telegram_user_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_url_shadow_observations_recent_idx",
+          "definition": "CREATE INDEX telegram_url_shadow_observations_recent_idx ON public.telegram_url_shadow_observations USING btree (chat_id, observed_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_url_shadow_observations_evidence_check",
+          "contype": "c",
+          "definition": "CHECK ((jsonb_typeof(evidence) = 'object'::text))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_url_shadow_observations_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (chat_id, telegram_user_id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_url_shadow_refresh_jobs",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('telegram_url_shadow_refresh_jobs_id_seq'::regclass)"
+        },
+        {
+          "type": "text",
+          "attnum": 2,
+          "attname": "instance_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "character(64)",
+          "attnum": 5,
+          "attname": "evidence_revision",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 7,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "integer",
+          "attnum": 8,
+          "attname": "lease_generation",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "retry_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "text",
+          "attnum": 11,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 12,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 13,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_url_shadow_refresh_j_instance_id_chat_id_telegram__key",
+          "definition": "CREATE UNIQUE INDEX telegram_url_shadow_refresh_j_instance_id_chat_id_telegram__key ON public.telegram_url_shadow_refresh_jobs USING btree (instance_id, chat_id, telegram_user_id, evidence_revision)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_url_shadow_refresh_jobs_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_url_shadow_refresh_jobs_pkey ON public.telegram_url_shadow_refresh_jobs USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_url_shadow_refresh_jobs_ready_idx",
+          "definition": "CREATE INDEX telegram_url_shadow_refresh_jobs_ready_idx ON public.telegram_url_shadow_refresh_jobs USING btree (instance_id, retry_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'leased'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_url_shadow_refresh_j_instance_id_chat_id_telegram__key",
+          "contype": "u",
+          "definition": "UNIQUE (instance_id, chat_id, telegram_user_id, evidence_revision)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_url_shadow_refresh_jobs_attempts_check",
+          "contype": "c",
+          "definition": "CHECK ((attempts >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_url_shadow_refresh_jobs_instance_id_check",
+          "contype": "c",
+          "definition": "CHECK (((length(instance_id) >= 1) AND (length(instance_id) <= 96)))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_url_shadow_refresh_jobs_lease_generation_check",
+          "contype": "c",
+          "definition": "CHECK ((lease_generation >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_url_shadow_refresh_jobs_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_url_shadow_refresh_jobs_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'leased'::text, 'completed'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    }
+  ]
+}

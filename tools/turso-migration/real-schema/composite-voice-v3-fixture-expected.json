@@ -1,0 +1,241 @@
+{
+  "table_counts": {
+    "admin_events": 2,
+    "ask_conversation_memory": 5,
+    "ask_conversation_memory_epochs": 3,
+    "ask_gateway_invocations": 17,
+    "ask_runs": 13,
+    "ask_tool_calls": 3,
+    "avatar_analysis_jobs": 3,
+    "avatar_image_analyses": 2,
+    "avatar_profile_assessments": 2,
+    "bot_settings": 2,
+    "chat_research_runs": 4,
+    "first_message_spam_analysis_jobs": 2,
+    "llm_generations": 6,
+    "manual_moderation_actions": 7,
+    "manual_moderation_batches": 5,
+    "manual_moderation_events": 4,
+    "manual_moderation_operations": 4,
+    "manual_sender_chat_operations": 4,
+    "moderation_decision_budget": 2,
+    "moderation_decision_jobs": 7,
+    "moderation_text_observations": 2,
+    "new_user_audit_jobs": 4,
+    "post_comment_job_operator_audit": 6,
+    "post_comment_jobs": 15,
+    "post_history_entries": 7,
+    "search_runs": 3,
+    "shared_spam_reputation": 3,
+    "spam_label_events": 7,
+    "spam_review_requests": 4,
+    "spammer_avatar_embeddings": 4,
+    "sticker_message_embeddings": 2,
+    "telegram_chat_member_events": 4,
+    "telegram_chat_member_snapshots": 6,
+    "telegram_chat_notes": 2,
+    "telegram_chat_users": 7,
+    "telegram_chats": 2,
+    "telegram_gemma2_claim_clock": 1,
+    "telegram_linked_chat_cache": 2,
+    "telegram_message_edits": 1,
+    "telegram_message_embeddings": 2,
+    "telegram_message_embeddings_gemma": 1,
+    "telegram_message_embeddings_gemma2": 3,
+    "telegram_message_reaction_counts": 2,
+    "telegram_message_reactions": 4,
+    "telegram_message_url_evidence": 2,
+    "telegram_message_url_evidence_runs": 2,
+    "telegram_messages": 13,
+    "telegram_new_user_profile_audits": 3,
+    "telegram_poll_answers": 2,
+    "telegram_poll_inbox": 2,
+    "telegram_poll_option_events": 2,
+    "telegram_profile_identity_observations": 3,
+    "telegram_profile_refresh_intents": 1,
+    "telegram_qr_scan_jobs": 3,
+    "telegram_report_deliveries": 13,
+    "telegram_reports": 6,
+    "telegram_risk_captcha_challenges": 3,
+    "telegram_update_inbox": 4,
+    "telegram_url_shadow_observations": 1,
+    "telegram_url_shadow_refresh_jobs": 3,
+    "telegram_user_notes": 3,
+    "telegram_user_profiles": 6,
+    "telegram_username_aliases": 2,
+    "telegram_users": 2,
+    "voice_transcription_jobs": 12,
+    "ask_gateway_delivery": 13
+  },
+  "total_rows": 292,
+  "source_sequence_floors": [
+    {
+      "table": "admin_events",
+      "column": "id",
+      "last_value": 4
+    },
+    {
+      "table": "ask_runs",
+      "column": "id",
+      "last_value": 15
+    },
+    {
+      "table": "ask_tool_calls",
+      "column": "id",
+      "last_value": 5
+    },
+    {
+      "table": "avatar_analysis_jobs",
+      "column": "id",
+      "last_value": 5
+    },
+    {
+      "table": "chat_research_runs",
+      "column": "id",
+      "last_value": 6
+    },
+    {
+      "table": "first_message_spam_analysis_jobs",
+      "column": "id",
+      "last_value": 4
+    },
+    {
+      "table": "llm_generations",
+      "column": "id",
+      "last_value": 9
+    },
+    {
+      "table": "manual_moderation_actions",
+      "column": "id",
+      "last_value": 9
+    },
+    {
+      "table": "manual_moderation_batches",
+      "column": "id",
+      "last_value": 7
+    },
+    {
+      "table": "manual_moderation_events",
+      "column": "id",
+      "last_value": 6
+    },
+    {
+      "table": "manual_moderation_operations",
+      "column": "id",
+      "last_value": 6
+    },
+    {
+      "table": "manual_sender_chat_operations",
+      "column": "id",
+      "last_value": 6
+    },
+    {
+      "table": "moderation_decision_jobs",
+      "column": "id",
+      "last_value": 10
+    },
+    {
+      "table": "new_user_audit_jobs",
+      "column": "id",
+      "last_value": 6
+    },
+    {
+      "table": "post_comment_job_operator_audit",
+      "column": "id",
+      "last_value": 8
+    },
+    {
+      "table": "post_comment_jobs",
+      "column": "id",
+      "last_value": 18
+    },
+    {
+      "table": "post_history_entries",
+      "column": "id",
+      "last_value": 10
+    },
+    {
+      "table": "search_runs",
+      "column": "id",
+      "last_value": 5
+    },
+    {
+      "table": "spam_label_events",
+      "column": "id",
+      "last_value": 9
+    },
+    {
+      "table": "spam_review_requests",
+      "column": "id",
+      "last_value": 6
+    },
+    {
+      "table": "telegram_chat_member_events",
+      "column": "id",
+      "last_value": 6
+    },
+    {
+      "table": "telegram_chat_notes",
+      "column": "id",
+      "last_value": 4
+    },
+    {
+      "table": "telegram_chats",
+      "column": "id",
+      "last_value": 4
+    },
+    {
+      "table": "telegram_message_edits",
+      "column": "id",
+      "last_value": 3
+    },
+    {
+      "table": "telegram_message_reactions",
+      "column": "id",
+      "last_value": 8
+    },
+    {
+      "table": "telegram_messages",
+      "column": "id",
+      "last_value": 17
+    },
+    {
+      "table": "telegram_profile_identity_observations",
+      "column": "observation_id",
+      "last_value": 5
+    },
+    {
+      "table": "telegram_qr_scan_jobs",
+      "column": "id",
+      "last_value": 5
+    },
+    {
+      "table": "telegram_reports",
+      "column": "id",
+      "last_value": 8
+    },
+    {
+      "table": "telegram_url_shadow_refresh_jobs",
+      "column": "id",
+      "last_value": 5
+    },
+    {
+      "table": "telegram_user_notes",
+      "column": "id",
+      "last_value": 5
+    },
+    {
+      "table": "telegram_users",
+      "column": "id",
+      "last_value": 4
+    },
+    {
+      "table": "voice_transcription_jobs",
+      "column": "id",
+      "last_value": 15
+    }
+  ],
+  "fk_count": 32,
+  "clock_floor": 11,
+  "runtime_supported": false
+}

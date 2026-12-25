@@ -14,9 +14,10 @@ use crate::features::first_comment::prompt::{
     build_llm_prompt_parts_with_chat_evidence,
 };
 use crate::features::first_comment::repo::{
-    CommentErrorKind, CreatePostCommentJobParams, FinalizePostCommentSent, LlmGenerationInsert,
-    PostCommentJob, SendFailure, begin_post_comment_delivery, claim_next_post_comment_job,
-    create_post_comment_job, finalize_post_comment_sent, load_recent_bot_comments,
+    ArchivedCommentReceipt, CommentDeliveryRepository, CommentErrorKind,
+    CreatePostCommentJobParams, FinalizePostCommentSent, LlmGenerationInsert, PostCommentJob,
+    SendFailure, begin_post_comment_delivery, claim_next_post_comment_job, create_post_comment_job,
+    finalize_archived_post_comment_sent, load_recent_bot_comments,
     mark_operator_retry_post_comment_terminal_failed, mark_post_comment_delivery_unknown,
     mark_post_comment_pre_send_failed, mark_post_comment_send_rejected,
 };
@@ -37,16 +38,28 @@ use crate::telegram::{
 };
 
 pub async fn maybe_comment_post(msg: &Message, state: &AppState) -> anyhow::Result<()> {
-    let pool = &state.pool;
+    if !state.config.community.first_comment.enabled {
+        return Ok(());
+    }
+    maybe_comment_post_with_repo(msg, state, state.require_postgres_pool()?)
+        .await
+        .map(|_| ())
+}
+
+async fn maybe_comment_post_with_repo(
+    msg: &Message,
+    state: &AppState,
+    repo: &impl CommentDeliveryRepository,
+) -> anyhow::Result<Option<i64>> {
     let config = &state.config;
     if !config.community.first_comment.enabled {
-        return Ok(());
+        return Ok(None);
     }
 
     // The bot should never react to random chat messages. A valid target is only
     // Telegram's automatic channel post copy in the linked discussion chat.
     let Some(candidate) = comment_candidate(msg, config) else {
-        return Ok(());
+        return Ok(None);
     };
 
     // Editorial posts carry the channel footer. Ads usually do not, so the
@@ -60,7 +73,7 @@ pub async fn maybe_comment_post(msg: &Message, state: &AppState) -> anyhow::Resu
             discussion_message_id = msg.id.0,
             "skip post without signature marker"
         );
-        return Ok(());
+        return Ok(None);
     }
 
     let clean_post =
@@ -71,13 +84,13 @@ pub async fn maybe_comment_post(msg: &Message, state: &AppState) -> anyhow::Resu
             blocked_term = term.as_str(),
             "skip post matching blocked terms"
         );
-        return Ok(());
+        return Ok(None);
     }
     let image = msg
         .photo()
         .and_then(|photos| photos.iter().max_by_key(|photo| photo.width * photo.height));
     let job_id = create_post_comment_job(
-        pool,
+        repo,
         CreatePostCommentJobParams {
             discussion_chat_id: msg.chat.id.0,
             discussion_message_id: msg.id.0,
@@ -103,7 +116,7 @@ pub async fn maybe_comment_post(msg: &Message, state: &AppState) -> anyhow::Resu
         );
     }
 
-    Ok(())
+    Ok(job_id)
 }
 
 enum JobOutcome {
@@ -126,12 +139,36 @@ pub async fn process_next_post_comment_job(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
 ) -> anyhow::Result<bool> {
-    let Some(job) = claim_next_post_comment_job(&state.pool).await? else {
+    process_next_comment_with_repo(
+        bot,
+        state,
+        state.require_postgres_pool()?,
+        PreparationMode::Postgres,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum PreparationMode {
+    Postgres,
+    // This lane deliberately disables still-unported contextual reads and
+    // writes. Only internal offline tests can select it until the complete
+    // native archive/search/authorization runtime has its own gate.
+    #[cfg(all(test, feature = "turso-ops"))]
+    StagedNoContext,
+}
+
+async fn process_next_comment_with_repo<R: CommentDeliveryRepository>(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &AppState,
+    repo: &R,
+    mode: PreparationMode,
+) -> anyhow::Result<bool> {
+    let Some(job) = claim_next_post_comment_job(repo).await? else {
         return Ok(false);
     };
-
-    process_claimed_post_comment_job(bot, state, &job).await?;
-
+    process_claimed_comment_with_repo(bot, state, repo, &job, mode).await?;
+    // Processed means a durable claim was handled, NOT necessarily sent.
     Ok(true)
 }
 
@@ -169,7 +206,24 @@ pub async fn process_claimed_post_comment_job(
     state: &AppState,
     job: &PostCommentJob,
 ) -> anyhow::Result<()> {
-    let outcome = match process_post_comment_job(bot, state, job).await {
+    process_claimed_comment_with_repo(
+        bot,
+        state,
+        state.require_postgres_pool()?,
+        job,
+        PreparationMode::Postgres,
+    )
+    .await
+}
+
+async fn process_claimed_comment_with_repo<R: CommentDeliveryRepository>(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &AppState,
+    repo: &R,
+    job: &PostCommentJob,
+    mode: PreparationMode,
+) -> anyhow::Result<()> {
+    let outcome = match process_post_comment_job(bot, state, repo, job, mode).await {
         Ok(outcome) => outcome,
         Err(failure) => JobOutcome::Failed(failure),
     };
@@ -177,7 +231,7 @@ pub async fn process_claimed_post_comment_job(
         JobOutcome::Prepared(completed) => {
             match crate::telegram::archive::scope(
                 state,
-                deliver_prepared_post_comment(bot, state, job, completed),
+                deliver_prepared_post_comment(bot, state, repo, job, completed),
             )
             .await?
             {
@@ -202,14 +256,10 @@ pub async fn process_claimed_post_comment_job(
         JobOutcome::Completed => {}
         JobOutcome::Failed(failure) => {
             let result = if job.operator_retry_only {
-                mark_operator_retry_post_comment_terminal_failed(
-                    &state.pool,
-                    job,
-                    failure.error_kind,
-                )
-                .await?
+                mark_operator_retry_post_comment_terminal_failed(repo, job, failure.error_kind)
+                    .await?
             } else {
-                mark_post_comment_pre_send_failed(&state.pool, job, failure.error_kind).await?
+                mark_post_comment_pre_send_failed(repo, job, failure.error_kind).await?
             };
             if result == CasResult::Applied {
                 tracing::warn!(
@@ -234,15 +284,53 @@ pub async fn process_claimed_post_comment_job(
     Ok(())
 }
 
-async fn process_post_comment_job(
+struct CommentPreparation {
+    image_base64: Option<String>,
+    chat_member_count: Option<u32>,
+    memory_notes: Vec<crate::features::memory::service::MemoryNote>,
+    recent_comments: Vec<String>,
+    search_context: SearchContext,
+    chat_candidates: Vec<crate::features::chat_retrieval::RetrievalCandidate>,
+    expanded_chat_contexts: Vec<crate::features::chat_retrieval::ExpandedChatContext>,
+    chat_targets: Vec<crate::features::first_comment::render::ChatLinkTarget>,
+}
+
+async fn process_post_comment_job<R: CommentDeliveryRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
+    repo: &R,
     job: &PostCommentJob,
+    mode: PreparationMode,
 ) -> Result<JobOutcome, CommentFailure> {
-    let pool = &state.pool;
+    let render_config = state
+        .config
+        .first_comment_render_config(job.discussion_chat_id, job.source_channel_id);
+    let input = match mode {
+        PreparationMode::Postgres => {
+            collect_postgres_comment_context(bot, state, repo, job).await?
+        }
+        #[cfg(all(test, feature = "turso-ops"))]
+        PreparationMode::StagedNoContext => {
+            collect_staged_comment_context(bot, state, repo, job).await?
+        }
+    };
+    prepare_comment_from_context(bot, state, job, input, mode, render_config).await
+}
+
+async fn collect_postgres_comment_context<R: CommentDeliveryRepository>(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &AppState,
+    repo: &R,
+    job: &PostCommentJob,
+) -> Result<CommentPreparation, CommentFailure> {
+    let pool = state.require_postgres_pool().map_err(|error| {
+        CommentFailure::new(
+            CommentErrorKind::Configuration,
+            "comment_context_backend",
+            error,
+        )
+    })?;
     let config = &state.config;
-    let render_config =
-        config.first_comment_render_config(job.discussion_chat_id, job.source_channel_id);
     let image_base64 = match tokio::time::timeout(
         std::time::Duration::from_secs(60),
         download_photo_base64(bot, job.image_file_id.as_deref(), config),
@@ -281,7 +369,7 @@ async fn process_post_comment_job(
         )
     })?;
     let recent_comments =
-        load_recent_bot_comments(pool, job.discussion_chat_id, job.source_channel_id)
+        load_recent_bot_comments(repo, job.discussion_chat_id, job.source_channel_id)
             .await
             .map_err(|err| {
                 CommentFailure::new(
@@ -290,7 +378,6 @@ async fn process_post_comment_job(
                     format!("{err:#}"),
                 )
             })?;
-    let topic_comments = Vec::new();
     let search_context = run_search(config, &job.cleaned_post_text, &memory_notes).await;
     if let Err(err) = insert_search_run(pool, job.id, &search_context).await {
         tracing::warn!(%err, "failed to save search run");
@@ -331,7 +418,6 @@ async fn process_post_comment_job(
             Err(err) => tracing::warn!(%err, "chat retrieval shadow run failed"),
         }
     }
-    let directives = CommentDirectives::for_post(job.source_message_id, Some(&search_context));
     let evidence_candidates = chat_candidates
         .iter()
         .filter(|candidate| {
@@ -356,6 +442,102 @@ async fn process_post_comment_job(
             format!("{err:#}"),
         )
     })?;
+    Ok(CommentPreparation {
+        image_base64,
+        chat_member_count,
+        memory_notes,
+        recent_comments,
+        search_context,
+        chat_candidates,
+        expanded_chat_contexts,
+        chat_targets,
+    })
+}
+
+#[cfg(all(test, feature = "turso-ops"))]
+async fn collect_staged_comment_context<R: CommentDeliveryRepository>(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &AppState,
+    repo: &R,
+    job: &PostCommentJob,
+) -> Result<CommentPreparation, CommentFailure> {
+    let config = &state.config;
+    // Do not silently fake any context or write search evidence to the PG
+    // shadow while selecting the staged native queue. Model and Telegram
+    // endpoints are supplied by the offline test harness only.
+    if config.search_enabled
+        || config.rag_enabled
+        || config.chat_retrieval_evidence_enabled
+        || config.chat_retrieval_shadow_enabled
+        || config.chat_retrieval_embeddings_enabled
+        || job.image_file_id.is_some()
+        || owner_preview_chat(config).is_some()
+        || !config.chat_allows(job.discussion_chat_id, |chat| chat.ingest)
+        || config
+            .first_comment_route(job.discussion_chat_id, job.source_channel_id)
+            .is_none()
+    {
+        return Err(CommentFailure::new(
+            CommentErrorKind::Configuration,
+            "staged_context",
+            "unsupported staged first-comment context or route",
+        ));
+    }
+    let chat_member_count = get_chat_member_count(bot, job.discussion_chat_id).await;
+    let recent_comments =
+        load_recent_bot_comments(repo, job.discussion_chat_id, job.source_channel_id)
+            .await
+            .map_err(|err| {
+                CommentFailure::new(
+                    CommentErrorKind::Transient,
+                    "recent_comments",
+                    format!("{err:#}"),
+                )
+            })?;
+    Ok(CommentPreparation {
+        image_base64: None,
+        chat_member_count,
+        memory_notes: Vec::new(),
+        recent_comments,
+        search_context: SearchContext::skipped("disabled", 0),
+        chat_candidates: Vec::new(),
+        expanded_chat_contexts: Vec::new(),
+        chat_targets: Vec::new(),
+    })
+}
+
+async fn prepare_comment_from_context(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: &AppState,
+    job: &PostCommentJob,
+    input: CommentPreparation,
+    mode: PreparationMode,
+    render_config: Config,
+) -> Result<JobOutcome, CommentFailure> {
+    let config = &state.config;
+    let CommentPreparation {
+        image_base64,
+        chat_member_count,
+        memory_notes,
+        recent_comments,
+        search_context,
+        chat_candidates,
+        expanded_chat_contexts,
+        chat_targets,
+    } = input;
+    let topic_comments = Vec::new();
+    let directives = CommentDirectives::for_post(job.source_message_id, Some(&search_context));
+    let evidence_candidates = chat_candidates
+        .iter()
+        .filter(|candidate| {
+            config.chat_retrieval_evidence_enabled
+                && candidate.total_score >= config.chat_retrieval_evidence_min_score
+        })
+        .collect::<Vec<_>>();
+    let chat_candidate_ids = evidence_candidates
+        .iter()
+        .map(|candidate| candidate.message_id)
+        .collect::<Vec<_>>();
     let chat_evidence = if config.chat_retrieval_evidence_enabled {
         evidence_candidates
             .iter()
@@ -462,15 +644,28 @@ async fn process_post_comment_job(
     } else {
         None
     };
-    if let Err(err) = save_chat_evidence_outcome(
-        pool,
-        job.id,
-        &draft.used_chat_message_ids,
-        evidence_rejection_reason,
-    )
-    .await
-    {
-        tracing::warn!(%err, "failed to save chat evidence outcome");
+    match mode {
+        PreparationMode::Postgres => {
+            let pool = state.require_postgres_pool().map_err(|error| {
+                CommentFailure::new(
+                    CommentErrorKind::Configuration,
+                    "comment_evidence_backend",
+                    error,
+                )
+            })?;
+            if let Err(err) = save_chat_evidence_outcome(
+                pool,
+                job.id,
+                &draft.used_chat_message_ids,
+                evidence_rejection_reason,
+            )
+            .await
+            {
+                tracing::warn!(%err,"failed to save chat evidence outcome");
+            }
+        }
+        #[cfg(all(test, feature = "turso-ops"))]
+        PreparationMode::StagedNoContext => {}
     }
     let used_search_result_id = draft.used_search_result_id.map(|id| id as i32);
     let prompt_for_log = prompt.compact_for_log();
@@ -524,13 +719,14 @@ async fn resolve_comment_emoji_fallback(
     }
 }
 
-async fn deliver_prepared_post_comment(
+async fn deliver_prepared_post_comment<R: CommentDeliveryRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
+    repo: &R,
     job: &PostCommentJob,
     completed: Box<CompletedComment>,
 ) -> anyhow::Result<JobOutcome> {
-    if begin_post_comment_delivery(&state.pool, job).await? == CasResult::LeaseLost {
+    if begin_post_comment_delivery(repo, job).await? == CasResult::LeaseLost {
         return Ok(JobOutcome::LeaseLost);
     }
 
@@ -544,18 +740,20 @@ async fn deliver_prepared_post_comment(
         .await
     {
         DeliveryEffect::Confirmed(sent) => sent,
-        effect => return handle_post_comment_delivery_effect(state, job, effect).await,
+        effect => return handle_post_comment_delivery_effect(repo, job, effect).await,
     };
 
-    if !crate::telegram::archive::committed().await {
+    let archived = crate::telegram::archive::committed().await;
+    let Some(receipt) = ArchivedCommentReceipt::from_confirmed_message(repo, job, &sent, archived)
+    else {
         tracing::error!(
             job_id = job.id,
             message_id = sent.id.0,
-            "confirmed comment needs archive reconciliation, suppressing redelivery"
+            "confirmed comment needs archive or addressability reconciliation, suppressing redelivery"
         );
         let Ok(Ok(applied)) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            mark_post_comment_delivery_unknown(&state.pool, job),
+            mark_post_comment_delivery_unknown(repo, job),
         )
         .await
         else {
@@ -570,12 +768,12 @@ async fn deliver_prepared_post_comment(
         } else {
             JobOutcome::LeaseLost
         });
-    }
-    finalize_completed_post_comment_job(bot, state, job, completed, sent.id.0).await
+    };
+    finalize_completed_post_comment_job(bot, state, repo, job, completed, &receipt, sent.id.0).await
 }
 
 async fn handle_post_comment_delivery_effect(
-    state: &AppState,
+    repo: &impl CommentDeliveryRepository,
     job: &PostCommentJob,
     effect: DeliveryEffect<teloxide::types::Message>,
 ) -> anyhow::Result<JobOutcome> {
@@ -587,11 +785,9 @@ async fn handle_post_comment_delivery_effect(
             retry_after_seconds,
         } => {
             let result = if job.operator_retry_only {
-                mark_operator_retry_post_comment_terminal_failed(&state.pool, job, error_kind)
-                    .await?
+                mark_operator_retry_post_comment_terminal_failed(repo, job, error_kind).await?
             } else {
-                mark_post_comment_send_rejected(&state.pool, job, error_kind, retry_after_seconds)
-                    .await?
+                mark_post_comment_send_rejected(repo, job, error_kind, retry_after_seconds).await?
             };
             if result == CasResult::Applied {
                 Ok(JobOutcome::Failed(CommentFailure::new(
@@ -606,7 +802,7 @@ async fn handle_post_comment_delivery_effect(
         SendFailure::DeliveryUnknown => {
             let Ok(Ok(result)) = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                mark_post_comment_delivery_unknown(&state.pool, job),
+                mark_post_comment_delivery_unknown(repo, job),
             )
             .await
             else {
@@ -649,11 +845,13 @@ fn comment_send_failure<T>(effect: DeliveryEffect<T>) -> Option<SendFailure> {
     })
 }
 
-async fn finalize_completed_post_comment_job(
+async fn finalize_completed_post_comment_job<R: CommentDeliveryRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
+    repo: &R,
     job: &PostCommentJob,
     completed: Box<CompletedComment>,
+    receipt: &ArchivedCommentReceipt<'_, R>,
     bot_comment_message_id: i32,
 ) -> anyhow::Result<JobOutcome> {
     let attempts = serde_json::to_value(&completed.generation.attempts)?;
@@ -663,9 +861,10 @@ async fn finalize_completed_post_comment_job(
         .and_then(|id| completed.search_context.results.get(id.saturating_sub(1)))
         .map(serde_json::to_value)
         .transpose()?;
-    let result = finalize_post_comment_sent(
-        &state.pool,
+    let result = finalize_archived_post_comment_sent(
+        repo,
         job,
+        receipt,
         FinalizePostCommentSent {
             bot_comment_message_id,
             generation: LlmGenerationInsert {
@@ -778,7 +977,10 @@ pub fn spawn_worker(
     supervisor: &mut WorkerSupervisor,
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     state: AppState,
-) {
+) -> anyhow::Result<()> {
+    // Native no-context test delivery is not the full configured comment
+    // worker. Do not silently register a PG fallback for it.
+    state.require_postgres_pool()?;
     supervisor.spawn(WorkerId::FirstComment, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::FirstComment, WorkerPollPolicy::new(2, 2)),
@@ -793,6 +995,7 @@ pub fn spawn_worker(
         )
         .await;
     });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -910,3 +1113,7 @@ mod delivery_tests {
         server.join().expect("fake Telegram server must finish");
     }
 }
+
+#[cfg(all(test, feature = "turso-ops"))]
+#[path = "pipeline/runtime_tests.rs"]
+mod runtime_tests;

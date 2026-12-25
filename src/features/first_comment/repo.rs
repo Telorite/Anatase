@@ -159,6 +159,138 @@ pub struct FinalizePostCommentSent<'a> {
     pub bot_comment: &'a str,
 }
 
+/// A confirmed, addressable message and committed archive fence bound to
+/// this exact processing attempt. No raw bool or message ID can finalize the
+/// native delivery repository without passing this constructor.
+#[derive(Debug)]
+pub struct ArchivedCommentReceipt<'a, R> {
+    repo: &'a R,
+    job_id: i64,
+    attempts: i32,
+    discussion_chat_id: i64,
+    discussion_message_id: i32,
+    source_channel_id: i64,
+    source_message_id: i32,
+    operator_retry_only: bool,
+    bot_comment_message_id: i32,
+}
+
+impl<'a, R> ArchivedCommentReceipt<'a, R> {
+    pub fn from_effect(
+        repo: &'a R,
+        job: &PostCommentJob,
+        effect: &crate::telegram::delivery::DeliveryEffect<teloxide::types::Message>,
+        archive_committed: bool,
+    ) -> Option<Self> {
+        match effect {
+            crate::telegram::delivery::DeliveryEffect::Confirmed(message) => {
+                Self::from_confirmed_message(repo, job, message, archive_committed)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn from_confirmed_message(
+        repo: &'a R,
+        job: &PostCommentJob,
+        message: &teloxide::types::Message,
+        archive_committed: bool,
+    ) -> Option<Self> {
+        if !archive_committed || message.chat.id.0 != job.discussion_chat_id || message.id.0 <= 0 {
+            return None;
+        }
+        Some(Self {
+            repo,
+            job_id: job.id,
+            attempts: job.attempts,
+            discussion_chat_id: job.discussion_chat_id,
+            discussion_message_id: job.discussion_message_id,
+            source_channel_id: job.source_channel_id,
+            source_message_id: job.source_message_id,
+            operator_retry_only: job.operator_retry_only,
+            bot_comment_message_id: message.id.0,
+        })
+    }
+
+    pub(super) fn matches(
+        &self,
+        repo: &R,
+        job: &PostCommentJob,
+        completed: &FinalizePostCommentSent<'_>,
+    ) -> bool {
+        std::ptr::eq(self.repo, repo)
+            && self.job_id == job.id
+            && self.attempts == job.attempts
+            && self.discussion_chat_id == job.discussion_chat_id
+            && self.discussion_message_id == job.discussion_message_id
+            && self.source_channel_id == job.source_channel_id
+            && self.source_message_id == job.source_message_id
+            && self.operator_retry_only == job.operator_retry_only
+            && self.bot_comment_message_id == completed.bot_comment_message_id
+            && completed.generation.job_id == job.id
+            && completed.source_channel_id == job.source_channel_id
+            && completed.source_message_id == job.source_message_id
+            && completed.cleaned_post_text == job.cleaned_post_text
+    }
+}
+
+/// Successful-delivery storage capability, separate from the queue-only
+/// repository. A native worker must not be enabled without this complete
+/// transaction and the real external archive/authorization integration.
+pub trait CommentDeliveryRepository: CommentQueueRepository + Sized {
+    fn finalize_archived_post_comment_sent(
+        &self,
+        job: &PostCommentJob,
+        receipt: &ArchivedCommentReceipt<'_, Self>,
+        completed: FinalizePostCommentSent<'_>,
+    ) -> impl std::future::Future<Output = anyhow::Result<CasResult>> + Send;
+    fn load_recent_bot_comments(
+        &self,
+        discussion_chat_id: i64,
+        source_channel_id: i64,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<String>>> + Send;
+}
+
+impl CommentDeliveryRepository for PgPool {
+    async fn finalize_archived_post_comment_sent(
+        &self,
+        job: &PostCommentJob,
+        receipt: &ArchivedCommentReceipt<'_, Self>,
+        completed: FinalizePostCommentSent<'_>,
+    ) -> anyhow::Result<CasResult> {
+        if !receipt.matches(self, job, &completed) {
+            return Ok(CasResult::LeaseLost);
+        }
+        pg_finalize_post_comment_sent(self, job, completed, true).await
+    }
+    async fn load_recent_bot_comments(
+        &self,
+        discussion_chat_id: i64,
+        source_channel_id: i64,
+    ) -> anyhow::Result<Vec<String>> {
+        pg_load_recent_bot_comments(self, discussion_chat_id, source_channel_id).await
+    }
+}
+
+pub async fn finalize_archived_post_comment_sent<R: CommentDeliveryRepository>(
+    repo: &R,
+    job: &PostCommentJob,
+    receipt: &ArchivedCommentReceipt<'_, R>,
+    completed: FinalizePostCommentSent<'_>,
+) -> anyhow::Result<CasResult> {
+    repo.finalize_archived_post_comment_sent(job, receipt, completed)
+        .await
+}
+
+pub async fn load_recent_bot_comments(
+    repo: &impl CommentDeliveryRepository,
+    discussion_chat_id: i64,
+    source_channel_id: i64,
+) -> anyhow::Result<Vec<String>> {
+    repo.load_recent_bot_comments(discussion_chat_id, source_channel_id)
+        .await
+}
+
 pub struct CreatePostCommentJobParams<'a> {
     pub discussion_chat_id: i64,
     pub discussion_message_id: i32,
@@ -169,7 +301,232 @@ pub struct CreatePostCommentJobParams<'a> {
     pub image_file_unique_id: Option<&'a str>,
 }
 
+/// Durable queue transitions only: no success finalization, provider, or Telegram operations.
+#[cfg(feature = "turso-ops")]
+pub mod embedded;
+pub trait CommentQueueRepository: Sync {
+    fn create_post_comment_job(
+        &self,
+        params: CreatePostCommentJobParams<'_>,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<i64>>> + Send;
+    fn claim_next_post_comment_job(
+        &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<PostCommentJob>>> + Send;
+    fn list_delivery_unknown_post_comment_jobs(
+        &self,
+        limit: i64,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<PostCommentJobReconciliationView>>> + Send;
+    fn inspect_post_comment_job(
+        &self,
+        job_id: i64,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<PostCommentJobReconciliationView>>> + Send;
+    fn mark_delivery_unknown_post_comment_delivered(
+        &self,
+        job_id: i64,
+        bot_comment_message_id: i32,
+        audit: OperatorAuditParams<'_>,
+    ) -> impl std::future::Future<Output = anyhow::Result<CasResult>> + Send;
+    fn mark_delivery_unknown_post_comment_failed(
+        &self,
+        job_id: i64,
+        audit: OperatorAuditParams<'_>,
+    ) -> impl std::future::Future<Output = anyhow::Result<CasResult>> + Send;
+    fn claim_delivery_unknown_post_comment_for_operator_retry(
+        &self,
+        job_id: i64,
+        audit: OperatorAuditParams<'_>,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<PostCommentJob>>> + Send;
+    fn mark_operator_retry_post_comment_terminal_failed(
+        &self,
+        job: &PostCommentJob,
+        error_kind: CommentErrorKind,
+    ) -> impl std::future::Future<Output = anyhow::Result<CasResult>> + Send;
+    fn begin_post_comment_delivery(
+        &self,
+        job: &PostCommentJob,
+    ) -> impl std::future::Future<Output = anyhow::Result<CasResult>> + Send;
+    fn mark_post_comment_pre_send_failed(
+        &self,
+        job: &PostCommentJob,
+        error_kind: CommentErrorKind,
+    ) -> impl std::future::Future<Output = anyhow::Result<CasResult>> + Send;
+    fn mark_post_comment_send_rejected(
+        &self,
+        job: &PostCommentJob,
+        error_kind: CommentErrorKind,
+        retry_after_seconds: Option<i64>,
+    ) -> impl std::future::Future<Output = anyhow::Result<CasResult>> + Send;
+    fn mark_post_comment_delivery_unknown(
+        &self,
+        job: &PostCommentJob,
+    ) -> impl std::future::Future<Output = anyhow::Result<CasResult>> + Send;
+}
+
+impl CommentQueueRepository for PgPool {
+    async fn create_post_comment_job(
+        &self,
+        params: CreatePostCommentJobParams<'_>,
+    ) -> anyhow::Result<Option<i64>> {
+        pg_create_post_comment_job(self, params).await
+    }
+    async fn claim_next_post_comment_job(&self) -> anyhow::Result<Option<PostCommentJob>> {
+        pg_claim_next_post_comment_job(self).await
+    }
+    async fn list_delivery_unknown_post_comment_jobs(
+        &self,
+        limit: i64,
+    ) -> anyhow::Result<Vec<PostCommentJobReconciliationView>> {
+        pg_list_delivery_unknown_post_comment_jobs(self, limit).await
+    }
+    async fn inspect_post_comment_job(
+        &self,
+        job_id: i64,
+    ) -> anyhow::Result<Option<PostCommentJobReconciliationView>> {
+        pg_inspect_post_comment_job(self, job_id).await
+    }
+    async fn mark_delivery_unknown_post_comment_delivered(
+        &self,
+        job_id: i64,
+        bot_comment_message_id: i32,
+        audit: OperatorAuditParams<'_>,
+    ) -> anyhow::Result<CasResult> {
+        pg_mark_delivery_unknown_post_comment_delivered(self, job_id, bot_comment_message_id, audit)
+            .await
+    }
+    async fn mark_delivery_unknown_post_comment_failed(
+        &self,
+        job_id: i64,
+        audit: OperatorAuditParams<'_>,
+    ) -> anyhow::Result<CasResult> {
+        pg_mark_delivery_unknown_post_comment_failed(self, job_id, audit).await
+    }
+    async fn claim_delivery_unknown_post_comment_for_operator_retry(
+        &self,
+        job_id: i64,
+        audit: OperatorAuditParams<'_>,
+    ) -> anyhow::Result<Option<PostCommentJob>> {
+        pg_claim_delivery_unknown_post_comment_for_operator_retry(self, job_id, audit).await
+    }
+    async fn mark_operator_retry_post_comment_terminal_failed(
+        &self,
+        job: &PostCommentJob,
+        error_kind: CommentErrorKind,
+    ) -> anyhow::Result<CasResult> {
+        pg_mark_operator_retry_post_comment_terminal_failed(self, job, error_kind).await
+    }
+    async fn begin_post_comment_delivery(&self, job: &PostCommentJob) -> anyhow::Result<CasResult> {
+        pg_begin_post_comment_delivery(self, job).await
+    }
+    async fn mark_post_comment_pre_send_failed(
+        &self,
+        job: &PostCommentJob,
+        error_kind: CommentErrorKind,
+    ) -> anyhow::Result<CasResult> {
+        pg_mark_post_comment_pre_send_failed(self, job, error_kind).await
+    }
+    async fn mark_post_comment_send_rejected(
+        &self,
+        job: &PostCommentJob,
+        error_kind: CommentErrorKind,
+        retry_after_seconds: Option<i64>,
+    ) -> anyhow::Result<CasResult> {
+        pg_mark_post_comment_send_rejected(self, job, error_kind, retry_after_seconds).await
+    }
+    async fn mark_post_comment_delivery_unknown(
+        &self,
+        job: &PostCommentJob,
+    ) -> anyhow::Result<CasResult> {
+        pg_mark_post_comment_delivery_unknown(self, job).await
+    }
+}
+
 pub async fn create_post_comment_job(
+    repo: &impl CommentQueueRepository,
+    params: CreatePostCommentJobParams<'_>,
+) -> anyhow::Result<Option<i64>> {
+    repo.create_post_comment_job(params).await
+}
+pub async fn claim_next_post_comment_job(
+    repo: &impl CommentQueueRepository,
+) -> anyhow::Result<Option<PostCommentJob>> {
+    repo.claim_next_post_comment_job().await
+}
+pub async fn list_delivery_unknown_post_comment_jobs(
+    repo: &impl CommentQueueRepository,
+    limit: i64,
+) -> anyhow::Result<Vec<PostCommentJobReconciliationView>> {
+    repo.list_delivery_unknown_post_comment_jobs(limit).await
+}
+pub async fn inspect_post_comment_job(
+    repo: &impl CommentQueueRepository,
+    job_id: i64,
+) -> anyhow::Result<Option<PostCommentJobReconciliationView>> {
+    repo.inspect_post_comment_job(job_id).await
+}
+pub async fn mark_delivery_unknown_post_comment_delivered(
+    repo: &impl CommentQueueRepository,
+    job_id: i64,
+    bot_comment_message_id: i32,
+    audit: OperatorAuditParams<'_>,
+) -> anyhow::Result<CasResult> {
+    repo.mark_delivery_unknown_post_comment_delivered(job_id, bot_comment_message_id, audit)
+        .await
+}
+pub async fn mark_delivery_unknown_post_comment_failed(
+    repo: &impl CommentQueueRepository,
+    job_id: i64,
+    audit: OperatorAuditParams<'_>,
+) -> anyhow::Result<CasResult> {
+    repo.mark_delivery_unknown_post_comment_failed(job_id, audit)
+        .await
+}
+pub async fn claim_delivery_unknown_post_comment_for_operator_retry(
+    repo: &impl CommentQueueRepository,
+    job_id: i64,
+    audit: OperatorAuditParams<'_>,
+) -> anyhow::Result<Option<PostCommentJob>> {
+    repo.claim_delivery_unknown_post_comment_for_operator_retry(job_id, audit)
+        .await
+}
+pub async fn mark_operator_retry_post_comment_terminal_failed(
+    repo: &impl CommentQueueRepository,
+    job: &PostCommentJob,
+    error_kind: CommentErrorKind,
+) -> anyhow::Result<CasResult> {
+    repo.mark_operator_retry_post_comment_terminal_failed(job, error_kind)
+        .await
+}
+pub async fn begin_post_comment_delivery(
+    repo: &impl CommentQueueRepository,
+    job: &PostCommentJob,
+) -> anyhow::Result<CasResult> {
+    repo.begin_post_comment_delivery(job).await
+}
+pub async fn mark_post_comment_pre_send_failed(
+    repo: &impl CommentQueueRepository,
+    job: &PostCommentJob,
+    error_kind: CommentErrorKind,
+) -> anyhow::Result<CasResult> {
+    repo.mark_post_comment_pre_send_failed(job, error_kind)
+        .await
+}
+pub async fn mark_post_comment_send_rejected(
+    repo: &impl CommentQueueRepository,
+    job: &PostCommentJob,
+    error_kind: CommentErrorKind,
+    retry_after_seconds: Option<i64>,
+) -> anyhow::Result<CasResult> {
+    repo.mark_post_comment_send_rejected(job, error_kind, retry_after_seconds)
+        .await
+}
+pub async fn mark_post_comment_delivery_unknown(
+    repo: &impl CommentQueueRepository,
+    job: &PostCommentJob,
+) -> anyhow::Result<CasResult> {
+    repo.mark_post_comment_delivery_unknown(job).await
+}
+
+async fn pg_create_post_comment_job(
     pool: &PgPool,
     params: CreatePostCommentJobParams<'_>,
 ) -> anyhow::Result<Option<i64>> {
@@ -196,7 +553,7 @@ pub async fn create_post_comment_job(
     Ok(row.map(|(id,)| id))
 }
 
-pub async fn claim_next_post_comment_job(pool: &PgPool) -> anyhow::Result<Option<PostCommentJob>> {
+async fn pg_claim_next_post_comment_job(pool: &PgPool) -> anyhow::Result<Option<PostCommentJob>> {
     let row = sqlx::query_as::<_, (i64, i64, i32, i64, i32, String, Option<String>, i32, bool)>(
         r#"
         with expired_sends as (
@@ -283,7 +640,7 @@ pub async fn claim_next_post_comment_job(pool: &PgPool) -> anyhow::Result<Option
 
 // Used by the dedicated reconciliation binary; main.rs compiles a separate module tree.
 #[allow(dead_code)]
-pub async fn list_delivery_unknown_post_comment_jobs(
+async fn pg_list_delivery_unknown_post_comment_jobs(
     pool: &PgPool,
     limit: i64,
 ) -> anyhow::Result<Vec<PostCommentJobReconciliationView>> {
@@ -333,7 +690,7 @@ pub async fn list_delivery_unknown_post_comment_jobs(
 
 // Used by the dedicated reconciliation binary; main.rs compiles a separate module tree.
 #[allow(dead_code)]
-pub async fn inspect_post_comment_job(
+async fn pg_inspect_post_comment_job(
     pool: &PgPool,
     job_id: i64,
 ) -> anyhow::Result<Option<PostCommentJobReconciliationView>> {
@@ -377,7 +734,7 @@ pub async fn inspect_post_comment_job(
 
 // Used by the dedicated reconciliation binary; main.rs compiles a separate module tree.
 #[allow(dead_code)]
-pub async fn mark_delivery_unknown_post_comment_delivered(
+async fn pg_mark_delivery_unknown_post_comment_delivered(
     pool: &PgPool,
     job_id: i64,
     bot_comment_message_id: i32,
@@ -396,7 +753,7 @@ pub async fn mark_delivery_unknown_post_comment_delivered(
 
 // Used by the dedicated reconciliation binary; main.rs compiles a separate module tree.
 #[allow(dead_code)]
-pub async fn mark_delivery_unknown_post_comment_failed(
+async fn pg_mark_delivery_unknown_post_comment_failed(
     pool: &PgPool,
     job_id: i64,
     audit: OperatorAuditParams<'_>,
@@ -455,7 +812,7 @@ async fn operator_transition(
 
 // Used by the dedicated reconciliation binary; main.rs compiles a separate module tree.
 #[allow(dead_code)]
-pub async fn claim_delivery_unknown_post_comment_for_operator_retry(
+async fn pg_claim_delivery_unknown_post_comment_for_operator_retry(
     pool: &PgPool,
     job_id: i64,
     audit: OperatorAuditParams<'_>,
@@ -505,7 +862,7 @@ pub async fn claim_delivery_unknown_post_comment_for_operator_retry(
     }))
 }
 
-pub async fn mark_operator_retry_post_comment_terminal_failed(
+async fn pg_mark_operator_retry_post_comment_terminal_failed(
     pool: &PgPool,
     job: &PostCommentJob,
     error_kind: CommentErrorKind,
@@ -609,7 +966,7 @@ fn validate_operator_audit(audit: &OperatorAuditParams<'_>) -> anyhow::Result<()
     Ok(())
 }
 
-pub async fn begin_post_comment_delivery(
+async fn pg_begin_post_comment_delivery(
     pool: &PgPool,
     job: &PostCommentJob,
 ) -> anyhow::Result<CasResult> {
@@ -632,7 +989,7 @@ pub async fn begin_post_comment_delivery(
     CasResult::from_rows_affected(result.rows_affected())
 }
 
-pub async fn mark_post_comment_pre_send_failed(
+async fn pg_mark_post_comment_pre_send_failed(
     pool: &PgPool,
     job: &PostCommentJob,
     error_kind: CommentErrorKind,
@@ -640,7 +997,7 @@ pub async fn mark_post_comment_pre_send_failed(
     mark_post_comment_failed(pool, job, "processing", error_kind, None).await
 }
 
-pub async fn mark_post_comment_send_rejected(
+async fn pg_mark_post_comment_send_rejected(
     pool: &PgPool,
     job: &PostCommentJob,
     error_kind: CommentErrorKind,
@@ -687,7 +1044,7 @@ async fn mark_post_comment_failed(
     CasResult::from_rows_affected(result.rows_affected())
 }
 
-pub async fn mark_post_comment_delivery_unknown(
+async fn pg_mark_post_comment_delivery_unknown(
     pool: &PgPool,
     job: &PostCommentJob,
 ) -> anyhow::Result<CasResult> {
@@ -724,13 +1081,38 @@ pub async fn mark_post_comment_delivery_unknown(
     Ok(CasResult::Applied)
 }
 
+/// Historical PostgreSQL-only API retained for compatibility with callers and
+/// source regression tests. New pipeline and native path use the verified
+/// archived receipt capability above.
 pub async fn finalize_post_comment_sent(
     pool: &PgPool,
     job: &PostCommentJob,
     completed: FinalizePostCommentSent<'_>,
 ) -> anyhow::Result<CasResult> {
+    pg_finalize_post_comment_sent(pool, job, completed, false).await
+}
+
+async fn pg_finalize_post_comment_sent(
+    pool: &PgPool,
+    job: &PostCommentJob,
+    completed: FinalizePostCommentSent<'_>,
+    verify_identity: bool,
+) -> anyhow::Result<CasResult> {
     // History persistence must share this transaction with the delivery CAS.
     let mut transaction = pool.begin().await?;
+    if verify_identity {
+        // The verified path rejects a fabricated matching caller receipt
+        // for a different persisted job, without changing the historical
+        // raw PG API or its exact source CAS statement.
+        let owned=sqlx::query_scalar::<_,i64>("SELECT id FROM post_comment_jobs WHERE id=$1 AND attempts=$2 AND discussion_chat_id=$3 AND discussion_message_id=$4 AND source_channel_id=$5 AND source_message_id=$6 AND operator_retry_only=$7 AND cleaned_post_text=$8 AND status='sending' FOR UPDATE")
+            .bind(job.id).bind(job.attempts).bind(job.discussion_chat_id).bind(job.discussion_message_id)
+            .bind(job.source_channel_id).bind(job.source_message_id).bind(job.operator_retry_only).bind(&job.cleaned_post_text)
+            .fetch_optional(&mut *transaction).await?;
+        if owned.is_none() {
+            transaction.rollback().await?;
+            return Ok(CasResult::LeaseLost);
+        }
+    }
     let result =
         finalize_post_comment_sent_in_transaction(&mut transaction, job, &completed).await?;
     if result == CasResult::LeaseLost {
@@ -833,7 +1215,7 @@ fn retry_delay_seconds(attempts: i32, minimum_delay_seconds: Option<i64>) -> Opt
     Some(delay.max(minimum_delay_seconds.unwrap_or_default()))
 }
 
-pub async fn load_recent_bot_comments(
+async fn pg_load_recent_bot_comments(
     pool: &PgPool,
     discussion_chat_id: i64,
     source_channel_id: i64,

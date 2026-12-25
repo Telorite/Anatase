@@ -14,6 +14,31 @@ pub struct UserActivity {
     pub reactions_received: i64,
 }
 
+/// Explicit personal word *presentation* ordering, independent of the
+/// source-linked token/occurrence policy. The existing PG path remains
+/// SourceLocale until the backend-neutral V1 contract is approved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // staged alternate contract; no serving selector yet
+pub(crate) enum PersonalWordOrder {
+    SourceLocale,
+    /// Descending count, then ascending unsigned UTF-8 bytes of the exact
+    /// canonical token. No extra Unicode normalization or ё→е folding.
+    StableUtf8V1,
+}
+impl PersonalWordOrder {
+    pub(crate) const fn pg_word_expression(self) -> &'static str {
+        match self {
+            Self::SourceLocale => "word",
+            Self::StableUtf8V1 => "word COLLATE \"C\"",
+        }
+    }
+    #[cfg(feature = "turso-ops")]
+    pub(crate) fn stable_cmp(a: &(String, i64), b: &(String, i64)) -> std::cmp::Ordering {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+    }
+}
+
 pub use anatase_engine_api::{RankingLookback, StatsPeriod};
 
 pub use anatase_commands::StatsRender;

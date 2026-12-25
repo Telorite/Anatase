@@ -1,0 +1,18 @@
+[
+  {
+    "table": "telegram_poll_answers",
+    "conname": "telegram_poll_answers_chat_id_message_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "telegram_poll_option_events",
+    "conname": "telegram_poll_option_events_chat_id_message_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (chat_id, message_id) REFERENCES telegram_messages(chat_id, message_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  }
+]

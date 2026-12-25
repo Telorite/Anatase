@@ -5,6 +5,9 @@ use std::collections::HashSet;
 use crate::features::ask::profile::AgentProfile;
 use crate::telegram::html::truncate_text;
 
+#[cfg(feature = "turso-ops")]
+pub mod embedded;
+
 const MAX_STORED_TURN_CHARS: usize = 16_000;
 const MAX_STORED_SOURCE_MESSAGE_IDS: usize = 256;
 const MAX_STORED_SOURCE_URLS: usize = 64;
@@ -105,24 +108,7 @@ pub async fn append_turn(
     retention_days: u32,
     max_turns: usize,
 ) -> anyhow::Result<bool> {
-    let max_question_chars = MAX_STORED_TURN_CHARS / 3;
-    let user_text = truncate_text(&turn.user_text, max_question_chars);
-    let assistant_text = truncate_text(
-        &turn.assistant_text,
-        MAX_STORED_TURN_CHARS - user_text.chars().count(),
-    );
-    let source_message_ids = turn
-        .source_message_ids
-        .iter()
-        .copied()
-        .take(MAX_STORED_SOURCE_MESSAGE_IDS)
-        .collect::<Vec<_>>();
-    let source_urls = turn
-        .source_urls
-        .iter()
-        .take(MAX_STORED_SOURCE_URLS)
-        .map(|url| truncate_text(url, 2048))
-        .collect::<Vec<_>>();
+    let bounded = prepare_turn(turn);
     let mut transaction = pool.begin().await?;
     lock_scope(&mut transaction, scope).await?;
     let current_epoch = read_epoch_in_transaction(&mut transaction, scope).await?;
@@ -154,12 +140,12 @@ pub async fn append_turn(
     .bind(scope.chat_id)
     .bind(scope.thread_root_message_id)
     .bind(scope.participant_user_id)
-    .bind(turn.request_message_id)
-    .bind(turn.reply_to_message_id)
-    .bind(user_text)
-    .bind(assistant_text)
-    .bind(Json(&source_message_ids))
-    .bind(Json(&source_urls))
+    .bind(bounded.request_message_id)
+    .bind(bounded.reply_to_message_id)
+    .bind(&bounded.user_text)
+    .bind(&bounded.assistant_text)
+    .bind(Json(&bounded.source_message_ids))
+    .bind(Json(&bounded.source_urls))
     .bind(i64::from(retention_days))
     .execute(&mut *transaction)
     .await?
@@ -189,6 +175,35 @@ pub async fn append_turn(
     .await?;
     transaction.commit().await?;
     Ok(inserted)
+}
+
+fn prepare_turn(turn: &ConversationTurn) -> ConversationTurn {
+    let max_question_chars = MAX_STORED_TURN_CHARS / 3;
+    let user_text = truncate_text(&turn.user_text, max_question_chars);
+    let assistant_text = truncate_text(
+        &turn.assistant_text,
+        MAX_STORED_TURN_CHARS - user_text.chars().count(),
+    );
+    let source_message_ids = turn
+        .source_message_ids
+        .iter()
+        .copied()
+        .take(MAX_STORED_SOURCE_MESSAGE_IDS)
+        .collect::<Vec<_>>();
+    let source_urls = turn
+        .source_urls
+        .iter()
+        .take(MAX_STORED_SOURCE_URLS)
+        .map(|url| truncate_text(url, 2048))
+        .collect::<Vec<_>>();
+    ConversationTurn {
+        request_message_id: turn.request_message_id,
+        reply_to_message_id: turn.reply_to_message_id,
+        user_text,
+        assistant_text,
+        source_message_ids,
+        source_urls,
+    }
 }
 
 /// Explicitly forgets one participant's history in one verified chat/thread.
@@ -273,9 +288,17 @@ async fn read_epoch_in_transaction(
 /// Removes expired records across idle scopes, not just scopes receiving new turns.
 pub async fn purge_expired(pool: &PgPool) -> anyhow::Result<u64> {
     let mut transaction = pool.begin().await?;
+    let count = purge_expired_in_transaction(&mut transaction).await?;
+    transaction.commit().await?;
+    Ok(count)
+}
+
+async fn purge_expired_in_transaction(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> anyhow::Result<u64> {
     let expired_turns =
         sqlx::query("delete from ask_conversation_memory where expires_at <= now()")
-            .execute(&mut *transaction)
+            .execute(&mut **transaction)
             .await?
             .rows_affected();
     // Agent runs have a much shorter hard deadline; a week-old epoch cannot
@@ -283,10 +306,9 @@ pub async fn purge_expired(pool: &PgPool) -> anyhow::Result<u64> {
     let expired_epochs = sqlx::query(
         "delete from ask_conversation_memory_epochs where updated_at < now() - interval '7 days'",
     )
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await?
     .rows_affected();
-    transaction.commit().await?;
     Ok(expired_turns.saturating_add(expired_epochs))
 }
 
@@ -339,6 +361,19 @@ pub fn bound_turns(
 use crate::features::jobs::worker::{WorkerId, WorkerSupervisor, run_interval_worker};
 
 pub fn spawn_memory_expiry_worker(supervisor: &mut WorkerSupervisor, pool: sqlx::PgPool) {
+    spawn_memory_expiry_worker_with(supervisor, move || {
+        let pool = pool.clone();
+        async move { purge_expired(&pool).await }
+    });
+}
+
+// Purging is retention of historical private data, not admission of a
+// new Ask request. Keep the existing hourly worker and shutdown policy.
+fn spawn_memory_expiry_worker_with<F, Fut>(supervisor: &mut WorkerSupervisor, mut purge: F)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<u64>> + Send + 'static,
+{
     supervisor.spawn(WorkerId::AskMemoryExpiry, move |shutdown| async move {
         run_interval_worker(
             WorkerId::AskMemoryExpiry,
@@ -346,14 +381,20 @@ pub fn spawn_memory_expiry_worker(supervisor: &mut WorkerSupervisor, pool: sqlx:
             std::time::Duration::from_secs(60 * 60),
             false,
             false,
-            || async {
-                match purge_expired(&pool).await {
-                    Ok(deleted) if deleted > 0 => {
-                        tracing::info!(deleted, "purged expired /ask conversation memory turns");
-                        None
+            || {
+                let operation = purge();
+                async move {
+                    match operation.await {
+                        Ok(deleted) if deleted > 0 => {
+                            tracing::info!(
+                                deleted,
+                                "purged expired /ask conversation memory turns"
+                            );
+                            None
+                        }
+                        Ok(_) => None,
+                        Err(_) => Some("database_operation_failed"),
                     }
-                    Ok(_) => None,
-                    Err(_) => Some("database_operation_failed"),
                 }
             },
         )
@@ -364,6 +405,30 @@ pub fn spawn_memory_expiry_worker(supervisor: &mut WorkerSupervisor, pool: sqlx:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_worker_runs_immediately_then_hourly_and_drains() {
+        let mut supervisor = WorkerSupervisor::new();
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_memory_expiry_worker_with(&mut supervisor, move || {
+            seen_tx
+                .send(())
+                .expect("fixture observes every expiry tick");
+            async { Ok(0) }
+        });
+
+        seen_rx.recv().await.expect("immediate first tick");
+        tokio::time::advance(std::time::Duration::from_secs(3599)).await;
+        tokio::task::yield_now().await;
+        assert!(seen_rx.try_recv().is_err(), "expiry ran before one hour");
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        seen_rx.recv().await.expect("hourly expiry tick");
+        supervisor.shutdown_and_drain().await;
+        assert!(
+            seen_rx.recv().await.is_none(),
+            "expiry worker retained after drain"
+        );
+    }
 
     #[test]
     fn bounded_history_keeps_newest_whole_turns_and_caps_a_large_latest_turn() {

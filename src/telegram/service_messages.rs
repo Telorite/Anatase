@@ -111,32 +111,20 @@ async fn html_transport(
             return send_plain_fallback(bot, chat_id, None, &original_text, audience, error).await;
         }
     };
-    let result = match audience {
-        MessageAudience::Public => {
-            bot.send_message(text)
-                .chat_id(chat_id)
-                .link_preview_options(disabled_link_preview())
-                .await
-        }
+    // Build the same request for each audience, then await it once. The
+    // previous three await sites gave debug codegen multiple large request
+    // temporaries in a single poll frame, even for an ordinary public send.
+    let request = bot.send_message(text).chat_id(chat_id);
+    let request = match audience {
         MessageAudience::Ephemeral {
             receiver_user_id,
             message_thread_id,
         } if chat_id.0 < 0 => {
-            with_ephemeral_parameters(
-                bot.send_message(text).chat_id(chat_id),
-                receiver_user_id,
-                message_thread_id,
-            )
-            .link_preview_options(disabled_link_preview())
-            .await
+            with_ephemeral_parameters(request, receiver_user_id, message_thread_id)
         }
-        MessageAudience::Ephemeral { .. } => {
-            bot.send_message(text)
-                .chat_id(chat_id)
-                .link_preview_options(disabled_link_preview())
-                .await
-        }
+        MessageAudience::Public | MessageAudience::Ephemeral { .. } => request,
     };
+    let result = request.link_preview_options(disabled_link_preview()).await;
     match result {
         Ok(sent) => Ok(sent),
         Err(error) if should_fallback_after_payload_rejection(&error) => {

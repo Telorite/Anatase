@@ -15,6 +15,28 @@ use crate::telegram::entities::{
 };
 use crate::text::normalize_cyrillic_homoglyphs;
 
+mod archive_row;
+pub(crate) mod ingress_store;
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) mod linked_refresh_native;
+#[cfg(any(
+    all(test, feature = "turso-ops", feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
+pub(crate) mod profile_refresh_native;
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) use archive_row::embedded::enable_archive_fk;
+#[cfg(feature = "turso-ops")]
+pub use archive_row::embedded::{
+    NATIVE_CHAT_USERS_DDL, NATIVE_EDITS_DDL, NATIVE_MEMBER_EVENTS_DDL, NATIVE_MEMBER_SNAPSHOTS_DDL,
+    NATIVE_MESSAGES_DDL, NATIVE_PROFILE_REFRESH_INTENTS_DDL, NATIVE_REACTION_COUNTS_DDL,
+    NATIVE_REACTION_EVENT_INDEX_DDL, NATIVE_REACTIONS_DDL, NATIVE_USER_PROFILES_DDL,
+    NATIVE_USERNAME_ALIASES_DDL, TursoArchiveRepository, TursoMembershipRepository,
+    TursoReactionRepository,
+};
+#[cfg(feature = "turso-ops")]
+pub use ingress_store::NativeArchiveFloors;
+
 struct MemberSnapshot {
     chat_id: i64,
     user_id: i64,
@@ -197,6 +219,21 @@ fn normalize_telegram_username(value: &str) -> Option<String> {
         .then_some(username)
 }
 
+fn user_alias_identity_changed(
+    previous: Option<&(Option<String>, bool)>,
+    new_username: Option<&str>,
+    is_bot: bool,
+) -> bool {
+    previous.is_some_and(|(username, was_bot)| {
+        username
+            .as_deref()
+            .and_then(normalize_telegram_username)
+            .as_deref()
+            != new_username
+            || *was_bot != is_bot
+    })
+}
+
 struct ProfileIdentityObservation {
     telegram_user_id: i64,
     snapshot_key: String,
@@ -369,14 +406,10 @@ pub(crate) async fn save_confirmed(
     save_message(pool, msg, config, true, reply, None).await
 }
 
-async fn save_message(
-    pool: &PgPool,
+fn project_archive_message(
     msg: &Message,
-    config: &Config,
-    outgoing: bool,
     reply: Option<(&Message, Option<&str>)>,
-    update: Option<i64>,
-) -> anyhow::Result<MessagePersistenceOutcome> {
+) -> anyhow::Result<TelegramMessageProjection> {
     let mut projection = TelegramMessageProjection::from_message(msg)?;
     if let Some((command, text)) = reply {
         anyhow::ensure!(command.chat.id == msg.chat.id, "foreign reply");
@@ -388,6 +421,18 @@ async fn save_message(
             projection.text = Some(text.to_owned());
         }
     }
+    Ok(projection)
+}
+
+async fn save_message(
+    pool: &PgPool,
+    msg: &Message,
+    config: &Config,
+    outgoing: bool,
+    reply: Option<(&Message, Option<&str>)>,
+    update: Option<i64>,
+) -> anyhow::Result<MessagePersistenceOutcome> {
+    let mut projection = project_archive_message(msg, reply)?;
     let message = projection.message;
     let revision = MessageRevision::from_message(msg);
     if let Some(user) = msg.from.as_ref() {
@@ -431,74 +476,7 @@ async fn save_message(
             .fetch_one(&mut *tx)
             .await?;
     }
-    let updated: Option<(bool,)> = sqlx::query_as(
-        r#"
-        insert into telegram_messages
-            (
-                chat_id, message_id, user_id, source_channel_id, source_message_id,
-                is_automatic_forward, text, raw_json, reply_to_message_id,
-                reply_to_user_id, sender_chat_id, via_bot_id, has_photo, has_video,
-                has_document, has_audio, has_voice, has_sticker, has_animation,
-                has_links, is_forwarded, created_at, edited_at
-            )
-        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, coalesce($22,now()),$23)
-        on conflict (chat_id, message_id) do update set
-            text = excluded.text,
-            raw_json = excluded.raw_json,
-            reply_to_message_id = coalesce(excluded.reply_to_message_id, telegram_messages.reply_to_message_id),
-            reply_to_user_id = coalesce(excluded.reply_to_user_id, telegram_messages.reply_to_user_id),
-            sender_chat_id = excluded.sender_chat_id,
-            via_bot_id = excluded.via_bot_id,
-            has_photo = excluded.has_photo,
-            has_video = excluded.has_video,
-            has_document = excluded.has_document,
-            has_audio = excluded.has_audio,
-            has_voice = excluded.has_voice,
-            has_sticker = excluded.has_sticker,
-            has_animation = excluded.has_animation,
-            has_links = excluded.has_links,
-            is_forwarded = excluded.is_forwarded,
-            edited_at = coalesce(excluded.edited_at, telegram_messages.edited_at),
-            updated_at = now()
-        where ($22::timestamptz is not null or telegram_messages.edited_at is null
-               or excluded.edited_at > telegram_messages.edited_at)
-          and ((telegram_messages.raw_json ? 'poll') is not true or
-             (excluded.edited_at is not null
-              and telegram_messages.raw_json#>>'{poll,id}'=excluded.raw_json#>>'{poll,id}'
-              and (telegram_messages.edited_at is null or excluded.edited_at>telegram_messages.edited_at)
-              and telegram_messages.raw_json is distinct from excluded.raw_json)) and ($22::timestamptz is null or (
-            telegram_messages.user_id = excluded.user_id and
-            (telegram_messages.edited_at is null or excluded.edited_at >= telegram_messages.edited_at)
-            and telegram_messages.raw_json is distinct from excluded.raw_json
-        ))
-        returning (xmax = 0) as inserted
-        "#,
-    )
-    .bind(msg.chat.id.0)
-    .bind(msg.id.0)
-    .bind(projection.user_id)
-    .bind(projection.source_channel_id)
-    .bind(projection.source_message_id)
-    .bind(projection.is_automatic_forward)
-    .bind(projection.text.as_deref())
-    .bind(&projection.raw_json)
-    .bind(projection.reply_to_message_id)
-    .bind(projection.reply_to_user_id)
-    .bind(projection.sender_chat_id)
-    .bind(projection.via_bot_id)
-    .bind(projection.has_photo)
-    .bind(projection.has_video)
-    .bind(projection.has_document)
-    .bind(projection.has_audio)
-    .bind(projection.has_voice)
-    .bind(projection.has_sticker)
-    .bind(projection.has_animation)
-    .bind(projection.has_links)
-    .bind(projection.is_forwarded)
-    .bind(outgoing.then(|| crate::telegram::entities::timestamp_to_chrono(msg.date)))
-    .bind(msg.edit_date().copied().map(crate::telegram::entities::timestamp_to_chrono))
-    .fetch_optional(&mut *tx)
-    .await?;
+    let updated = archive_row::write_postgres_row(&mut tx, msg, &projection, outgoing).await?;
     let Some((inserted,)) = updated else {
         // Edit-before-original: the stored row is a later revision and this
         // original was rejected as stale. When no history was ever recorded
@@ -789,31 +767,49 @@ pub async fn mark_message_deleted_by_bot(
     Ok(())
 }
 
+/// The activity projection is shared by the PostgreSQL writer and the
+/// staged native repository. Only first accepted archive rows contribute.
+struct ChatUserActivityProjection {
+    chat_id: i64,
+    user_id: i64,
+    event_at: DateTime<Utc>,
+    message_id: i32,
+    reply_to_message_id: Option<i32>,
+    has_links: bool,
+    has_media: bool,
+}
+impl ChatUserActivityProjection {
+    fn from_message(msg: &Message, source_channel_id: Option<i64>) -> Option<Self> {
+        if source_channel_id.is_some() {
+            return None;
+        }
+        let user = msg.from.as_ref().filter(|user| !user.is_bot)?;
+        Some(Self {
+            chat_id: msg.chat.id.0,
+            user_id: user.id.0 as i64,
+            event_at: crate::telegram::entities::timestamp_to_chrono(msg.date),
+            message_id: msg.id.0,
+            reply_to_message_id: msg.reply_to_message().map(|reply| reply.id.0),
+            has_links: message_has_links(msg),
+            has_media: msg.photo().is_some()
+                || msg.video().is_some()
+                || msg.document().is_some()
+                || msg.audio().is_some()
+                || msg.voice().is_some()
+                || msg.sticker().is_some()
+                || msg.animation().is_some(),
+        })
+    }
+}
+
 async fn upsert_chat_user_activity(
     tx: &mut Transaction<'_, Postgres>,
     msg: &Message,
     source_channel_id: Option<i64>,
 ) -> anyhow::Result<()> {
-    if source_channel_id.is_some() {
-        return Ok(());
-    }
-
-    if msg.from.as_ref().is_some_and(|user| user.is_bot) {
-        return Ok(());
-    }
-
-    let Some(user_id) = msg.from.as_ref().map(|user| user.id.0 as i64) else {
+    let Some(activity) = ChatUserActivityProjection::from_message(msg, source_channel_id) else {
         return Ok(());
     };
-
-    let reply_to_message_id = msg.reply_to_message().map(|reply| reply.id.0);
-    let has_media = msg.photo().is_some()
-        || msg.video().is_some()
-        || msg.document().is_some()
-        || msg.audio().is_some()
-        || msg.voice().is_some()
-        || msg.sticker().is_some()
-        || msg.animation().is_some();
 
     sqlx::query(
         r#"
@@ -900,13 +896,13 @@ async fn upsert_chat_user_activity(
             updated_at = now()
         "#,
     )
-    .bind(msg.chat.id.0)
-    .bind(user_id)
-    .bind(crate::telegram::entities::timestamp_to_chrono(msg.date))
-    .bind(msg.id.0)
-    .bind(reply_to_message_id)
-    .bind(message_has_links(msg))
-    .bind(has_media)
+    .bind(activity.chat_id)
+    .bind(activity.user_id)
+    .bind(activity.event_at)
+    .bind(activity.message_id)
+    .bind(activity.reply_to_message_id)
+    .bind(activity.has_links)
+    .bind(activity.has_media)
     .execute(&mut **tx)
     .await?;
 
@@ -961,13 +957,8 @@ pub async fn upsert_user_profile(pool: &PgPool, user: &User) -> anyhow::Result<(
     } else {
         TelegramPeerType::User
     };
-    let old_username = previous
-        .as_ref()
-        .and_then(|(username, _)| username.as_deref())
-        .and_then(normalize_telegram_username);
-    let identity_changed = previous
-        .as_ref()
-        .is_some_and(|(_, is_bot)| old_username != new_username || *is_bot != user.is_bot);
+    let identity_changed =
+        user_alias_identity_changed(previous.as_ref(), new_username.as_deref(), user.is_bot);
     if identity_changed {
         sqlx::query(
             "update public.telegram_username_aliases set is_active = false where telegram_peer_id = $1 and peer_type in ('user', 'bot')",
@@ -1309,19 +1300,69 @@ pub async fn user_profile_needs_refresh(
     Ok(row.0)
 }
 
+// These are the wire-to-row projections shared by PostgreSQL's actual
+// existing writers and the staged Turso reaction repository.
+struct ReactionEventProjection {
+    chat_id: i64,
+    message_id: i32,
+    user_id: Option<i64>,
+    actor_chat_id: Option<i64>,
+    old_reactions: serde_json::Value,
+    new_reactions: serde_json::Value,
+    raw_json: serde_json::Value,
+    event_at: DateTime<Utc>,
+}
+impl ReactionEventProjection {
+    fn from_update(reaction: &MessageReactionUpdated) -> anyhow::Result<Self> {
+        Ok(Self {
+            chat_id: reaction.chat.id.0,
+            message_id: reaction.message_id.0,
+            user_id: reaction
+                .user()
+                .map(|user| i64::try_from(user.id.0))
+                .transpose()?,
+            actor_chat_id: reaction.chat().map(|chat| chat.id.0),
+            old_reactions: serde_json::to_value(&reaction.old_reaction)?,
+            new_reactions: serde_json::to_value(&reaction.new_reaction)?,
+            raw_json: serde_json::to_value(reaction)?,
+            event_at: crate::telegram::entities::timestamp_to_chrono(reaction.date),
+        })
+    }
+}
+struct ReactionCountProjection {
+    chat_id: i64,
+    message_id: i32,
+    reactions: serde_json::Value,
+    total_count: i64,
+    raw_json: serde_json::Value,
+    event_at: DateTime<Utc>,
+}
+impl ReactionCountProjection {
+    fn from_update(reaction: &MessageReactionCountUpdated) -> anyhow::Result<Self> {
+        Ok(Self {
+            chat_id: reaction.chat.id.0,
+            message_id: reaction.message_id.0,
+            reactions: serde_json::to_value(&reaction.reactions)?,
+            total_count: reaction.reactions.iter().try_fold(0i64, |sum, r| {
+                sum.checked_add(i64::try_from(r.total_count)?)
+                    .ok_or_else(|| anyhow::anyhow!("reaction total overflow"))
+            })?,
+            raw_json: serde_json::to_value(reaction)?,
+            event_at: crate::telegram::entities::timestamp_to_chrono(reaction.date),
+        })
+    }
+}
+
 pub async fn save_message_reaction(
     pool: &PgPool,
     reaction: &MessageReactionUpdated,
 ) -> anyhow::Result<()> {
+    let p = ReactionEventProjection::from_update(reaction)?;
     // Telegram only sends these updates when bot permissions and allowed
     // updates line up; old reactions cannot be backfilled through Bot API.
     if let Some(user) = reaction.user() {
         upsert_user_profile(pool, user).await?;
     }
-
-    let raw_json = serde_json::to_value(reaction)?;
-    let old_reactions = serde_json::to_value(&reaction.old_reaction)?;
-    let new_reactions = serde_json::to_value(&reaction.new_reaction)?;
 
     sqlx::query(
         r#"
@@ -1331,14 +1372,14 @@ pub async fn save_message_reaction(
         on conflict do nothing
         "#,
     )
-    .bind(reaction.chat.id.0)
-    .bind(reaction.message_id.0)
-    .bind(reaction.user().map(|user| user.id.0 as i64))
-    .bind(reaction.chat().map(|chat| chat.id.0))
-    .bind(old_reactions)
-    .bind(new_reactions)
-    .bind(raw_json)
-    .bind(crate::telegram::entities::timestamp_to_chrono(reaction.date))
+    .bind(p.chat_id)
+    .bind(p.message_id)
+    .bind(p.user_id)
+    .bind(p.actor_chat_id)
+    .bind(p.old_reactions)
+    .bind(p.new_reactions)
+    .bind(p.raw_json)
+    .bind(p.event_at)
     .execute(pool)
     .await?;
 
@@ -1349,13 +1390,7 @@ pub async fn save_message_reaction_count(
     pool: &PgPool,
     reaction_count: &MessageReactionCountUpdated,
 ) -> anyhow::Result<()> {
-    let raw_json = serde_json::to_value(reaction_count)?;
-    let reactions = serde_json::to_value(&reaction_count.reactions)?;
-    let total_count = reaction_count
-        .reactions
-        .iter()
-        .map(|reaction| reaction.total_count as i64)
-        .sum::<i64>();
+    let p = ReactionCountProjection::from_update(reaction_count)?;
 
     sqlx::query(
         r#"
@@ -1370,34 +1405,76 @@ pub async fn save_message_reaction_count(
             updated_at = now()
         "#,
     )
-    .bind(reaction_count.chat.id.0)
-    .bind(reaction_count.message_id.0)
-    .bind(reactions)
-    .bind(total_count)
-    .bind(raw_json)
-    .bind(crate::telegram::entities::timestamp_to_chrono(
-        reaction_count.date,
-    ))
+    .bind(p.chat_id)
+    .bind(p.message_id)
+    .bind(p.reactions)
+    .bind(p.total_count)
+    .bind(p.raw_json)
+    .bind(p.event_at)
     .execute(pool)
     .await?;
 
     Ok(())
 }
 
+struct MemberEventProjection<'a> {
+    snapshot: MemberSnapshot,
+    actor_user_id: i64,
+    old_status: String,
+    was_present: bool,
+    invite_link: Option<&'a str>,
+    via_chat_folder_invite_link: bool,
+}
+impl<'a> MemberEventProjection<'a> {
+    fn from_update(member: &'a ChatMemberUpdated) -> anyhow::Result<Self> {
+        Ok(Self {
+            snapshot: MemberSnapshot {
+                chat_id: member.chat.id.0,
+                user_id: i64::try_from(member.new_chat_member.user.id.0)?,
+                status: chat_member_status(&member.new_chat_member.kind),
+                is_admin: member.new_chat_member.kind.is_privileged(),
+                is_present: member.new_chat_member.kind.is_present(),
+                raw_json: serde_json::to_value(member)?,
+                observed_at: crate::telegram::entities::timestamp_to_chrono(member.date),
+            },
+            actor_user_id: i64::try_from(member.from.id.0)?,
+            old_status: chat_member_status(&member.old_chat_member.kind),
+            was_present: member.old_chat_member.kind.is_present(),
+            invite_link: member
+                .invite_link
+                .as_ref()
+                .map(|link| link.invite_link.as_str()),
+            via_chat_folder_invite_link: member.via_chat_folder_invite_link,
+        })
+    }
+}
+impl MemberSnapshot {
+    fn from_observation(
+        chat_id: i64,
+        member: &teloxide::types::ChatMember,
+        observed_at: DateTime<Utc>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            chat_id,
+            user_id: i64::try_from(member.user.id.0)?,
+            status: chat_member_status(&member.kind),
+            is_admin: member.kind.is_privileged(),
+            is_present: member.kind.is_present(),
+            raw_json: serde_json::to_value(member)?,
+            observed_at,
+        })
+    }
+}
+
 pub async fn save_chat_member_event(
     pool: &PgPool,
     member: &ChatMemberUpdated,
 ) -> anyhow::Result<()> {
+    let p = MemberEventProjection::from_update(member)?;
     upsert_user_profile(pool, &member.from).await?;
     upsert_user_profile(pool, &member.new_chat_member.user).await?;
 
-    let raw_json = serde_json::to_value(member)?;
-    let old_status = chat_member_status(&member.old_chat_member.kind);
-    let new_status = chat_member_status(&member.new_chat_member.kind);
-    let is_admin = member.new_chat_member.kind.is_privileged();
-    let is_present = member.new_chat_member.kind.is_present();
-    let was_present = member.old_chat_member.kind.is_present();
-
+    let s = &p.snapshot;
     // The event row has no unique key, so the event insert, snapshot,
     // chat-user update and confirmed-membership record must commit or
     // roll back together; otherwise a caller retry after a partial
@@ -1420,64 +1497,40 @@ pub async fn save_chat_member_event(
         )
         "#,
     )
-    .bind(member.chat.id.0)
-    .bind(member.new_chat_member.user.id.0 as i64)
-    .bind(member.from.id.0 as i64)
-    .bind(&old_status)
-    .bind(&new_status)
-    .bind(
-        member
-            .invite_link
-            .as_ref()
-            .map(|link| link.invite_link.clone()),
-    )
-    .bind(member.via_chat_folder_invite_link)
-    .bind(raw_json.clone())
-    .bind(crate::telegram::entities::timestamp_to_chrono(member.date))
+    .bind(s.chat_id)
+    .bind(s.user_id)
+    .bind(p.actor_user_id)
+    .bind(&p.old_status)
+    .bind(&s.status)
+    .bind(p.invite_link)
+    .bind(p.via_chat_folder_invite_link)
+    .bind(&s.raw_json)
+    .bind(s.observed_at)
     .execute(&mut *tx)
     .await?;
 
-    upsert_member_snapshot(
-        &mut tx,
-        MemberSnapshot {
-            chat_id: member.chat.id.0,
-            user_id: member.new_chat_member.user.id.0 as i64,
-            status: new_status.clone(),
-            is_admin,
-            is_present,
-            raw_json,
-            observed_at: crate::telegram::entities::timestamp_to_chrono(member.date),
-        },
-    )
-    .await?;
-
+    let chat_id = s.chat_id;
+    let user_id = s.user_id;
+    let is_present = s.is_present;
+    let event_at = s.observed_at;
+    upsert_member_snapshot(&mut tx, p.snapshot).await?;
     update_chat_user_member_event(
         &mut tx,
         ChatUserMemberEvent {
-            chat_id: member.chat.id.0,
-            user_id: member.new_chat_member.user.id.0 as i64,
-            was_present,
+            chat_id,
+            user_id,
+            was_present: p.was_present,
             is_present,
-            invite_link: member
-                .invite_link
-                .as_ref()
-                .map(|link| link.invite_link.as_str()),
-            via_chat_folder_invite_link: member.via_chat_folder_invite_link,
-            event_at: crate::telegram::entities::timestamp_to_chrono(member.date),
+            invite_link: p.invite_link,
+            via_chat_folder_invite_link: p.via_chat_folder_invite_link,
+            event_at,
         },
     )
     .await?;
-
-    // Само событие выхода тоже подтверждает предыдущее членство, даже если
-    // вступление произошло до появления бота. Ban -> left этого не доказывает.
-    if was_present && !is_present {
-        super::membership::record_confirmed_membership_on(
-            &mut *tx,
-            member.chat.id.0,
-            member.new_chat_member.user.id.0 as i64,
-            crate::telegram::entities::timestamp_to_chrono(member.date),
-        )
-        .await?;
+    // A departure is positive evidence of prior presence; banned→left isn't.
+    if p.was_present && !is_present {
+        super::membership::record_confirmed_membership_on(&mut *tx, chat_id, user_id, event_at)
+            .await?;
     }
 
     tx.commit().await?;
@@ -1505,41 +1558,61 @@ pub async fn refresh_known_member_snapshots(
         .fetch_all(pool)
         .await?;
 
-        for (user_id,) in users {
-            let Ok(user_id_u64) = u64::try_from(user_id) else {
-                tracing::debug!(user_id, chat_id, "skip invalid negative Telegram user id");
-                continue;
-            };
-
-            match bot
-                .get_chat_member(ChatId(chat_id), UserId(user_id_u64))
-                .await
-            {
-                Ok(member) => {
-                    upsert_user_profile(pool, &member.user).await?;
-                    let raw_json = serde_json::to_value(&member)?;
-                    let mut conn = pool.acquire().await?;
-                    upsert_member_snapshot(
-                        &mut conn,
-                        MemberSnapshot {
-                            chat_id,
-                            user_id,
-                            status: chat_member_status(&member.kind),
-                            is_admin: member.kind.is_privileged(),
-                            is_present: member.kind.is_present(),
-                            raw_json,
-                            observed_at: Utc::now(),
-                        },
-                    )
-                    .await?;
-                }
-                Err(err) => {
-                    tracing::debug!(%err, user_id, chat_id, "failed to refresh chat member");
-                }
-            }
-        }
+        refresh_startup_member_observations(
+            bot,
+            chat_id,
+            users.into_iter().map(|(user_id,)| user_id),
+            |user_id, member| async move {
+                // Preserve startup's two separate commits and requested key.
+                upsert_user_profile(pool, &member.user).await?;
+                let raw_json = serde_json::to_value(&member)?;
+                let mut conn = pool.acquire().await?;
+                upsert_member_snapshot(
+                    &mut conn,
+                    MemberSnapshot {
+                        chat_id,
+                        user_id,
+                        status: chat_member_status(&member.kind),
+                        is_admin: member.kind.is_privileged(),
+                        is_present: member.kind.is_present(),
+                        raw_json,
+                        observed_at: Utc::now(),
+                    },
+                )
+                .await?;
+                Ok(())
+            },
+        )
+        .await?;
     }
 
+    Ok(())
+}
+
+/// Sequential startup observation loop shared by the existing PG path
+/// and the admitted native selected owner. Caller owns the scoped author
+/// selection and the actual persistence/identity policy. Transport errors
+/// are best effort; a storage failure stops the sequence.
+pub(crate) async fn refresh_startup_member_observations<F, Fut>(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    chat_id: i64,
+    users: impl IntoIterator<Item = i64>,
+    mut persist: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(i64, teloxide::types::ChatMember) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    for user_id in users {
+        if u64::try_from(user_id).is_err() {
+            tracing::debug!(user_id, chat_id, "skip invalid negative Telegram user id");
+            continue;
+        }
+        match fetch_chat_member_snapshot(bot, chat_id, user_id).await {
+            Ok(member) => persist(user_id, member).await?,
+            Err(err) => tracing::debug!(%err, user_id, chat_id, "failed to refresh chat member"),
+        }
+    }
     Ok(())
 }
 
@@ -1549,13 +1622,23 @@ pub async fn refresh_chat_member_snapshot(
     chat_id: i64,
     user_id: i64,
 ) -> anyhow::Result<()> {
-    let user_id_u64 = u64::try_from(user_id)?;
-    let member = bot
-        .get_chat_member(ChatId(chat_id), UserId(user_id_u64))
-        .await?;
+    let member = fetch_chat_member_snapshot(bot, chat_id, user_id).await?;
 
     upsert_user_profile(pool, &member.user).await?;
     save_chat_member_snapshot(pool, chat_id, &member, Utc::now()).await
+}
+
+/// Shared actual Telegram observation fetch; native callers validate the
+/// requested scope and returned identity before touching selected storage.
+pub(crate) async fn fetch_chat_member_snapshot(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    chat_id: i64,
+    user_id: i64,
+) -> anyhow::Result<teloxide::types::ChatMember> {
+    let user_id_u64 = u64::try_from(user_id)?;
+    Ok(bot
+        .get_chat_member(ChatId(chat_id), UserId(user_id_u64))
+        .await?)
 }
 
 pub async fn save_chat_member_snapshot(
@@ -1567,15 +1650,7 @@ pub async fn save_chat_member_snapshot(
     let mut conn = pool.acquire().await?;
     upsert_member_snapshot(
         &mut conn,
-        MemberSnapshot {
-            chat_id,
-            user_id: member.user.id.0 as i64,
-            status: chat_member_status(&member.kind),
-            is_admin: member.kind.is_privileged(),
-            is_present: member.kind.is_present(),
-            raw_json: serde_json::to_value(member)?,
-            observed_at,
-        },
+        MemberSnapshot::from_observation(chat_id, member, observed_at)?,
     )
     .await
 }

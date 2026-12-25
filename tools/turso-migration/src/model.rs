@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SNAPSHOT_FORMAT: &str = "anatase-turso-snapshot-v1";
+pub const SNAPSHOT_FORMAT: &str = "anatase-turso-snapshot-v2";
 pub const CAPTURE_SCHEMA: &str = "turso_migration_capture";
 pub const CAPTURE_LOCK_KEY: i64 = 727_271_001;
 
@@ -134,6 +134,25 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    pub fn has_integer_primary_key(&self) -> bool {
+        !self.primary_key.is_empty()
+            && self.primary_key.iter().all(|name| {
+                self.column(name)
+                    .is_some_and(|c| c.target == TargetKind::Integer)
+            })
+    }
+    pub fn integer_key(&self, values: &BTreeMap<String, LogicalValue>) -> Result<Vec<i64>> {
+        self.primary_key
+            .iter()
+            .map(|name| match values.get(name) {
+                Some(LogicalValue::Int(value)) => Ok(*value),
+                _ => bail!(
+                    "non-integer primary key in numeric-order table {}",
+                    self.name
+                ),
+            })
+            .collect()
+    }
     pub fn column(&self, name: &str) -> Option<&ColumnSchema> {
         self.columns.iter().find(|c| c.name == name)
     }
@@ -216,14 +235,31 @@ pub fn topological_order(tables: &[TableSchema]) -> Result<Vec<String>> {
     Ok(order)
 }
 
+/// v2 compatibility: legacy uses PostgreSQL projected text aliases for
+/// ordering; explicit numeric mode sorts all-integer PK tuples by native
+/// numeric columns and leaves other tables on the original comparator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotRowOrder {
+    #[default]
+    Legacy,
+    IntegerPkNumericV1,
+}
+impl SnapshotRowOrder {
+    fn is_legacy(&self) -> bool {
+        *self == Self::Legacy
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotHeader {
     pub format: String,
+    #[serde(default, skip_serializing_if = "SnapshotRowOrder::is_legacy")]
+    pub row_order: SnapshotRowOrder,
     pub snapshot_id: String,
     pub source_schema: String,
     pub watermark_change_seq: i64,
     pub wal_lsn: String,
-    #[serde(default)]
     pub rows_sha256: String,
     pub tables: Vec<TableSchema>,
 }
@@ -241,6 +277,52 @@ pub struct SnapshotData {
 }
 
 impl SnapshotData {
+    /// Reject incomplete or corrupted snapshots before opening a target.
+    pub fn validate_payload(&self) -> Result<()> {
+        let header = &self.header;
+        if header.format != SNAPSHOT_FORMAT {
+            bail!("unsupported snapshot format {:?}", header.format);
+        }
+        let expected = compute_snapshot_id_with_order(
+            &header.source_schema,
+            header.watermark_change_seq,
+            &header.wal_lsn,
+            &header.tables,
+            header.row_order,
+        )?;
+        if expected != header.snapshot_id {
+            bail!("snapshot header checksum mismatch");
+        }
+        let expected_tables: BTreeSet<_> = header.tables.iter().map(|t| t.name.as_str()).collect();
+        let actual_tables: BTreeSet<_> = self.rows_by_table.keys().map(String::as_str).collect();
+        if expected_tables.len() != header.tables.len() || expected_tables != actual_tables {
+            bail!("snapshot table set mismatch");
+        }
+        if header.row_order == SnapshotRowOrder::IntegerPkNumericV1 {
+            for table in &header.tables {
+                if !table.has_integer_primary_key() {
+                    continue;
+                }
+                let mut previous: Option<Vec<i64>> = None;
+                for row in &self.rows_by_table[&table.name] {
+                    let key = table.integer_key(&row.values)?;
+                    if previous.as_ref().is_some_and(|p| p >= &key) {
+                        bail!(
+                            "non-increasing numeric source primary key for {}",
+                            table.name
+                        );
+                    }
+                    previous = Some(key);
+                }
+            }
+        }
+        let recomputed = compute_rows_sha256(&header.tables, &self.rows_by_table);
+        if header.rows_sha256 != recomputed {
+            bail!("snapshot row payload checksum mismatch");
+        }
+        Ok(())
+    }
+
     pub fn table(&self, name: &str) -> Option<&TableSchema> {
         self.header.tables.iter().find(|t| t.name == name)
     }
@@ -268,13 +350,33 @@ pub fn compute_snapshot_id(
     wal_lsn: &str,
     tables: &[TableSchema],
 ) -> Result<String> {
-    let material = serde_json::json!({
+    compute_snapshot_id_with_order(
+        source_schema,
+        watermark_change_seq,
+        wal_lsn,
+        tables,
+        SnapshotRowOrder::Legacy,
+    )
+}
+
+pub fn compute_snapshot_id_with_order(
+    source_schema: &str,
+    watermark_change_seq: i64,
+    wal_lsn: &str,
+    tables: &[TableSchema],
+    order: SnapshotRowOrder,
+) -> Result<String> {
+    let mut material = serde_json::json!({
+
         "format": SNAPSHOT_FORMAT,
         "source_schema": source_schema,
         "watermark_change_seq": watermark_change_seq,
         "wal_lsn": wal_lsn,
         "tables": tables,
     });
+    if !order.is_legacy() {
+        material["row_order"] = serde_json::to_value(order)?;
+    }
     Ok(sha256_hex(&[serde_json::to_vec(&material)?.as_slice()]))
 }
 
