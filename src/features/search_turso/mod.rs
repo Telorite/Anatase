@@ -895,50 +895,74 @@ impl TursoSearchReadModel {
             _ => Vec::new(),
         };
         let mut ranked = fuse_rrf(&lexical, &vector, 60);
-        // Materialize candidate docs (scope-filtered, non-deleted).
-        let mut rows = self
-            .conn
-            .query(
-                "SELECT logical_key, message_id, user_id, author_name, text, created_at, reply_to \
-                 FROM docs WHERE chat_id = ?1 AND deleted = 0 ORDER BY message_id DESC, logical_key ASC LIMIT 10000",
-                params_from_iter(vec![Value::Integer(self.scope_chat_id)]),
-            )
-            .await
-            .context("turso materialize failed")?;
+        // Materialize the ranked keys themselves, not a second unrelated
+        // recent-message window. Keep binding lists bounded; every ranked
+        // key is visited, including lexical hits older than the vector scan.
         let mut by_key: std::collections::HashMap<String, ChatMessage> =
             std::collections::HashMap::new();
-        while let Some(row) = rows.next().await.context("turso rows failed")? {
-            let get_text = |i: usize| match row.get_value(i) {
-                Ok(Value::Text(v)) => v,
-                _ => String::new(),
-            };
-            let get_int = |i: usize| match row.get_value(i) {
-                Ok(Value::Integer(v)) => Some(v),
-                _ => None,
-            };
-            let key = get_text(0);
-            let msg = ChatMessage {
-                message_id: get_int(1).unwrap_or(0) as i32,
-                user_id: get_int(2),
-                via_bot_id: None,
-                author_name: get_text(3).clone(),
-                author: get_text(3),
-                author_url: None,
-                is_forwarded: false,
-                forwarded_from: None,
-                text: get_text(4),
-                rich_message: None,
-                media: ChatMediaFlags::default(),
-                transcription: None,
-                poll: None,
-                reply_to_message_id: get_int(6).map(|v| v as i32),
-                created_at: get_text(5),
-                relevance: 0,
-                source_id: format!("chat:{}", get_int(1).unwrap_or(0)),
-                message_url: None,
-            };
-            by_key.insert(key, msg);
+        for chunk in ranked.chunks(256) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT logical_key, message_id, user_id, author_name, text, created_at, reply_to \
+                 FROM docs WHERE chat_id = ? AND deleted = 0 AND logical_key IN ({placeholders})"
+            );
+            let params = std::iter::once(Value::Integer(self.scope_chat_id))
+                .chain(chunk.iter().map(|(key, _)| Value::Text(key.clone())));
+            let mut rows = self
+                .conn
+                .query(sql.as_str(), params_from_iter(params))
+                .await
+                .context("turso ranked candidate materialize failed")?;
+            while let Some(row) = rows.next().await.context("turso rows failed")? {
+                let get_text = |i: usize| match row.get_value(i) {
+                    Ok(Value::Text(v)) => v,
+                    _ => String::new(),
+                };
+                let get_int = |i: usize| match row.get_value(i) {
+                    Ok(Value::Integer(v)) => Some(v),
+                    _ => None,
+                };
+                let key = get_text(0);
+                let msg = ChatMessage {
+                    message_id: get_int(1).unwrap_or(0) as i32,
+                    user_id: get_int(2),
+                    via_bot_id: None,
+                    author_name: get_text(3).clone(),
+                    author: get_text(3),
+                    author_url: None,
+                    is_forwarded: false,
+                    forwarded_from: None,
+                    text: get_text(4),
+                    rich_message: None,
+                    media: ChatMediaFlags::default(),
+                    transcription: None,
+                    poll: None,
+                    reply_to_message_id: get_int(6).map(|v| v as i32),
+                    created_at: get_text(5),
+                    relevance: 0,
+                    source_id: format!("chat:{}", get_int(1).unwrap_or(0)),
+                    message_url: None,
+                };
+                by_key.insert(key, msg);
+            }
         }
+        // Rows may cease to be eligible between rank and materialization.
+        // Count and page only keys actually present in the scoped read.
+        ranked.retain(|(key, _)| by_key.contains_key(key));
+        // Preserve the existing scan-window diagnostic independently of
+        // materialization, whose size is now the ranked candidate count.
+        let mut scan = self.conn.query(
+            "SELECT EXISTS(SELECT 1 FROM docs WHERE chat_id = ?1 AND deleted = 0 LIMIT 1 OFFSET 9999)",
+            params_from_iter(vec![Value::Integer(self.scope_chat_id)]),
+        ).await.context("turso scan-window census failed")?;
+        let scan_window_reached = scan
+            .next()
+            .await?
+            .context("missing scan-window census")?
+            .get::<i64>(0)?
+            != 0;
         // Request filters over stored fields.
         if let Some(uid) = request.user_id {
             ranked.retain(|(key, _)| by_key.get(key).and_then(|m| m.user_id) == Some(uid));
@@ -1006,13 +1030,18 @@ impl TursoSearchReadModel {
                 })
             })
             .collect();
-        let has_more = (offset + page.len()) < total as usize;
+        let (has_more, next_offset, offset_limit_reached) =
+            crate::features::chat_read_api::service::page_metadata(
+                total,
+                offset as i64,
+                page.len(),
+            );
         Ok(MessageSearchPage {
-            messages: page.clone(),
+            messages: page,
             total_count: total,
             has_more,
-            next_offset: has_more.then_some((offset + page.len()) as i64),
-            scan_limit_reached: by_key.len() >= 10000,
+            next_offset,
+            scan_limit_reached: scan_window_reached || offset_limit_reached,
         })
     }
 }
@@ -2330,6 +2359,51 @@ mod tests {
             .unwrap();
         assert_eq!(page.messages[0].message_id, 1);
         assert!(page.messages.iter().all(|x| x.message_id != 7));
+    }
+
+    #[tokio::test]
+    async fn hybrid_pages_materialize_old_ranked_keys_before_counting() -> anyhow::Result<()> {
+        let m = model().await;
+        m.index_batch(&[doc(-1001, 1, "старейшаяметка", 1, vec![1.0, 0.0])], 2)
+            .await?;
+        m.conn.execute(
+            "WITH RECURSIVE seq(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM seq WHERE i<10001)
+             INSERT INTO docs(logical_key,chat_id,message_id,author_name,text,folded_text,created_at,source_seq,deleted)
+             SELECT 'new-' || i,-1001,i,'synthetic','другое','другое','2026-01-01',1,0 FROM seq",
+            (),
+        ).await?;
+        let mut req = request("старейшаяметка", MessageMatch::Hybrid);
+        req.limit = 1;
+        let first = m.search_messages(&req, None).await?;
+        assert_eq!(first.total_count, 1);
+        assert_eq!(
+            first
+                .messages
+                .iter()
+                .map(|m| m.message_id)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(!first.has_more);
+        assert_eq!(first.next_offset, None);
+        assert!(first.scan_limit_reached);
+        // Add another matching row and prove strict progress, with neither
+        // repeated offsets nor skipped materialized candidates.
+        m.index_batch(&[doc(-1001, 10002, "старейшаяметка", 1, vec![1.0, 0.0])], 3)
+            .await?;
+        let first = m.search_messages(&req, None).await?;
+        assert_eq!(first.total_count, 2);
+        let next = first.next_offset.expect("second ranked result");
+        assert!(next > req.offset);
+        req.offset = next;
+        let second = m.search_messages(&req, None).await?;
+        assert_eq!(second.total_count, 2);
+        assert_eq!(first.messages.len(), 1);
+        assert_eq!(second.messages.len(), 1);
+        assert_ne!(first.messages[0].message_id, second.messages[0].message_id);
+        assert_eq!(second.next_offset, None);
+        assert!(!second.has_more);
+        Ok(())
     }
 
     #[test]

@@ -1,4 +1,4 @@
-#![cfg(feature = "turso-ops")]
+#![cfg(all(feature = "turso-ops", feature = "auto-comment"))]
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::{

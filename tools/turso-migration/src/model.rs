@@ -51,6 +51,10 @@ pub fn hex_decode(text: &str) -> Result<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         bail!("odd-length hex bytea value");
     }
+    // from_str_radix accepts a leading '+'; hex wire/storage data does not.
+    if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("non-hex bytea value");
+    }
     let mut out = Vec::with_capacity(text.len() / 2);
     for pair in text.as_bytes().chunks(2) {
         let pair = std::str::from_utf8(pair).context("non-UTF8 hex bytea value")?;

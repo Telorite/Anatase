@@ -4,6 +4,7 @@
 # Never use an existing database or bot credentials.
 set -euo pipefail
 [[ $# == 4 || ( $# == 5 && "$5" == --review-worker ) ]] || { echo 'usage: check-turso-decision-combined32.sh TEST_BINARY MIGRATION_REPO FIXTURE_REV VERIFIED_NATIVE_DB [--review-worker]' >&2; exit 2; }
+script_dir=$(cd "$(dirname "$0")" && pwd)
 bin=$(realpath "$1"); migration=$(realpath "$2"); rev=$(git -C "$migration" rev-parse "$3^{commit}"); artifact=$(realpath "$4")
 test -x "$bin"; test -f "$artifact"; test -f "$artifact-wal"
 pg_image=docker.io/pgvector/pgvector:0.8.2-pg16-bookworm
@@ -21,8 +22,11 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 printf 'fixture_rev=%s\n%s\n' "$rev" "$expected"
-tests=(actual_combined32_scoped_label_avatar_postgres_differential actual_combined32_profile_review_materialization_postgres_differential)
-if [[ "${5:-}" == --review-worker ]]; then tests=(actual_native_review_worker_with_pg_old_reclaim_witness); fi
+tests=(features::labels::native_staged::actual_combined32_scoped_label_avatar_postgres_differential features::decision_audit::repo::embedded::profile_staged::actual_combined32_profile_review_materialization_postgres_differential)
+if [[ "${5:-}" == --review-worker ]]; then tests=(features::spam_review::native_staged::tests::actual_native_review_worker_with_pg_old_reclaim_witness); fi
+for test in "${tests[@]}"; do
+  python3 "$script_dir/run_libtest_exact_checked.py" list "$bin" "$test"
+done
 for test in "${tests[@]}"; do
   ctr=$(podman run --pull=never --detach --publish 127.0.0.1::5432 -e POSTGRES_DB=decision_label_fixture -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=synthetic-local-only -e 'POSTGRES_INITDB_ARGS=--locale-provider=libc --lc-collate=en_US.utf8 --lc-ctype=en_US.utf8 --encoding=UTF8' "$pg_image")
   port=$(podman port "$ctr" 5432/tcp | cut -d: -f2)
@@ -41,7 +45,7 @@ for test in "${tests[@]}"; do
   for fixture in "${fixtures[@]}"; do
     git -C "$migration" show "$rev:tools/turso-migration/real-schema/$fixture" | podman exec -i "$ctr" psql --no-psqlrc -q -v ON_ERROR_STOP=1 -U postgres -d decision_label_fixture
   done
-  ANATASE_TEST_DECISION_COMBINED32_PG_URL="postgres://postgres:synthetic-local-only@127.0.0.1:$port/decision_label_fixture" "$bin" "$test" --ignored --test-threads=1
+  ANATASE_TEST_DECISION_COMBINED32_PG_URL="postgres://postgres:synthetic-local-only@127.0.0.1:$port/decision_label_fixture" python3 "$script_dir/run_libtest_exact_checked.py" run "$bin" "$test"
   cleanup
   # Separate fresh PG per test: source sequence reservations survive rollbacks.
   test "$(sha256sum "$artifact" "$artifact-wal")" = "$expected"

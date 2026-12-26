@@ -443,6 +443,16 @@ jobs:
       - run: cargo test --locked --all-targets
       - run: cargo check --locked --features lab --example vectors
 
+      - name: Check minimal Turso and native audit test targets
+        working-directory: .
+        run: |
+          cargo check --offline --locked --no-default-features --features turso-ops,search-turso --tests
+          cargo check --offline --locked --no-default-features --features turso-origin-audit --tests
+
+      - name: Exercise auto-comment on embedded Turso
+        working-directory: .
+        run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,auto-comment --test turso_comment_queue
+
       - name: Exercise the application Turso ops vertical
         working-directory: .
         run: |
@@ -451,6 +461,19 @@ jobs:
       - name: Build the locked A snapshot and replay CLI
         working-directory: .
         run: cargo build --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration"
+
+      - name: Verify capture and replay on a fresh synthetic database
+        working-directory: tools/turso-migration
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+          ANATASE_TURSO_A_TEST_DATABASE_URL: postgres://tg_ai_bot_dev@127.0.0.1:5432/review22_synthetic
+          QUALITY_EXPECTED_TARGET: tests/review_replay.rs
+          QUALITY_EXPECTED_NAMES: >-
+            json_null bytea_format live_checkpoint source_column_added
+            native_json_null_and_sql_null legacy_ambiguous_capture_refuses_without_advancing_checkpoint
+        run: |
+          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE review22_synthetic'
+          python3 ../../scripts/run_cargo_test_checked.py cargo test --offline --locked --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test review_replay -- --ignored --test-threads=1
 
       - name: Exercise A to C lexical and vector projections
         working-directory: .

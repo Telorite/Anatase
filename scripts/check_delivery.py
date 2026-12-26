@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1] / "src"
 # Count the raw Telegram calls per function. Require a delivery boundary
 # in the same function unless the path has a narrower policy listed here.
 SITES = {
+    "telegram/archive.rs": {"send_fixture": (1, "authored health fixture")},
     "bin/dev_bot_smoke_send.rs": {"main": (1, "dev only")},
     "telegram/service_messages.rs": {
         "html_transport": (1, "private transport"),
@@ -45,8 +46,49 @@ RAW = re.compile(r"(?:\.|::)\s*(?:send_(?:message|rich_message|document|photo|au
 FN = re.compile(r"\bfn\s+(\w+)\b")
 
 
+HEALTH_FIXTURE_START = '#[cfg(all(feature = "turso-origin-audit", unix))]\npub(crate) struct ActualSyntheticHealthArchive {'
+HEALTH_FIXTURE_END = "\nasync fn store_health("
+
+def audit_authored_health_fixture(src):
+    """Classify only this single audit-only synthetic loopback send."""
+    if src.count(HEALTH_FIXTURE_START) != 1 or src.count(HEALTH_FIXTURE_END) != 1:
+        raise ValueError("unexpected health fixture boundary")
+    start = src.index(HEALTH_FIXTURE_START)
+    end = src.index(HEALTH_FIXTURE_END, start)
+    compact = re.sub(r"\s+", "", src[start:end])
+    required = [
+        '#[cfg(all(feature="turso-origin-audit",unix))]pub(crate)structActualSyntheticHealthArchive{lane:HealthArchive,owner:Arc<crate::db::ActualSyntheticRuntimeOwner>,}',
+        '#[cfg(all(feature="turso-origin-audit",unix))]implActualSyntheticHealthArchive{',
+        'letowner=state.actual_receipt_owner()?.clone();',
+        'letidentity=owner.verify_state_binding(&state.config)?;',
+        'identity==(123456,-1004242)&&state.health_archive.is_none()&&workers.registered_count(WorkerId::HealthArchive)==0',
+        'lane:HealthArchive::spawn_sink(workers,HealthSink::ActualSynthetic(Box::new(state.clone())),),',
+        'pub(crate)asyncfnsend_fixture(&self,state:&AppState,port:u16,wire_date:i64,)->anyhow::Result<()>{',
+        'Arc::ptr_eq(state.actual_receipt_owner()?,&self.owner)&&port>0&&!self.lane.tx.is_closed()',
+        'letrequest=self.owner.prepare_actual_health_archive(&state.config,wire_date).await?;',
+        'letclient=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).build()?;',
+        'letbot=teloxide::Bot::with_client("123456:offline",client).set_api_url(format!("http://127.0.0.1:{port}/").parse()?);',
+        'letsent=bot.send_message("synthetichealtharchiveconfirmation").chat_id(ChatId(-1004242)).await?;',
+        'request.require_matching_confirmation(&sent)?;',
+        'letmutpending=capture_public_health(state,ChatId(-1004242),&sent).ok_or_else(',
+        'pending.reply.is_none()',
+        'pending.report_outgoing=false;',
+        'let(completed,wait)=tokio::sync::oneshot::channel();',
+        'self.lane.tx.try_send(HealthWrite::ActualConfirmation{confirmation:ActualHealthConfirmation{request,pending},completed,})',
+        'wait.await.map_err(',
+    ]
+    pos = 0
+    for marker in required:
+        found = compact.find(marker, pos)
+        if found < 0:
+            raise ValueError(f"health fixture missing {marker}")
+        pos = found + len(marker)
+
+
 def audit(path, source):
     src = re.split(r"#\[cfg\(test\)\]\s*mod tests\s*\{", source)[0]
+    if path == "telegram/archive.rs":
+        audit_authored_health_fixture(src)
     if path == "telegram/ask_drafter.rs":
         # Its trailing local mock test module additionally requires turso-ops.
         # Do not treat feature-only production code as a test exemption.
@@ -142,6 +184,7 @@ def audit(path, source):
             "admin DM": "ChatId(admin_user_id)",
             "progress": "fn send_preview(",
             "dev only": 'dotenvy::from_filename(".env.dev")',
+            "authored health fixture": "127.0.0.1",
             "private transport": f"fn {name}(",
         }.get(policy)
         if not required or required not in body:
@@ -164,6 +207,7 @@ def main():
     for name in set(SITES) | set(SCOPES) | set(DELETES):
         assert (ROOT / name).is_file()
     for path, src in [
+        ("telegram/archive.rs", (ROOT / "telegram/archive.rs").read_text().replace(".no_proxy()", "")),
         ("telegram/callbacks.rs", (ROOT / "telegram/callbacks.rs").read_text().replace("bot.delete_message(", "mark_message_deleted_by_bot();bot.delete_message(")),
         ("features/voice/pipeline.rs", (ROOT / "features/voice/pipeline.rs").read_text().replace("if !crate::telegram::archive::committed().await", "let _ = crate::telegram::archive::committed().await; if false")),
         ("features/first_comment/pipeline.rs", (ROOT / "features/first_comment/pipeline.rs").read_text().replace("let archived = crate::telegram::archive::committed().await;", "let archived = true;")),

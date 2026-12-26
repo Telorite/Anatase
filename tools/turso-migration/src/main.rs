@@ -316,10 +316,14 @@ async fn main() -> Result<()> {
                 audit_snapshot_data(&snapshot, required(&args, "turso-path")?).await?
             };
             println!(
-                "audit ok={} mode={} meta_matches={} snapshot={} watermark={} fk_violations={} batches_rows_match={} tombstones_absent={} tombstone_count={}",
+                "audit ok={} mode={} meta_matches={} rows_match={} journal_position_match={} last_change_seq={:?} expected_change_seq={:?} snapshot={} watermark={} fk_violations={} batches_rows_match={} tombstones_absent={} tombstone_count={}",
                 report.ok,
                 report.mode,
                 report.meta_matches,
+                report.rows_match,
+                report.journal_position_match,
+                report.last_change_seq,
+                report.expected_change_seq,
                 report.snapshot_id,
                 report.watermark,
                 report.fk_violations.len(),

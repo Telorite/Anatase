@@ -102,7 +102,14 @@ async fn read_native(conn: &Connection, tables: &[TableSchema]) -> Result<Tables
                 let v = logical_from_turso(c, &row.get_value(i)?)?;
                 let v = match &v {
                     LogicalValue::Text(s) if c.is_json() || c.is_array() => {
-                        pg::logical_from_json_value(c, &serde_json::from_str::<Json>(s)?)?
+                        let value = serde_json::from_str::<Json>(s)?;
+                        if c.is_json() && value.is_null() {
+                            // A physical SQLite TEXT "null" is a JSON value;
+                            // SQL NULL arrived as LogicalValue::Null above.
+                            LogicalValue::Text("null".into())
+                        } else {
+                            pg::logical_from_json_value(c, &value)?
+                        }
                     }
                     LogicalValue::Text(s) if c.is_timestamp_like() || c.is_float() => {
                         pg::logical_from_json_value(c, &json!(s))?
@@ -389,7 +396,9 @@ async fn apply(
                 }
             }
             if missing > 0 || extra > 0 || !fields.is_empty() {
-                eprintln!("reverse parity blocker table={table} missing={missing} extra={extra} differing_fields={fields:?}");
+                eprintln!(
+                    "reverse parity blocker table={table} missing={missing} extra={extra} differing_fields={fields:?}"
+                );
             }
         }
         bail!("source triggers or typed data diverged");
@@ -856,7 +865,9 @@ async fn synthetic_post_ack_reverse_reconciliation() -> Result<()> {
         read_pg(&mut pg, schema).await? == expected,
         "repeat changed fallback"
     );
-    eprintln!("synthetic reverse lane: 66 tables, 33 allocators, modelled cursor, exact typed readback; transaction rollback and replay refusal");
+    eprintln!(
+        "synthetic reverse lane: 66 tables, 33 allocators, modelled cursor, exact typed readback; transaction rollback and replay refusal"
+    );
     Ok(())
 }
 

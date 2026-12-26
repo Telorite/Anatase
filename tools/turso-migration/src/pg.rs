@@ -287,6 +287,23 @@ pub async fn discover_schema(
     Ok(out)
 }
 
+// A versioned field in captured row images (not in snapshot records or PK
+// objects). Keep old journal bytes/checksums readable; legacy ambiguous
+// nullable JSON null is refused rather than reconstructed. The reserved
+// name cannot be a source column, including after DDL.
+const CAPTURE_V2_SQL_NULLS: &str = "__anatase_capture_v2_sql_nulls";
+fn require_capture_row_domain(tables: &[TableSchema]) -> Result<()> {
+    for table in tables {
+        if table.column(CAPTURE_V2_SQL_NULLS).is_some() {
+            bail!(
+                "source table {} uses reserved capture row field",
+                table.name
+            );
+        }
+    }
+    Ok(())
+}
+
 pub async fn capture_missing_tables(
     conn: &mut PgConnection,
     schema: &str,
@@ -295,6 +312,7 @@ pub async fn capture_missing_tables(
     validate_identifier(schema, "schema")?;
     // Expected PK args come from catalog discovery, not from the caller.
     let discovered = discover_schema(conn, schema, tables).await?;
+    require_capture_row_domain(&discovered)?;
     let expected_pk: BTreeMap<String, Vec<String>> = discovered
         .iter()
         .map(|t| (t.name.clone(), t.primary_key.clone()))
@@ -371,12 +389,16 @@ const CAPTURE_FUNCTION_SQL: &str = r#"
 CREATE OR REPLACE FUNCTION turso_migration_capture.capture_change()
 RETURNS trigger
 LANGUAGE plpgsql
+SET bytea_output TO 'hex'
 AS $$
 DECLARE
     pk_old jsonb := '{}'::jsonb;
     pk_new jsonb := '{}'::jsonb;
     old_json jsonb := NULL;
     new_json jsonb := NULL;
+    old_sql_nulls jsonb := '[]'::jsonb;
+    new_sql_nulls jsonb := '[]'::jsonb;
+    sql_null boolean;
     col text;
 BEGIN
     PERFORM pg_advisory_xact_lock(727271001);
@@ -397,6 +419,33 @@ BEGIN
             pk_new := pk_new || jsonb_build_object(col, (to_jsonb(NEW) -> col));
         END LOOP;
         new_json := to_jsonb(NEW);
+    END IF;
+
+    -- to_jsonb alone conflates SQL NULL and a top-level JSON null. Inspect
+    -- the actual typed composite for every null-valued member. Only these
+    -- columns need dynamic SQL; identifiers are quoted by format(%I), the
+    -- actual OLD/NEW tuple is a typed bound value, never interpolated.
+    IF old_json IS NOT NULL THEN
+        IF old_json ? '__anatase_capture_v2_sql_nulls' THEN
+            RAISE EXCEPTION 'reserved migration capture row field';
+        END IF;
+        FOR col IN SELECT key FROM jsonb_each(old_json) WHERE value = 'null'::jsonb ORDER BY key COLLATE "C" LOOP
+            EXECUTE format('SELECT ($1::%I.%I).%I IS NULL', TG_TABLE_SCHEMA, TG_TABLE_NAME, col)
+                INTO sql_null USING OLD;
+            IF sql_null THEN old_sql_nulls := old_sql_nulls || jsonb_build_array(col); END IF;
+        END LOOP;
+        old_json := old_json || jsonb_build_object('__anatase_capture_v2_sql_nulls', old_sql_nulls);
+    END IF;
+    IF new_json IS NOT NULL THEN
+        IF new_json ? '__anatase_capture_v2_sql_nulls' THEN
+            RAISE EXCEPTION 'reserved migration capture row field';
+        END IF;
+        FOR col IN SELECT key FROM jsonb_each(new_json) WHERE value = 'null'::jsonb ORDER BY key COLLATE "C" LOOP
+            EXECUTE format('SELECT ($1::%I.%I).%I IS NULL', TG_TABLE_SCHEMA, TG_TABLE_NAME, col)
+                INTO sql_null USING NEW;
+            IF sql_null THEN new_sql_nulls := new_sql_nulls || jsonb_build_array(col); END IF;
+        END LOOP;
+        new_json := new_json || jsonb_build_object('__anatase_capture_v2_sql_nulls', new_sql_nulls);
     END IF;
 
     INSERT INTO turso_migration_capture.change_log (
@@ -435,6 +484,7 @@ $$;
 pub async fn install_capture(url: &str, schema: &str, tables: &[String]) -> Result<usize> {
     let mut conn = connect_pg(url).await?;
     let discovered = discover_schema(&mut conn, schema, tables).await?;
+    require_capture_row_domain(&discovered)?;
     // Install atomically: triggers become visible only at COMMIT, so a
     // concurrent writer cannot observe a half-installed capture set.
     // (On error the connection drops and PostgreSQL rolls back.)
@@ -591,7 +641,13 @@ pub fn logical_from_json_value(
         },
         TargetKind::Blob => match value {
             serde_json::Value::String(s) => {
-                let bytes = crate::model::hex_decode(s)?;
+                // The old escape representation may look like valid hex
+                // (e.g. ASCII abcd), so accepting a missing prefix is loss.
+                let hex = s.strip_prefix("\\x").context("captured bytea is not PostgreSQL hex; take a fresh snapshot after reinstalling capture")?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    bail!("invalid captured PostgreSQL hex bytea");
+                }
+                let bytes = crate::model::hex_decode(hex)?;
                 Ok(LogicalValue::bytes(&bytes))
             }
             _ => bail!(
@@ -654,6 +710,33 @@ pub fn row_from_json_object(
     let Some(map) = object.as_object() else {
         bail!("change-log row for {} is not a JSON object", table.name);
     };
+    if table.column(CAPTURE_V2_SQL_NULLS).is_some() {
+        bail!(
+            "source table {} uses reserved capture row field",
+            table.name
+        );
+    }
+    let sql_nulls = map
+        .get(CAPTURE_V2_SQL_NULLS)
+        .map(|marker| {
+            let values = marker
+                .as_array()
+                .context("invalid v2 capture SQL NULL marker")?;
+            let mut names = BTreeSet::new();
+            for value in values {
+                let name = value
+                    .as_str()
+                    .context("invalid v2 capture SQL NULL column")?;
+                if !names.insert(name)
+                    || table.column(name).is_none()
+                    || map.get(name) != Some(&serde_json::Value::Null)
+                {
+                    bail!("v2 capture SQL NULL marker has duplicate, unknown or non-null column");
+                }
+            }
+            Ok::<_, anyhow::Error>(names)
+        })
+        .transpose()?;
     let mut out = BTreeMap::new();
     for col in &table.columns {
         let value = map.get(&col.name).with_context(|| {
@@ -662,7 +745,33 @@ pub fn row_from_json_object(
                 table.name, col.name
             )
         })?;
-        out.insert(col.name.clone(), logical_from_json_value(col, value)?);
+        let logical = if value.is_null() {
+            match &sql_nulls {
+                Some(names) if names.contains(col.name.as_str()) => {
+                    if !col.nullable {
+                        bail!("v2 capture SQL NULL in non-nullable column {}", col.name);
+                    }
+                    LogicalValue::Null
+                }
+                Some(_) if col.is_json() => LogicalValue::Text("null".into()),
+                Some(_) => bail!(
+                    "v2 capture null column {} missing SQL NULL marker",
+                    col.name
+                ),
+                None if col.is_json() && col.nullable => bail!(
+                    "legacy capture has ambiguous JSON/SQL NULL in {}; take a fresh snapshot after reinstalling capture",
+                    col.name
+                ),
+                None if col.is_json() => LogicalValue::Text("null".into()),
+                None => LogicalValue::Null,
+            }
+        } else {
+            logical_from_json_value(col, value)?
+        };
+        out.insert(col.name.clone(), logical);
+    }
+    if map.len() != table.columns.len() + usize::from(sql_nulls.is_some()) {
+        bail!("change-log row for {} has unexpected columns", table.name);
     }
     Ok(out)
 }
@@ -758,8 +867,20 @@ fn snapshot_select_sql(table: &TableSchema, order: SnapshotRowOrder) -> Result<S
 
 /// Export one consistent snapshot into memory for existing API users.
 pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Result<SnapshotData> {
+    Ok(export_snapshot_with_selected_watermark(url, schema, tables)
+        .await?
+        .0)
+}
+
+/// The selected journal highwater is read in the exact same RR snapshot as
+/// the schema-wide snapshot watermark and rows. No later writer can move it.
+pub(crate) async fn export_snapshot_with_selected_watermark(
+    url: &str,
+    schema: &str,
+    tables: &[String],
+) -> Result<(SnapshotData, i64)> {
     let mut rows_by_table: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
-    let (header, _) = export_snapshot_rows(
+    let (header, _, selected_watermark) = export_snapshot_rows(
         url,
         schema,
         tables,
@@ -773,10 +894,13 @@ pub async fn export_snapshot(url: &str, schema: &str, tables: &[String]) -> Resu
         },
     )
     .await?;
-    Ok(SnapshotData {
-        header,
-        rows_by_table,
-    })
+    Ok((
+        SnapshotData {
+            header,
+            rows_by_table,
+        },
+        selected_watermark,
+    ))
 }
 
 /// Re-read an exact PostgreSQL snapshot and compute only its header/digest,
@@ -787,7 +911,7 @@ pub(crate) async fn export_snapshot_header(
     tables: &[String],
     order: SnapshotRowOrder,
 ) -> Result<SnapshotHeader> {
-    let (header, _) = export_snapshot_rows(url, schema, tables, order, |_, _| Ok(())).await?;
+    let (header, _, _) = export_snapshot_rows(url, schema, tables, order, |_, _| Ok(())).await?;
     Ok(header)
 }
 
@@ -835,7 +959,7 @@ async fn export_snapshot_to_file_with_order(
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut spool = BufWriter::new(tempfile::tempfile_in(parent)?);
-    let (header, rows) = export_snapshot_rows(url, schema, tables, order, |_, row| {
+    let (header, rows, _) = export_snapshot_rows(url, schema, tables, order, |_, row| {
         if let Some(row) = row {
             serde_json::to_writer(&mut spool, &row)?;
             spool.write_all(b"\n")?;
@@ -874,7 +998,7 @@ async fn export_snapshot_rows(
     tables: &[String],
     order: SnapshotRowOrder,
     mut sink: impl FnMut(&str, Option<SnapshotRow>) -> Result<()>,
-) -> Result<(SnapshotHeader, usize)> {
+) -> Result<(SnapshotHeader, usize, i64)> {
     validate_identifier(schema, "schema")?;
     // Capture must exist before any lock/snapshot work.
     {
@@ -939,16 +1063,22 @@ async fn export_snapshot_rows(
             .context("begin repeatable-read snapshot transaction")?;
 
         let watermark_row = sqlx::query(
-            "SELECT COALESCE(max(change_seq), 0)::bigint, pg_current_wal_lsn()::text \
+            "SELECT COALESCE(max(change_seq), 0)::bigint, pg_current_wal_lsn()::text, \
+                    COALESCE(max(change_seq) FILTER (WHERE table_name = ANY($2)), 0)::bigint \
              FROM turso_migration_capture.change_log \
              WHERE table_schema = $1",
         )
         .bind(schema)
+        .bind(tables.to_vec())
         .fetch_one(&mut snap_conn)
         .await
         .context("read snapshot watermark")?;
         let watermark: i64 = watermark_row.try_get(0)?;
         let wal_lsn: String = watermark_row.try_get(1)?;
+        let selected_watermark: i64 = watermark_row.try_get(2)?;
+        if selected_watermark < 0 || selected_watermark > watermark {
+            bail!("invalid selected source journal watermark");
+        }
 
         // Release writers as soon as the RR snapshot/watermark are fixed.
         // Later commits get higher change_seq values and are not visible
@@ -1022,6 +1152,7 @@ async fn export_snapshot_rows(
                 tables: discovered,
             },
             count,
+            selected_watermark,
         ))
     }
     .await;
@@ -1145,4 +1276,110 @@ pub(crate) async fn recovery_read_rows_on(
         );
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod replay_row_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn table() -> TableSchema {
+        let column = |name: &str, data_type: &str, target, nullable| ColumnSchema {
+            name: name.into(),
+            data_type: data_type.into(),
+            udt_name: data_type.into(),
+            target,
+            nullable,
+        };
+        TableSchema {
+            schema: "fixture".into(),
+            name: "r".into(),
+            primary_key: vec!["id".into()],
+            columns: vec![
+                column("id", "bigint", TargetKind::Integer, false),
+                column("j", "jsonb", TargetKind::Text, true),
+                column("n", "json", TargetKind::Text, false),
+                column("b", "bytea", TargetKind::Blob, true),
+            ],
+            uniques: vec![],
+            foreign_keys: vec![],
+        }
+    }
+
+    #[test]
+    fn row_capture_v2_distinguishes_top_level_json_and_sql_null() {
+        let t = table();
+        let json_null = row_from_json_object(
+            &t,
+            &json!({"id":1,"j":null,"n":null,"b":null,"__anatase_capture_v2_sql_nulls":["b"]}),
+        )
+        .unwrap();
+        assert_eq!(json_null["j"], LogicalValue::Text("null".into()));
+        assert_eq!(json_null["n"], LogicalValue::Text("null".into()));
+        assert_eq!(json_null["b"], LogicalValue::Null);
+        let sql_null = row_from_json_object(
+            &t,
+            &json!({"id":1,"j":null,"n":null,"b":null,"__anatase_capture_v2_sql_nulls":["b","j"]}),
+        )
+        .unwrap();
+        assert_eq!(sql_null["j"], LogicalValue::Null);
+        assert!(row_from_json_object(&t, &json!({"id":1,"j":null,"n":null,"b":null})).is_err());
+        let legacy =
+            row_from_json_object(&t, &json!({"id":1,"j":"null","n":null,"b":"\\x6162"})).unwrap();
+        assert_eq!(legacy["j"], LogicalValue::Text("\"null\"".into()));
+        assert_eq!(legacy["n"], LogicalValue::Text("null".into()));
+        assert_eq!(legacy["b"], LogicalValue::bytes(b"ab"));
+    }
+
+    #[test]
+    fn row_capture_v2_rejects_bad_markers_and_missing_or_extra_fields() {
+        let t = table();
+        for marker in [
+            json!(["b", "b"]),
+            json!(["x"]),
+            json!(["id"]),
+            json!(["n"]),
+            json!([]),
+            json!(false),
+        ] {
+            assert!(row_from_json_object(
+                &t,
+                &json!({"id":1,"j":null,"n":null,"b":null,"__anatase_capture_v2_sql_nulls":marker})
+            )
+            .is_err());
+        }
+        assert!(row_from_json_object(
+            &t,
+            &json!({"id":1,"j":{},"n":null,"__anatase_capture_v2_sql_nulls":[]})
+        )
+        .is_err());
+        assert!(row_from_json_object(&t,&json!({"id":1,"j":{},"n":null,"b":null,"extra":"lost","__anatase_capture_v2_sql_nulls":["b"]})).is_err());
+    }
+
+    #[test]
+    fn captured_bytea_requires_exact_postgres_hex_and_all_bytes_roundtrip() {
+        let t = table();
+        let col = t.column("b").unwrap();
+        let expected = (0..=255).collect::<Vec<u8>>();
+        let hex = crate::model::hex_encode(&expected);
+        assert_eq!(
+            logical_from_json_value(col, &json!(format!("\\x{hex}"))).unwrap(),
+            LogicalValue::bytes(&expected)
+        );
+        assert_eq!(
+            logical_from_json_value(col, &json!("\\x")).unwrap(),
+            LogicalValue::bytes(&[])
+        );
+        for bad in ["abcd", "", "\\x+1", "\\x0", "\\x\\x00", "\\xGG", "\\\\x12"] {
+            assert!(
+                logical_from_json_value(col, &json!(bad)).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        assert!(crate::model::hex_decode("+1").is_err());
+        assert_eq!(
+            logical_from_snapshot_text(col, Some(hex)).unwrap(),
+            LogicalValue::bytes(&expected)
+        );
+    }
 }

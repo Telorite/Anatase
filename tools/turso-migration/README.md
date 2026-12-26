@@ -25,6 +25,14 @@ Capture is an explicit opt-in trigger change log in the source
 database schema `turso_migration_capture`. It is **not** presented as
 confirmed logical-decoding CDC.
 
+Capture v2 reserves the row field `__anatase_capture_v2_sql_nulls` in
+both row images. The field lists the SQL NULL columns, so a JSON value
+of `null` survives replay. The trigger forces hexadecimal bytea output.
+Before upgrading a local rehearsal, reinstall capture and take a fresh
+snapshot. Replay stops on ambiguous legacy nullable JSON or non-hex
+bytea. Do not advance the checkpoint manually. Live audit compares
+the selected tables' journal position as well as row contents.
+
 Snapshot protocol:
 
 1. Verify a capture trigger exists for every selected table.

@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::native_schema::{self, NativeSchemaManifest, NATIVE_META_KEY};
 use crate::pg::{
-    capture_missing_tables, connect_pg, export_snapshot, fetch_changes_on, row_from_json_object,
+    capture_missing_tables, connect_pg, fetch_changes_on, row_from_json_object,
     source_tx_has_later_change, RawChange,
 };
 use anyhow::{bail, Context, Result};
@@ -1439,17 +1439,18 @@ async fn replay_changes_impl(
         })
     });
     if native && action_bearing && !cascade_rehearsal {
-        bail!("action-bearing native replay requires separate bounded cascade rehearsal; direct-final import is supported");
+        bail!(
+            "action-bearing native replay requires separate bounded cascade rehearsal; direct-final import is supported"
+        );
     }
     if cascade_rehearsal && (!native || !action_bearing) {
         bail!("bounded cascade rehearsal requires native action-bearing schema");
     }
 
-    if native
-        && crate::pg::discover_schema(&mut source, schema, &table_names).await?
-            != snapshot.header.tables
+    if crate::pg::discover_schema(&mut source, schema, &table_names).await?
+        != snapshot.header.tables
     {
-        bail!("source logical schema changed since native snapshot");
+        bail!("source logical schema changed since snapshot");
     }
     let from_seq = meta_get(&target.conn, "last_change_seq")
         .await?
@@ -1587,11 +1588,15 @@ async fn replay_changes_impl(
         // A later matching row would mean capture order is corrupt.
         if source_tx_has_later_change(&mut source, schema, &table_names, source_txid, last).await? {
             tx.rollback().await?;
-            bail!("source transaction {source_txid} has interleaved capture rows; replay transaction rolled back");
+            bail!(
+                "source transaction {source_txid} has interleaved capture rows; replay transaction rolled back"
+            );
         }
         if fk_violation_count(&tx, snapshot).await? != 0 {
             tx.rollback().await?;
-            bail!("foreign-key violations after source transaction {source_txid}; replay transaction rolled back");
+            bail!(
+                "foreign-key violations after source transaction {source_txid}; replay transaction rolled back"
+            );
         }
         tx.commit().await?;
         if opts
@@ -1631,6 +1636,15 @@ pub struct AuditReport {
     pub meta_matches: bool,
     pub snapshot_id: String,
     pub watermark: i64,
+    /// Independent row parity, not a proof of replay progress.
+    pub rows_match: bool,
+    pub last_change_seq: Option<i64>,
+    /// Live audit's exact selected-table checkpoint (None for snapshot audit).
+    pub expected_change_seq: Option<i64>,
+    /// Whether the live cursor matches its expected position. For snapshot
+    /// audits no live checkpoint is requested (`expected_change_seq=None`),
+    /// so this is neutral true, not a live readiness assertion.
+    pub journal_position_match: bool,
     pub tables: Vec<TableAudit>,
     pub fk_violations: Vec<String>,
     pub batch_rows_match: bool,
@@ -1642,9 +1656,8 @@ fn canonical_values(values: &BTreeMap<String, LogicalValue>) -> String {
     serde_json::to_string(values).unwrap_or_else(|_| "\"<unserializable>\"".into())
 }
 
-async fn batch_rows_match(target: &Target, snapshot: &SnapshotData) -> Result<bool> {
-    let mut rows = target
-        .conn
+async fn batch_rows_match(conn: &Connection, snapshot: &SnapshotData) -> Result<bool> {
+    let mut rows = conn
         .query(
             "SELECT table_name, SUM(row_count) FROM _turso_migration_batches \
          WHERE snapshot_id = ?1 GROUP BY table_name",
@@ -1677,10 +1690,8 @@ async fn batch_rows_match(target: &Target, snapshot: &SnapshotData) -> Result<bo
     Ok(true)
 }
 
-async fn tombstone_audit(target: &Target, snapshot: &SnapshotData) -> Result<(bool, usize)> {
-    let mut rows = target
-        .conn
-        .query(
+async fn tombstone_audit(conn: &Connection, snapshot: &SnapshotData) -> Result<(bool, usize)> {
+    let mut rows = conn.query(
             "SELECT table_name, pk_json FROM _turso_migration_tombstones ORDER BY table_name, pk_json",
             (),
         )
@@ -1717,7 +1728,7 @@ async fn tombstone_audit(target: &Target, snapshot: &SnapshotData) -> Result<(bo
                 .collect::<Result<Vec<_>>>()?
                 .join(" AND ")
         );
-        let mut found = target.conn.query(&sql, params_from_iter(params)).await?;
+        let mut found = conn.query(&sql, params_from_iter(params)).await?;
         if found.next().await?.is_some() {
             ok = false;
         }
@@ -1728,43 +1739,41 @@ async fn tombstone_audit(target: &Target, snapshot: &SnapshotData) -> Result<(bo
 /// Compare Turso rows against `snapshot` without mutating the target
 /// schema. In snapshot mode the Turso meta snapshot_id must equal the
 /// snapshot's id and import batch records must cover its rows. In live
-/// mode (post-replay) `expected_meta_snapshot=None` means "any
-/// initialized migration database" and batch records are not required;
-/// the comparison snapshot is a fresh PG export at head.
+/// mode (post-replay) the exact base metadata and selected journal cursor
+/// must match, while the comparison rows come from the fresh PG export.
+/// Meta, rows and tombstones are observed through one target read transaction.
 async fn audit_inner(
     snapshot: &SnapshotData,
     turso_path: &str,
     mode: &str,
-    expected_meta_snapshot: Option<&str>,
+    expected_base: &SnapshotHeader,
+    expected_change_seq: Option<i64>,
     check_batches: bool,
 ) -> Result<AuditReport> {
-    let target = open_target(turso_path, false).await?;
-    let meta_snapshot = meta_get(&target.conn, "snapshot_id").await?;
-    let meta_matches = match expected_meta_snapshot {
-        Some(expected) => {
-            meta_snapshot.as_deref() == Some(expected)
-                && meta_get(&target.conn, "snapshot_rows_sha256")
-                    .await?
-                    .as_deref()
-                    == Some(snapshot.header.rows_sha256.as_str())
-                && meta_get(&target.conn, "snapshot_import_complete")
-                    .await?
-                    .as_deref()
-                    == Some(SNAPSHOT_FORMAT)
-        }
-        None => meta_snapshot.is_some(),
-    };
+    let mut target = open_target(turso_path, false).await?;
+    let tx = target
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .await?;
+    let meta_matches = meta_get(&tx, "snapshot_id").await?.as_deref()
+        == Some(expected_base.snapshot_id.as_str())
+        && meta_get(&tx, "snapshot_rows_sha256").await?.as_deref()
+            == Some(expected_base.rows_sha256.as_str())
+        && meta_get(&tx, "snapshot_import_complete").await?.as_deref() == Some(SNAPSHOT_FORMAT);
+    let last_change_seq = meta_get(&tx, "last_change_seq")
+        .await?
+        .and_then(|s| s.parse::<i64>().ok());
+    let journal_position_match =
+        expected_change_seq.is_none_or(|expected| last_change_seq == Some(expected));
 
-    let native_manifest = recorded_native_manifest(&target.conn, snapshot).await?;
+    let native_manifest = recorded_native_manifest(&tx, snapshot).await?;
     let table_set_ok = if native_manifest.is_some() {
         // Exact frozen-native schema validation above checks the user
         // table set and legitimate native internal AUTOINCREMENT objects.
         true
     } else {
         // Target table set (excluding migration-owned tables).
-        let mut master = target
-        .conn
-        .query(
+        let mut master = tx.query(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_turso_migration_%'",
             (),
         )
@@ -1812,7 +1821,7 @@ async fn audit_inner(
             "SELECT {select_cols} FROM {} ORDER BY {order}",
             quote_identifier(&table.name)?
         );
-        let mut rows = target.conn.query(&sql, ()).await?;
+        let mut rows = tx.query(&sql, ()).await?;
         let mut turso_map: BTreeMap<String, String> = BTreeMap::new();
         while let Some(row) = rows.next().await? {
             let mut values = BTreeMap::new();
@@ -1859,7 +1868,7 @@ async fn audit_inner(
         });
     }
 
-    let mut fk_rows = target.conn.query("PRAGMA foreign_key_check", ()).await?;
+    let mut fk_rows = tx.query("PRAGMA foreign_key_check", ()).await?;
     let mut fk_violations = Vec::new();
     while let Some(row) = fk_rows.next().await? {
         let mut fields = Vec::new();
@@ -1872,8 +1881,9 @@ async fn audit_inner(
         }
     }
 
+    drop(fk_rows);
     let batches_ok = if check_batches && native_manifest.is_some() {
-        let size = meta_get(&target.conn, "native_batch_size")
+        let size = meta_get(&tx, "native_batch_size")
             .await?
             .context("native batch size missing")?
             .parse::<usize>()?;
@@ -1881,12 +1891,11 @@ async fn audit_inner(
             bail!("invalid native batch size");
         }
         let batches = snapshot_batches(snapshot, size)?;
-        meta_matches
-            && native_completed_batches(&target.conn, snapshot, &batches).await? == batches.len()
+        meta_matches && native_completed_batches(&tx, snapshot, &batches).await? == batches.len()
     } else {
-        !check_batches || (meta_matches && batch_rows_match(&target, snapshot).await?)
+        !check_batches || (meta_matches && batch_rows_match(&tx, snapshot).await?)
     };
-    let (tombstones_ok, tombstone_count) = tombstone_audit(&target, snapshot).await?;
+    let (tombstones_ok, tombstone_count) = tombstone_audit(&tx, snapshot).await?;
     let rows_ok = table_audits.iter().all(|a| {
         a.snapshot_rows == a.turso_rows
             && a.matched_rows == a.snapshot_rows
@@ -1895,8 +1904,10 @@ async fn audit_inner(
             && a.mismatched.is_empty()
     });
 
+    tx.commit().await?;
     Ok(AuditReport {
         ok: meta_matches
+            && journal_position_match
             && table_set_ok
             && rows_ok
             && fk_violations.is_empty()
@@ -1906,6 +1917,10 @@ async fn audit_inner(
         meta_matches,
         snapshot_id: snapshot.header.snapshot_id.clone(),
         watermark: snapshot.header.watermark_change_seq,
+        rows_match: rows_ok,
+        last_change_seq,
+        expected_change_seq,
+        journal_position_match,
         tables: table_audits,
         fk_violations,
         batch_rows_match: batches_ok,
@@ -1920,7 +1935,8 @@ pub async fn audit_snapshot_data(snapshot: &SnapshotData, turso_path: &str) -> R
         snapshot,
         turso_path,
         "snapshot",
-        Some(snapshot.header.snapshot_id.as_str()),
+        &snapshot.header,
+        None,
         true,
     )
     .await
@@ -1957,8 +1973,29 @@ pub async fn audit_live(
         .iter()
         .map(|t| t.name.clone())
         .collect();
-    let live = export_snapshot(pg_url, &base_snapshot.header.source_schema, &table_names).await?;
-    audit_inner(&live, turso_path, "live", None, false).await
+    let (live, selected_watermark) = crate::pg::export_snapshot_with_selected_watermark(
+        pg_url,
+        &base_snapshot.header.source_schema,
+        &table_names,
+    )
+    .await?;
+    if live.header.tables != base_snapshot.header.tables
+        || live.header.watermark_change_seq < base_snapshot.header.watermark_change_seq
+    {
+        bail!("live audit source schema or journal watermark differs from base");
+    }
+    // Replay only consumes selected-table events. An unrelated table's
+    // schema-wide watermark must not make an otherwise complete replay lag.
+    let expected = selected_watermark.max(base_snapshot.header.watermark_change_seq);
+    audit_inner(
+        &live,
+        turso_path,
+        "live",
+        &base_snapshot.header,
+        Some(expected),
+        false,
+    )
+    .await
 }
 
 #[cfg(test)]
