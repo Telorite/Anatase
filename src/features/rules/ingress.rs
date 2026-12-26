@@ -42,6 +42,7 @@ impl Binding {
             })?;
         anyhow::ensure!(admin_id != 0, "responsible_admin must be a numeric user id");
         let mut policy = ScopePolicy::new(self.bot_id, self.chat_id, &self.responsible_admin);
+        policy.bot_admin = self.bot_admin;
         if self.admin_confirmed {
             policy.reconfirm_admin(admin_id.to_string());
         }
@@ -141,27 +142,73 @@ pub fn normalize(update: &Update, bot: i64, received: i64) -> Option<NormalizedE
 }
 
 /// Builds the `timer.fired` event for a due generic (non-preset) timer.
-fn timer_event(timer: &super::store::DueTimer, now: i64) -> NormalizedEvent {
-    let mut event = NormalizedEvent::message(
-        timer.bot_id,
-        timer.chat_id,
-        format!(
+pub(super) fn timer_event(timer: &super::store::DueTimer, now: i64) -> NormalizedEvent {
+    NormalizedEvent {
+        event_kind: "timer.fired".into(),
+        bot_id: timer.bot_id,
+        chat_id: timer.chat_id,
+        topic_id: None,
+        event_id: format!(
             "timer:{}:{}:{}",
             timer.rule_id, timer.job_key, timer.generation
         ),
-        "",
-        None,
-    );
-    event.origin = "timer".into();
-    event.event_kind = "timer.fired".into();
-    event.actor = None;
-    event.topic_id = None;
-    event.occurred_at = timer.due_at;
-    event.received_at = now;
-    event.timer_generation = Some(timer.generation);
-    event.timer_rule_id = Some(timer.rule_id.clone());
-    event.timer_job_key = Some(timer.job_key.clone());
-    event
+        causation_id: None,
+        origin: "timer".into(),
+        message_id: None,
+        message_author: None,
+        reply_message_id: None,
+        occurred_at: timer.due_at,
+        received_at: now,
+        revision: None,
+        actor: None,
+        actor_via_sender_chat: false,
+        actor_is_admin: None,
+        target: None,
+        text: None,
+        caption: None,
+        is_sticker: false,
+        old_reactions: Vec::new(),
+        new_reactions: Vec::new(),
+        is_anonymous_reaction_count: false,
+        quiz_round: None,
+        quiz_answer: None,
+        blocked: false,
+        timer_generation: Some(timer.generation),
+        timer_rule_id: Some(timer.rule_id.clone()),
+        timer_job_key: Some(timer.job_key.clone()),
+    }
+}
+
+#[cfg(test)]
+mod timer_event_tests {
+    use super::super::store::DueTimer;
+    use super::*;
+
+    #[test]
+    fn generic_timer_has_no_message_or_actor_identity() {
+        let timer = DueTimer {
+            bot_id: 9,
+            chat_id: -1,
+            rule_id: "synthetic".into(),
+            job_key: "job".into(),
+            generation: 3,
+            rule_revision: 10,
+            due_at: 20,
+            payload: serde_json::json!({}),
+        };
+        let event = timer_event(&timer, 21);
+        assert_eq!(event.event_id, "timer:synthetic:job:3");
+        assert_eq!((event.occurred_at, event.received_at), (20, 21));
+        assert_eq!(event.timer_generation, Some(3));
+        assert_eq!(event.timer_job_key.as_deref(), Some("job"));
+        assert_eq!(event.timer_rule_id.as_deref(), Some("synthetic"));
+        assert_eq!((event.message_id, event.reply_message_id), (None, None));
+        assert!(event.actor.is_none() && event.actor_is_admin.is_none());
+        assert!(
+            event.topic_id.is_none() && event.target.is_none() && event.message_author.is_none()
+        );
+        assert!(event.text.is_none() && event.caption.is_none() && event.revision.is_none());
+    }
 }
 
 pub async fn attach(
@@ -183,11 +230,18 @@ pub async fn attach(
         .ok()
         .and_then(|path| super::djs::load_engine_from_path(&path).ok());
     let mut scopes = BTreeMap::new();
-    let mut reconcilers: Vec<(i64, Arc<ScopeRuleRouter>)> = Vec::new();
+    let mut reconcilers: Vec<(i64, PathBuf, Arc<ScopeRuleRouter>)> = Vec::new();
+    let mut binding_counts = BTreeMap::new();
+    for binding in &bindings {
+        *binding_counts
+            .entry((binding.bot_id, binding.chat_id))
+            .or_insert(0usize) += 1;
+    }
     for binding in bindings {
         let chat = binding.chat_id;
         if binding.bot_id != bot
             || state.config.chat_by_id(chat).is_none()
+            || binding_counts.get(&(bot, chat)) != Some(&1)
             || scopes.contains_key(&chat)
         {
             tracing::warn!("unmanaged or duplicate rule scope");
@@ -210,7 +264,7 @@ pub async fn attach(
         let (tx, mut rx) =
             tokio::sync::mpsc::channel::<(Arc<super::loader::LoadedRevision>, NormalizedEvent)>(32);
         scopes.insert(chat, (router.clone(), tx));
-        reconcilers.push((chat, router.clone()));
+        reconcilers.push((chat, binding.directory.clone(), router.clone()));
         workers.spawn(WorkerId::Rules,move|mut shutdown|async move{
             let timers=async {
                 let mut tick=tokio::time::interval(Duration::from_secs(1));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -238,20 +292,22 @@ pub async fn attach(
                 }
             };
             let process=async {
-                while let Some((snapshot,mut event))=rx.recv().await {
-                    if !router.policy().enabled || !router.policy().admin_confirmed {continue;}
-                    if db.event_facts(&mut event).await.is_err(){tracing::warn!("rule facts unavailable");continue;}
-                    // Transient store errors retry the same pinned event;
-                    // per-rule dedup makes re-execution safe.
-                    for attempt in 0..3 {
-                        match router.execute_snapshot(&db,snapshot.clone(),event.clone()).await {
-                            Ok(_)=>break,
-                            Err(_e) if attempt<2=>{
-                                tracing::warn!("rule event failed; retrying");
-                                tokio::time::sleep(Duration::from_millis(100*(attempt+1))).await;
-                            }
-                            Err(_e)=>{tracing::warn!("rule event failed after retries");}
-                        }
+                while let Some((snapshot,event))=rx.recv().await {
+                    // The ordered head remains owned until completion or explicit
+                    // policy revocation. This is backpressure, not durable ingress:
+                    // process shutdown/crash still requires a pre-ACK inbox hook.
+                    let mut backoff = Duration::from_millis(100);
+                    loop {
+                        if !router.policy().authorized() {break;}
+                        let mut attempt_event = event.clone();
+                        let result = match db.event_facts(&mut attempt_event).await {
+                            Ok(()) => router.execute_snapshot(&db,snapshot.clone(),attempt_event).await.map(|_| ()),
+                            Err(e) => Err(e),
+                        };
+                        if result.is_ok() {break;}
+                        tracing::warn!("rule event failed; retaining ordered head for retry");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
                     }
                 }
                 std::future::pending::<()>().await
@@ -278,34 +334,39 @@ pub async fn attach(
                     _ = shutdown.changed() => break,
                     _ = tick.tick() => {}
                 }
-                let Some(bindings) = read_bindings(&bindings_path).await else {
-                    continue;
-                };
-                for (chat, router) in &reconcilers {
+                let bindings = read_bindings(&bindings_path).await;
+                for (chat, directory, router) in &reconcilers {
                     let current = router.policy();
-                    let next = match bindings.iter().find(|b| b.chat_id == *chat) {
-                        Some(binding) => match binding.policy() {
-                            Ok(mut policy) => {
-                                if current.responsible_admin == policy.responsible_admin
-                                    && !current.admin_confirmed
-                                {
-                                    policy.revoke_admin();
-                                }
-                                policy
+                    let mut matching = bindings
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .filter(|b| (b.bot_id, b.chat_id) == (bot, *chat));
+                    let first = matching.next();
+                    let valid =
+                        first.filter(|b| matching.next().is_none() && b.directory == *directory);
+                    let next = match valid.and_then(|binding| binding.policy().ok()) {
+                        Some(mut policy) => {
+                            if current.responsible_admin == policy.responsible_admin
+                                && !current.admin_confirmed
+                            {
+                                policy.revoke_admin();
                             }
-                            Err(_) => continue,
-                        },
+                            policy
+                        }
                         None => {
                             let mut revoked = current.clone();
                             revoked.revoke_admin();
+                            revoked.bot_admin = false;
                             revoked
                         }
                     };
                     let unchanged = next.responsible_admin == current.responsible_admin
                         && next.admin_confirmed == current.admin_confirmed
                         && next.enabled == current.enabled
-                        && next.grants == current.grants;
-                    if !unchanged && router.reconcile_policy(next).is_err() {
+                        && next.grants == current.grants
+                        && next.bot_admin == current.bot_admin;
+                    if !unchanged && router.reconcile_policy(&current, next).await.is_err() {
                         tracing::warn!("rule binding reconcile failed");
                     }
                 }
@@ -328,21 +389,24 @@ pub async fn attach(
                 return;
             };
             if let UpdateKind::ChatMember(m) | UpdateKind::MyChatMember(m) = &update.kind {
-                let mut policy = router.policy();
-                if (m.new_chat_member.user.id.0.to_string() == policy.responsible_admin
-                    || m.new_chat_member.user.id.0.to_string() == bot.to_string())
-                    && !m.new_chat_member.is_privileged()
-                {
-                    policy.revoke_admin();
-                    let _ = router.set_policy(policy);
-                }
+                let member = &m.new_chat_member;
+                router
+                    .observe_member_rights(
+                        member.user.id.0 as i64,
+                        member.is_privileged(),
+                        member.kind.can_delete_messages(),
+                        member.kind.can_restrict_members(),
+                    )
+                    .await;
             }
             let Some(event) = normalize(&update, bot, chrono::Utc::now().timestamp()) else {
                 return;
             };
             let snapshot = router.pin_snapshot().await;
-            if tx.try_send((snapshot, event)).is_err() {
-                tracing::warn!("rule queue full or closed");
+            // Await capacity instead of accepting and silently losing a full
+            // queue. Closed means shutdown/failure and remains observable.
+            if tx.send((snapshot, event)).await.is_err() {
+                tracing::error!("rule queue closed before event handoff");
             }
         }
     })

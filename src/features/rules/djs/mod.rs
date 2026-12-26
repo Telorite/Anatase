@@ -28,6 +28,10 @@ pub fn starts(engine: &SharedEngine) -> u64 {
     engine.starts.load(std::sync::atomic::Ordering::Relaxed)
 }
 static VM_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+#[cfg(test)]
+pub(super) async fn hold_vm_capacity_for_test() -> tokio::sync::SemaphorePermit<'static> {
+    VM_SLOTS.acquire_many(4).await.expect("VM slots open")
+}
 
 /// Limits enforced on every `*.trigger.ts` execution.
 #[derive(Clone, Debug)]
@@ -66,6 +70,8 @@ pub enum TriggerRunError {
     PermissionDenied(Grant),
     DisabledOrUnconfirmed,
     LimitExceeded(String),
+    /// Global admission is transient; do not classify a script as rejected.
+    VmBusy,
     InvalidAction(String),
     Vm(String),
     Storage,
@@ -76,6 +82,7 @@ impl std::fmt::Display for TriggerRunError {
         match self {
             Self::PermissionDenied(g) => write!(f, "denied {}", g.as_str()),
             Self::DisabledOrUnconfirmed => f.write_str("scope disabled or admin unconfirmed"),
+            Self::VmBusy => f.write_str("VM admission temporarily busy"),
             Self::LimitExceeded(msg) => write!(f, "limit exceeded: {msg}"),
             Self::InvalidAction(msg) => write!(f, "invalid action: {msg}"),
             Self::Storage => f.write_str("host read failed"),
@@ -382,7 +389,7 @@ pub fn check_trigger_grants(
     trigger: &ParsedTrigger,
     policy: &ScopePolicy,
 ) -> Result<(), TriggerRunError> {
-    if !policy.enabled || !policy.admin_confirmed {
+    if !policy.authorized() {
         return Err(TriggerRunError::DisabledOrUnconfirmed);
     }
     for grant in &trigger.needs {
@@ -469,7 +476,7 @@ pub async fn execute_trigger<S: RuleStore + ?Sized>(
     }
     let slot = VM_SLOTS
         .try_acquire()
-        .map_err(|_| TriggerRunError::LimitExceeded("VM queue".into()))?;
+        .map_err(|_| TriggerRunError::VmBusy)?;
     let deadline = std::time::Instant::now() + limits.deadline;
     let engine = engine.clone();
     let mut opts = options(trigger, limits, event.occurred_at);
@@ -504,6 +511,8 @@ pub async fn execute_trigger<S: RuleStore + ?Sized>(
     let mut reads = 0;
     let mut answers = Vec::new();
     loop {
+        // Never resume a guest with answers from an invalidated policy.
+        check_trigger_grants(trigger, policy)?;
         let (next, step) = tokio::task::spawn_blocking(move || {
             for (id, value) in answers {
                 vm.0.settle(id, Ok(value)).map_err(vm_error)?;
@@ -514,6 +523,7 @@ pub async fn execute_trigger<S: RuleStore + ?Sized>(
         .await
         .map_err(|_| TriggerRunError::Vm("execution worker".into()))??;
         vm = next;
+        check_trigger_grants(trigger, policy)?;
         answers = Vec::new();
         if std::time::Instant::now() >= deadline {
             return Err(TriggerRunError::LimitExceeded("deadline".into()));
@@ -537,6 +547,7 @@ pub async fn execute_trigger<S: RuleStore + ?Sized>(
             return Err(TriggerRunError::Vm("stalled".into()));
         }
         for call in calls {
+            check_trigger_grants(trigger, policy)?;
             reads += 1;
             if reads > limits.max_state_reads {
                 return Err(TriggerRunError::LimitExceeded("host reads".into()));
@@ -583,7 +594,37 @@ pub async fn execute_trigger<S: RuleStore + ?Sized>(
             })
             .await
             .map_err(|_| TriggerRunError::LimitExceeded("deadline".into()))??;
+            // A completed host read is not permission to hand its value
+            // back to a guest whose policy was replaced during that read.
+            check_trigger_grants(trigger, policy)?;
             answers.push((call.id, value));
         }
+    }
+}
+
+#[cfg(test)]
+mod permission_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn replaced_policy_refuses_even_empty_grant_trigger() {
+        let script = ParsedTrigger {
+            id: "synthetic".into(),
+            on: "message.created".into(),
+            priority: 0,
+            flow: telorite_dptree::declarative::Flow::Continue,
+            needs: Default::default(),
+            runtime_source: String::new(),
+        };
+        let mut policy = ScopePolicy::new(9, -1, "17");
+        policy.reconfirm_admin("17");
+        let old = policy.clone();
+        assert!(check_trigger_grants(&script, &old).is_ok());
+        let next = policy.clone();
+        policy.replace_with(next);
+        assert_eq!(
+            check_trigger_grants(&script, &old),
+            Err(TriggerRunError::DisabledOrUnconfirmed)
+        );
     }
 }

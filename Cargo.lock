@@ -4937,8 +4937,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "telorite"
-version = "0.21.0-rc.2"
-source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31c5fd7b3681e193f3412fa82de21f838c0b00da50aaf0b8597ba0205a594bf"
 dependencies = [
  "either",
  "futures",
@@ -4947,7 +4948,7 @@ dependencies = [
  "serde",
  "serde_json",
  "telorite-core",
- "telorite-dptree 0.6.0",
+ "telorite-dptree",
  "telorite-renderer",
  "telorite-storage",
  "telorite-url",
@@ -4961,8 +4962,9 @@ dependencies = [
 
 [[package]]
 name = "telorite-core"
-version = "0.17.0-rc.3"
-source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83781cdf5a0321691d33b3e688c3d803ee4b03e490bc6c9ba9d3735c57d7ffa7"
 dependencies = [
  "bitflags",
  "bytes",
@@ -4993,14 +4995,9 @@ dependencies = [
 
 [[package]]
 name = "telorite-dptree"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ff7d9952e4710756ca5c09d718105e5de5bac68e12b099d1b83a406d532a4fd"
-
-[[package]]
-name = "telorite-dptree"
 version = "0.6.1"
-source = "git+https://github.com/Mar2ianen/dptree?rev=81048bfd030808ad0867c1a2e50a33752ae57cb3#81048bfd030808ad0867c1a2e50a33752ae57cb3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebdd6fd889b9cd1939cb867f62c82d23365ef45cd6a48a57c8b7e11975c28ad2"
 dependencies = [
  "arc-swap",
  "serde_json",
@@ -5008,8 +5005,9 @@ dependencies = [
 
 [[package]]
 name = "telorite-renderer"
-version = "0.1.0"
-source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76921b163581e46d28c3490e444cb9fc13ba808d71e109886852fbda7693720d"
 dependencies = [
  "telorite-core",
  "telorite-url",
@@ -5017,8 +5015,9 @@ dependencies = [
 
 [[package]]
 name = "telorite-storage"
-version = "0.1.0"
-source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a431b86eede4f3c5178d658a6dcff5c9806f95a90037220528d1833da501ece3"
 dependencies = [
  "futures",
  "log",
@@ -5032,7 +5031,8 @@ dependencies = [
 [[package]]
 name = "telorite-url"
 version = "0.1.0"
-source = "git+https://github.com/Telorite/telorite?rev=79830bfe092b8fdc535952a3f730c7d0b74e7fd1#79830bfe092b8fdc535952a3f730c7d0b74e7fd1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aa87dce7edaeb716bf16547d5be9177c17a46f55433cb17fd38ffd026dcac8c"
 dependencies = [
  "url",
 ]
@@ -5224,7 +5224,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "telorite",
- "telorite-dptree 0.6.1",
+ "telorite-dptree",
  "teloxide",
  "teloxide-antispam",
  "teloxide-moderation",

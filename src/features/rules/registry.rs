@@ -711,7 +711,7 @@ pub fn generate_dts() -> String {
          export declare function register<T extends RuleMeta['on']>(meta: RuleMeta & {on:T}, handler: (e: T extends 'reaction.changed' ? Reaction : Message) => Promise<Action[]>): void;\n\
          export declare const state: { get(key: string): Promise<unknown> };\n\
          export declare const text: { fold(value: string): Promise<string> };\n\
-         export declare const stats: { count(seconds: number): Promise<number> };\n",
+         export declare const stats: { count(seconds: 86400): Promise<number> };\n",
     );
     for entry in CATALOG.iter().filter(|e| e.kind == "action") {
         out.push_str(&format!(
@@ -791,4 +791,193 @@ pub fn generate_schema_json() -> Value {
             "valid_edges": valid_edges
         }
     })
+}
+
+#[cfg(test)]
+mod upstream_operation_contract {
+    use super::*;
+    use telorite::dispatching::event_ops as upstream;
+
+    // Explicit provenance map, not an authorization or execution registry.
+    // The local kind is part of the key: `reply` also names an action.
+    const SHARED_PREDICATES: &[(&str, &str)] = &[
+        ("text.non_blank", "text.present"),
+        ("text.command", "text.command"),
+        ("text.fold_contains", "text.fold_contains"),
+        ("topic.eq", "topic.eq"),
+        ("reply", "reply"),
+        ("reply.other", "reply.other"),
+    ];
+
+    fn local(kind: &str, name: &str) -> &'static CatalogEntry {
+        let mut entries = CATALOG
+            .iter()
+            .filter(|e| (e.kind, e.name, e.version) == (kind, name, 1));
+        let entry = entries.next().expect("missing local v1 operation");
+        assert!(entries.next().is_none(), "duplicate local operation key");
+        entry
+    }
+
+    // Test-only projection of already normalized local message events.
+    // Do not re-normalize the wire update: ingress imposes additional
+    // cross-chat and anonymous-sender restrictions before evaluation.
+    fn project(e: &NormalizedEvent) -> upstream::NormalizedEvent {
+        let event_kind = match e.event_kind.as_str() {
+            "message.created" => "message.created",
+            "message.edited" => "message.edited",
+            other => panic!("message-only operation contract fixture: {other}"),
+        };
+        upstream::NormalizedEvent {
+            event_kind,
+            bot_id: e.bot_id.to_string(),
+            chat_id: e.chat_id.to_string(),
+            topic_id: e.topic_id.clone(),
+            event_id: e.event_id.clone(),
+            message_id: e.message_id,
+            reply_message_id: e.reply_message_id,
+            occurred_at: e.occurred_at,
+            received_at: e.received_at,
+            revision: e.revision,
+            actor: e.actor.clone(),
+            actor_via_sender_chat: e.actor_via_sender_chat,
+            target: e.target.clone(),
+            text: e.text.clone(),
+            caption: e.caption.clone(),
+            reaction_actors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn shared_catalog_mapping_preserves_grants_and_versioned_legacy_alias() {
+        let mut keys = std::collections::BTreeSet::new();
+        for entry in CATALOG {
+            assert!(keys.insert((entry.kind, entry.name, entry.version)));
+        }
+        for &(local_name, upstream_name) in SHARED_PREDICATES {
+            let ours = local("predicate", local_name);
+            let mut candidates = upstream::OPERATIONS.iter().filter(|entry| {
+                entry.name == upstream_name
+                    && entry.version == ours.version
+                    && entry.kind == upstream::OperationKind::Predicate
+            });
+            let shared = candidates.next().expect("missing upstream v1 predicate");
+            assert!(candidates.next().is_none());
+            assert_eq!(ours.permission, "readable");
+            assert_eq!(shared.permission, "readable");
+            assert_eq!(ours.cost, shared.cost);
+        }
+        // The local action names must not inherit upstream envelope-only grants.
+        assert_eq!(local("action", "reply").permission, "reply");
+        assert_eq!(local("action", "interaction").permission, "interaction");
+        assert_eq!(local("predicate", "text.present").permission, "readable");
+        let shared_interaction = upstream::OPERATIONS
+            .iter()
+            .find(|e| {
+                e.name == "interaction"
+                    && e.version == 1
+                    && e.kind == upstream::OperationKind::Action
+            })
+            .expect("upstream interaction descriptor");
+        assert_eq!(shared_interaction.permission, "readable");
+    }
+
+    async fn local_match(event: &NormalizedEvent, when: Value) -> bool {
+        let spec = telorite_dptree::declarative::RuleSpec::from_json_value(&serde_json::json!({
+            "v": 1,
+            "id": "catalog_contract",
+            "on": event.event_kind,
+            "priority": 10,
+            "flow": "continue",
+            "when": when,
+            "then": [{"op":"reply","text":"synthetic match"}]
+        }))
+        .unwrap();
+        let rule = build_registry().compile_rule(&spec).unwrap();
+        let mut deps = DependencyMap::new();
+        deps.insert(event.clone());
+        deps.insert(RuleReadContext::default());
+        let (plan, _trace) = rule.evaluate(deps).await;
+        match plan.expect("local predicate evaluator failed") {
+            None => false,
+            Some(plan) => {
+                assert_eq!(
+                    plan,
+                    vec![RuleAction::Reply {
+                        text: "synthetic match".into()
+                    }]
+                );
+                true
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn projected_message_predicates_preserve_local_observable_semantics() {
+        for text in [
+            None,
+            Some(""),
+            Some(" \t"),
+            Some(" ПРИВЕТ "),
+            Some("п р и! В3ет"),
+            Some("İ"),
+        ] {
+            let mut e = NormalizedEvent::message(9, -1, "synthetic", "17", text);
+            e.caption = Some("caption must not become text".into());
+            for topic in [None, Some("7".to_owned()), Some("8".to_owned())] {
+                e.topic_id = topic;
+                for (actor, target, reply_id) in [
+                    (Some("17"), None, None),
+                    (Some("17"), Some("18"), Some(42)),
+                    (Some("17"), Some("17"), Some(42)),
+                    (None, Some("18"), Some(42)),
+                ] {
+                    e.actor = actor.map(str::to_owned);
+                    e.target = target.map(str::to_owned);
+                    e.reply_message_id = reply_id;
+                    e.actor_via_sender_chat = actor.is_none();
+                    let shared = project(&e);
+                    let commands = vec![" Привет ".to_owned()];
+                    for (condition, expected) in [
+                        (
+                            serde_json::json!({"op":"text.non_blank"}),
+                            upstream::text_present(&shared),
+                        ),
+                        (
+                            serde_json::json!({"op":"text.command","one_of":commands}),
+                            upstream::text_command(&shared, &commands),
+                        ),
+                        // Compare the actual local single-fold evaluator to upstream
+                        // using the original publication-time input, not a second fold.
+                        (
+                            serde_json::json!({"op":"text.fold_contains","needle":"привет"}),
+                            upstream::text_fold_contains(&shared, "привет"),
+                        ),
+                        (
+                            serde_json::json!({"op":"topic.eq","value":"7"}),
+                            upstream::topic_eq(&shared, "7"),
+                        ),
+                        (
+                            serde_json::json!({"op":"reply"}),
+                            upstream::reply_present(&shared),
+                        ),
+                        (
+                            serde_json::json!({"op":"reply.other"}),
+                            upstream::reply_other(&shared),
+                        ),
+                    ] {
+                        assert_eq!(
+                            local_match(&e, condition.clone()).await,
+                            expected,
+                            "predicate {condition}"
+                        );
+                    }
+                }
+            }
+        }
+        let e = NormalizedEvent::message(9, -1, "whitespace", "17", Some(" "));
+        // Actual old local text.present v1 remains non-empty, not non-blank.
+        assert!(local_match(&e, serde_json::json!({"op":"text.present"})).await);
+        assert!(!local_match(&e, serde_json::json!({"op":"text.non_blank"})).await);
+        assert!(!upstream::text_present(&project(&e)));
+    }
 }

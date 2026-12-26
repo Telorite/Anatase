@@ -212,6 +212,7 @@ fn dir() -> tempfile::TempDir {
 fn policy(bot: i64, chat: i64) -> ScopePolicy {
     let mut p = ScopePolicy::new(bot, chat, "17");
     p.reconfirm_admin("17");
+    p.bot_admin = true;
     p.with_grants([
         Grant::StateWrite,
         Grant::StateRead,
@@ -1171,7 +1172,7 @@ async fn reactions_are_a_set_and_old_redeliveries_do_not_restore_removed_likes()
 #[tokio::test]
 async fn exact_window_500_501_edit_and_cooldown() {
     let db = SqliteRuleStore::in_memory().await.unwrap();
-    let p = policy(9, -1);
+    let p = policy(9, -1).with_grants([Grant::StatsRead]);
     let mut e = msg("500");
     e.message_id = Some(500);
     e.occurred_at = 86400;
@@ -1240,7 +1241,7 @@ async fn swap_during_await_and_revoke_at_commit() {
     tokio::select! {out=&mut next=>panic!("ended early {out:?}"),_=pause.0.notified()=>{}}
     let mut p = router.policy();
     p.revoke_admin();
-    router.set_policy(p).unwrap();
+    router.set_policy(p).await.unwrap();
     pause.1.notify_one();
     assert!(matches!(
         next.await.unwrap()[0].1,
@@ -1323,4 +1324,223 @@ async fn watcher_rename_burst_missing_directory_and_periodic_rescan() {
         wait(0).await;
     };
     tokio::select! {_=watch=>panic!("watcher quit"),res=tokio::time::timeout(Duration::from_secs(5),exercise)=>res.unwrap()}
+}
+
+#[tokio::test]
+async fn review_flow_stop_conflict_retries_same_revision_before_tail() {
+    let d = dir();
+    let path = d.path().join("rules.rule.json");
+    let mut db = SqliteRuleStore::in_memory().await.unwrap();
+    db.fail_rule_commits = Some((
+        "review-first".into(),
+        Arc::new(std::sync::atomic::AtomicU32::new(MAX_CONFLICT_RETRIES)),
+    ));
+    let mut first = serde_json::from_str::<Value>(RULES).unwrap()[2].clone();
+    first["id"] = json!("review-first");
+    first["priority"] = json!(1);
+    first["flow"] = json!("stop");
+    let mut tail = first.clone();
+    tail["id"] = json!("tail");
+    tail["priority"] = json!(2);
+    tail["flow"] = json!("continue");
+    fs::write(&path, json!([first, tail]).to_string()).unwrap();
+    let router = ScopeRuleRouter::new(policy(9, -1), d.path());
+    router.reload(&db).await.unwrap();
+    let event = msg("retry-conflict");
+    assert!(matches!(
+        router.dispatch_event(&db, event.clone()).await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(
+        db.pin_event(9, -1, &event.event_id, 1).await.unwrap(),
+        (1, false)
+    );
+    assert!(db.pending_outbox(99999, 10).await.unwrap().is_empty());
+    fs::write(&path, "[]").unwrap();
+    router.reload(&db).await.unwrap();
+    let completed = router.dispatch_event(&db, event.clone()).await.unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].0, "review-first");
+    assert_eq!(
+        db.pin_event(9, -1, &event.event_id, 2).await.unwrap(),
+        (1, true)
+    );
+    assert!(router.dispatch_event(&db, event).await.unwrap().is_empty());
+    assert_eq!(db.pending_outbox(99999, 10).await.unwrap().len(), 1);
+}
+
+#[cfg(feature = "rules-djs")]
+#[tokio::test]
+#[ignore = "exclusive global VM capacity regression; run alone with verified local guest"]
+async fn review_vm_capacity_redelivery() {
+    let d = dir();
+    let path = d.path().join("stop.trigger.ts");
+    let db = SqliteRuleStore::in_memory().await.unwrap();
+    let vm =
+        super::djs::load_engine_from_path(&std::env::var("ANATASE_DJS_WASM").unwrap()).unwrap();
+    let source = "register({id:'review-first',on:'message.created',priority:1,flow:'stop',needs:['reply']},async(e: Message)=>{return [['reply','old']]})";
+    fs::write(&path, source).unwrap();
+    let mut tail = serde_json::from_str::<Value>(RULES).unwrap()[2].clone();
+    tail["id"] = json!("tail");
+    fs::write(d.path().join("tail.rule.json"), json!([tail]).to_string()).unwrap();
+    let router = ScopeRuleRouter::new(policy(9, -1), d.path()).with_engine(vm);
+    router.reload(&db).await.unwrap();
+    let held = super::djs::hold_vm_capacity_for_test().await;
+    let event = msg("retry-vm-capacity");
+    assert!(matches!(
+        router.dispatch_event(&db, event.clone()).await,
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(
+        db.pin_event(9, -1, &event.event_id, 1).await.unwrap(),
+        (1, false)
+    );
+    assert!(db.pending_outbox(99999, 10).await.unwrap().is_empty());
+    fs::write(&path, source.replace("'old'", "'new'")).unwrap();
+    router.reload(&db).await.unwrap();
+    drop(held);
+    let completed = router.dispatch_event(&db, event.clone()).await.unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].0, "review-first");
+    assert_eq!(
+        db.pin_event(9, -1, &event.event_id, 2).await.unwrap(),
+        (1, true)
+    );
+    assert!(router.dispatch_event(&db, event).await.unwrap().is_empty());
+    let outbox = db.pending_outbox(99999, 10).await.unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].action, RuleAction::Reply { text: "old".into() });
+}
+
+#[tokio::test]
+async fn review_grant_reduction_allows_valid_catalogue_replacement_but_keeps_pin() {
+    let d = dir();
+    let path = d.path().join("rules.rule.json");
+    let db = SqliteRuleStore::in_memory().await.unwrap();
+    fs::write(&path, RULES).unwrap();
+    let original = ScopeRuleRouter::new(policy(9, -1), d.path());
+    original.reload(&db).await.unwrap();
+    original.rollback_to(&db, 1).await.unwrap();
+    let mut reduced = policy(9, -1);
+    reduced.grants.remove(&Grant::Reply);
+    let router = ScopeRuleRouter::new(reduced, d.path());
+    router.restore(&db).await.unwrap();
+    let status = router.status();
+    assert_eq!(status.active_revision, 2);
+    assert!(status.pinned);
+    assert!(status.last_error.is_some());
+    assert!(
+        router
+            .dispatch_event(&db, msg("denied"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    fs::write(&path, "[]").unwrap();
+    assert_eq!(router.reload(&db).await.unwrap().active_revision, 2);
+    assert_eq!(router.unpin(&db).await.unwrap().active_revision, 3);
+    assert!(!router.status().pinned);
+    // A nonpinned incompatible stored revision can be replaced automatically.
+    let other = ScopeRuleRouter::new(policy(9, -1), d.path());
+    other.restore(&db).await.unwrap();
+    fs::write(&path, RULES).unwrap();
+    other.reload(&db).await.unwrap();
+    fs::write(&path, "[]").unwrap();
+    let mut reduced = policy(9, -1);
+    reduced.grants.remove(&Grant::Reply);
+    let fresh = ScopeRuleRouter::new(reduced, d.path());
+    assert_eq!(fresh.startup_load(&db).await.unwrap().active_revision, 5);
+    assert_eq!(fresh.status().rule_count, 0);
+}
+
+#[tokio::test]
+async fn review_stale_binding_cannot_undo_membership_demotion() {
+    let d = dir();
+    let router = ScopeRuleRouter::new(policy(9, -1), d.path());
+    let observed = router.policy();
+    let mut candidate = policy(9, -1);
+    candidate.grants.remove(&Grant::Reply);
+    router.observe_member_rights(17, false, false, false).await;
+    assert!(router.reconcile_policy(&observed, candidate).await.is_err());
+    assert!(!router.policy().admin_confirmed);
+    let current = router.policy();
+    let candidate = policy(9, -1);
+    router.reconcile_policy(&current, candidate).await.unwrap();
+    assert!(!router.policy().admin_confirmed);
+}
+
+#[tokio::test]
+async fn review_bot_revocation_survives_responsible_admin_rotation() {
+    let d = dir();
+    let router = ScopeRuleRouter::new(policy(9, -1), d.path());
+    assert!(router.policy().allows(Grant::Delete));
+    router.observe_member_rights(9, true, false, true).await;
+    assert!(!router.policy().authorized());
+
+    let old = router.policy();
+    let mut rotated = policy(9, -1);
+    rotated.reconfirm_admin("18");
+    router.reconcile_policy(&old, rotated).await.unwrap();
+    let after = router.policy();
+    assert_eq!(after.responsible_admin, "18");
+    assert!(!after.bot_admin);
+    assert!(!after.authorized());
+    assert!(!after.allows(Grant::Delete));
+
+    // The existing observer is restrictive only. A positive event alone
+    // cannot silently restore the previously lost authority.
+    router.observe_member_rights(9, true, true, true).await;
+    assert!(!router.policy().authorized());
+
+    // Observe unavailable rights even while no current rule requests them.
+    let mut limited = policy(10, -1);
+    limited.grants.remove(&Grant::Delete);
+    let other = ScopeRuleRouter::new(limited, d.path());
+    other.observe_member_rights(10, true, false, true).await;
+    assert!(other.policy().allows(Grant::Reply));
+    let old = other.policy();
+    let mut expanded = policy(10, -1);
+    expanded.reconfirm_admin("18");
+    other.reconcile_policy(&old, expanded).await.unwrap();
+    assert!(!other.policy().authorized());
+    assert!(!other.policy().allows(Grant::Delete));
+}
+
+#[tokio::test]
+async fn unchanged_sources_are_retried_after_grant_change() {
+    let d = dir();
+    fs::write(d.path().join("all.rule.json"), RULES).unwrap();
+    let db = SqliteRuleStore::in_memory().await.unwrap();
+    let mut restricted = policy(9, -1);
+    restricted.grants.remove(&Grant::Reply);
+    let router = ScopeRuleRouter::new(restricted, d.path());
+    assert_eq!(router.reload(&db).await.unwrap_err().kind, "permission");
+    let previous = router.policy();
+    router
+        .reconcile_policy(&previous, policy(9, -1))
+        .await
+        .unwrap();
+    assert_eq!(router.reload(&db).await.unwrap().rule_count, 3);
+}
+
+#[cfg(feature = "rules-djs")]
+#[tokio::test]
+async fn mute_requires_bot_admin_even_with_explicit_grant() {
+    let d = dir();
+    fs::write(d.path().join("mute.trigger.ts"),
+        "register({id:'m',on:'message.created',needs:['mute']},async(e: Message)=>{if(!e.user)return [];return [['mute',e.user,60]]})").unwrap();
+    let db = SqliteRuleStore::in_memory().await.unwrap();
+    let vm =
+        super::djs::load_engine_from_path(&std::env::var("ANATASE_DJS_WASM").unwrap()).unwrap();
+    let router = ScopeRuleRouter::new(policy(9, -1), d.path())
+        .with_bot_admin(false)
+        .with_engine(vm);
+    assert_eq!(router.reload(&db).await.unwrap_err().kind, "permission");
+    assert!(db.pending_outbox(999, 5).await.unwrap().is_empty());
+    let previous = router.policy();
+    router
+        .reconcile_policy(&previous, policy(9, -1))
+        .await
+        .unwrap();
+    assert_eq!(router.reload(&db).await.unwrap().rule_count, 1);
 }

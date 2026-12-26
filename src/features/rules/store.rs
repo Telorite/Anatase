@@ -48,6 +48,26 @@ pub struct CommitRequest<'a> {
     pub timer_generation: Option<i64>,
 }
 
+/// A delayed event must carry both halves of its generation fence.
+pub(super) fn valid_timer_fence(key: Option<&str>, generation: Option<i64>) -> bool {
+    match (key, generation) {
+        (None, None) => true,
+        (Some(key), Some(generation)) => !key.is_empty() && key.len() <= 256 && generation > 0,
+        _ => false,
+    }
+}
+
+impl CommitRequest<'_> {
+    pub(super) fn validate(&self) -> Result<(), PlanRejection> {
+        if !valid_timer_fence(self.timer_job_key, self.timer_generation) {
+            return Err(PlanRejection::InvalidAction(
+                "incomplete timer fence".into(),
+            ));
+        }
+        validate_plan(self.policy, self.plan)
+    }
+}
+
 /// Validates policy & every single action before any DB write.
 /// If any action is denied or invalid, the whole plan is rejected.
 pub fn validate_plan(policy: &ScopePolicy, plan: &[RuleAction]) -> Result<(), PlanRejection> {
@@ -326,6 +346,34 @@ pub trait RuleStore: Send + Sync {
         content_hash: &str,
         snapshot_json: &Value,
         pin: bool,
+    ) -> Result<(), StoreError> {
+        let expected = self
+            .load_active_revision(bot_id, chat_id)
+            .await?
+            .map(|row| (row.revision_id, row.is_pinned));
+        self.save_revision_if_current(
+            bot_id,
+            chat_id,
+            expected,
+            revision_id,
+            content_hash,
+            snapshot_json,
+            pin,
+        )
+        .await
+    }
+
+    /// Publish only if the active predecessor still matches, in the same
+    /// write transaction as cancellation and replacement of the revision.
+    async fn save_revision_if_current(
+        &self,
+        bot_id: i64,
+        chat_id: i64,
+        expected_active: Option<(i64, bool)>,
+        revision_id: i64,
+        content_hash: &str,
+        snapshot_json: &Value,
+        pin: bool,
     ) -> Result<(), StoreError>;
 
     async fn load_active_revision(
@@ -456,7 +504,7 @@ impl RuleStore for PgRuleStore {
     }
     async fn claim_send(&self, row: &OutboxRow, now: i64) -> Result<bool, StoreError> {
         // Pre-mark unknown: a crash/cancellation after this CAS can never cause a blind resend.
-        let res=sqlx::query("update public.rule_outbox set status='unknown',attempts=attempts+1,last_error_kind='attempt_started' where id=$1 and attempts=$2 and next_attempt_at<=$3 and status in ('pending','retry_wait')").bind(row.id).bind(row.attempts).bind(now).execute(&self.pool).await.map_err(sys_err)?;
+        let res=sqlx::query("update public.rule_outbox set status='unknown',attempts=attempts+1,last_error_kind='attempt_started' where id=$1 and attempts=$2 and next_attempt_at<=$3 and bot_id=$4 and chat_id=$5 and status in ('pending','retry_wait')").bind(row.id).bind(row.attempts).bind(now).bind(row.bot_id).bind(row.chat_id).execute(&self.pool).await.map_err(sys_err)?;
         Ok(res.rows_affected() == 1)
     }
 
@@ -496,7 +544,7 @@ impl RuleStore for PgRuleStore {
         let bot_id = req.policy.bot_id;
         let chat_id = req.policy.chat_id;
 
-        if let Err(rejection) = validate_plan(req.policy, req.plan) {
+        if let Err(rejection) = req.validate() {
             return Ok(CommitOutcome::Rejected(rejection));
         }
 
@@ -1084,9 +1132,10 @@ impl RuleStore for PgRuleStore {
         .execute(&self.pool)
         .await
         .map_err(sys_err)?;
-        // Retention: flood rows carry a 24h purpose; prune beyond 48h so
-        // the table (and its histograms) cannot grow without bound.
-        sqlx::query("delete from public.rule_flood_events where occurred_at <= $1")
+        // Retention uses this scope only: another bot/chat has its own event clock.
+        sqlx::query("delete from public.rule_flood_events where bot_id=$1 and chat_id=$2 and occurred_at <= $3")
+            .bind(bot_id)
+            .bind(chat_id)
             .bind(occurred_at.saturating_sub(172_800))
             .execute(&self.pool)
             .await
@@ -1118,10 +1167,11 @@ impl RuleStore for PgRuleStore {
         Ok(count)
     }
 
-    async fn save_revision(
+    async fn save_revision_if_current(
         &self,
         bot_id: i64,
         chat_id: i64,
+        expected_active: Option<(i64, bool)>,
         revision_id: i64,
         content_hash: &str,
         snapshot_json: &Value,
@@ -1136,6 +1186,13 @@ impl RuleStore for PgRuleStore {
             .execute(&mut *tx)
             .await
             .map_err(sys_err)?;
+        let current: Option<(i64,bool)> = sqlx::query_as(
+            "select revision_id,is_pinned from public.rule_revisions where bot_id=$1 and chat_id=$2 and is_active order by revision_id desc limit 1",
+        ).bind(bot_id).bind(chat_id).fetch_optional(&mut *tx).await.map_err(sys_err)?;
+        if current != expected_active || current.is_some_and(|(id, _)| revision_id <= id) {
+            tx.rollback().await.map_err(sys_err)?;
+            return Err(StoreError::Conflict);
+        }
         sqlx::query("update public.rule_timers set status='cancelled',generation=generation+1 where bot_id=$1 and chat_id=$2 and status in ('pending','fired') and rule_revision<>$3").bind(bot_id).bind(chat_id).bind(revision_id).execute(&mut *tx).await.map_err(sys_err)?;
         sqlx::query("update public.rule_scope_state set value_json=null,version=version+1 where bot_id=$1 and chat_id=$2 and rule_id='game' and state_key like 'pending/%'").bind(bot_id).bind(chat_id).execute(&mut *tx).await.map_err(sys_err)?;
         sqlx::query(
@@ -1227,6 +1284,8 @@ impl RuleStore for PgRuleStore {
 pub struct SqliteRuleStore {
     #[cfg(test)]
     pub(super) pause_read: Option<std::sync::Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+    #[cfg(test)]
+    pub(super) fail_rule_commits: Option<(String, std::sync::Arc<std::sync::atomic::AtomicU32>)>,
     pool: SqlitePool,
 }
 
@@ -1304,6 +1363,8 @@ impl SqliteRuleStore {
             pool,
             #[cfg(test)]
             pause_read: None,
+            #[cfg(test)]
+            fail_rule_commits: None,
         };
         store.migrate().await?;
         Ok(store)
@@ -1319,6 +1380,8 @@ impl SqliteRuleStore {
             pool,
             #[cfg(test)]
             pause_read: None,
+            #[cfg(test)]
+            fail_rule_commits: None,
         };
         store.migrate().await?;
         Ok(store)
@@ -1441,7 +1504,7 @@ impl RuleStore for SqliteRuleStore {
     }
     async fn claim_send(&self, row: &OutboxRow, now: i64) -> Result<bool, StoreError> {
         // Pre-mark unknown: a crash/cancellation after this CAS can never cause a blind resend.
-        let res=sqlx::query("update rule_outbox set status='unknown',attempts=attempts+1,last_error_kind='attempt_started' where id=? and attempts=? and next_attempt_at<=? and status in ('pending','retry_wait')").bind(row.id).bind(row.attempts).bind(now).execute(&self.pool).await.map_err(sys_err)?;
+        let res=sqlx::query("update rule_outbox set status='unknown',attempts=attempts+1,last_error_kind='attempt_started' where id=? and attempts=? and next_attempt_at<=? and bot_id=? and chat_id=? and status in ('pending','retry_wait')").bind(row.id).bind(row.attempts).bind(now).bind(row.bot_id).bind(row.chat_id).execute(&self.pool).await.map_err(sys_err)?;
         Ok(res.rows_affected() == 1)
     }
 
@@ -1488,10 +1551,24 @@ impl RuleStore for SqliteRuleStore {
     }
 
     async fn commit_plan(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError> {
+        #[cfg(test)]
+        if let Some((rule, remaining)) = &self.fail_rule_commits {
+            if req.rule_id == rule
+                && remaining
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| n.checked_sub(1),
+                    )
+                    .is_ok()
+            {
+                return Err(StoreError::Conflict);
+            }
+        }
         let bot_id = req.policy.bot_id;
         let chat_id = req.policy.chat_id;
 
-        if let Err(rejection) = validate_plan(req.policy, req.plan) {
+        if let Err(rejection) = req.validate() {
             return Ok(CommitOutcome::Rejected(rejection));
         }
 
@@ -2059,12 +2136,16 @@ impl RuleStore for SqliteRuleStore {
         .execute(&self.pool)
         .await
         .map_err(sys_err)?;
-        // Retention: flood rows carry a 24h purpose; prune beyond 48h.
-        sqlx::query("delete from rule_flood_events where occurred_at <= ?")
-            .bind(occurred_at.saturating_sub(172_800))
-            .execute(&self.pool)
-            .await
-            .map_err(sys_err)?;
+        // Retention uses this scope only: another bot/chat has its own event clock.
+        sqlx::query(
+            "delete from rule_flood_events where bot_id=? and chat_id=? and occurred_at <= ?",
+        )
+        .bind(bot_id)
+        .bind(chat_id)
+        .bind(occurred_at.saturating_sub(172_800))
+        .execute(&self.pool)
+        .await
+        .map_err(sys_err)?;
         Ok(())
     }
 
@@ -2091,16 +2172,29 @@ impl RuleStore for SqliteRuleStore {
         Ok(count)
     }
 
-    async fn save_revision(
+    async fn save_revision_if_current(
         &self,
         bot_id: i64,
         chat_id: i64,
+        expected_active: Option<(i64, bool)>,
         revision_id: i64,
         content_hash: &str,
         snapshot_json: &Value,
         pin: bool,
     ) -> Result<(), StoreError> {
-        let mut tx = self.pool.begin().await.map_err(sys_err)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sys_err)?;
+        let raw_current: Option<(i64,i64)> = sqlx::query_as(
+            "select revision_id,is_pinned from rule_revisions where bot_id=? and chat_id=? and is_active=1 order by revision_id desc limit 1",
+        ).bind(bot_id).bind(chat_id).fetch_optional(&mut *tx).await.map_err(sys_err)?;
+        let current = raw_current.map(|(id, pinned)| (id, pinned != 0));
+        if current != expected_active || current.is_some_and(|(id, _)| revision_id <= id) {
+            tx.rollback().await.map_err(sys_err)?;
+            return Err(StoreError::Conflict);
+        }
         sqlx::query("update rule_timers set status='cancelled',generation=generation+1 where bot_id=? and chat_id=? and status in ('pending','fired') and rule_revision<>?").bind(bot_id).bind(chat_id).bind(revision_id).execute(&mut *tx).await.map_err(sys_err)?;
         sqlx::query("update rule_scope_state set value_json=null,version=version+1 where bot_id=? and chat_id=? and rule_id='game' and state_key like 'pending/%'").bind(bot_id).bind(chat_id).execute(&mut *tx).await.map_err(sys_err)?;
         sqlx::query("update rule_revisions set is_active = 0 where bot_id = ? and chat_id = ?")

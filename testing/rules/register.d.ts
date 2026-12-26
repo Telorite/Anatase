@@ -25,7 +25,7 @@ type Action = ReplyAction | InteractionAction | PutAction | ReviewAction | MuteA
 declare function register<T extends RuleMeta['on']>(meta: RuleMeta & {on:T}, handler: (e: T extends 'reaction.changed' ? Reaction : Message) => Promise<Action[]>): void;
 declare const state: { get(key: string): Promise<unknown> };
 declare const text: { fold(value: string): Promise<string> };
-declare const stats: { count(seconds: number): Promise<number> };
+declare const stats: { count(seconds: 86400): Promise<number> };
 // reply v1 (action) — send reply message [grant: reply]
 type ReplyAction = ['reply', string];
 // interaction v1 (action) — record interaction between actor and target [grant: interaction]

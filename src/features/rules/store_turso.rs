@@ -12,7 +12,7 @@
 use super::plan::{CommitOutcome, PlanRejection, RuleAction, VersionedValue};
 use super::store::{
     AuditEntry, CommitRequest, DeliveryInfo, DueTimer, OutboxRow, RevisionInfo, RuleStore,
-    StoreError, StoredRevision, validate_plan,
+    StoreError, StoredRevision,
 };
 use serde_json::Value;
 use turso::params;
@@ -209,8 +209,8 @@ impl RuleStore for TursoRuleStore {
                 "update rule_outbox set status='unknown',attempts=attempts+1,\
                  last_error_kind='attempt_started' \
                  where id=? and attempts=? and next_attempt_at<=? \
-                 and status in ('pending','retry_wait')",
-                params![row.id, row.attempts as i64, now],
+                 and bot_id=? and chat_id=? and status in ('pending','retry_wait')",
+                params![row.id, row.attempts as i64, now, row.bot_id, row.chat_id],
             )
             .await
             .map_err(err)?;
@@ -257,7 +257,7 @@ impl RuleStore for TursoRuleStore {
         let bot_id = req.policy.bot_id;
         let chat_id = req.policy.chat_id;
 
-        if let Err(rejection) = validate_plan(req.policy, req.plan) {
+        if let Err(rejection) = req.validate() {
             return Ok(CommitOutcome::Rejected(rejection));
         }
 
@@ -817,10 +817,10 @@ impl RuleStore for TursoRuleStore {
         )
         .await
         .map_err(err)?;
-        // Retention: flood rows carry a 24h purpose; prune beyond 48h.
+        // Retention uses this scope only: another bot/chat has its own event clock.
         conn.execute(
-            "delete from rule_flood_events where occurred_at <= ?",
-            params![occurred_at.saturating_sub(172_800)],
+            "delete from rule_flood_events where bot_id=? and chat_id=? and occurred_at <= ?",
+            params![bot_id, chat_id, occurred_at.saturating_sub(172_800)],
         )
         .await
         .map_err(err)?;
@@ -847,10 +847,11 @@ impl RuleStore for TursoRuleStore {
         g_i64(&row, 0)
     }
 
-    async fn save_revision(
+    async fn save_revision_if_current(
         &self,
         bot_id: i64,
         chat_id: i64,
+        expected_active: Option<(i64, bool)>,
         revision_id: i64,
         content_hash: &str,
         snapshot_json: &Value,
@@ -861,6 +862,15 @@ impl RuleStore for TursoRuleStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await
             .map_err(err)?;
+        let current = Self::one_row(
+            &tx,
+            "select revision_id,is_pinned from rule_revisions where bot_id=? and chat_id=? and is_active=1 order by revision_id desc limit 1",
+            params![bot_id, chat_id],
+        ).await?.as_ref().map(|row| Ok::<_,StoreError>((g_i64(row,0)?,g_i64(row,1)?!=0))).transpose()?;
+        if current != expected_active || current.is_some_and(|(id, _)| revision_id <= id) {
+            tx.rollback().await.map_err(err)?;
+            return Err(StoreError::Conflict);
+        }
         tx.execute(
             "update rule_timers set status='cancelled',generation=generation+1 \
              where bot_id=? and chat_id=? and status in ('pending','fired') and rule_revision<>?",

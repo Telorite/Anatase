@@ -198,6 +198,13 @@ pub struct ScopePolicy {
     pub enabled: bool,
     /// Grants allowed by the instance policy AND chat policy AND bot rights.
     pub grants: BTreeSet<Grant>,
+    pub(super) bot_admin: bool,
+    // Observed negative bot capability is independent of responsible-admin
+    // confirmation. It is sticky for this running scope; no binding edit or
+    // unauthenticated positive membership observation restores authority.
+    bot_authority_revoked: bool,
+    bot_delete_missing: bool,
+    bot_restrict_missing: bool,
 }
 
 impl ScopePolicy {
@@ -212,6 +219,10 @@ impl ScopePolicy {
             admin_confirmed: false,
             enabled: true,
             grants: BTreeSet::new(),
+            bot_admin: false,
+            bot_authority_revoked: false,
+            bot_delete_missing: false,
+            bot_restrict_missing: false,
         }
     }
 
@@ -221,15 +232,69 @@ impl ScopePolicy {
     }
 
     pub fn allows(&self, grant: Grant) -> bool {
-        self.authorized() && self.grants.contains(&grant)
+        self.authorized()
+            && self.grants.contains(&grant)
+            && match grant {
+                Grant::Mute => self.bot_admin && !self.bot_restrict_missing,
+                Grant::Delete => self.bot_admin && !self.bot_delete_missing,
+                _ => true,
+            }
     }
 
     pub fn authorized(&self) -> bool {
-        self.enabled && self.admin_confirmed && self.current.load(Ordering::Acquire)
+        self.enabled && self.admin_confirmed && !self.bot_authority_revoked && self.is_current()
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        self.current.load(Ordering::Acquire)
+    }
+
+    pub(super) fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.current, &other.current) && self.is_current()
+    }
+
+    fn enforce_observed_bot_rights(&mut self) {
+        self.bot_authority_revoked |= (self.bot_delete_missing
+            && self.grants.contains(&Grant::Delete))
+            || (self.bot_restrict_missing && self.grants.contains(&Grant::Mute));
+        if self.bot_authority_revoked {
+            self.bot_admin = false;
+            self.revoke_admin();
+        }
+    }
+
+    /// Retain negative evidence even for capabilities not yet requested.
+    /// Positive events cannot clear the latch: the current observer has
+    /// no separately authenticated freshness/reconfirmation contract.
+    pub(super) fn observe_bot_rights(
+        &mut self,
+        privileged: bool,
+        can_delete: bool,
+        can_restrict: bool,
+    ) -> bool {
+        let before = (
+            self.bot_authority_revoked,
+            self.bot_delete_missing,
+            self.bot_restrict_missing,
+        );
+        self.bot_authority_revoked |= !privileged;
+        self.bot_delete_missing |= !privileged || !can_delete;
+        self.bot_restrict_missing |= !privileged || !can_restrict;
+        self.enforce_observed_bot_rights();
+        before
+            != (
+                self.bot_authority_revoked,
+                self.bot_delete_missing,
+                self.bot_restrict_missing,
+            )
     }
 
     pub(super) fn replace_with(&mut self, mut next: Self) {
         self.current.store(false, Ordering::Release);
+        next.bot_authority_revoked |= self.bot_authority_revoked;
+        next.bot_delete_missing |= self.bot_delete_missing;
+        next.bot_restrict_missing |= self.bot_restrict_missing;
+        next.enforce_observed_bot_rights();
         next.current = Arc::new(AtomicBool::new(true));
         *self = next;
     }
@@ -240,7 +305,7 @@ impl ScopePolicy {
 
     pub fn reconfirm_admin(&mut self, admin_id: impl Into<String>) {
         self.responsible_admin = admin_id.into();
-        self.admin_confirmed = true;
+        self.admin_confirmed = !self.bot_authority_revoked;
     }
 }
 

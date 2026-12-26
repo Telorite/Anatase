@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use super::{
-    plan::{CommitOutcome, NormalizedEvent, RuleAction, ScopePolicy},
+    plan::{CommitOutcome, Grant, NormalizedEvent, PlanRejection, RuleAction, ScopePolicy},
     store::{CommitRequest, RuleStore, StoreError, run_with_conflict_retry},
 };
 
@@ -16,10 +16,7 @@ pub async fn run_award<S: RuleStore + ?Sized>(
     revision_id: i64,
     event: &NormalizedEvent,
 ) -> Result<CommitOutcome, StoreError> {
-    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id)
-        || !policy.enabled
-        || !policy.admin_confirmed
-    {
+    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id) || !policy.authorized() {
         return Ok(CommitOutcome::Rejected(
             super::plan::PlanRejection::DisabledOrUnconfirmed,
         ));
@@ -72,10 +69,7 @@ pub async fn run_quiz<S: RuleStore + ?Sized>(
     revision_id: i64,
     event: &NormalizedEvent,
 ) -> Result<CommitOutcome, StoreError> {
-    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id)
-        || !policy.enabled
-        || !policy.admin_confirmed
-    {
+    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id) || !policy.authorized() {
         return Ok(CommitOutcome::Rejected(
             super::plan::PlanRejection::DisabledOrUnconfirmed,
         ));
@@ -97,6 +91,11 @@ pub async fn run_quiz<S: RuleStore + ?Sized>(
     let winner_key = format!("winner/{round}");
     let biz_key = format!("quiz/{round}");
     run_with_conflict_retry(|_| async {
+        if !policy.allows(Grant::StateRead) {
+            return Ok(CommitOutcome::Rejected(PlanRejection::PermissionDenied(
+                Grant::StateRead,
+            )));
+        }
         let observed = store
             .read_state(policy.bot_id, policy.chat_id, "quiz", &winner_key)
             .await?;
@@ -145,10 +144,7 @@ pub async fn run_game<S: RuleStore + ?Sized>(
     revision_id: i64,
     event: &NormalizedEvent,
 ) -> Result<CommitOutcome, StoreError> {
-    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id)
-        || !policy.enabled
-        || !policy.admin_confirmed
-    {
+    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id) || !policy.authorized() {
         return Ok(CommitOutcome::Rejected(
             super::plan::PlanRejection::DisabledOrUnconfirmed,
         ));
@@ -158,6 +154,11 @@ pub async fn run_game<S: RuleStore + ?Sized>(
     };
     let job_key = msg_id.to_string();
     let pending_key = format!("pending/{msg_id}");
+    if !policy.allows(Grant::StateRead) {
+        return Ok(CommitOutcome::Rejected(PlanRejection::PermissionDenied(
+            Grant::StateRead,
+        )));
+    }
 
     if event.event_kind == "timer.fired" {
         if event.timer_rule_id.as_deref() != Some("game")
@@ -278,10 +279,7 @@ pub async fn run_first_text<S: RuleStore + ?Sized>(
     event: &NormalizedEvent,
     count_caption: bool,
 ) -> Result<CommitOutcome, StoreError> {
-    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id)
-        || !policy.enabled
-        || !policy.admin_confirmed
-    {
+    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id) || !policy.authorized() {
         return Ok(CommitOutcome::Rejected(
             super::plan::PlanRejection::DisabledOrUnconfirmed,
         ));
@@ -342,10 +340,7 @@ pub async fn run_likes<S: RuleStore + ?Sized>(
     event: &NormalizedEvent,
     threshold: i64,
 ) -> Result<CommitOutcome, StoreError> {
-    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id)
-        || !policy.enabled
-        || !policy.admin_confirmed
-    {
+    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id) || !policy.authorized() {
         return Ok(CommitOutcome::Rejected(
             super::plan::PlanRejection::DisabledOrUnconfirmed,
         ));
@@ -360,6 +355,11 @@ pub async fn run_likes<S: RuleStore + ?Sized>(
     };
     if actor == author {
         return Ok(CommitOutcome::Duplicate);
+    }
+    if !policy.allows(Grant::StateRead) {
+        return Ok(CommitOutcome::Rejected(PlanRejection::PermissionDenied(
+            Grant::StateRead,
+        )));
     }
     if !policy.allows(super::plan::Grant::StateWrite) {
         return Ok(CommitOutcome::Rejected(
@@ -390,6 +390,11 @@ pub async fn run_likes<S: RuleStore + ?Sized>(
     }
     let paid_key = format!("likes/{msg_id}/paid");
     run_with_conflict_retry(|_| async {
+        if !policy.allows(Grant::StateRead) {
+            return Ok(CommitOutcome::Rejected(PlanRejection::PermissionDenied(
+                Grant::StateRead,
+            )));
+        }
         let observed = store
             .read_state(policy.bot_id, policy.chat_id, "likes", &paid_key)
             .await?;
@@ -437,10 +442,28 @@ pub async fn run_flood<S: RuleStore + ?Sized>(
     limit_24h: i64,
     mute_seconds: i64,
 ) -> Result<CommitOutcome, StoreError> {
-    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id)
-        || !policy.enabled
-        || !policy.admin_confirmed
-    {
+    run_flood_inner(
+        store,
+        policy,
+        revision_id,
+        event,
+        limit_24h,
+        mute_seconds,
+        false,
+    )
+    .await
+}
+
+async fn run_flood_inner<S: RuleStore + ?Sized>(
+    store: &S,
+    policy: &ScopePolicy,
+    revision_id: i64,
+    event: &NormalizedEvent,
+    limit_24h: i64,
+    mute_seconds: i64,
+    already_recorded: bool,
+) -> Result<CommitOutcome, StoreError> {
+    if (event.bot_id, event.chat_id) != (policy.bot_id, policy.chat_id) || !policy.authorized() {
         return Ok(CommitOutcome::Rejected(
             super::plan::PlanRejection::DisabledOrUnconfirmed,
         ));
@@ -451,20 +474,39 @@ pub async fn run_flood<S: RuleStore + ?Sized>(
     let (Some(actor), Some(msg_id)) = (&event.actor, event.message_id) else {
         return Ok(CommitOutcome::Duplicate);
     };
-    store
-        .record_flood_message(
-            policy.bot_id,
-            policy.chat_id,
-            actor,
-            msg_id,
-            event.occurred_at,
-        )
-        .await?;
+    if !policy.allows(Grant::StatsRead) {
+        return Ok(CommitOutcome::Rejected(PlanRejection::PermissionDenied(
+            Grant::StatsRead,
+        )));
+    }
+    // A loader that collected statistics for this exact event need not
+    // write the identical observation a second time for the native preset.
+    if !already_recorded {
+        store
+            .record_flood_message(
+                policy.bot_id,
+                policy.chat_id,
+                actor,
+                msg_id,
+                event.occurred_at,
+            )
+            .await?;
+    }
+    if !policy.allows(Grant::StatsRead) {
+        return Ok(CommitOutcome::Rejected(PlanRejection::PermissionDenied(
+            Grant::StatsRead,
+        )));
+    }
     let count = store
         .flood_count_24h(policy.bot_id, policy.chat_id, actor, event.occurred_at)
         .await?;
     if count <= limit_24h {
         return Ok(CommitOutcome::Duplicate);
+    }
+    if !policy.allows(Grant::StateRead) {
+        return Ok(CommitOutcome::Rejected(PlanRejection::PermissionDenied(
+            Grant::StateRead,
+        )));
     }
     let cd_key = format!("mute/{actor}");
     let observed = store
@@ -521,23 +563,9 @@ pub async fn fire_game_timer(
     if timer.job_key != id.to_string() {
         return Err(StoreError::System("mismatched game timer".into()));
     }
-    let mut event = NormalizedEvent::message(
-        timer.bot_id,
-        timer.chat_id,
-        format!("timer:game:{id}:{}", timer.generation),
-        "",
-        None,
-    );
-    event.origin = "timer".into();
-    event.event_kind = "timer.fired".into();
-    event.actor = None;
-    event.topic_id = None;
+    // Only the native preset's validated durable payload supplies a message id.
+    let mut event = super::ingress::timer_event(timer, now);
     event.message_id = Some(id);
-    event.occurred_at = timer.due_at;
-    event.received_at = now;
-    event.timer_generation = Some(timer.generation);
-    event.timer_rule_id = Some(timer.rule_id.clone());
-    event.timer_job_key = Some(timer.job_key.clone());
     run_game(store, policy, timer.rule_revision, &event).await
 }
 
@@ -603,6 +631,18 @@ impl Preset {
         revision: i64,
         e: &NormalizedEvent,
     ) -> Result<CommitOutcome, StoreError> {
+        self.run_with_recorded_flood(db, p, revision, e, false)
+            .await
+    }
+
+    pub(super) async fn run_with_recorded_flood(
+        &self,
+        db: &dyn RuleStore,
+        p: &ScopePolicy,
+        revision: i64,
+        e: &NormalizedEvent,
+        already_recorded: bool,
+    ) -> Result<CommitOutcome, StoreError> {
         match self {
             Self::Award {} => run_award(db, p, revision, e).await,
             Self::Quiz { round, answer } => {
@@ -624,8 +664,53 @@ impl Preset {
             }
             Self::Likes {} => run_likes(db, p, revision, e, 10).await,
             Self::Flood {} => {
-                run_with_conflict_retry(|_| run_flood(db, p, revision, e, 500, 300)).await
+                run_with_conflict_retry(|_| {
+                    run_flood_inner(db, p, revision, e, 500, 300, already_recorded)
+                })
+                .await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod flood_retention_tests {
+    use super::*;
+
+    async fn assert_retention_is_scoped(db: &impl RuleStore) {
+        for (bot, chat) in [(9, -1), (10, -1), (9, -2)] {
+            db.record_flood_message(bot, chat, "17", 1, 100)
+                .await
+                .unwrap();
+        }
+        // Scope A advances its own retention clock; the other two scopes
+        // still have their original independent event histories.
+        db.record_flood_message(9, -1, "17", 2, 200_000)
+            .await
+            .unwrap();
+        assert_eq!(db.flood_count_24h(9, -1, "17", 100).await.unwrap(), 0);
+        assert_eq!(db.flood_count_24h(10, -1, "17", 100).await.unwrap(), 1);
+        assert_eq!(db.flood_count_24h(9, -2, "17", 100).await.unwrap(), 1);
+        db.record_flood_message(9, -1, "17", 2, 200_000)
+            .await
+            .unwrap();
+        assert_eq!(db.flood_count_24h(9, -1, "17", 200_000).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_flood_retention_scope() {
+        let db = super::super::store::SqliteRuleStore::in_memory()
+            .await
+            .unwrap();
+        assert_retention_is_scoped(&db).await;
+    }
+
+    #[cfg(feature = "rules-turso")]
+    #[tokio::test]
+    async fn turso_flood_retention_scope() {
+        let db = super::super::store_turso::TursoRuleStore::in_memory()
+            .await
+            .unwrap();
+        assert_retention_is_scoped(&db).await;
     }
 }

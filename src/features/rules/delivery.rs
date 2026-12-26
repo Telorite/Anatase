@@ -10,7 +10,7 @@ use crate::telegram::delivery::{DeliveryCertainty, DeliveryEffect, DeliveryError
 
 use super::{
     plan::{RuleAction, ScopePolicy},
-    store::{OutboxRow, RuleStore, StoreError},
+    store::{OutboxRow, RuleStore, StoreError, valid_timer_fence, validate_plan},
 };
 
 /// Attempt budget for `429` retries before a row dead-letters as rejected.
@@ -92,6 +92,23 @@ where
             continue;
         }
         let fence = row.attempts + 1;
+        // Persisted jobs still have to satisfy the typed delivery boundary.
+        // Incomplete generation metadata cannot be treated as an ordinary event.
+        if !row.action.is_external()
+            || !valid_timer_fence(row.timer_job_key.as_deref(), row.timer_generation)
+        {
+            store
+                .update_outbox_status(
+                    row.id,
+                    "cancelled",
+                    now,
+                    Some("invalid_queued_action"),
+                    fence,
+                )
+                .await?;
+            stats.cancelled += 1;
+            continue;
+        }
         // Re-check timer generation if the outbox entry came from a delayed job.
         if let (Some(job_key), Some(generation)) = (&row.timer_job_key, row.timer_generation)
             && !store
@@ -128,7 +145,7 @@ where
         // No await between the final permission check and starting delivery.
         let allowed = policy_for(row.bot_id, row.chat_id).is_some_and(|p| {
             (p.bot_id, p.chat_id) == (row.bot_id, row.chat_id)
-                && p.allows(row.action.required_grant())
+                && validate_plan(&p, std::slice::from_ref(&row.action)).is_ok()
         });
         if !allowed {
             store
@@ -193,4 +210,132 @@ where
         }
     }
     Ok(stats)
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use crate::features::rules::{
+        plan::{CommitOutcome, Grant},
+        store::{CommitRequest, SqliteRuleStore},
+    };
+
+    fn policy(bot: i64, chat: i64, grants: &[Grant]) -> ScopePolicy {
+        let mut p = ScopePolicy::new(bot, chat, "17").with_grants(grants.iter().copied());
+        p.reconfirm_admin("17");
+        p.bot_admin = true;
+        p
+    }
+
+    fn request<'a>(
+        policy: &'a ScopePolicy,
+        event: &'a str,
+        plan: &'a [RuleAction],
+    ) -> CommitRequest<'a> {
+        CommitRequest {
+            policy,
+            revision_id: 1,
+            event_id: event,
+            rule_id: "synthetic",
+            is_stop: false,
+            now: 100,
+            read_set: &[],
+            plan,
+            timer_job_key: None,
+            timer_generation: None,
+        }
+    }
+
+    async fn assert_defensive_contract(db: &impl RuleStore) {
+        let one = policy(9, -1, &[Grant::Reply, Grant::StateWrite]);
+        let two = policy(10, -1, &[Grant::Reply]);
+        let three = policy(9, -2, &[Grant::Reply]);
+        let plan = [RuleAction::Reply {
+            text: "synthetic".into(),
+        }];
+
+        // Generation metadata is all-or-nothing on every storage backend.
+        for (key, generation) in [(Some("job"), None), (None, Some(1)), (Some("job"), Some(0))] {
+            let mut req = request(&one, "incomplete", &plan);
+            req.timer_job_key = key;
+            req.timer_generation = generation;
+            assert!(matches!(
+                db.commit_plan(req).await.unwrap(),
+                CommitOutcome::Rejected(_)
+            ));
+        }
+        assert!(db.pending_outbox(100, 10).await.unwrap().is_empty());
+
+        for (p, event) in [(&one, "one"), (&two, "two"), (&three, "three")] {
+            assert!(matches!(
+                db.commit_plan(request(p, event, &plan)).await.unwrap(),
+                CommitOutcome::Committed { .. }
+            ));
+        }
+
+        // A send claim is scoped to the stored bot/chat as well as row id.
+        let row = db
+            .pending_outbox(100, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| (r.bot_id, r.chat_id) == (9, -1))
+            .unwrap();
+        let mut wrong = row.clone();
+        wrong.bot_id = 10;
+        assert!(!db.claim_send(&wrong, 100).await.unwrap());
+        wrong = row.clone();
+        wrong.chat_id = -2;
+        assert!(!db.claim_send(&wrong, 100).await.unwrap());
+
+        // Recheck the latest exact scope and grant immediately before the mock effect.
+        let transport = MockTransport::new();
+        let stats = drain_outbox(
+            db,
+            &transport,
+            |bot, chat| match (bot, chat) {
+                (9, -1) => Some(policy(9, -1, &[Grant::StateWrite])),
+                (10, -1) => Some(one.clone()),
+                (9, -2) => Some(three.clone()),
+                _ => None,
+            },
+            100,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!((stats.sent, stats.cancelled), (1, 2));
+        assert_eq!(transport.recorded(), vec![(9, -2, plan[0].clone())]);
+
+        // Old cloned policy snapshots stay invalid after replacement.
+        let mut live = policy(9, -1, &[Grant::Reply]);
+        let old = live.clone();
+        assert!(matches!(
+            db.commit_plan(request(&live, "replaced", &plan))
+                .await
+                .unwrap(),
+            CommitOutcome::Committed { .. }
+        ));
+        live.replace_with(policy(9, -1, &[Grant::StateWrite]));
+        assert_eq!(
+            drain_outbox(db, &transport, |_, _| Some(old.clone()), 100, 10)
+                .await
+                .unwrap()
+                .cancelled,
+            1
+        );
+        assert_eq!(transport.recorded().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_queued_permissions_and_fences() {
+        assert_defensive_contract(&SqliteRuleStore::in_memory().await.unwrap()).await;
+    }
+
+    #[cfg(feature = "rules-turso")]
+    #[tokio::test]
+    async fn turso_queued_permissions_and_fences() {
+        use crate::features::rules::store_turso::TursoRuleStore;
+        assert_defensive_contract(&TursoRuleStore::in_memory().await.unwrap()).await;
+    }
 }

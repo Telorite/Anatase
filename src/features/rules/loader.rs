@@ -282,6 +282,7 @@ pub struct LoadedRevision {
     sources: Sources,
     by_event: BTreeMap<String, EventIndex>,
     scope: (i64, i64),
+    bound_policy: Option<ScopePolicy>,
     count: usize,
 }
 impl LoadedRevision {
@@ -342,7 +343,7 @@ impl LoadedRevision {
                 }
                 if !policy.enabled
                     || !policy.admin_confirmed
-                    || !entry.needs.is_subset(&policy.grants)
+                    || !entry.needs.iter().all(|grant| policy.allows(*grant))
                 {
                     return Err(error(
                         file,
@@ -463,6 +464,7 @@ impl LoadedRevision {
             sources,
             by_event,
             scope: (policy.bot_id, policy.chat_id),
+            bound_policy: Some(policy.clone()),
             count: ids.len(),
         })
     }
@@ -486,13 +488,16 @@ pub struct ScopeRuleRouter {
     route: Handler<'static, ActiveSnapshot>,
     handle: ReloadHandle<'static, ActiveSnapshot>,
     build_lock: AsyncMutex<()>,
+    // Serializes the actual revision write/commit with policy replacement.
+    policy_write_gate: AsyncMutex<()>,
     state: Mutex<RouterStatus>,
     /// Content hash of the last failed build (negative cache): a permanently
     /// broken directory is not recompiled on every watcher tick — only a
     /// content change retries. Explicit `check` still always builds.
     failed_hash: Mutex<Option<String>>,
+    catalogue_valid: std::sync::atomic::AtomicBool,
+    validated_policy: Mutex<Option<ScopePolicy>>,
     capacity: tokio::sync::Semaphore,
-    bot_admin: bool,
 }
 impl ScopeRuleRouter {
     pub fn new(policy: ScopePolicy, dir: impl Into<PathBuf>) -> Self {
@@ -507,15 +512,17 @@ impl ScopeRuleRouter {
             last_error: None,
         });
         Self {
-            bot_admin: false,
             dir: dir.into(),
             policy: std::sync::RwLock::new(policy),
             engine: Engine::default(),
             route,
             handle,
             build_lock: AsyncMutex::new(()),
+            policy_write_gate: AsyncMutex::new(()),
             state,
             failed_hash: Mutex::new(None),
+            catalogue_valid: std::sync::atomic::AtomicBool::new(false),
+            validated_policy: Mutex::new(None),
             capacity: tokio::sync::Semaphore::new(8),
         }
     }
@@ -525,34 +532,84 @@ impl ScopeRuleRouter {
         self
     }
     pub fn with_bot_admin(mut self, allowed: bool) -> Self {
-        self.bot_admin = allowed;
+        self.policy.get_mut().expect("policy").bot_admin = allowed;
         self
     }
     pub fn policy(&self) -> ScopePolicy {
         self.policy.read().expect("policy").clone()
     }
-    pub fn set_policy(&self, mut policy: ScopePolicy) -> Result<(), LoadError> {
+    fn policy_changed(&self) {
+        *self.failed_hash.lock().expect("failed hash") = None;
+        self.catalogue_valid
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub async fn set_policy(&self, mut policy: ScopePolicy) -> Result<(), LoadError> {
+        let _gate = self.policy_write_gate.lock().await;
         let mut old = self.policy.write().expect("policy");
-        if (old.bot_id, old.chat_id) != (policy.bot_id, policy.chat_id) {
-            return Err(error("", "scope", "different scope"));
+        if (old.bot_id, old.chat_id) != (policy.bot_id, policy.chat_id)
+            || !old.same_generation(&policy)
+        {
+            return Err(error(
+                "",
+                "policy_changed",
+                "scope authority changed before replacement",
+            ));
         }
         if old.responsible_admin != policy.responsible_admin {
             policy.revoke_admin();
         }
         old.replace_with(policy);
+        self.policy_changed();
         Ok(())
     }
-    /// Applies an operator-authored binding policy verbatim (used by the
-    /// ingress binding reconciler): unlike [`Self::set_policy`], a changed
-    /// responsible admin is *not* revoked here — the bindings file is the
-    /// operator's authority, and the reconciler owns the demotion guard.
-    pub fn reconcile_policy(&self, policy: ScopePolicy) -> Result<(), LoadError> {
+    /// A binding may only replace the exact policy generation it examined.
+    /// The sticky demotion guard is checked again inside the same write lock.
+    pub(super) async fn reconcile_policy(
+        &self,
+        expected: &ScopePolicy,
+        mut policy: ScopePolicy,
+    ) -> Result<(), LoadError> {
+        let _gate = self.policy_write_gate.lock().await;
         let mut old = self.policy.write().expect("policy");
-        if (old.bot_id, old.chat_id) != (policy.bot_id, policy.chat_id) {
-            return Err(error("", "scope", "different scope"));
+        if (old.bot_id, old.chat_id) != (policy.bot_id, policy.chat_id)
+            || !old.same_generation(expected)
+        {
+            return Err(error(
+                "",
+                "policy_changed",
+                "scope authority changed before reconciliation",
+            ));
+        }
+        if old.responsible_admin == policy.responsible_admin && !old.admin_confirmed {
+            policy.revoke_admin();
         }
         old.replace_with(policy);
+        self.policy_changed();
         Ok(())
+    }
+    /// Membership observations only remove authority from the CURRENT policy;
+    /// never install a stale clone or promote rights from a membership event.
+    pub(super) async fn observe_member_rights(
+        &self,
+        member_id: i64,
+        privileged: bool,
+        can_delete: bool,
+        can_restrict: bool,
+    ) {
+        let _gate = self.policy_write_gate.lock().await;
+        let mut current = self.policy.write().expect("policy");
+        let responsible_lost_authority =
+            member_id.to_string() == current.responsible_admin && !privileged;
+        let mut next = current.clone();
+        let bot_evidence_changed = member_id == current.bot_id
+            && next.observe_bot_rights(privileged, can_delete, can_restrict);
+        if responsible_lost_authority {
+            next.revoke_admin();
+        }
+        if responsible_lost_authority || bot_evidence_changed {
+            current.replace_with(next);
+            self.policy_changed();
+        }
     }
     pub fn status(&self) -> RouterStatus {
         self.state.lock().expect("router status").clone()
@@ -569,6 +626,20 @@ impl ScopeRuleRouter {
         s
     }
     fn install(&self, next: LoadedRevision, pinned: bool) -> Result<RouterStatus, LoadError> {
+        // The policy read guard excludes replacement while installing.
+        let _policy = self.policy.read().expect("policy");
+        if !next
+            .bound_policy
+            .as_ref()
+            .is_some_and(ScopePolicy::is_current)
+        {
+            return Err(error(
+                "",
+                "policy_changed",
+                "scope authority changed during build",
+            ));
+        }
+        let checked_policy = next.bound_policy.clone();
         let mut state = self.state.lock().expect("router status");
         let mut status = state.clone();
         status.active_revision = next.revision_id;
@@ -580,6 +651,9 @@ impl ScopeRuleRouter {
             .replace(handler(Arc::new(next)))
             .map_err(|_| error("", "reload", "incompatible signature"))?;
         *state = status.clone();
+        *self.validated_policy.lock().expect("validated policy") = checked_policy;
+        self.catalogue_valid
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(status)
     }
     // Without `rules-djs` the engine slot is `()`; the binding is kept so the
@@ -609,7 +683,18 @@ impl ScopeRuleRouter {
         })
         .await
         .map_err(|_| error("", "compile", "worker stopped"))??;
-        if !self.bot_admin
+        if !next
+            .bound_policy
+            .as_ref()
+            .is_some_and(ScopePolicy::is_current)
+        {
+            return Err(error(
+                "",
+                "policy_changed",
+                "scope authority changed during build",
+            ));
+        }
+        if !next.bound_policy.as_ref().is_some_and(|p| p.bot_admin)
             && next
                 .by_event
                 .keys()
@@ -645,11 +730,34 @@ impl ScopeRuleRouter {
         {
             let files = serde_json::from_value(saved.snapshot_json)
                 .map_err(|_| error("", "store", "invalid snapshot"))?;
-            let next = self.build(saved.revision_id, files).await?;
-            if next.content_hash != saved.content_hash {
+            if hash(&files) != saved.content_hash {
                 return Err(error("", "store", "revision content mismatch"));
             }
-            self.install(next, saved.is_pinned)?;
+            let examined_policy = self.policy();
+            match self.build(saved.revision_id, files).await {
+                Ok(next) => {
+                    self.install(next, saved.is_pinned)?;
+                }
+                Err(e) => {
+                    // A reduced grant/feature set may no longer activate this
+                    // accepted catalogue. Preserve metadata as CAS predecessor,
+                    // but do not expose the unvalidated route.
+                    let _policy = self.policy.read().expect("policy");
+                    let mut state = self.state.lock().expect("router status");
+                    self.handle
+                        .replace(handler(Arc::new(LoadedRevision::default())))
+                        .map_err(|_| error("", "reload", "incompatible signature"))?;
+                    state.active_revision = saved.revision_id;
+                    state.content_hash = saved.content_hash;
+                    state.pinned = saved.is_pinned;
+                    state.rule_count = 0;
+                    state.last_error = Some(e);
+                    *self.validated_policy.lock().expect("validated policy") =
+                        Some(examined_policy);
+                    self.catalogue_valid
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
         }
         Ok(())
     }
@@ -666,67 +774,107 @@ impl ScopeRuleRouter {
         files: Sources,
         pin: bool,
     ) -> Result<RouterStatus, LoadError> {
-        // Revision allocation races a concurrent rulesctl/worker publish:
-        // recompute from the stored maximum and retry the save a bounded
-        // number of times instead of failing the whole publish.
-        let mut last_error = None;
-        for _attempt in 0..3 {
-            let status = self.status();
-            let latest = store
-                .revision_info(status.bot_id, status.chat_id, 1)
-                .await
-                .map_err(storage)?
-                .first()
-                .map(|r| r.revision_id)
-                .unwrap_or(0);
-            let id = status.active_revision.max(latest) + 1;
-            let next = self.build(id, files.clone()).await?;
-            if !pin && next.sources != self.read_dir().await? {
-                return Err(error("", "stale", "files changed during build"));
-            }
-            let snapshot = serde_json::to_value(&next.sources).expect("UTF-8 sources");
-            match store
-                .save_revision(
-                    status.bot_id,
-                    status.chat_id,
-                    id,
-                    &next.content_hash,
-                    &snapshot,
-                    pin,
-                )
-                .await
-            {
-                Ok(()) => return self.install(next, pin),
-                Err(e) => last_error = Some(storage(e)),
-            }
+        let status = self.status();
+        let expected_active =
+            (status.active_revision > 0).then_some((status.active_revision, status.pinned));
+        let latest = store
+            .revision_info(status.bot_id, status.chat_id, 1)
+            .await
+            .map_err(storage)?
+            .first()
+            .map(|r| r.revision_id)
+            .unwrap_or(0);
+        let id = status
+            .active_revision
+            .max(latest)
+            .checked_add(1)
+            .ok_or_else(|| error("", "store", "revision id exhausted"))?;
+        let next = self.build(id, files.clone()).await?;
+        if !pin && next.sources != self.read_dir().await? {
+            return Err(error("", "stale", "files changed during build"));
         }
-        Err(last_error.expect("publish attempts exhausted"))
+        let _policy_write = self.policy_write_gate.lock().await;
+        if !next
+            .bound_policy
+            .as_ref()
+            .is_some_and(ScopePolicy::is_current)
+        {
+            return Err(error(
+                "",
+                "policy_changed",
+                "scope authority changed during build",
+            ));
+        }
+        let snapshot = serde_json::to_value(&next.sources).expect("UTF-8 sources");
+        match store
+            .save_revision_if_current(
+                status.bot_id,
+                status.chat_id,
+                expected_active,
+                id,
+                &next.content_hash,
+                &snapshot,
+                pin,
+            )
+            .await
+        {
+            Ok(()) => self.install(next, pin),
+            // Never rebase a background watcher over a newer rollback/pin.
+            // The next reload restores the real active revision first.
+            Err(StoreError::Conflict) => Err(error(
+                "",
+                "revision_conflict",
+                "active revision changed during build",
+            )),
+            Err(e) => Err(storage(e)),
+        }
     }
+
     pub async fn reload(&self, store: &dyn RuleStore) -> Result<RouterStatus, LoadError> {
         let _guard = self.build_lock.lock().await;
         // A local rulesctl process may have published or pinned a newer set.
         // Poll metadata only; re-read and validate sources on revision change.
         let local = self.status();
-        if store
-            .revision_info(local.bot_id, local.chat_id, 1)
-            .await
-            .map_err(storage)?
-            .first()
-            .is_some_and(|r| r.is_active && r.revision_id > local.active_revision)
+        let policy_needs_validation = local.active_revision > 0
+            && !self
+                .validated_policy
+                .lock()
+                .expect("validated policy")
+                .as_ref()
+                .is_some_and(ScopePolicy::is_current);
+        if policy_needs_validation
+            || store
+                .revision_info(local.bot_id, local.chat_id, 1)
+                .await
+                .map_err(storage)?
+                .first()
+                .is_some_and(|r| r.is_active && r.revision_id > local.active_revision)
         {
             self.restore_locked(store).await?;
         }
         let status = self.status();
         if status.pinned {
+            // A pinned incompatible revision may only be changed by an
+            // explicit rollback/unpin (never by the directory watcher).
             return Ok(status);
         }
         let outcome = async {
             let files = self.read_dir().await?;
             let content_hash = hash(&files);
-            if content_hash == status.content_hash {
+            if content_hash == status.content_hash
+                && self
+                    .catalogue_valid
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
                 self.state.lock().expect("status").last_error = None;
                 *self.failed_hash.lock().expect("failed hash") = None;
                 return Ok(self.status());
+            }
+            if content_hash == status.content_hash
+                && status.active_revision > 0
+                && status.last_error.is_some()
+            {
+                return Err(status.last_error.clone().expect("invalid catalogue error"));
             }
             if self.failed_hash.lock().expect("failed hash").as_deref()
                 == Some(content_hash.as_str())
@@ -735,13 +883,31 @@ impl ScopeRuleRouter {
                 // keep the recorded error instead of recompiling per tick.
                 return Ok(self.status());
             }
+            let examined_policy = self.policy();
             match self.publish(store, files, false).await {
                 Ok(published) => {
                     *self.failed_hash.lock().expect("failed hash") = None;
                     Ok(published)
                 }
                 Err(e) => {
-                    *self.failed_hash.lock().expect("failed hash") = Some(content_hash);
+                    // A concurrent publication or transient store failure is not
+                    // evidence that identical source can never compile.
+                    let _policy = self.policy.read().expect("policy");
+                    if examined_policy.is_current()
+                        && matches!(
+                            e.kind.as_str(),
+                            "spec"
+                                | "duplicate_id"
+                                | "preset"
+                                | "limit"
+                                | "djs"
+                                | "permission"
+                                | "subscription"
+                                | "feature"
+                        )
+                    {
+                        *self.failed_hash.lock().expect("failed hash") = Some(content_hash);
+                    }
                     Err(e)
                 }
             }
@@ -827,14 +993,21 @@ impl ScopeRuleRouter {
     ) -> Result<Vec<(String, CommitOutcome)>, StoreError> {
         let _slot = self
             .capacity
-            .try_acquire()
-            .map_err(|_| StoreError::System("scope busy".into()))?;
+            .acquire()
+            .await
+            .map_err(|_| StoreError::System("scope unavailable".into()))?;
         let policy = self.policy();
         let (bot, chat) = (policy.bot_id, policy.chat_id);
         if snapshot.scope != (bot, chat)
             || (event.bot_id, event.chat_id) != (bot, chat)
-            || !policy.enabled
-            || !policy.admin_confirmed
+            || !policy.authorized()
+            || !snapshot
+                .bound_policy
+                .as_ref()
+                .is_some_and(ScopePolicy::is_current)
+            || !self
+                .catalogue_valid
+                .load(std::sync::atomic::Ordering::Acquire)
             || snapshot.revision_id == 0
             || event.actor.as_deref() == Some(&bot.to_string())
         {
@@ -860,10 +1033,9 @@ impl ScopeRuleRouter {
             );
         }
         let mut results = Vec::new();
-        let mut conflict_exhausted = false;
         let command = event.command_text();
         let candidates = snapshot.candidates(&event, &command);
-        if event.event_kind == "message.created"
+        let flood_recorded = if event.event_kind == "message.created"
             && event.actor_is_admin != Some(true)
             && candidates
                 .iter()
@@ -873,7 +1045,10 @@ impl ScopeRuleRouter {
             store
                 .record_flood_message(bot, chat, actor, id, event.occurred_at)
                 .await?;
-        }
+            true
+        } else {
+            false
+        };
         for entry in candidates {
             if event.event_kind == "timer.fired" && event.timer_rule_id.as_ref() != Some(&entry.id)
             {
@@ -881,15 +1056,18 @@ impl ScopeRuleRouter {
             }
             let start = std::time::Instant::now();
             if let Program::Native(preset) = &entry.program {
-                let current = self.policy();
-                if !entry.allowed(&current) || current.responsible_admin != policy.responsible_admin
-                {
+                if !entry.allowed(&policy) {
                     continue;
                 }
-                let outcome = preset.run(store, &current, rev, &event).await?;
+                let outcome = preset
+                    .run_with_recorded_flood(store, &policy, rev, &event, flood_recorded)
+                    .await?;
                 let status = match &outcome {
                     CommitOutcome::Committed { .. } => "committed",
                     CommitOutcome::Duplicate => "miss_or_duplicate",
+                    CommitOutcome::Rejected(PlanRejection::ConflictExhausted { .. }) => {
+                        "conflict_exhausted"
+                    }
                     CommitOutcome::Rejected(_) => "rejected",
                     CommitOutcome::SkippedAfterStop { .. } => "stopped",
                 };
@@ -909,6 +1087,9 @@ impl ScopeRuleRouter {
                         },
                     )
                     .await?;
+                if status == "conflict_exhausted" {
+                    return Err(StoreError::Conflict);
+                }
                 if outcome != CommitOutcome::Duplicate {
                     results.push((entry.id.clone(), outcome));
                 }
@@ -920,14 +1101,12 @@ impl ScopeRuleRouter {
             let mut attempts = 0;
             let (outcome, eval) = loop {
                 attempts += 1;
-                let before = self.policy();
-                let eval = if entry.allowed(&before) {
-                    entry.evaluate(&event, &command, store, &before).await?
+                let eval = if entry.allowed(&policy) {
+                    entry.evaluate(&event, &command, store, &policy).await?
                 } else {
                     Evaluation::failed("denied")
                 };
-                let now = self.policy();
-                if !entry.allowed(&now) || now.responsible_admin != policy.responsible_admin {
+                if !entry.allowed(&policy) {
                     break (
                         CommitOutcome::Rejected(PlanRejection::DisabledOrUnconfirmed),
                         eval,
@@ -946,7 +1125,7 @@ impl ScopeRuleRouter {
                     );
                 }
                 let request = CommitRequest {
-                    policy: &now,
+                    policy: &policy,
                     revision_id: rev,
                     event_id: &event.event_id,
                     rule_id: &entry.id,
@@ -986,7 +1165,9 @@ impl ScopeRuleRouter {
             store.append_audit(bot,chat,&AuditEntry{event_id:event.event_id.clone(),rule_id:entry.id.clone(),revision_id:rev,outcome:status.into(),reason:eval.error.map(str::to_owned),trace_json:serde_json::json!({"nodes":eval.trace,"effects":effects,"attempts":attempts}),fuel_used:eval.fuel,duration_us:Some(start.elapsed().as_micros() as i64)}).await?;
             let stop = status == "stopped" || (entry.flow == Flow::Stop && status == "committed");
             if status == "conflict_exhausted" {
-                conflict_exhausted = true;
+                // No later rule may pass an unresolved earlier stop candidate.
+                // Retain running progress and force a retry of the same event.
+                return Err(StoreError::Conflict);
             }
             if status != "miss" {
                 results.push((entry.id.clone(), outcome));
@@ -998,11 +1179,9 @@ impl ScopeRuleRouter {
         // A conflict-exhausted rule did not commit: leave the event progress
         // `running` so a redelivery can redo it (per-rule dedup protects
         // rules that did commit). Closing it would silently lose the tail.
-        if !conflict_exhausted {
-            store
-                .mark_event_completed(bot, chat, &event.event_id, rev)
-                .await?;
-        }
+        store
+            .mark_event_completed(bot, chat, &event.event_id, rev)
+            .await?;
         Ok(results)
     }
     /// A preview owns its state. Key names are qualified by stable rule id.
@@ -1125,7 +1304,7 @@ async fn declarative(
 }
 impl Entry {
     fn allowed(&self, policy: &ScopePolicy) -> bool {
-        policy.authorized() && self.needs.is_subset(&policy.grants)
+        policy.authorized() && self.needs.iter().all(|grant| policy.allows(*grant))
     }
     async fn evaluate(
         &self,
@@ -1151,10 +1330,16 @@ impl Entry {
                 }
                 let mut state = BTreeMap::new();
                 for template in &inputs.keys {
+                    if !self.allowed(_policy) {
+                        return Ok(Evaluation::failed("denied"));
+                    }
                     if let Ok(key) = super::registry::resolve_key(e, template) {
                         let observed = store
                             .read_state(e.bot_id, e.chat_id, &self.id, &key)
                             .await?;
+                        if !self.allowed(_policy) {
+                            return Ok(Evaluation::failed("denied"));
+                        }
                         state.insert(key, (observed.value, observed.version));
                     }
                 }
@@ -1163,12 +1348,18 @@ impl Entry {
                     ..Default::default()
                 };
                 if inputs.flood {
+                    if !self.allowed(_policy) {
+                        return Ok(Evaluation::failed("denied"));
+                    }
                     let Some(actor) = &e.actor else {
                         return Ok(Evaluation::default());
                     };
                     context.flood_count_24h = store
                         .flood_count_24h(e.bot_id, e.chat_id, actor, e.occurred_at)
                         .await?;
+                    if !self.allowed(_policy) {
+                        return Ok(Evaluation::failed("denied"));
+                    }
                 }
                 Ok(declarative(rule, e, &context).await)
             }
@@ -1184,6 +1375,7 @@ impl Entry {
                         fuel: Some(output.fuel_used as i64),
                         error: None,
                     }),
+                    Err(djs::TriggerRunError::VmBusy) => Err(StoreError::Conflict),
                     Err(djs::TriggerRunError::Storage) => {
                         Err(StoreError::System("host read failed".into()))
                     }
@@ -1191,5 +1383,51 @@ impl Entry {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::super::store::SqliteRuleStore;
+    use super::*;
+    #[tokio::test]
+    async fn review_watcher_cannot_overwrite_external_pin() {
+        let d = tempfile::tempdir().unwrap();
+        let db = SqliteRuleStore::in_memory().await.unwrap();
+        let mut p = ScopePolicy::new(9, -991, "17");
+        p.reconfirm_admin("17");
+        let watcher = ScopeRuleRouter::new(p.clone(), d.path());
+        let operator = ScopeRuleRouter::new(p, d.path());
+        assert_eq!(watcher.reload(&db).await.unwrap().active_revision, 1);
+        operator.restore(&db).await.unwrap();
+        let observed = watcher.read_dir().await.unwrap();
+        let barrier = tokio::sync::Barrier::new(2);
+        let (stale, pinned) = tokio::join!(
+            async {
+                barrier.wait().await;
+                // Operator completes first; watcher still holds revision 1.
+                while db
+                    .load_active_revision(9, -991)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .revision_id
+                    == 1
+                {
+                    tokio::task::yield_now().await;
+                }
+                watcher.publish(&db, observed, false).await
+            },
+            async {
+                barrier.wait().await;
+                operator.rollback_to(&db, 1).await.unwrap()
+            }
+        );
+        assert_eq!(pinned.active_revision, 2);
+        assert!(pinned.pinned);
+        assert_eq!(stale.unwrap_err().kind, "revision_conflict");
+        let current = db.load_active_revision(9, -991).await.unwrap().unwrap();
+        assert_eq!((current.revision_id, current.is_pinned), (2, true));
+        assert!(watcher.reload(&db).await.unwrap().pinned);
     }
 }
