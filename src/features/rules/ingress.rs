@@ -179,6 +179,89 @@ pub(super) fn timer_event(timer: &super::store::DueTimer, now: i64) -> Normalize
     }
 }
 
+// Keep admission and the currently owned event distinct: closing the
+// receiver stops new sends, but must not drop an in-flight event or the
+// already accepted FIFO. WorkerSupervisor still owns the shutdown deadline.
+async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|requested| *requested).await;
+}
+
+async fn run_ordered_queue<T, Process, Processing>(
+    mut rx: tokio::sync::mpsc::Receiver<T>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut process: Process,
+) where
+    Process: FnMut(T) -> Processing,
+    Processing: std::future::Future<Output = ()>,
+{
+    let mut draining = false;
+    loop {
+        let next = if draining {
+            rx.recv().await
+        } else {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => {
+                    rx.close();
+                    draining = true;
+                    rx.recv().await
+                }
+                next = rx.recv() => next,
+            }
+        };
+        let Some(event) = next else {
+            // As before, a closed ingress while running is not a request
+            // to stop the other scope services.
+            if !draining {
+                wait_for_shutdown(&mut shutdown).await;
+            }
+            return;
+        };
+        let current = process(event);
+        tokio::pin!(current);
+        if draining {
+            current.await;
+        } else {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => {
+                    rx.close();
+                    draining = true;
+                    current.await;
+                }
+                _ = &mut current => {}
+            }
+        }
+    }
+}
+
+async fn run_scope_worker<T, Process, Processing>(
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    rx: tokio::sync::mpsc::Receiver<T>,
+    process: Process,
+    watcher: impl std::future::Future<Output = ()>,
+    timers: impl std::future::Future<Output = ()>,
+) where
+    Process: FnMut(T) -> Processing,
+    Processing: std::future::Future<Output = ()>,
+{
+    let mut stop = shutdown.clone();
+    let queue = run_ordered_queue(rx, shutdown, process);
+    tokio::pin!(queue);
+    let drain = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut stop) => true,
+        _ = &mut queue => false,
+        _ = watcher => false,
+        _ = timers => false,
+    };
+    if drain {
+        // The watcher/timer futures have been cancelled. Retain the same
+        // queue future, including any in-flight processing or retry.
+        queue.await;
+    }
+}
+
 pub async fn attach(
     handler: Handler,
     workers: &mut WorkerSupervisor,
@@ -229,58 +312,95 @@ pub async fn attach(
         if router.startup_load(&db).await.is_err() {
             tracing::warn!("no active rules for scope");
         }
-        let (tx, mut rx) =
+        let (tx, rx) =
             tokio::sync::mpsc::channel::<(Arc<super::loader::LoadedRevision>, NormalizedEvent)>(32);
         scopes.insert(chat, (router.clone(), tx));
         reconcilers.push((chat, binding.directory.clone(), router.clone()));
-        workers.spawn(WorkerId::Rules,move|mut shutdown|async move{
-            let timers=async {
-                let mut tick=tokio::time::interval(Duration::from_secs(1));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop{
+        workers.spawn(WorkerId::Rules, move |shutdown| async move {
+            let timers = async {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
                     tick.tick().await;
-                    if !router.policy().enabled {continue;}
-                    let now=chrono::Utc::now().timestamp();
-                    let Ok(due)=db.due_timers(bot,chat,now,128).await else{tracing::warn!("rule timers unavailable");continue;};
-                    for timer in due.into_iter().filter(|t|t.bot_id==bot && t.chat_id==chat){
-                        if timer.rule_id=="game" {
+                    if !router.policy().enabled {
+                        continue;
+                    }
+                    let now = chrono::Utc::now().timestamp();
+                    let Ok(due) = db.due_timers(bot, chat, now, 128).await else {
+                        tracing::warn!("rule timers unavailable");
+                        continue;
+                    };
+                    for timer in due
+                        .into_iter()
+                        .filter(|t| t.bot_id == bot && t.chat_id == chat)
+                    {
+                        if timer.rule_id == "game" {
                             // The game preset owns its payload shape and
                             // deletion grant; generic dispatch below would
                             // not construct its violation event identically.
                             if router.policy().allows(Grant::Delete)
-                                && super::scenarios::fire_game_timer(&db,&router.policy(),&timer,now).await.is_err(){tracing::warn!("rule timer failed");}
+                                && super::scenarios::fire_game_timer(
+                                    &db,
+                                    &router.policy(),
+                                    &timer,
+                                    now,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!("rule timer failed");
+                            }
                         } else {
                             // Generic timer.fired rules (JSON/TS) execute
                             // through the pinned snapshot like any event;
                             // the commit path CASes pending->fired.
-                            let event=timer_event(&timer,now);
-                            let snapshot=router.pin_snapshot().await;
-                            if router.execute_snapshot(&db,snapshot,event).await.is_err(){tracing::warn!("rule timer failed");}
+                            let event = timer_event(&timer, now);
+                            let snapshot = router.pin_snapshot().await;
+                            if router.execute_snapshot(&db, snapshot, event).await.is_err() {
+                                tracing::warn!("rule timer failed");
+                            }
                         }
                     }
                 }
             };
-            let process=async {
-                while let Some((snapshot,event))=rx.recv().await {
-                    // The ordered head remains owned until completion or explicit
-                    // policy revocation. This is backpressure, not durable ingress:
-                    // process shutdown/crash still requires a pre-ACK inbox hook.
-                    let mut backoff = Duration::from_millis(100);
-                    loop {
-                        if !router.policy().authorized() {break;}
-                        let mut attempt_event = event.clone();
-                        let result = match db.event_facts(&mut attempt_event).await {
-                            Ok(()) => router.execute_snapshot(&db,snapshot.clone(),attempt_event).await.map(|_| ()),
-                            Err(e) => Err(e),
-                        };
-                        if result.is_ok() {break;}
-                        tracing::warn!("rule event failed; retaining ordered head for retry");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(5));
+            let event_router = &router;
+            let event_db = &db;
+            let process = move |(snapshot, event): (
+                Arc<super::loader::LoadedRevision>,
+                NormalizedEvent,
+            )| async move {
+                // The ordered head remains owned until completion or explicit
+                // policy revocation. This is backpressure and bounded graceful
+                // draining, not durable ingress across process crashes.
+                let mut backoff = Duration::from_millis(100);
+                loop {
+                    if !event_router.policy().authorized() {
+                        break;
                     }
+                    let mut attempt_event = event.clone();
+                    let result = match event_db.event_facts(&mut attempt_event).await {
+                        Ok(()) => event_router
+                            .execute_snapshot(event_db, snapshot.clone(), attempt_event)
+                            .await
+                            .map(|_| ()),
+                        Err(e) => Err(e),
+                    };
+                    if result.is_ok() {
+                        break;
+                    }
+                    tracing::warn!("rule event failed; retaining ordered head for retry");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
                 }
-                std::future::pending::<()>().await
             };
-            tokio::select!{_=shutdown.changed()=>{},_=router.watch(&db,Duration::from_secs(5))=>{},_=process=>{},_=timers=>{}}
+            run_scope_worker(
+                shutdown,
+                rx,
+                process,
+                router.watch(&db, Duration::from_secs(5)),
+                timers,
+            )
+            .await;
         });
     }
     if scopes.is_empty() {
@@ -410,5 +530,118 @@ mod timer_event_tests {
             event.topic_id.is_none() && event.target.is_none() && event.message_author.is_none()
         );
         assert!(event.text.is_none() && event.caption.is_none() && event.revision.is_none());
+    }
+}
+
+#[cfg(test)]
+mod scope_worker_tests {
+    use super::*;
+    use std::future::pending;
+    use tokio::sync::{Notify, mpsc, watch};
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_shutdown_drains_active_and_buffered_events() {
+        let (tx, rx) = mpsc::channel(2);
+        let (stop, shutdown) = watch::channel(false);
+        let (starts, mut started) = mpsc::unbounded_channel();
+        let (ends, mut ended) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let release_worker = release.clone();
+        let worker = tokio::spawn(run_scope_worker(
+            shutdown,
+            rx,
+            move |id| {
+                let starts = starts.clone();
+                let ends = ends.clone();
+                let release = release_worker.clone();
+                async move {
+                    starts.send(id).unwrap();
+                    if id == 1 {
+                        release.notified().await;
+                    }
+                    ends.send(id).unwrap();
+                }
+            },
+            pending(),
+            pending(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tx.send(1).await.unwrap();
+            assert_eq!(started.recv().await, Some(1));
+            tx.send(2).await.unwrap();
+            tx.send(3).await.unwrap();
+            stop.send_replace(true);
+
+            // The currently owned event is still waiting: admission closes
+            // now, not only after that event eventually completes.
+            tx.closed().await;
+            assert!(tx.send(4).await.is_err());
+            assert!(ended.try_recv().is_err());
+            assert!(!worker.is_finished());
+
+            release.notify_one();
+            assert_eq!(started.recv().await, Some(2));
+            assert_eq!(started.recv().await, Some(3));
+            assert_eq!(ended.recv().await, Some(1));
+            assert_eq!(ended.recv().await, Some(2));
+            assert_eq!(ended.recv().await, Some(3));
+            worker.await.unwrap();
+            assert_eq!(started.recv().await, None);
+            assert_eq!(ended.recv().await, None);
+        })
+        .await
+        .expect("graceful drain must complete without waiting for sender drop");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_shutdown_with_idle_queue_and_live_sender() {
+        let (tx, rx) = mpsc::channel::<i64>(1);
+        let (stop, shutdown) = watch::channel(false);
+        let worker = tokio::spawn(run_scope_worker(
+            shutdown,
+            rx,
+            |_| async { panic!("empty queue cannot execute an event") },
+            pending(),
+            pending(),
+        ));
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("idle shutdown must not wait for sender drop")
+            .unwrap();
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn graceful_shutdown_stalled_head_remains_supervisor_bounded() {
+        let (tx, rx) = mpsc::channel(1);
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut workers = WorkerSupervisor::new();
+        workers.spawn(WorkerId::Rules, move |shutdown| {
+            run_scope_worker(
+                shutdown,
+                rx,
+                move |id| {
+                    let started_tx = started_tx.clone();
+                    async move {
+                        started_tx.send(id).unwrap();
+                        pending::<()>().await;
+                    }
+                },
+                pending(),
+                pending(),
+            )
+        });
+        tx.send(1).await.unwrap();
+        assert_eq!(started_rx.recv().await, Some(1));
+        tx.send(2).await.unwrap();
+        let started_at = tokio::time::Instant::now();
+        workers.shutdown_and_drain().await;
+        let elapsed = started_at.elapsed();
+        let deadline = crate::features::jobs::worker::WORKER_DRAIN_TIMEOUT;
+        assert!(elapsed >= deadline && elapsed < deadline + Duration::from_secs(1));
+        assert!(tx.is_closed());
+        assert_eq!(started_rx.recv().await, None);
     }
 }

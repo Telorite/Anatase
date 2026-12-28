@@ -463,6 +463,9 @@ jobs:
               "features::rules::tests::review_vm_capacity_redelivery",
               "features::rules::tests::review_flow_stop_conflict_retries_same_revision_before_tail",
               "features::rules::tests::atomic_reload_recovery_redelivery_and_rollback",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_drains_active_and_buffered_events",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_with_idle_queue_and_live_sender",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_stalled_head_remains_supervisor_bounded",
               "features::rules::tests::scripts::three_pairs_match_plans_state_and_transport",
           }
           if len(names) != len(set(names)) or not required.issubset(names):
