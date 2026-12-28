@@ -179,38 +179,6 @@ pub(super) fn timer_event(timer: &super::store::DueTimer, now: i64) -> Normalize
     }
 }
 
-#[cfg(test)]
-mod timer_event_tests {
-    use super::super::store::DueTimer;
-    use super::*;
-
-    #[test]
-    fn generic_timer_has_no_message_or_actor_identity() {
-        let timer = DueTimer {
-            bot_id: 9,
-            chat_id: -1,
-            rule_id: "synthetic".into(),
-            job_key: "job".into(),
-            generation: 3,
-            rule_revision: 10,
-            due_at: 20,
-            payload: serde_json::json!({}),
-        };
-        let event = timer_event(&timer, 21);
-        assert_eq!(event.event_id, "timer:synthetic:job:3");
-        assert_eq!((event.occurred_at, event.received_at), (20, 21));
-        assert_eq!(event.timer_generation, Some(3));
-        assert_eq!(event.timer_job_key.as_deref(), Some("job"));
-        assert_eq!(event.timer_rule_id.as_deref(), Some("synthetic"));
-        assert_eq!((event.message_id, event.reply_message_id), (None, None));
-        assert!(event.actor.is_none() && event.actor_is_admin.is_none());
-        assert!(
-            event.topic_id.is_none() && event.target.is_none() && event.message_author.is_none()
-        );
-        assert!(event.text.is_none() && event.caption.is_none() && event.revision.is_none());
-    }
-}
-
 pub async fn attach(
     handler: Handler,
     workers: &mut WorkerSupervisor,
@@ -411,4 +379,36 @@ pub async fn attach(
         }
     })
     .chain(handler)
+}
+
+#[cfg(test)]
+mod timer_event_tests {
+    use super::super::store::DueTimer;
+    use super::*;
+
+    #[test]
+    fn generic_timer_has_no_message_or_actor_identity() {
+        let timer = DueTimer {
+            bot_id: 9,
+            chat_id: -1,
+            rule_id: "synthetic".into(),
+            job_key: "job".into(),
+            generation: 3,
+            rule_revision: 10,
+            due_at: 20,
+            payload: serde_json::json!({}),
+        };
+        let event = timer_event(&timer, 21);
+        assert_eq!(event.event_id, "timer:synthetic:job:3");
+        assert_eq!((event.occurred_at, event.received_at), (20, 21));
+        assert_eq!(event.timer_generation, Some(3));
+        assert_eq!(event.timer_job_key.as_deref(), Some("job"));
+        assert_eq!(event.timer_rule_id.as_deref(), Some("synthetic"));
+        assert_eq!((event.message_id, event.reply_message_id), (None, None));
+        assert!(event.actor.is_none() && event.actor_is_admin.is_none());
+        assert!(
+            event.topic_id.is_none() && event.target.is_none() && event.message_author.is_none()
+        );
+        assert!(event.text.is_none() && event.caption.is_none() && event.revision.is_none());
+    }
 }

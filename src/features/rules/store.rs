@@ -365,6 +365,10 @@ pub trait RuleStore: Send + Sync {
 
     /// Publish only if the active predecessor still matches, in the same
     /// write transaction as cancellation and replacement of the revision.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Preserve the public RuleStore CAS signature; explicit predecessor and replacement fields are one atomic operation."
+    )]
     async fn save_revision_if_current(
         &self,
         bot_id: i64,
@@ -1552,18 +1556,17 @@ impl RuleStore for SqliteRuleStore {
 
     async fn commit_plan(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError> {
         #[cfg(test)]
-        if let Some((rule, remaining)) = &self.fail_rule_commits {
-            if req.rule_id == rule
-                && remaining
-                    .try_update(
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                        |n| n.checked_sub(1),
-                    )
-                    .is_ok()
-            {
-                return Err(StoreError::Conflict);
-            }
+        if let Some((rule, remaining)) = &self.fail_rule_commits
+            && req.rule_id == rule
+            && remaining
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok()
+        {
+            return Err(StoreError::Conflict);
         }
         let bot_id = req.policy.bot_id;
         let chat_id = req.policy.chat_id;

@@ -485,7 +485,7 @@ async fn rate_limit_backoff_is_clamped_and_bounded() {
         kind: DeliveryErrorKind::RateLimited,
         retry_after_seconds: Some(999_999),
     };
-    mock.force_next(DeliveryEffect::Rejected(failure.clone()));
+    mock.force_next(DeliveryEffect::Rejected(failure));
     let stats = drain_outbox(&db, &mock, |_, _| Some(p.clone()), 100, 10)
         .await
         .unwrap();
@@ -496,7 +496,7 @@ async fn rate_limit_backoff_is_clamped_and_bounded() {
     // Repeated rate limiting dead-letters after the attempt budget.
     let mut now = 100 + 3600;
     for _ in 0..10 {
-        mock.force_next(DeliveryEffect::Rejected(failure.clone()));
+        mock.force_next(DeliveryEffect::Rejected(failure));
         drain_outbox(&db, &mock, |_, _| Some(p.clone()), now, 10)
             .await
             .unwrap();
