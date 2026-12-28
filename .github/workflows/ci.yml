@@ -386,7 +386,6 @@ jobs:
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       RUST_MIN_STACK: "8388608"
-      RULES_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/anatase_rules_synthetic
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -440,6 +439,8 @@ jobs:
           cargo check --locked --no-default-features --features rules-turso --lib --bin rulesctl
 
       - name: Execute every opt-in rules test, including isolated database and VM tests
+        env:
+          RULES_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/anatase_rules_synthetic
         shell: bash
         run: |
           set -euo pipefail
