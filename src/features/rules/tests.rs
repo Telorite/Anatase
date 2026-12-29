@@ -778,6 +778,148 @@ mod scripts {
         .clone()
     }
 
+    // This exercises the rule store after a simulated durable pin. It does
+    // not assert that the current polling dispatcher owns a pre-ACK receipt.
+    #[cfg(feature = "rules-turso")]
+    #[tokio::test]
+    async fn wire_replay_keeps_pinned_djs_revision_after_turso_reopen() {
+        use super::super::store_turso::TursoRuleStore;
+
+        let rules = dir();
+        let storage = dir();
+        let db_path = storage.path().join("wire-replay.db");
+        let db_path = db_path.to_str().unwrap();
+        let source = rules.path().join("wire.trigger.ts");
+        let program = "register({id:'wire-replay',on:'message.created',needs:['reply']},async(e: Message)=>{return [['reply','old']]})";
+        fs::write(&source, program).unwrap();
+        let make_router =
+            || ScopeRuleRouter::new(policy(9, -1), rules.path()).with_engine(engine());
+
+        let raw = |update_id: u32, message_id: u32| -> Value {
+            let update: teloxide::types::Update = serde_json::from_value(json!({
+                "update_id": update_id,
+                "message": {
+                    "message_id": message_id,
+                    "chat": {"id": -1,"type": "supergroup","title": "Synthetic"},
+                    "from": {"id": 44,"is_bot": false,"first_name": "Synthetic"},
+                    "date": 1700000000,
+                    "text": "wire replay"
+                }
+            }))
+            .unwrap();
+            serde_json::to_value(update).unwrap()
+        };
+        let normalize = |payload: &Value, received| {
+            let update = serde_json::from_value(payload.clone()).unwrap();
+            super::super::ingress::normalize(&update, 9, received).unwrap()
+        };
+        let payload = raw(1001, 55);
+        let accepted_at = 1700000010;
+        let before = normalize(&payload, accepted_at);
+        assert_eq!(before.event_id, "1001", "wire update identity");
+        assert_eq!(before.occurred_at, 1700000000);
+        assert_eq!(before.actor.as_deref(), Some("44"));
+
+        // Persist only the revision pin, not a plan or side effect. The
+        // real ingress owner will have to store this accepted payload and
+        // receipt timestamp before advancing the Telegram offset.
+        {
+            let db = TursoRuleStore::open(db_path).await.unwrap();
+            let router = make_router();
+            assert_eq!(router.startup_load(&db).await.unwrap().active_revision, 1);
+            assert_eq!(db.pin_event(9, -1, "1001", 1).await.unwrap(), (1, false));
+            assert!(db.pending_outbox(1700000100, 10).await.unwrap().is_empty());
+            let (audit, delivery) = db.diagnostics(9, -1, "1001").await.unwrap();
+            assert!(
+                audit.is_empty() && delivery.is_empty(),
+                "pin alone must not execute a rule"
+            );
+
+            fs::write(&source, program.replace("'old'", "'new'")).unwrap();
+            assert_eq!(router.reload(&db).await.unwrap().active_revision, 2);
+        }
+
+        let (rows, old_audit, new_audit) = {
+            let db = TursoRuleStore::open(db_path).await.unwrap();
+            let router = make_router();
+            assert_eq!(router.startup_load(&db).await.unwrap().active_revision, 2);
+            let restored = normalize(&payload, accepted_at);
+            assert_eq!(restored, before, "same accepted payload and receipt clock");
+            let redelivered = normalize(&payload, accepted_at + 100);
+            assert_eq!(
+                redelivered.event_id, "1001",
+                "later arrival cannot change the event key"
+            );
+            assert_eq!(redelivered.occurred_at, before.occurred_at);
+            assert_eq!(db.pin_event(9, -1, "1001", 2).await.unwrap(), (1, false));
+
+            let outcome = router.dispatch_event(&db, restored).await.unwrap();
+            assert_eq!(outcome.len(), 1);
+            assert!(matches!(&outcome[0].1, CommitOutcome::Committed { .. }));
+            let old = db.pending_outbox(1700000200, 10).await.unwrap();
+            assert_eq!(old.len(), 1);
+            assert_eq!(old[0].event_id, "1001");
+            assert_eq!(old[0].revision_id, 1);
+            assert_eq!(old[0].action, RuleAction::Reply { text: "old".into() });
+            let (old_audit, delivery) = db.diagnostics(9, -1, "1001").await.unwrap();
+            assert_eq!(old_audit.len(), 1);
+            assert_eq!(old_audit[0].outcome, "committed");
+            assert_eq!(old_audit[0].revision_id, 1);
+            assert_eq!(delivery.len(), 1);
+            assert_eq!(delivery[0].status, "pending");
+            assert_eq!(delivery[0].attempts, 0);
+
+            assert!(
+                router
+                    .dispatch_event(&db, redelivered)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(db.pending_outbox(1700000200, 10).await.unwrap(), old);
+            assert_eq!(
+                db.diagnostics(9, -1, "1001").await.unwrap().0,
+                old_audit,
+                "redelivery must not evaluate/audit a completed event again"
+            );
+
+            let latest = normalize(&raw(1002, 56), accepted_at + 101);
+            assert_eq!(latest.event_id, "1002");
+            assert_eq!(router.dispatch_event(&db, latest).await.unwrap().len(), 1);
+            let rows = db.pending_outbox(1700000200, 10).await.unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0], old[0]);
+            assert_eq!(rows[1].event_id, "1002");
+            assert_eq!(rows[1].revision_id, 2);
+            assert_eq!(rows[1].action, RuleAction::Reply { text: "new".into() });
+            assert_ne!(rows[0].idempotency_key, rows[1].idempotency_key);
+            let (new_audit, new_delivery) = db.diagnostics(9, -1, "1002").await.unwrap();
+            assert_eq!(new_audit.len(), 1);
+            assert_eq!(new_audit[0].revision_id, 2);
+            assert_eq!(new_audit[0].outcome, "committed");
+            assert_eq!(new_delivery.len(), 1);
+            assert_eq!(new_delivery[0].status, "pending");
+            assert_eq!(new_delivery[0].attempts, 0);
+            (rows, old_audit, new_audit)
+        };
+        let db = TursoRuleStore::open(db_path).await.unwrap();
+        assert_eq!(db.pin_event(9, -1, "1001", 2).await.unwrap(), (1, true));
+        assert_eq!(db.pin_event(9, -1, "1002", 2).await.unwrap(), (2, true));
+        let router = make_router();
+        assert_eq!(router.startup_load(&db).await.unwrap().active_revision, 2);
+        // Actual post-reopen no-op: a terminal status observation by itself
+        // is not proof that the dispatch path suppresses evaluation.
+        for replay in [
+            normalize(&payload, accepted_at),
+            normalize(&raw(1002, 56), accepted_at + 101),
+        ] {
+            assert!(router.dispatch_event(&db, replay).await.unwrap().is_empty());
+        }
+        assert_eq!(db.pending_outbox(1700000200, 10).await.unwrap(), rows);
+        assert_eq!(db.diagnostics(9, -1, "1001").await.unwrap().0, old_audit);
+        assert_eq!(db.diagnostics(9, -1, "1002").await.unwrap().0, new_audit);
+    }
+
     #[tokio::test]
     async fn cancellation_deadline_limits_and_clean_retry() {
         let vm = engine();

@@ -467,6 +467,7 @@ jobs:
               "features::rules::ingress::scope_worker_tests::graceful_shutdown_with_idle_queue_and_live_sender",
               "features::rules::ingress::scope_worker_tests::graceful_shutdown_stalled_head_remains_supervisor_bounded",
               "features::rules::tests::scripts::three_pairs_match_plans_state_and_transport",
+              "features::rules::tests::scripts::wire_replay_keeps_pinned_djs_revision_after_turso_reopen",
           }
           if len(names) != len(set(names)) or not required.issubset(names):
               raise SystemExit(f"missing or duplicate rules inventory: {sorted(required - set(names))}")
