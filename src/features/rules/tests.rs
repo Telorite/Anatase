@@ -592,11 +592,13 @@ async fn pg_transactions() {
     assert_eq!(reaction.message_author.as_deref(), Some("100"));
     storage_contract(&db).await;
     control_plane(&db).await;
+    let receipt = prepare_inbox_consumer_fixture(&pool).await;
     pool.close().await;
     let reopened = sqlx::PgPool::connect(&url).await.unwrap();
     crate::db::verify_migration_journals(&reopened)
         .await
         .unwrap();
+    replay_inbox_consumer_fixture(&reopened, receipt).await;
     let reopened = PgRuleStore::new(reopened);
     assert_eq!(
         reopened.reward_balance(9, -1, "1").await.unwrap()
@@ -607,6 +609,463 @@ async fn pg_transactions() {
         reopened.revision_info(9, -99, 1).await.unwrap()[0].revision_id,
         4
     );
+}
+
+// These test-only constants live in the already mandatory, disposable
+// PostgreSQL rules fixture. No schema, app worker or polling path is changed.
+const INBOX_FIXTURE_BOT: i64 = 711_300_017;
+const INBOX_FIXTURE_CHAT: i64 = -711_300_019;
+const INBOX_FIXTURE_UPDATE: i64 = 3107;
+const INBOX_FIXTURE_EVENT: &str = "3107";
+
+type InboxFixtureReceipt = (Value, chrono::DateTime<chrono::Utc>);
+type PendingRuleReceipt = (i64, String, Value, chrono::DateTime<chrono::Utc>, i64);
+
+// Investigative selector, NOT production replay. It demonstrates that the
+// existing two durable facts can be joined without duplicating raw payload.
+// The real consumer still needs an admitted scope/owner and retention gate.
+async fn fixture_pending_rule_receipts(pool: &sqlx::PgPool) -> Vec<PendingRuleReceipt> {
+    sqlx::query_as(
+        "select i.update_id, i.kind, i.payload, i.received_at, p.revision_id \
+         from public.telegram_update_inbox i \
+         join public.rule_event_progress p on p.bot_id = i.bot_id \
+             and p.event_id = cast(i.update_id as text) \
+         where p.bot_id = $1 and p.chat_id = $2 and p.status = 'running' \
+         order by i.update_id",
+    )
+    .bind(INBOX_FIXTURE_BOT)
+    .bind(INBOX_FIXTURE_CHAT)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn prepare_inbox_consumer_fixture(pool: &sqlx::PgPool) -> InboxFixtureReceipt {
+    use crate::db::inbox::{self, InboxDecision};
+
+    let wire: teloxide::types::Update = serde_json::from_value(json!({
+        "update_id": INBOX_FIXTURE_UPDATE,
+        "message": {
+            "message_id": 55,
+            "chat": {"id": INBOX_FIXTURE_CHAT, "type": "supergroup", "title": "Synthetic"},
+            "from": {"id": 44, "is_bot": false, "first_name": "Synthetic"},
+            "date": 1700000000,
+            "text": "inbox fixture"
+        }
+    }))
+    .unwrap();
+    let payload = serde_json::to_value(wire).unwrap();
+
+    // Deliberately separate current primitives, so no claim of an atomic
+    // acceptance receipt or pre-ACK integration is made by this probe.
+    assert_eq!(
+        inbox::record_update(
+            pool,
+            INBOX_FIXTURE_BOT,
+            INBOX_FIXTURE_UPDATE,
+            "message",
+            payload.clone(),
+        )
+        .await
+        .unwrap(),
+        InboxDecision::Recorded
+    );
+    let (stored, received_at): InboxFixtureReceipt = sqlx::query_as(
+        "select payload, received_at from public.telegram_update_inbox \
+         where bot_id = $1 and update_id = $2",
+    )
+    .bind(INBOX_FIXTURE_BOT)
+    .bind(INBOX_FIXTURE_UPDATE)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, payload);
+
+    let source = dir();
+    let file = source.path().join("all.rule.json");
+    fs::write(&file, RULES).unwrap();
+    let store = PgRuleStore::new(pool.clone());
+    let router = ScopeRuleRouter::new(policy(INBOX_FIXTURE_BOT, INBOX_FIXTURE_CHAT), source.path());
+    assert_eq!(
+        router.startup_load(&store).await.unwrap().active_revision,
+        1
+    );
+    let normalized = super::ingress::normalize(
+        &serde_json::from_value(stored.clone()).unwrap(),
+        INBOX_FIXTURE_BOT,
+        received_at.timestamp(),
+    )
+    .unwrap();
+    assert_eq!(normalized.chat_id, INBOX_FIXTURE_CHAT);
+    assert_eq!(normalized.event_id, INBOX_FIXTURE_EVENT);
+    assert_eq!(normalized.received_at, received_at.timestamp());
+    assert_eq!(normalized.occurred_at, 1700000000);
+    assert_eq!(
+        store
+            .pin_event(
+                INBOX_FIXTURE_BOT,
+                INBOX_FIXTURE_CHAT,
+                INBOX_FIXTURE_EVENT,
+                1
+            )
+            .await
+            .unwrap(),
+        (1, false)
+    );
+
+    fs::write(&file, RULES.replace("цены", "новый тариф")).unwrap();
+    assert_eq!(router.reload(&store).await.unwrap().active_revision, 2);
+
+    let before = inbox::pending_updates(pool, INBOX_FIXTURE_BOT, 10)
+        .await
+        .unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].update_id, INBOX_FIXTURE_UPDATE);
+    assert_eq!(before[0].payload, payload);
+    inbox::mark_done(pool, INBOX_FIXTURE_BOT, INBOX_FIXTURE_UPDATE)
+        .await
+        .unwrap();
+    assert!(
+        inbox::pending_updates(pool, INBOX_FIXTURE_BOT, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fixture_pending_rule_receipts(pool).await,
+        vec![(
+            INBOX_FIXTURE_UPDATE,
+            "message".into(),
+            payload.clone(),
+            received_at,
+            1
+        )]
+    );
+    (payload, received_at)
+}
+
+// Reads only our two synthetic bot IDs. The separate age precondition below
+// checks the entire disposable fixture so global prune never touches other data.
+async fn fixture_inbox_rows(pool: &sqlx::PgPool) -> Vec<(i64, i64)> {
+    sqlx::query_as(
+        "select bot_id, update_id from public.telegram_update_inbox \
+         where bot_id in ($1, $2) order by bot_id, update_id",
+    )
+    .bind(INBOX_FIXTURE_BOT)
+    .bind(INBOX_FIXTURE_BOT + 1)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn fixture_old_prune_candidates(pool: &sqlx::PgPool) -> Vec<(i64, i64)> {
+    sqlx::query_as(
+        "select bot_id, update_id from public.telegram_update_inbox \
+         where (status='done' and processed_at < now() - interval '7 days') \
+         or (status='dead' and received_at < now() - interval '30 days') \
+         order by bot_id, update_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn replay_inbox_consumer_fixture(pool: &sqlx::PgPool, receipt: InboxFixtureReceipt) {
+    use crate::db::inbox::{self, InboxDecision};
+
+    let (payload, received_at) = receipt;
+    let store = PgRuleStore::new(pool.clone());
+    assert_eq!(
+        store
+            .load_active_revision(INBOX_FIXTURE_BOT, INBOX_FIXTURE_CHAT)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision_id,
+        2
+    );
+    let archive: (String, Value, chrono::DateTime<chrono::Utc>, i32) = sqlx::query_as(
+        "select status, payload, received_at, attempts from public.telegram_update_inbox \
+         where bot_id = $1 and update_id = $2",
+    )
+    .bind(INBOX_FIXTURE_BOT)
+    .bind(INBOX_FIXTURE_UPDATE)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(archive, ("done".into(), payload.clone(), received_at, 0));
+    // Reconnected archive owner already considers the base handler terminal,
+    // yet the independent pending rule still uses its original clock/pin.
+    assert_eq!(
+        inbox::record_update(
+            pool,
+            INBOX_FIXTURE_BOT,
+            INBOX_FIXTURE_UPDATE,
+            "message",
+            payload.clone(),
+        )
+        .await
+        .unwrap(),
+        InboxDecision::AlreadyDone
+    );
+    assert!(
+        inbox::pending_updates(pool, INBOX_FIXTURE_BOT, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let expected = vec![(
+        INBOX_FIXTURE_UPDATE,
+        "message".into(),
+        payload.clone(),
+        received_at,
+        1,
+    )];
+    assert_eq!(fixture_pending_rule_receipts(pool).await, expected);
+
+    // A retryable outcome has no terminal receipt. Re-observe rather than
+    // write a fake success. The pin must not advance to the active rev2.
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .pin_event(
+                    INBOX_FIXTURE_BOT,
+                    INBOX_FIXTURE_CHAT,
+                    INBOX_FIXTURE_EVENT,
+                    2
+                )
+                .await
+                .unwrap(),
+            (1, false)
+        );
+        assert_eq!(fixture_pending_rule_receipts(pool).await, expected);
+    }
+    assert_eq!(
+        store
+            .diagnostics(INBOX_FIXTURE_BOT, INBOX_FIXTURE_CHAT, INBOX_FIXTURE_EVENT)
+            .await
+            .unwrap()
+            .0
+            .len(),
+        0
+    );
+
+    // Backdate only the synthetic original archive-done row; it still has
+    // independently pending rule progress and its original receipt clock.
+    sqlx::query(
+        "update public.telegram_update_inbox set processed_at = '2000-01-01T00:00:00Z'::timestamptz \
+         where bot_id=$1 and update_id=$2",
+    )
+    .bind(INBOX_FIXTURE_BOT)
+    .bind(INBOX_FIXTURE_UPDATE)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let other_bot = INBOX_FIXTURE_BOT + 1;
+    let adjacent = INBOX_FIXTURE_UPDATE + 1;
+    let dead_hold = INBOX_FIXTURE_UPDATE + 2;
+    let fresh = INBOX_FIXTURE_UPDATE + 3;
+    let dead_event = dead_hold.to_string();
+    let fresh_event = fresh.to_string();
+    for (bot, update, dead, old) in [
+        (INBOX_FIXTURE_BOT, adjacent, false, true),
+        (other_bot, INBOX_FIXTURE_UPDATE, false, true),
+        (INBOX_FIXTURE_BOT, dead_hold, true, true),
+        (INBOX_FIXTURE_BOT, fresh, false, false),
+    ] {
+        let mut synthetic_payload = payload.clone();
+        synthetic_payload["update_id"] = json!(update);
+        assert_eq!(
+            inbox::record_update(pool, bot, update, "message", synthetic_payload)
+                .await
+                .unwrap(),
+            InboxDecision::Recorded
+        );
+        if dead {
+            for _ in 0..inbox::MAX_INBOX_ATTEMPTS {
+                inbox::record_failure(pool, bot, update, "fixture")
+                    .await
+                    .unwrap();
+            }
+        } else {
+            inbox::mark_done(pool, bot, update).await.unwrap();
+        }
+        if old {
+            sqlx::query(
+                "update public.telegram_update_inbox \
+                 set received_at='2000-01-01T00:00:00Z'::timestamptz, \
+                     processed_at='2000-01-01T00:00:00Z'::timestamptz \
+                 where bot_id=$1 and update_id=$2",
+            )
+            .bind(bot)
+            .bind(update)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    // Halted has no accepted terminal rule-consumer meaning in the current
+    // pin API; retain it conservatively. Fresh completed must survive age.
+    assert_eq!(
+        store
+            .pin_event(INBOX_FIXTURE_BOT, INBOX_FIXTURE_CHAT, &dead_event, 1)
+            .await
+            .unwrap(),
+        (1, false)
+    );
+    let halted = sqlx::query(
+        "update public.rule_event_progress set status='halted' \
+         where bot_id=$1 and chat_id=$2 and event_id=$3",
+    )
+    .bind(INBOX_FIXTURE_BOT)
+    .bind(INBOX_FIXTURE_CHAT)
+    .bind(&dead_event)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(halted.rows_affected(), 1);
+    assert_eq!(
+        store
+            .pin_event(INBOX_FIXTURE_BOT, INBOX_FIXTURE_CHAT, &fresh_event, 1)
+            .await
+            .unwrap(),
+        (1, false)
+    );
+    store
+        .mark_event_completed(INBOX_FIXTURE_BOT, INBOX_FIXTURE_CHAT, &fresh_event, 1)
+        .await
+        .unwrap();
+
+    // Precondition in the validated disposable DB: no other rows are old
+    // enough to be considered by the existing global retention entry point.
+    assert_eq!(
+        fixture_old_prune_candidates(pool).await,
+        vec![
+            (INBOX_FIXTURE_BOT, INBOX_FIXTURE_UPDATE),
+            (INBOX_FIXTURE_BOT, adjacent),
+            (INBOX_FIXTURE_BOT, dead_hold),
+            (other_bot, INBOX_FIXTURE_UPDATE),
+        ]
+    );
+    assert_eq!(
+        inbox::prune_done(pool, 7).await.unwrap(),
+        2,
+        "prune adjacent update and other bot, retain pending and halted original receipts"
+    );
+    assert_eq!(
+        fixture_inbox_rows(pool).await,
+        vec![
+            (INBOX_FIXTURE_BOT, INBOX_FIXTURE_UPDATE),
+            (INBOX_FIXTURE_BOT, dead_hold),
+            (INBOX_FIXTURE_BOT, fresh),
+        ]
+    );
+    assert_eq!(fixture_pending_rule_receipts(pool).await, expected);
+
+    // Explicit terminal completion of this synthetic no-effect consumer.
+    // The test does not execute rules or call a transport.
+    store
+        .mark_event_completed(
+            INBOX_FIXTURE_BOT,
+            INBOX_FIXTURE_CHAT,
+            INBOX_FIXTURE_EVENT,
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(fixture_pending_rule_receipts(pool).await.is_empty());
+    assert_eq!(
+        store
+            .pin_event(
+                INBOX_FIXTURE_BOT,
+                INBOX_FIXTURE_CHAT,
+                INBOX_FIXTURE_EVENT,
+                2
+            )
+            .await
+            .unwrap(),
+        (1, true)
+    );
+    assert_eq!(
+        inbox::record_update(
+            pool,
+            INBOX_FIXTURE_BOT,
+            INBOX_FIXTURE_UPDATE,
+            "message",
+            payload.clone(),
+        )
+        .await
+        .unwrap(),
+        InboxDecision::AlreadyDone
+    );
+    let (stored, observed): InboxFixtureReceipt = sqlx::query_as(
+        "select payload, received_at from public.telegram_update_inbox \
+         where bot_id = $1 and update_id = $2",
+    )
+    .bind(INBOX_FIXTURE_BOT)
+    .bind(INBOX_FIXTURE_UPDATE)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!((stored, observed), (payload, received_at));
+    let (audit, delivery) = store
+        .diagnostics(INBOX_FIXTURE_BOT, INBOX_FIXTURE_CHAT, INBOX_FIXTURE_EVENT)
+        .await
+        .unwrap();
+    assert!(audit.is_empty() && delivery.is_empty());
+
+    // Both old rows are now explicitly complete, so they may be pruned.
+    // The independently young terminal row must remain.
+    store
+        .mark_event_completed(INBOX_FIXTURE_BOT, INBOX_FIXTURE_CHAT, &dead_event, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture_old_prune_candidates(pool).await,
+        vec![
+            (INBOX_FIXTURE_BOT, INBOX_FIXTURE_UPDATE),
+            (INBOX_FIXTURE_BOT, dead_hold)
+        ]
+    );
+    assert_eq!(
+        inbox::prune_done(pool, 7).await.unwrap(),
+        2,
+        "old completed done and dead rows must not be retained forever"
+    );
+    assert_eq!(
+        fixture_inbox_rows(pool).await,
+        vec![(INBOX_FIXTURE_BOT, fresh)]
+    );
+
+    for event in [
+        INBOX_FIXTURE_EVENT,
+        dead_event.as_str(),
+        fresh_event.as_str(),
+    ] {
+        sqlx::query(
+            "delete from public.rule_event_progress where bot_id=$1 and chat_id=$2 and event_id=$3",
+        )
+        .bind(INBOX_FIXTURE_BOT)
+        .bind(INBOX_FIXTURE_CHAT)
+        .bind(event)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("delete from public.rule_revisions where bot_id=$1 and chat_id=$2")
+        .bind(INBOX_FIXTURE_BOT)
+        .bind(INBOX_FIXTURE_CHAT)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("delete from public.telegram_update_inbox where bot_id=$1 and update_id=$2")
+        .bind(INBOX_FIXTURE_BOT)
+        .bind(fresh)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 async fn control_plane(db: &dyn RuleStore) {
