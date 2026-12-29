@@ -347,7 +347,7 @@ pub(super) fn user_or_message_link(
         .filter(|value| !value.is_empty())
         .map(|username| format!("https://t.me/{username}"))
         .unwrap_or_else(|| message_url(chat_id, message_id));
-    Html::link(display_name, url).into_string()
+    Html::user_link(display_name, url).into_string()
 }
 
 fn top_reacted_header(strings: &StatsStrings) -> String {
@@ -774,7 +774,17 @@ mod tests {
         let plain = crate::telegram::service_messages::html_to_plain_text(&report);
         assert_eq!(
             plain,
-            "Кто писал «<слово>»\nА & Б · 5 раз в 2 сообщениях\nДругой · 1 сообщение"
+            "Кто писал «<слово>»\n\u{2068}А & Б\u{2069} · 5 раз в 2 сообщениях\n\u{2068}Другой\u{2069} · 1 сообщение"
+        );
+
+        // A normally mixed-script display name must remain a separate
+        // directional field in both Telegram HTML and rich report text.
+        data.users[0].user.display_name = "שלום Alex".to_string();
+        let mixed =
+            crate::telegram::service_messages::html_to_plain_text(&top_word(&data, &strings));
+        assert_eq!(
+            mixed.lines().nth(1),
+            Some("\u{2068}שלום Alex\u{2069} · 5 раз в 2 сообщениях")
         );
 
         data.users.clear();

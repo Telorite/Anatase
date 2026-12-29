@@ -300,7 +300,7 @@ impl UserPresentation {
             self.display_name.trim()
         };
 
-        Html::link(visible, format!("tg://user?id={}", self.user_id)).into_string()
+        Html::user_link(visible, format!("tg://user?id={}", self.user_id)).into_string()
     }
 
     pub fn badges(&self) -> String {
