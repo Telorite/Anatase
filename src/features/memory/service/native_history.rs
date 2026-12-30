@@ -914,6 +914,55 @@ models=["fixture"]
         assert_eq!(history_rank_cosine(&query, &opposite).unwrap(), -1.0);
     }
 
+    #[test]
+    fn native_history_ordered_f64_reference_boundaries() {
+        use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
+        // Test-only candidate stable numeric profile. The multiplication of
+        // two binary32 components is exact in binary64, even at f32 extremes;
+        // this fixes the accumulation order, not the historical PG result.
+        fn reference(a: &[f32], b: &[f32]) -> (f64, f64) {
+            assert_eq!(a.len(), b.len());
+            let (mut dot, mut aa, mut bb) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for (&x, &y) in a.iter().zip(b) {
+                let x = f64::from(x);
+                let y = f64::from(y);
+                dot += x * y;
+                aa += x * x;
+                bb += y * y;
+            }
+            assert!(aa > 0.0 && bb > 0.0 && dot.is_finite() && aa.is_finite() && bb.is_finite());
+            let cosine = (dot / (aa * bb).sqrt()).clamp(-1.0, 1.0);
+            (dot, 1.0 - (1.0 - cosine))
+        }
+        let mut unit = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
+        unit[0] = 1.0;
+        for value in [f32::MIN_POSITIVE, 1e-30, 1e30, f32::MAX] {
+            let mut parallel = unit.clone();
+            parallel[0] = value;
+            assert_eq!(reference(&unit, &parallel).1, 1.0);
+            parallel[0] = -value;
+            assert_eq!(reference(&unit, &parallel).1, -1.0);
+        }
+        let mut orthogonal = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
+        orthogonal[1] = 1.0;
+        assert_eq!(reference(&unit, &orthogonal).1, 0.0);
+        let alternating = (0..EMBEDDINGGEMMA2_DIMENSIONS)
+            .map(|i| if i % 2 == 0 { 1.0_f32 } else { -1.0 })
+            .collect::<Vec<_>>();
+        let cancellation = (0..EMBEDDINGGEMMA2_DIMENSIONS)
+            .map(|i| [10_000.0_f32, 10_000.0, 1.0, 1.000_1][i % 4])
+            .collect::<Vec<_>>();
+        let (dot, score) = reference(&alternating, &cancellation);
+        // 128 exact groups of 1 - binary32(1.0001), independent literal.
+        assert_eq!(dot, -0.012_802_124_023_437_5);
+        assert!(
+            score < 0.0,
+            "stable reference excludes this row at threshold zero"
+        );
+        // The observed old PG fixture included it. Do not equate that
+        // compiled reduction profile with this reference or relax old parity.
+    }
+
     #[tokio::test]
     async fn native_history_relevant_notes_scope_rank_and_reopen() {
         use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
@@ -1062,6 +1111,44 @@ models=["fixture"]
                     .await
                     .is_err()
             );
+            assert_eq!(bag_native(&reopened).await, malformed_before);
+        }
+
+        // Valid-dimensional non-finite/zero cases must not be rejected just
+        // because a short test vector happened to have malformed shape.
+        let full = |first: &str| {
+            format!(
+                "[{first},{}]",
+                vec!["0"; EMBEDDINGGEMMA2_DIMENSIONS - 1].join(",")
+            )
+        };
+        let overdimension = format!("[{}]", vec!["1"; EMBEDDINGGEMMA2_DIMENSIONS + 1].join(","));
+        let tiny = pgvector_literal(&vector(1e-30, 0.0)).unwrap();
+        let huge = pgvector_literal(&vector(1e30, 0.0)).unwrap();
+        for (stored, expected) in [
+            (full("NaN"), "embedding contains a non-finite value"),
+            (full("inf"), "embedding contains a non-finite value"),
+            (full("-inf"), "embedding contains a non-finite value"),
+            (full("0"), "native history vector has zero norm"),
+            (overdimension, "native history vector dimensions"),
+            (tiny, "native history cosine has invalid accumulation"),
+            (huge, "native history cosine has invalid accumulation"),
+        ] {
+            assert_eq!(
+                c.execute(
+                    "UPDATE post_history_entries SET embedding_gemma2=?1 WHERE id=1",
+                    (stored.as_str(),)
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            let malformed_before = bag_native(&reopened).await;
+            let error = repo
+                .relevant_notes(CHANNEL, MODEL, &query, 1.0, 0.0, 10)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{expected}: {error}");
             assert_eq!(bag_native(&reopened).await, malformed_before);
         }
     }
@@ -1739,6 +1826,46 @@ models=["fixture"]
             v
         }
         let query = basis(1.0, 0.0);
+        // Exact finite inputs, distinct from malformed stored data. Observe
+        // the original PG arithmetic before the strict membership checks;
+        // do not guess what its compiled float32 range behavior is.
+        let tiny = basis(1e-30, 0.0);
+        let huge = basis(1e30, 0.0);
+        for (name, a, b) in [
+            ("unit_tiny", &query, &tiny),
+            ("unit_huge", &query, &huge),
+            ("tiny_tiny", &tiny, &tiny),
+            ("huge_huge", &huge, &huge),
+        ] {
+            let a_text = pgvector_literal(a).unwrap();
+            let b_text = pgvector_literal(b).unwrap();
+            let actual: Result<f64, sqlx::Error> =
+                sqlx::query_scalar("SELECT 1.0 - ($1::vector <=> $2::vector)")
+                    .bind(&a_text)
+                    .bind(&b_text)
+                    .fetch_one(&pool)
+                    .await;
+            match actual {
+                Ok(value) => println!(
+                    "HISTORY_RANK_RANGE backend=pg case={name} score_bits={:016x} finite={}",
+                    value.to_bits(),
+                    value.is_finite()
+                ),
+                Err(error) => println!(
+                    "HISTORY_RANK_RANGE backend=pg case={name} error_code={:?}",
+                    error.as_database_error().and_then(|e| e.code())
+                ),
+            }
+            let native = history_rank_cosine(a, b).unwrap_err();
+            assert!(
+                native
+                    .to_string()
+                    .contains("native history cosine has invalid accumulation"),
+                "{name}: {native}"
+            );
+            println!("HISTORY_RANK_RANGE backend=native case={name} invalid_accumulation=true");
+        }
+
         let alternating = (0..EMBEDDINGGEMMA2_DIMENSIONS)
             .map(|i| if i % 2 == 0 { 1.0_f32 } else { -1.0 })
             .collect::<Vec<_>>();

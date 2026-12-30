@@ -477,3 +477,86 @@ impl TursoReactionRepository {
         Ok(())
     }
 }
+
+/// Decoder coverage on the existing authored ordered relation. Origin and
+/// sequence are stored metadata only; this fixture grants no ownership.
+#[tokio::test]
+async fn ordered_state_reader_live_metadata_and_canonical_errors() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ordered-state-reader.db");
+    let db = turso::Builder::new_local(path.to_str().context("fixture path")?)
+        .build()
+        .await?;
+    let conn = db.connect()?;
+    conn.execute(STATE_DDL, ()).await?;
+    const CHAT: i64 = -1004242;
+    const CLOCK: &str = "2026-01-01 00:00:00.123456+00:00";
+    const CANONICAL: &str = r#"[{"emoji":"👍","type":"emoji"}]"#;
+    const NONCANONICAL: &str = r#"[{"type":"emoji","emoji":"👍"}]"#;
+    // Same chat, message and kind with two independent actor identities.
+    let insert = "INSERT INTO telegram_message_reaction_state
+        (chat_id,message_id,actor_kind,actor_id,event_at,origin,bot_id,source_id,reactions,total_count)
+        VALUES(?1,101,1,?2,?3,1,11,?4,?5,1)";
+    for (actor, seq, clock, payload) in [
+        (7001i64, 42i64, CLOCK, CANONICAL),
+        (7002, 43, CLOCK, CANONICAL),
+        (7003, 44, CLOCK, NONCANONICAL),
+        (7004, 45, "2026-01-01T00:00:00.123456Z", CANONICAL),
+    ] {
+        assert_eq!(
+            conn.execute(insert, (CHAT, actor, clock, seq, payload))
+                .await?,
+            1
+        );
+    }
+    let at = DateTime::parse_from_rfc3339("2026-01-01T00:00:00.123456Z")?.with_timezone(&Utc);
+    for (actor, seq) in [(7001, 42), (7002, 43)] {
+        let row = read_ordered_state_on(&conn, CHAT, 101, 1, actor)
+            .await?
+            .context("live-origin fixture row")?;
+        assert_eq!(
+            (row.at, row.origin, row.bot, row.seq, row.total),
+            (at, 1, 11, seq, 1)
+        );
+        assert_eq!(row.payload, CANONICAL);
+    }
+    assert!(
+        read_ordered_state_on(&conn, CHAT, 101, 1, 7005)
+            .await?
+            .is_none()
+    );
+    // Valid JSON but noncanonical key order is accepted by the table's
+    // JSON/array constraint; the decoder independently rejects it.
+    assert_eq!(
+        read_ordered_state_on(&conn, CHAT, 101, 1, 7003)
+            .await
+            .err()
+            .context("noncanonical JSON must fail decoding")?
+            .to_string(),
+        "noncanonical reaction state"
+    );
+    // T/Z clock is a valid instant but not the canonical storage clock.
+    assert_eq!(
+        read_ordered_state_on(&conn, CHAT, 101, 1, 7004)
+            .await
+            .err()
+            .context("noncanonical timestamp must fail decoding")?
+            .to_string(),
+        "archive timestamp isn't canonical UTC"
+    );
+    // Invalid JSON and non-array JSON are excluded by the authored DDL,
+    // not evidence of reader-level rejection on that qualified layout.
+    for payload in ["{", "{}"] {
+        assert!(
+            conn.execute(insert, (CHAT, 7006i64, CLOCK, 46i64, payload))
+                .await
+                .is_err()
+        );
+        assert!(
+            read_ordered_state_on(&conn, CHAT, 101, 1, 7006)
+                .await?
+                .is_none()
+        );
+    }
+    Ok(())
+}

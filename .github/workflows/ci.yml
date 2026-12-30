@@ -462,6 +462,7 @@ jobs:
           cargo check --locked --no-default-features --features rules-turso --lib --bin rulesctl
 
       - name: Materialize exact generated native79 rules fixture
+        id: native79_fixture
         shell: bash
         run: |
           set -euo pipefail
@@ -523,6 +524,8 @@ jobs:
               "features::rules::store_turso::embedded_connection_tests::clocked_reward_reference_is_enforced_on_each_connection",
               "features::rules::store_turso::embedded_connection_tests::supplied_connection_rule_reads_share_uncommitted_state_and_rollback",
               "features::rules::store_turso::embedded_connection_tests::supplied_connection_rule_reads_match_standalone_after_caller_commit",
+              "features::rules::store_turso::embedded_connection_tests::supplied_connection_rule_reads_reject_malformed_legacy_json",
+              "features::rules::tests::imported_native79_receipt_reader_storage_error_branches",
           }
           if len(names) != len(set(names)) or not required.issubset(names):
               raise SystemExit(f"missing or duplicate rules inventory: {sorted(required - set(names))}")
@@ -632,10 +635,11 @@ jobs:
             python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
 
       - name: Exercise canonical search record projection and ordered reaction reader
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
-          for name in features::search::repo::tests::search_run_storage_projection_preserves_json_shape_and_order features::search::repo::tests::search_run_storage_projection_preserves_null_and_latency_boundaries; do
+          for name in features::search::repo::tests::search_run_storage_projection_preserves_json_shape_and_order features::search::repo::tests::search_run_storage_projection_preserves_null_and_latency_boundaries db::telegram::archive_row::embedded::reaction::ordered_fixture::ordered_state_reader_live_metadata_and_canonical_errors; do
             QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
               python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
           done
@@ -643,18 +647,37 @@ jobs:
           QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
 
+      - name: Exercise actual search run persistence on disposable PostgreSQL
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_search_run'
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d synthetic_search_run -v ON_ERROR_STOP=1 \
+            -c "CREATE SCHEMA search_run_fixture; CREATE TABLE search_run_fixture.provenance(marker text primary key); INSERT INTO search_run_fixture.provenance VALUES('synthetic-search-run-v1')"
+          name=features::search::repo::tests::search_run_actual_pg_persistence_contract
+          ANATASE_SYNTHETIC_SEARCH_RUN_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_search_run" \
+            ANATASE_EXPECTED_DATABASE_NAME=synthetic_search_run QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+
       - name: Run Clippy on the combined rules profile
         run: cargo clippy --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets -- -D warnings
 
       - name: Exercise exact pgvector distance rounding on native history
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
         shell: bash
         run: |
           set -euo pipefail
-          name=features::memory::service::native_history::tests::native_history_cosine_preserves_pg_distance_rounding
-          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
-            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          for name in features::memory::service::native_history::tests::native_history_cosine_preserves_pg_distance_rounding features::memory::service::native_history::tests::native_history_ordered_f64_reference_boundaries; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
 
       - name: Compare native history ranking with actual disposable PostgreSQL
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
         env:
           PGPORT: ${{ job.services.postgres.ports[5432] }}
           PG_CONTAINER: ${{ job.services.postgres.id }}

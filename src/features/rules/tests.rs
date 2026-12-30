@@ -1409,6 +1409,170 @@ fn copy_pinned_native79_fixture() -> tempfile::TempDir {
     d
 }
 
+/// Exercise the private data reader on the exact imported schema, not a
+/// general owner/admission or full Telegram payload validator.
+#[cfg(all(feature = "rules-turso", feature = "turso-ops"))]
+#[tokio::test]
+#[ignore = "requires exact pinned synthetic native79 post-floor fixture directory"]
+async fn imported_native79_receipt_reader_storage_error_branches() -> anyhow::Result<()> {
+    use crate::db::inbox::versioned_receipt::{
+        ArchiveStatus, StoredReceiptEvidence, read_native_receipt_on,
+    };
+    use anyhow::Context;
+    let storage = copy_pinned_native79_fixture();
+    let path = storage.path().join("target.db");
+    let raw = turso::Builder::new_local(path.to_str().context("fixture path")?)
+        .build()
+        .await?;
+    let mut conn = raw.connect()?;
+    let tx = conn
+        .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+        .await?;
+    const BOT: i64 = 9921;
+    const CLOCK: &str = "2026-01-02 03:04:05.123456+00:00";
+    const NONCANONICAL: &str = "2026-01-02T03:04:05.123456Z";
+    const INSERT:&str="INSERT INTO telegram_update_inbox(bot_id,update_id,kind,payload,status,attempts,last_error,received_at,processed_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)";
+    // Historical, explicitly unqualified rows. Kinds and payloads are stored
+    // data, not evidence that these bytes represent an admitted update.
+    for (id, kind) in [
+        (601i64, "edited_message"),
+        (602, "message_reaction"),
+        (603, "message_reaction_count"),
+        (604, "chat_member"),
+    ] {
+        assert_eq!(
+            tx.execute(
+                INSERT,
+                turso::params![
+                    BOT,
+                    id,
+                    kind,
+                    "{ \"x\": null }",
+                    "dead",
+                    i64::from(i32::MAX),
+                    "synthetic archive failure",
+                    CLOCK,
+                    CLOCK
+                ]
+            )
+            .await?,
+            1
+        );
+        let receipt = read_native_receipt_on(&tx, BOT, id)
+            .await?
+            .context("stored positive row")?;
+        assert_eq!(
+            (receipt.bot_id, receipt.update_id, receipt.kind.as_str()),
+            (BOT, id, kind)
+        );
+        assert_eq!(receipt.payload_text, "{ \"x\": null }");
+        assert_eq!(receipt.payload, json!({"x":null}));
+        assert_eq!(receipt.received_at, CLOCK);
+        assert_eq!(receipt.evidence, StoredReceiptEvidence::LegacyUnqualified);
+        assert_eq!(
+            (
+                receipt.archive.status,
+                receipt.archive.attempts,
+                receipt.archive.last_error.as_deref(),
+                receipt.archive.processed_at.as_deref()
+            ),
+            (
+                ArchiveStatus::Dead,
+                i32::MAX,
+                Some("synthetic archive failure"),
+                Some(CLOCK)
+            )
+        );
+    }
+    // Each malformed value lives in its own row. These values are allowed by
+    // the authored TEXT/INTEGER schema, so rejection genuinely tests the
+    // reader rather than a failed INSERT or a missing key.
+    for (id, attempts, payload, received, processed, expected) in [
+        (
+            611i64,
+            i64::from(i32::MAX) + 1,
+            "{}",
+            CLOCK,
+            CLOCK,
+            "invalid stored archive attempts",
+        ),
+        (
+            612,
+            -1,
+            "{}",
+            CLOCK,
+            CLOCK,
+            "negative stored archive attempts",
+        ),
+        (
+            613,
+            0,
+            "{}",
+            NONCANONICAL,
+            CLOCK,
+            "invalid stored archive clock",
+        ),
+        (
+            614,
+            0,
+            "{}",
+            CLOCK,
+            NONCANONICAL,
+            "invalid stored archive clock",
+        ),
+        (615, 0, "{", CLOCK, CLOCK, "invalid stored inbox JSON"),
+    ] {
+        assert_eq!(
+            tx.execute(
+                INSERT,
+                turso::params![
+                    BOT,
+                    id,
+                    "message",
+                    payload,
+                    "done",
+                    attempts,
+                    "synthetic",
+                    received,
+                    processed
+                ]
+            )
+            .await?,
+            1
+        );
+        assert_eq!(
+            read_native_receipt_on(&tx, BOT, id)
+                .await
+                .err()
+                .context("present malformed row must fail decoding")?
+                .to_string(),
+            expected
+        );
+    }
+    // Rejected by the real CHECK constraints. These are storage guards,
+    // deliberately not presented as direct reader-level rejection tests.
+    for (id, kind, status) in [
+        (621i64, "bad-kind", "pending"),
+        (622, "message", "bad-status"),
+    ] {
+        assert!(
+            tx.execute(
+                INSERT,
+                turso::params![BOT, id, kind, "{}", status, 0i64, "synthetic", CLOCK, CLOCK]
+            )
+            .await
+            .is_err()
+        );
+        assert!(read_native_receipt_on(&tx, BOT, id).await?.is_none());
+    }
+    assert!(tx.execute("INSERT INTO telegram_update_inbox(bot_id,update_id,kind,payload,received_at,source_epoch)
+        VALUES(?1,623,'message','{}',?2,1)",(BOT,CLOCK)).await.is_err());
+    assert!(read_native_receipt_on(&tx, BOT, 623).await?.is_none());
+    tx.rollback().await?;
+    Ok(())
+}
+
 #[cfg(feature = "rules-turso")]
 #[tokio::test]
 #[ignore = "requires exact pinned synthetic native79 post-floor fixture directory"]

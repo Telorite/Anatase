@@ -1128,7 +1128,9 @@ mod embedded_connection_tests {
             "insert into rule_flood_events(bot_id,chat_id,user_id,message_id,occurred_at)
              values(11,-22,'u',1,100),(11,-22,'u',2,101),(11,-22,'u',3,86500),
                    (11,-22,'u',4,86501),(12,-22,'u',2,101),
-                   (11,-23,'u',2,101),(11,-22,'other',5,101)",
+                   (11,-23,'u',2,101),(11,-22,'other',5,101),
+                   (11,-22,'lower',10,100),(11,-22,'after-lower',11,101),
+                   (11,-22,'upper',12,86500),(11,-22,'after-upper',13,86501)",
             (),
         )
         .await
@@ -1208,6 +1210,23 @@ mod embedded_connection_tests {
                 .unwrap(),
             2
         );
+        // Count alone is insufficient: swapping the inclusivity of both
+        // endpoints leaves the aggregate above unchanged. Isolate each witness.
+        for (actor, expected) in [
+            ("lower", 0),
+            ("after-lower", 1),
+            ("upper", 1),
+            ("after-upper", 0),
+            ("absent", 0),
+        ] {
+            assert_eq!(
+                TursoRuleStore::flood_count_24h_on(conn, 11, -22, actor, 86_500)
+                    .await
+                    .unwrap(),
+                expected,
+                "24h window membership for {actor}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1293,6 +1312,53 @@ mod embedded_connection_tests {
             TursoRuleStore::flood_count_24h_on(&conn, 11, -22, "u", 86_500)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn supplied_connection_rule_reads_reject_malformed_legacy_json() {
+        // Historical schema fixture predates JSON checks. Exercise its decoder
+        // directly, without opening it as an initialized current RuleStore.
+        let raw = turso::Builder::new_local(":memory:").build().await.unwrap();
+        let conn = raw.connect().unwrap();
+        conn.execute_batch(include_str!("embedded_legacy_fixture.sql"))
+            .await
+            .unwrap();
+        conn.execute(
+            "insert into rule_scope_state(bot_id,chat_id,rule_id,state_key,value_json,version)
+             values(11,-22,'r','bad','{',7),(11,-22,'r','good','null',8)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "insert into rule_revisions(bot_id,chat_id,revision_id,content_hash,snapshot_json,is_pinned,is_active)
+             values(11,-22,101,'bad','{',1,1),(11,-22,102,'good','{}',0,0)",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            TursoRuleStore::read_state_on(&conn, 11, -22, "r", "bad").await,
+            Err(StoreError::System(_))
+        ));
+        assert!(matches!(
+            TursoRuleStore::revision_on(&conn, 11, -22, 101).await,
+            Err(StoreError::System(_))
+        ));
+        assert!(matches!(
+            TursoRuleStore::load_active_revision_on(&conn, 11, -22).await,
+            Err(StoreError::System(_))
+        ));
+        let good = TursoRuleStore::read_state_on(&conn, 11, -22, "r", "good")
+            .await
+            .unwrap();
+        assert_eq!((good.value, good.version), (Some(Value::Null), 8));
+        assert_eq!(
+            TursoRuleStore::revision_on(&conn, 11, -22, 102)
+                .await
+                .unwrap(),
+            ("good".to_owned(), serde_json::json!({}))
         );
     }
 
