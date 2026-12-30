@@ -128,7 +128,11 @@ pub(crate) async fn compare_hybrid(
         pg_vector_candidates: trace.candidates.len(),
         turso_vector_candidates: candidates.len(),
         overlapping_candidates: overlap,
-        recall_against_pg: (!pg.is_empty()).then(|| overlap as f64 / pg.len() as f64),
+        recall_against_pg: if pg.is_empty() {
+            None
+        } else {
+            Some(overlap as f64 / pg.len() as f64)
+        },
         max_score_delta: max_delta,
         same_candidate_order: pg_vector_order == native_vector_order,
         pg_hybrid_page_len: primary.messages.len(),

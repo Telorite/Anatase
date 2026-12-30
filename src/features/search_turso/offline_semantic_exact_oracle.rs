@@ -76,7 +76,11 @@ fn classify(
         reference_count: reference.len(),
         candidate_count: candidate.len(),
         overlap: common.len(),
-        recall: (!reference.is_empty()).then(|| common.len() as f64 / reference.len() as f64),
+        recall: if reference.is_empty() {
+            None
+        } else {
+            Some(common.len() as f64 / reference.len() as f64)
+        },
         exact_order: reference
             .iter()
             .map(|x| x.message_id)

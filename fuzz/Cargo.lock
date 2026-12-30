@@ -1604,15 +1604,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "linkify"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92f9ae2f3d31697697311f016320fe984127e636b45cf5eb5c175b7eb103dadb"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3352,8 +3343,9 @@ checksum = "20f34339676cdcab560c9a82300c4c2581f68b9369aedf0fae86f2ff9565ff3e"
 
 [[package]]
 name = "telorite"
-version = "0.21.1"
-source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
+version = "0.21.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95c47efb2c1e466e79419cd40eea51a5e79f538725bba70a10cb6e94c23a01b1"
 dependencies = [
  "either",
  "futures",
@@ -3376,8 +3368,9 @@ dependencies = [
 
 [[package]]
 name = "telorite-core"
-version = "0.17.1"
-source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45e2b194b924406fb30aeff690dff67ebb5581bcb2c744984bee4889cdb75f41"
 dependencies = [
  "bitflags",
  "bytes",
@@ -3415,7 +3408,8 @@ checksum = "ebdd6fd889b9cd1939cb867f62c82d23365ef45cd6a48a57c8b7e11975c28ad2"
 [[package]]
 name = "telorite-macros"
 version = "0.11.2"
-source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e504fad0f860e53f4ed4e98e6a35d055e48f1fc9938f7ee96e903ab205782534"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -3427,7 +3421,8 @@ dependencies = [
 [[package]]
 name = "telorite-renderer"
 version = "0.1.1"
-source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76921b163581e46d28c3490e444cb9fc13ba808d71e109886852fbda7693720d"
 dependencies = [
  "telorite-core",
  "telorite-url",
@@ -3436,7 +3431,8 @@ dependencies = [
 [[package]]
 name = "telorite-statistics"
 version = "0.2.0"
-source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "585ddb7170da23ed6cb46af106df2dd9d04ec0f5f3d4207fd4aca907ed4aa027"
 dependencies = [
  "anyhow",
  "serde",
@@ -3446,8 +3442,9 @@ dependencies = [
 
 [[package]]
 name = "telorite-storage"
-version = "0.1.1"
-source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bacbb1e5bee522f1f878f0fa739d5e6529f44a0264da79b69281b49b81be5854"
 dependencies = [
  "futures",
  "log",
@@ -3461,7 +3458,8 @@ dependencies = [
 [[package]]
 name = "telorite-url"
 version = "0.1.0"
-source = "git+https://github.com/Telorite/telorite?rev=cec6566ae8b10a57cd8133a7fa282d2229d19b2f#cec6566ae8b10a57cd8133a7fa282d2229d19b2f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aa87dce7edaeb716bf16547d5be9177c17a46f55433cb17fd38ffd026dcac8c"
 dependencies = [
  "url",
 ]
@@ -3469,7 +3467,7 @@ dependencies = [
 [[package]]
 name = "teloxide-antispam"
 version = "0.3.3"
-source = "git+https://github.com/Mar2ianen/teloxide-antispam?rev=ebbbe5d#ebbbe5df1697975011c78ad6077a63d5016649f0"
+source = "git+https://github.com/Telorite/teloxide-antispam?rev=8f249af6de9d033c0964c694998bf5dc704408b3#8f249af6de9d033c0964c694998bf5dc704408b3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3509,9 +3507,8 @@ dependencies = [
 [[package]]
 name = "teloxide-url"
 version = "0.1.0"
-source = "git+https://github.com/Mar2ianen/teloxide-antispam?rev=ebbbe5d#ebbbe5df1697975011c78ad6077a63d5016649f0"
+source = "git+https://github.com/Mar2ianen/teloxide-fork?rev=89af8aa0e0c58656c8f8805e31fbd7986037feb0#89af8aa0e0c58656c8f8805e31fbd7986037feb0"
 dependencies = [
- "linkify",
  "url",
 ]
 
@@ -3945,9 +3942,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-normalization"
-version = "0.1.25"
+version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
 ]
