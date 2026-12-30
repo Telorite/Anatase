@@ -1906,7 +1906,7 @@ models=["fixture"]
                     assert!(
                         native
                             .iter()
-                            .all(|n| !matches!(n.source_message_id, 10 | 11 | 12)),
+                            .all(|n| !matches!(n.source_message_id, 10..=12)),
                         "{context}"
                     );
                     for ((_, summary, entities, angle, fact, similarity, temporal, rank), note) in
