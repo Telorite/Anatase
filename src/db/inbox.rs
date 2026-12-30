@@ -367,10 +367,15 @@ impl InboxStore {
     }
 }
 
+// Storage decoding is reusable by future same-transaction data paths. No
+// serving consumer is wired yet; do not make a generic lifecycle writer.
 #[cfg(feature = "turso-ops")]
 mod embedded;
 #[cfg(any(all(test, feature = "turso-ops"), feature = "turso-origin-audit"))]
 pub(crate) mod receipt_schema;
+#[cfg(any(feature = "turso-ops", all(test, feature = "rules")))]
+#[allow(dead_code)]
+pub(crate) mod versioned_receipt;
 #[cfg(feature = "turso-ops")]
 pub use embedded::TursoInbox;
 #[cfg(all(

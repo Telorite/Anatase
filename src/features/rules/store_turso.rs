@@ -123,6 +123,128 @@ impl TursoRuleStore {
         Self::connection(&self.db).await
     }
 
+    // These are the existing scoped read queries, not a new RuleStore,
+    // a source/owner verifier, or an authorization boundary. The caller
+    // must supply its already admitted rule schema and authorized scope;
+    // a borrowed transaction dereferences to the same Connection. None
+    // of the kernels opens, initializes, commits or rolls back a database.
+    pub(crate) async fn revision_on(
+        conn: &turso::Connection,
+        bot: i64,
+        chat: i64,
+        revision: i64,
+    ) -> Result<(String, Value), StoreError> {
+        let row = Self::one_row(
+            conn,
+            "select content_hash,cast(snapshot_json as text) from rule_revisions \
+             where bot_id=? and chat_id=? and revision_id=?",
+            params![bot, chat, revision],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("revision not found".into()))?;
+        let json = g_str(&row, 1)?;
+        Ok((g_str(&row, 0)?, serde_json::from_str(&json).map_err(err)?))
+    }
+
+    pub(crate) async fn read_state_on(
+        conn: &turso::Connection,
+        bot_id: i64,
+        chat_id: i64,
+        rule_id: &str,
+        key: &str,
+    ) -> Result<VersionedValue, StoreError> {
+        let row = Self::one_row(
+            conn,
+            "select value_json, version from rule_scope_state \
+             where bot_id = ? and chat_id = ? and rule_id = ? and state_key = ?",
+            params![bot_id, chat_id, rule_id, key],
+        )
+        .await?;
+        Ok(match row {
+            Some(row) => {
+                let version = g_i64(&row, 1)?;
+                let value = match g_opt_str(&row, 0)? {
+                    Some(v) => Some(serde_json::from_str(&v).map_err(err)?),
+                    None => None,
+                };
+                VersionedValue {
+                    key: key.to_owned(),
+                    value,
+                    version,
+                }
+            }
+            None => VersionedValue {
+                key: key.to_owned(),
+                value: None,
+                version: 0,
+            },
+        })
+    }
+
+    pub(crate) async fn reward_balance_on(
+        conn: &turso::Connection,
+        bot_id: i64,
+        chat_id: i64,
+        user_id: &str,
+    ) -> Result<i64, StoreError> {
+        let row = Self::one_row(
+            conn,
+            "select coalesce(sum(delta), 0) from rule_rewards \
+             where bot_id = ? and chat_id = ? and user_id = ?",
+            params![bot_id, chat_id, user_id],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("reward balance missing".into()))?;
+        g_i64(&row, 0)
+    }
+
+    pub(crate) async fn flood_count_24h_on(
+        conn: &turso::Connection,
+        bot_id: i64,
+        chat_id: i64,
+        user_id: &str,
+        now: i64,
+    ) -> Result<i64, StoreError> {
+        let lower = now.saturating_sub(86_400);
+        let row = Self::one_row(
+            conn,
+            "select count(*) from rule_flood_events \
+             where bot_id = ? and chat_id = ? and user_id = ? and occurred_at > ? and occurred_at <= ?",
+            params![bot_id, chat_id, user_id, lower, now],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("flood count missing".into()))?;
+        g_i64(&row, 0)
+    }
+
+    pub(crate) async fn load_active_revision_on(
+        conn: &turso::Connection,
+        bot_id: i64,
+        chat_id: i64,
+    ) -> Result<Option<StoredRevision>, StoreError> {
+        let row = Self::one_row(
+            conn,
+            "select revision_id, content_hash, snapshot_json, is_pinned, is_active \
+             from rule_revisions where bot_id = ? and chat_id = ? and is_active = 1 \
+             order by revision_id desc limit 1",
+            params![bot_id, chat_id],
+        )
+        .await?;
+        match row {
+            Some(row) => {
+                let snap = g_str(&row, 2)?;
+                Ok(Some(StoredRevision {
+                    revision_id: g_i64(&row, 0)?,
+                    content_hash: g_str(&row, 1)?,
+                    snapshot_json: serde_json::from_str(&snap).map_err(err)?,
+                    is_pinned: g_i64(&row, 3)? != 0,
+                    is_active: g_i64(&row, 4)? != 0,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
     async fn all_rows(
         conn: &turso::Connection,
         sql: &str,
@@ -256,16 +378,7 @@ impl RuleStore for TursoRuleStore {
         revision: i64,
     ) -> Result<(String, Value), StoreError> {
         let conn = self.conn().await?;
-        let row = Self::one_row(
-            &conn,
-            "select content_hash,cast(snapshot_json as text) from rule_revisions \
-             where bot_id=? and chat_id=? and revision_id=?",
-            params![bot, chat, revision],
-        )
-        .await?
-        .ok_or_else(|| StoreError::System("revision not found".into()))?;
-        let json = g_str(&row, 1)?;
-        Ok((g_str(&row, 0)?, serde_json::from_str(&json).map_err(err)?))
+        Self::revision_on(&conn, bot, chat, revision).await
     }
 
     async fn claim_send(&self, row: &OutboxRow, now: i64) -> Result<bool, StoreError> {
@@ -292,32 +405,7 @@ impl RuleStore for TursoRuleStore {
         key: &str,
     ) -> Result<VersionedValue, StoreError> {
         let conn = self.conn().await?;
-        let row = Self::one_row(
-            &conn,
-            "select value_json, version from rule_scope_state \
-             where bot_id = ? and chat_id = ? and rule_id = ? and state_key = ?",
-            params![bot_id, chat_id, rule_id, key],
-        )
-        .await?;
-        Ok(match row {
-            Some(row) => {
-                let version = g_i64(&row, 1)?;
-                let value = match g_opt_str(&row, 0)? {
-                    Some(v) => Some(serde_json::from_str(&v).map_err(err)?),
-                    None => None,
-                };
-                VersionedValue {
-                    key: key.to_owned(),
-                    value,
-                    version,
-                }
-            }
-            None => VersionedValue {
-                key: key.to_owned(),
-                value: None,
-                version: 0,
-            },
-        })
+        Self::read_state_on(&conn, bot_id, chat_id, rule_id, key).await
     }
 
     async fn commit_plan(&self, req: CommitRequest<'_>) -> Result<CommitOutcome, StoreError> {
@@ -793,15 +881,7 @@ impl RuleStore for TursoRuleStore {
         user_id: &str,
     ) -> Result<i64, StoreError> {
         let conn = self.conn().await?;
-        let row = Self::one_row(
-            &conn,
-            "select coalesce(sum(delta), 0) from rule_rewards \
-             where bot_id = ? and chat_id = ? and user_id = ?",
-            params![bot_id, chat_id, user_id],
-        )
-        .await?
-        .ok_or_else(|| StoreError::System("reward balance missing".into()))?;
-        g_i64(&row, 0)
+        Self::reward_balance_on(&conn, bot_id, chat_id, user_id).await
     }
 
     async fn apply_reaction(
@@ -891,17 +971,8 @@ impl RuleStore for TursoRuleStore {
         user_id: &str,
         now: i64,
     ) -> Result<i64, StoreError> {
-        let lower = now.saturating_sub(86_400);
         let conn = self.conn().await?;
-        let row = Self::one_row(
-            &conn,
-            "select count(*) from rule_flood_events \
-             where bot_id = ? and chat_id = ? and user_id = ? and occurred_at > ? and occurred_at <= ?",
-            params![bot_id, chat_id, user_id, lower, now],
-        )
-        .await?
-        .ok_or_else(|| StoreError::System("flood count missing".into()))?;
-        g_i64(&row, 0)
+        Self::flood_count_24h_on(&conn, bot_id, chat_id, user_id, now).await
     }
 
     async fn save_revision_if_current(
@@ -974,27 +1045,7 @@ impl RuleStore for TursoRuleStore {
         chat_id: i64,
     ) -> Result<Option<StoredRevision>, StoreError> {
         let conn = self.conn().await?;
-        let row = Self::one_row(
-            &conn,
-            "select revision_id, content_hash, snapshot_json, is_pinned, is_active \
-             from rule_revisions where bot_id = ? and chat_id = ? and is_active = 1 \
-             order by revision_id desc limit 1",
-            params![bot_id, chat_id],
-        )
-        .await?;
-        match row {
-            Some(row) => {
-                let snap = g_str(&row, 2)?;
-                Ok(Some(StoredRevision {
-                    revision_id: g_i64(&row, 0)?,
-                    content_hash: g_str(&row, 1)?,
-                    snapshot_json: serde_json::from_str(&snap).map_err(err)?,
-                    is_pinned: g_i64(&row, 3)? != 0,
-                    is_active: g_i64(&row, 4)? != 0,
-                }))
-            }
-            None => Ok(None),
-        }
+        Self::load_active_revision_on(&conn, bot_id, chat_id).await
     }
 
     async fn append_audit(
@@ -1045,6 +1096,205 @@ fn parse_audit(row: &turso::Row) -> Result<AuditEntry, StoreError> {
 #[cfg(test)]
 mod embedded_connection_tests {
     use super::*;
+
+    // Use the ordinary standalone store fixture to obtain an initialized
+    // real embedded database; the caller owns this transaction.
+    async fn seed_shared_read_fixture(conn: &turso::Connection) {
+        conn.execute(
+            "insert into rule_revisions(bot_id,chat_id,revision_id,content_hash,snapshot_json,is_pinned,is_active)
+             values(11,-22,101,'old','{}',0,0),(11,-22,102,'new','{\"x\":[null]}',1,1),
+                   (12,-22,102,'other bot','{}',1,1),(11,-23,102,'other chat','{}',1,1)",
+            (),
+        ).await.unwrap();
+        conn.execute(
+            "insert into rule_scope_state(bot_id,chat_id,rule_id,state_key,value_json,version)
+             values(11,-22,'r','sql',NULL,3),(11,-22,'r','json','null',4),
+                   (12,-22,'r','missing','1',5),(11,-23,'r','missing','2',5),
+                   (11,-22,'other','missing','3',5)",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "insert into rule_rewards(bot_id,chat_id,rule_id,user_id,delta,business_key,reason)
+             values(11,-22,'r','u',7,'a','synthetic'),(11,-22,'r','u',-2,'b','synthetic'),
+                   (12,-22,'r','u',99,'a','synthetic'),(11,-23,'r','u',99,'a','synthetic'),
+                   (11,-22,'r','other',99,'c','synthetic')",
+            (),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "insert into rule_flood_events(bot_id,chat_id,user_id,message_id,occurred_at)
+             values(11,-22,'u',1,100),(11,-22,'u',2,101),(11,-22,'u',3,86500),
+                   (11,-22,'u',4,86501),(12,-22,'u',2,101),
+                   (11,-23,'u',2,101),(11,-22,'other',5,101)",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn check_shared_read_fixture(conn: &turso::Connection) {
+        let old = TursoRuleStore::revision_on(conn, 11, -22, 101)
+            .await
+            .unwrap();
+        assert_eq!(old, ("old".to_owned(), serde_json::json!({})));
+        let active = TursoRuleStore::load_active_revision_on(conn, 11, -22)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                active.revision_id,
+                active.content_hash,
+                active.snapshot_json,
+                active.is_pinned,
+                active.is_active
+            ),
+            (
+                102,
+                "new".to_owned(),
+                serde_json::json!({"x":[null]}),
+                true,
+                true
+            )
+        );
+        assert!(
+            TursoRuleStore::revision_on(conn, 11, -24, 102)
+                .await
+                .is_err()
+        );
+        assert!(
+            TursoRuleStore::load_active_revision_on(conn, 11, -24)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let sql = TursoRuleStore::read_state_on(conn, 11, -22, "r", "sql")
+            .await
+            .unwrap();
+        let json = TursoRuleStore::read_state_on(conn, 11, -22, "r", "json")
+            .await
+            .unwrap();
+        let missing = TursoRuleStore::read_state_on(conn, 11, -22, "r", "missing")
+            .await
+            .unwrap();
+        assert_eq!((sql.key.as_str(), sql.value, sql.version), ("sql", None, 3));
+        assert_eq!(
+            (json.key.as_str(), json.value, json.version),
+            ("json", Some(Value::Null), 4)
+        );
+        assert_eq!(
+            (missing.key.as_str(), missing.value, missing.version),
+            ("missing", None, 0)
+        );
+        assert_eq!(
+            TursoRuleStore::reward_balance_on(conn, 11, -22, "u")
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            TursoRuleStore::reward_balance_on(conn, 11, -22, "absent")
+                .await
+                .unwrap(),
+            0
+        );
+        // Same actor, exact open lower/closed upper bounds, no future or other scope.
+        assert_eq!(
+            TursoRuleStore::flood_count_24h_on(conn, 11, -22, "u", 86_500)
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn supplied_connection_rule_reads_share_uncommitted_state_and_rollback() {
+        let db = TursoRuleStore::in_memory().await.unwrap();
+        let mut conn = db.conn().await.unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        seed_shared_read_fixture(&tx).await;
+        check_shared_read_fixture(&tx).await;
+        assert!(
+            !tx.is_autocommit().unwrap(),
+            "read kernels must not close caller transaction"
+        );
+        tx.rollback().await.unwrap();
+        assert!(db.load_active_revision(11, -22).await.unwrap().is_none());
+        assert!(db.revision(11, -22, 101).await.is_err());
+        assert_eq!(
+            db.read_state(11, -22, "r", "json").await.unwrap().version,
+            0
+        );
+        assert_eq!(db.reward_balance(11, -22, "u").await.unwrap(), 0);
+        assert_eq!(db.flood_count_24h(11, -22, "u", 86_500).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn supplied_connection_rule_reads_match_standalone_after_caller_commit() {
+        let db = TursoRuleStore::in_memory().await.unwrap();
+        let mut conn = db.conn().await.unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        seed_shared_read_fixture(&tx).await;
+        check_shared_read_fixture(&tx).await;
+        assert!(!tx.is_autocommit().unwrap());
+        tx.commit().await.unwrap();
+        for key in ["sql", "json", "missing"] {
+            assert_eq!(
+                db.read_state(11, -22, "r", key).await.unwrap(),
+                TursoRuleStore::read_state_on(&conn, 11, -22, "r", key)
+                    .await
+                    .unwrap()
+            );
+        }
+        let active = db.load_active_revision(11, -22).await.unwrap().unwrap();
+        let direct = TursoRuleStore::load_active_revision_on(&conn, 11, -22)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                active.revision_id,
+                active.content_hash,
+                active.snapshot_json,
+                active.is_pinned,
+                active.is_active
+            ),
+            (
+                direct.revision_id,
+                direct.content_hash,
+                direct.snapshot_json,
+                direct.is_pinned,
+                direct.is_active
+            )
+        );
+        assert_eq!(
+            db.revision(11, -22, 101).await.unwrap(),
+            TursoRuleStore::revision_on(&conn, 11, -22, 101)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.reward_balance(11, -22, "u").await.unwrap(),
+            TursoRuleStore::reward_balance_on(&conn, 11, -22, "u")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.flood_count_24h(11, -22, "u", 86_500).await.unwrap(),
+            TursoRuleStore::flood_count_24h_on(&conn, 11, -22, "u", 86_500)
+                .await
+                .unwrap()
+        );
+    }
 
     #[tokio::test]
     async fn clocked_reward_reference_is_enforced_on_each_connection() {

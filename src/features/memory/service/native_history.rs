@@ -346,6 +346,84 @@ impl TursoHistoryRepository {
         parse_time(&canonical_timestamp(now))?;
         Ok(now)
     }
+
+    /// Scoped data-only history lookup. The caller supplies the existing route
+    /// and an already prepared embedding; no provider call or new DB owner.
+    /// The scalar float32 cosine follows pgvector's operation class. Native
+    /// versus actual PG decision parity at near-threshold values remains a gate.
+    pub(super) async fn relevant_notes(
+        &self,
+        source_channel_id: i64,
+        model: &str,
+        query: &[f32],
+        half_life_days: f64,
+        min_similarity: f64,
+        top_k: usize,
+    ) -> anyhow::Result<Vec<MemoryNote>> {
+        ensure!(
+            !model.is_empty()
+                && half_life_days.is_finite()
+                && half_life_days > 0.0
+                && min_similarity.is_finite(),
+            "invalid native history rank inputs"
+        );
+        pgvector_literal(query)?;
+        ensure!(
+            query.iter().any(|&v| v != 0.0),
+            "native history query has zero norm"
+        );
+        let _guard = self.gate.lock().await;
+        let mut c = self.connect().await?;
+        let tx = c
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        if top_k == 0 {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
+        let now = self.now()?;
+        let mut notes: Vec<MemoryNote> = Vec::new();
+        let mut rows=tx.query("SELECT h.source_message_id,h.summary,h.entities,h.used_angle,h.external_fact,h.embedding_gemma2,h.created_at FROM post_history_entries h JOIN post_comment_jobs j ON j.id=h.post_comment_job_id WHERE j.discussion_chat_id=?1 AND j.source_channel_id=?2 AND h.source_channel_id=?2 AND h.status='ready' AND h.embedding_gemma2 IS NOT NULL AND h.embedding_gemma2_model=?3",(self.scope_chat,source_channel_id,model)).await?;
+        while let Some(row) = rows.next().await? {
+            let embedding = history_rank_vector(&row.get::<String>(5)?)?;
+            let similarity = history_rank_cosine(query, &embedding)?;
+            if similarity < min_similarity {
+                continue;
+            }
+            let created = parse_time(&row.get::<String>(6)?)?;
+            let age_micros = (now - created)
+                .num_microseconds()
+                .context("native history age overflow")?;
+            let age_days = age_micros.max(0) as f64 / 86_400_000_000.0;
+            let temporal_coefficient = 0.70 + 0.30 * 0.5_f64.powf(age_days / half_life_days);
+            let note = MemoryNote {
+                source_message_id: i32::try_from(row.get::<i64>(0)?)?,
+                summary: row.get(1)?,
+                entities: serde_json::from_str(&row.get::<String>(2)?)?,
+                used_angle: row.get(3)?,
+                external_fact: row.get(4)?,
+                similarity,
+                temporal_coefficient,
+                rank_score: similarity * temporal_coefficient,
+            };
+            // Keep at most top_k results without limiting the candidate scan.
+            let position = notes.partition_point(|current| {
+                current.rank_score > note.rank_score
+                    || (current.rank_score == note.rank_score
+                        && current.source_message_id > note.source_message_id)
+            });
+            if position < top_k {
+                if notes.len() == top_k {
+                    let _ = notes.pop();
+                }
+                notes.insert(position, note);
+            }
+        }
+        drop(rows);
+        tx.commit().await?;
+        Ok(notes)
+    }
     pub(super) async fn claim(&self) -> anyhow::Result<Option<HistoryEntryClaim>> {
         let _guard = self.gate.lock().await;
         let mut c = self.connect().await?;
@@ -522,6 +600,52 @@ fn text(v: &str) -> SqlValue {
 fn nullable(v: Option<&str>) -> SqlValue {
     v.map(text).unwrap_or(SqlValue::Null)
 }
+
+// Preserve the stored pgvector binary32 components; no JSON f64 intermediate.
+fn history_rank_vector(text: &str) -> anyhow::Result<Vec<f32>> {
+    use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
+    ensure!(
+        text.len() <= EMBEDDINGGEMMA2_DIMENSIONS * 32 + 2,
+        "oversized native history vector"
+    );
+    let body = text
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .context("invalid native history vector text")?;
+    let mut values = Vec::with_capacity(EMBEDDINGGEMMA2_DIMENSIONS);
+    for token in body.split(',') {
+        ensure!(
+            values.len() < EMBEDDINGGEMMA2_DIMENSIONS,
+            "native history vector dimensions"
+        );
+        values.push(token.trim().parse::<f32>()?);
+    }
+    pgvector_literal(&values)?;
+    ensure!(
+        values.iter().any(|&v| v != 0.0),
+        "native history vector has zero norm"
+    );
+    Ok(values)
+}
+
+fn history_rank_cosine(a: &[f32], b: &[f32]) -> anyhow::Result<f64> {
+    ensure!(
+        a.len() == b.len(),
+        "native history vector dimension mismatch"
+    );
+    let (mut dot, mut aa, mut bb) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for (&x, &y) in a.iter().zip(b) {
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    ensure!(
+        dot.is_finite() && aa.is_finite() && bb.is_finite() && aa > 0.0 && bb > 0.0,
+        "native history cosine has invalid accumulation"
+    );
+    Ok((f64::from(dot) / (f64::from(aa) * f64::from(bb)).sqrt()).clamp(-1.0, 1.0))
+}
+
 fn parse_time(v: &str) -> anyhow::Result<DateTime<Utc>> {
     parse_canonical_timestamp(v).context("noncanonical history timestamp")
 }
@@ -765,6 +889,159 @@ models=["fixture"]
             .unwrap(),
         )
     }
+
+    #[tokio::test]
+    async fn native_history_relevant_notes_scope_rank_and_reopen() {
+        use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
+        const MODEL: &str = "synthetic history model";
+        fn vector(x: f32, y: f32) -> Vec<f32> {
+            let mut v = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
+            v[0] = x;
+            v[1] = y;
+            v
+        }
+        let query = vector(1.0, 0.0);
+        let (temp, db, clock) = fixture().await;
+        let now = clock.load(Ordering::SeqCst);
+        for id in 1..=8 {
+            seed(&db, &clock, CHAT, id, SUMMARY, None).await;
+        }
+        {
+            let c = db.connect().unwrap();
+            let query_text = pgvector_literal(&query).unwrap();
+            let skew = pgvector_literal(&vector(0.8, 0.6)).unwrap();
+            let orthogonal = pgvector_literal(&vector(0.0, 1.0)).unwrap();
+            for (id, age, embedding, model) in [
+                (1_i64, 0_i64, query_text.as_str(), MODEL),
+                (2, 86_400, query_text.as_str(), MODEL),
+                (3, 0, skew.as_str(), MODEL),
+                (4, 0, orthogonal.as_str(), MODEL),
+                (5, -86_400, query_text.as_str(), MODEL),
+                (6, 0, query_text.as_str(), "other model"),
+                (8, 0, query_text.as_str(), MODEL),
+            ] {
+                let timestamp =
+                    canonical_timestamp(DateTime::<Utc>::from_timestamp(now - age, 0).unwrap());
+                c.execute("UPDATE post_history_entries SET status='ready',summary=?1,entities='[\"fixture\"]',used_angle='angle',external_fact='fact',embedding_gemma2=?2,embedding_gemma2_model=?3,created_at=?4 WHERE id=?5",(SUMMARY,embedding,model,timestamp.as_str(),id)).await.unwrap();
+            }
+            // Same admitted discussion, different source: never selected here.
+            c.execute(
+                "UPDATE post_comment_jobs SET source_channel_id=?1 WHERE id=8",
+                (CHANNEL - 1,),
+            )
+            .await
+            .unwrap();
+            c.execute(
+                "UPDATE post_history_entries SET source_channel_id=?1 WHERE id=8",
+                (CHANNEL - 1,),
+            )
+            .await
+            .unwrap();
+        }
+        let before = bag_native(&db).await;
+        let repo = selected(&db, clock.clone()).await;
+        let notes = repo
+            .relevant_notes(CHANNEL, MODEL, &query, 1.0, 0.0, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            notes
+                .iter()
+                .map(|n| n.source_message_id)
+                .collect::<Vec<_>>(),
+            [5, 1, 2, 3, 4]
+        );
+        for (note, similarity, temporal, rank) in [
+            (&notes[0], 1.0, 1.0, 1.0),
+            (&notes[1], 1.0, 1.0, 1.0),
+            (&notes[2], 1.0, 0.85, 0.85),
+            (&notes[3], 0.8, 1.0, 0.8),
+            (&notes[4], 0.0, 1.0, 0.0),
+        ] {
+            assert!((note.similarity - similarity).abs() < 1e-6);
+            assert!((note.temporal_coefficient - temporal).abs() < 1e-12);
+            assert!((note.rank_score - rank).abs() < 1e-6);
+            assert_eq!(note.summary, SUMMARY);
+            assert_eq!(note.entities, ["fixture"]);
+            assert_eq!(note.used_angle.as_deref(), Some("angle"));
+            assert_eq!(note.external_fact.as_deref(), Some("fact"));
+        }
+        let top = repo
+            .relevant_notes(CHANNEL, MODEL, &query, 1.0, 0.0, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&top).unwrap(),
+            serde_json::to_value(&notes[..3]).unwrap()
+        );
+        let exact = repo
+            .relevant_notes(CHANNEL, MODEL, &query, 1.0, 1.0, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&exact).unwrap(),
+            serde_json::to_value(&notes[..3]).unwrap()
+        );
+        assert!(
+            repo.relevant_notes(CHANNEL, MODEL, &query, 1.0, 0.0, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.relevant_notes(CHANNEL, MODEL, &[1.0], 1.0, 0.0, 10)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.relevant_notes(CHANNEL, MODEL, &vector(f32::NAN, 0.0), 1.0, 0.0, 10)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.relevant_notes(CHANNEL, MODEL, &vector(0.0, 0.0), 1.0, 0.0, 10)
+                .await
+                .is_err()
+        );
+        assert_eq!(bag_native(&db).await, before);
+        drop(repo);
+        drop(db);
+        let reopened = turso::Builder::new_local(temp.path().join("history.db").to_str().unwrap())
+            .experimental_multiprocess_wal(false)
+            .build()
+            .await
+            .unwrap();
+        let repo = selected(&reopened, clock).await;
+        assert_eq!(
+            serde_json::to_value(
+                repo.relevant_notes(CHANNEL, MODEL, &query, 1.0, 0.0, 10)
+                    .await
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(notes).unwrap()
+        );
+        assert_eq!(bag_native(&reopened).await, before);
+        // Same private fixture, independent malformed stored candidate:
+        // the reader must return an error, not an empty or fabricated result.
+        let c = reopened.connect().unwrap();
+        for malformed in ["[1]", "[NaN]", "[inf]", "[]"] {
+            c.execute(
+                "UPDATE post_history_entries SET embedding_gemma2=?1 WHERE id=1",
+                (malformed,),
+            )
+            .await
+            .unwrap();
+            let malformed_before = bag_native(&reopened).await;
+            assert!(
+                repo.relevant_notes(CHANNEL, MODEL, &query, 1.0, 0.0, 10)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(bag_native(&reopened).await, malformed_before);
+        }
+    }
+
     async fn status(db: &turso::Database, id: i64) -> String {
         let c = db.connect().unwrap();
         let mut r = c

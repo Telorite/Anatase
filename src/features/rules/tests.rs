@@ -2405,96 +2405,9 @@ const FIXTURE_SOURCE: FixtureSource = FixtureSource {
     epoch: 1,
     generation: 11,
 };
-#[derive(Debug, PartialEq, Eq)]
-enum StoredReceiptEvidence {
-    LegacyUnqualified,
-    VersionedShape {
-        lineage: String,
-        epoch: i64,
-        original_generation: i64,
-        chat: i64,
-        disposition: StoredDisposition,
-    },
-}
-#[derive(Debug, PartialEq, Eq)]
-enum StoredDisposition {
-    Pinned(i64),
-    ExplicitDisabled,
-}
-#[derive(sqlx::FromRow)]
-struct ProvenanceColumns {
-    admission_version: Option<i16>,
-    source_lineage_id: Option<String>,
-    source_epoch: Option<i64>,
-    admitted_owner_generation: Option<i64>,
-    admitted_chat_id: Option<i64>,
-    rule_disposition: Option<String>,
-    admitted_rule_revision_id: Option<i64>,
-    rule_disposition_reason: Option<String>,
-}
-impl ProvenanceColumns {
-    fn decode(self) -> anyhow::Result<StoredReceiptEvidence> {
-        let Self {
-            admission_version,
-            source_lineage_id,
-            source_epoch,
-            admitted_owner_generation,
-            admitted_chat_id,
-            rule_disposition,
-            admitted_rule_revision_id,
-            rule_disposition_reason,
-        } = self;
-        if admission_version.is_none() {
-            anyhow::ensure!(
-                source_lineage_id.is_none()
-                    && source_epoch.is_none()
-                    && admitted_owner_generation.is_none()
-                    && admitted_chat_id.is_none()
-                    && rule_disposition.is_none()
-                    && admitted_rule_revision_id.is_none()
-                    && rule_disposition_reason.is_none(),
-                "partial legacy provenance"
-            );
-            return Ok(StoredReceiptEvidence::LegacyUnqualified);
-        }
-        anyhow::ensure!(
-            admission_version == Some(1),
-            "unsupported provenance version"
-        );
-        let (Some(lineage), Some(epoch), Some(original_generation), Some(chat)) = (
-            source_lineage_id,
-            source_epoch,
-            admitted_owner_generation,
-            admitted_chat_id,
-        ) else {
-            anyhow::bail!("incomplete provenance fields")
-        };
-        anyhow::ensure!(
-            !lineage.is_empty() && epoch > 0 && original_generation > 0,
-            "invalid provenance fields"
-        );
-        let disposition = match (
-            rule_disposition.as_deref(),
-            admitted_rule_revision_id,
-            rule_disposition_reason.as_deref(),
-        ) {
-            (Some("pinned"), Some(revision), None) if revision > 0 => {
-                StoredDisposition::Pinned(revision)
-            }
-            (Some("authoritative_disabled"), None, Some("rules_disabled")) => {
-                StoredDisposition::ExplicitDisabled
-            }
-            _ => anyhow::bail!("invalid rule disposition shape"),
-        };
-        Ok(StoredReceiptEvidence::VersionedShape {
-            lineage,
-            epoch,
-            original_generation,
-            chat,
-            disposition,
-        })
-    }
-}
+use crate::db::inbox::versioned_receipt::{
+    ProvenanceColumns, StoredDisposition, StoredReceiptEvidence,
+};
 const PROVENANCE_READ: &str = "select admission_version,source_lineage_id,source_epoch,admitted_owner_generation,admitted_chat_id,rule_disposition,admitted_rule_revision_id,rule_disposition_reason from public.telegram_update_inbox where bot_id=$1 and update_id=$2";
 async fn observe_stored_provenance(pool: &sqlx::PgPool, id: i64) -> Option<StoredReceiptEvidence> {
     sqlx::query_as::<_, ProvenanceColumns>(PROVENANCE_READ)
@@ -3839,12 +3752,16 @@ mod scripts {
     #[ignore = "requires exact pinned synthetic native79 post-floor fixture directory and pinned DJS guest"]
     async fn imported_native79_atomic_receipt_pin_and_rule_recovery() {
         use super::super::store_turso::TursoRuleStore;
+        #[cfg(feature = "turso-ops")]
+        use crate::db::inbox::versioned_receipt::{ArchiveStatus, read_native_receipt_on};
         use turso::transaction::TransactionBehavior;
         const BOT: i64 = ACCEPT_FIXTURE_BOT;
         const CHAT: i64 = ACCEPT_FIXTURE_CHAT;
         const OLD: i64 = ACCEPT_V1_COMMITTED;
         const ABORT: i64 = ACCEPT_V1_ROLLBACK;
         const CLOCK: &str = "2026-01-02 03:04:05.123456+00:00";
+        #[cfg(feature = "turso-ops")]
+        const DISABLED: i64 = 5125;
         let storage = copy_pinned_native79_fixture();
         let path = storage.path().join("target.db");
         let path = path.to_str().unwrap();
@@ -3891,14 +3808,49 @@ mod scripts {
             stage(&tx, ABORT, &acceptance_payload(ABORT)).await.unwrap();
             assert_eq!(observed(&tx, ABORT).await, (1, 1));
             assert_eq!(observed(&observer, ABORT).await, (0, 0));
+            #[cfg(feature = "turso-ops")]
+            {
+                let staged = read_native_receipt_on(&tx, BOT, ABORT)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(staged.archive.status, ArchiveStatus::Pending);
+                assert!(!staged.archive.status.is_terminal());
+                assert_eq!(staged.received_at, CLOCK);
+                assert!(
+                    read_native_receipt_on(&observer, BOT, ABORT)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
             tx.rollback().await.unwrap();
             assert_eq!(observed(&observer, ABORT).await, (0, 0));
+            #[cfg(feature = "turso-ops")]
+            assert!(
+                read_native_receipt_on(&observer, BOT, ABORT)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             let tx = writer
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .await
                 .unwrap();
             stage(&tx, OLD, &payload).await.unwrap();
             assert_eq!(observed(&observer, OLD).await, (0, 0));
+            #[cfg(feature = "turso-ops")]
+            {
+                // Separate explicit disposition fixture, no rule pin or admission.
+                let body = serde_json::to_string(&acceptance_payload(DISABLED)).unwrap();
+                assert_eq!(tx.execute("INSERT INTO telegram_update_inbox(bot_id,update_id,kind,payload,status,attempts,received_at,admission_version,source_lineage_id,source_epoch,admitted_owner_generation,admitted_chat_id,rule_disposition,rule_disposition_reason) VALUES(?,?,'message',?,'dead',10,?,1,'fixture-native79',1,11,?,'authoritative_disabled','rules_disabled')",turso::params![BOT,DISABLED,body,CLOCK,CHAT]).await.unwrap(),1);
+                assert!(
+                    read_native_receipt_on(&observer, BOT, DISABLED)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
             tx.commit().await.unwrap();
             assert_eq!(observed(&observer, OLD).await, (1, 1));
             // Simulate ordinary archive completion, not a production owner
@@ -3931,6 +3883,75 @@ mod scripts {
             assert_eq!(row.get::<String>(1).unwrap(), CLOCK);
             assert_eq!(row.get::<i64>(2).unwrap(), 1);
             assert!(rows.next().await.unwrap().is_none());
+            drop(rows);
+            #[cfg(feature = "turso-ops")]
+            {
+                let receipt = read_native_receipt_on(&conn, BOT, OLD)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(receipt.payload, raw_value);
+                assert_eq!(
+                    receipt.payload_text,
+                    serde_json::to_string(&payload).unwrap()
+                );
+                assert_eq!(receipt.received_at, CLOCK);
+                assert_eq!(receipt.archive.status, ArchiveStatus::Done);
+                assert!(receipt.archive.status.is_terminal());
+                assert_eq!(
+                    (
+                        receipt.archive.attempts,
+                        receipt.archive.last_error,
+                        receipt.archive.processed_at.as_deref()
+                    ),
+                    (0, None, Some(CLOCK))
+                );
+                assert_eq!(
+                    receipt.evidence,
+                    StoredReceiptEvidence::VersionedShape {
+                        lineage: "fixture-native79".into(),
+                        epoch: 1,
+                        original_generation: 11,
+                        chat: CHAT,
+                        disposition: StoredDisposition::Pinned(1)
+                    }
+                );
+                let disabled = read_native_receipt_on(&conn, BOT, DISABLED)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    disabled.evidence,
+                    StoredReceiptEvidence::VersionedShape {
+                        lineage: "fixture-native79".into(),
+                        epoch: 1,
+                        original_generation: 11,
+                        chat: CHAT,
+                        disposition: StoredDisposition::ExplicitDisabled
+                    }
+                );
+                assert_eq!(
+                    (
+                        disabled.archive.status,
+                        disabled.archive.attempts,
+                        disabled.archive.processed_at
+                    ),
+                    (ArchiveStatus::Dead, 10, None)
+                );
+                assert_eq!(observed(&conn, DISABLED).await, (1, 0));
+                let legacy = read_native_receipt_on(&conn, 11, 123)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(legacy.evidence, StoredReceiptEvidence::LegacyUnqualified);
+                assert_eq!(legacy.archive.status, ArchiveStatus::Pending);
+                assert!(
+                    read_native_receipt_on(&conn, BOT + 1, OLD)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
             let timestamp = chrono::DateTime::parse_from_rfc3339(&CLOCK.replace(' ', "T"))
                 .unwrap()
                 .timestamp();
