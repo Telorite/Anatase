@@ -81,37 +81,21 @@ async fn apply_state(
         );
     }
     let payload = canonical_json_text(w.reactions)?;
-    let mut rows = tx.query(
-        "SELECT event_at,origin,bot_id,source_id,reactions,total_count
-         FROM telegram_message_reaction_state WHERE chat_id=?1 AND message_id=?2 AND actor_kind=?3 AND actor_id=?4",
-        (w.chat,w.message,w.kind,w.actor),
-    ).await?;
-    let decision = match rows.next().await? {
+    let decision = match read_ordered_state_on(tx, w.chat, w.message, w.kind, w.actor).await? {
         None => Decision::Apply,
         Some(row) => {
-            let at = parse_time(&row.get::<String>(0)?)?;
-            let origin = row.get::<i64>(1)?;
-            let bot = row.get::<i64>(2)?;
-            let seq = row.get::<i64>(3)?;
-            let previous = row.get::<String>(4)?;
-            let value: serde_json::Value = serde_json::from_str(&previous)?;
             ensure!(
-                canonical_json_text(&value)? == previous,
-                "noncanonical reaction state"
-            );
-            let previous_total = row.get::<i64>(5)?;
-            ensure!(
-                !(at == w.at && origin == 1 && bot != w.identity.bot_id),
+                !(row.at == w.at && row.origin == 1 && row.bot != w.identity.bot_id),
                 "incomparable bot reaction version"
             );
-            let old = (at, origin, seq);
+            let old = (row.at, row.origin, row.seq);
             let new = (w.at, 1i64, i64::from(w.identity.update_id));
             match new.cmp(&old) {
                 std::cmp::Ordering::Less => Decision::Stale,
                 std::cmp::Ordering::Greater => Decision::Apply,
                 std::cmp::Ordering::Equal => {
                     ensure!(
-                        previous == payload && previous_total == w.total,
+                        row.payload == payload && row.total == w.total,
                         "conflicting ordered reaction state version"
                     );
                     Decision::Replay
@@ -119,11 +103,6 @@ async fn apply_state(
             }
         }
     };
-    ensure!(
-        rows.next().await?.is_none(),
-        "nonunique ordered reaction state"
-    );
-    drop(rows);
     if decision == Decision::Apply {
         ensure!(tx.execute(
             "INSERT INTO telegram_message_reaction_state VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?9)

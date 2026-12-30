@@ -73,6 +73,56 @@ fn canonical_json_text(value: &serde_json::Value) -> anyhow::Result<String> {
     Ok(serde_json::to_string(&canonical_json(value))?)
 }
 
+// The ordered Native79 current-state row is distinct from the legacy
+// arrival-ordered journal and snapshot. Reuse this read/decoding kernel on
+// the supplied connection; no owner, delivery or write is established here.
+#[allow(dead_code)]
+struct OrderedStateRow {
+    at: DateTime<Utc>,
+    origin: i64,
+    bot: i64,
+    seq: i64,
+    payload: String,
+    total: i64,
+}
+#[allow(dead_code)]
+async fn read_ordered_state_on(
+    conn: &Connection,
+    chat: i64,
+    message: i64,
+    kind: i64,
+    actor: i64,
+) -> anyhow::Result<Option<OrderedStateRow>> {
+    let mut rows = conn.query(
+        "SELECT event_at,origin,bot_id,source_id,reactions,total_count
+         FROM telegram_message_reaction_state WHERE chat_id=?1 AND message_id=?2 AND actor_kind=?3 AND actor_id=?4",
+        (chat, message, kind, actor),
+    ).await?;
+    let result = if let Some(row) = rows.next().await? {
+        let payload = row.get::<String>(4)?;
+        let value: serde_json::Value = serde_json::from_str(&payload)?;
+        ensure!(
+            canonical_json_text(&value)? == payload,
+            "noncanonical reaction state"
+        );
+        Some(OrderedStateRow {
+            at: parse_time(&row.get::<String>(0)?)?,
+            origin: row.get::<i64>(1)?,
+            bot: row.get::<i64>(2)?,
+            seq: row.get::<i64>(3)?,
+            payload,
+            total: row.get::<i64>(5)?,
+        })
+    } else {
+        None
+    };
+    ensure!(
+        rows.next().await?.is_none(),
+        "nonunique ordered reaction state"
+    );
+    Ok(result)
+}
+
 impl TursoReactionRepository {
     /// Requires independently prepared native snapshot + installed sequence
     /// floors; generic import DDL is not a writable staging catalog.
@@ -393,5 +443,124 @@ impl TursoReactionRepository {
             }
             _ => anyhow::bail!("unsupported reaction effect"),
         }
+    }
+}
+
+#[cfg(test)]
+mod native79_source_fixture {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// Exact dense import, not an ordered fixture owner or writer.
+    /// Exercise only the private canonical state-row read kernel.
+    #[tokio::test]
+    #[ignore = "requires exact generated dense native79 post-floor pair"]
+    async fn native79_ordered_reaction_row_read_only() -> anyhow::Result<()> {
+        let source =
+            std::path::PathBuf::from(std::env::var("ANATASE_TEST_NATIVE79_DENSE_RUNTIME_DIR")?);
+        let copy = tempfile::tempdir()?;
+        let pins = [
+            (
+                "target.db",
+                "f5b623197555c7b1de34cee6d294517b7c13e8bc21dabc532a1f5e009134ca13",
+                1691648,
+            ),
+            (
+                "target.db-wal",
+                "5274ba9a61fcf9cf25015bb19b406541662fdb3c4504efbfaab9750baac8b53b",
+                1268992,
+            ),
+        ];
+        let digest = |bytes: &[u8]| {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        for (name, expected, size) in pins {
+            let path = source.join(name);
+            let metadata = std::fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.file_type().is_file() && metadata.len() == size,
+                "synthetic dense fixture only"
+            );
+            let bytes = std::fs::read(path)?;
+            ensure!(digest(&bytes) == expected, "synthetic dense fixture only");
+            std::fs::write(copy.path().join(name), bytes)?;
+        }
+        let path = copy.path().join("target.db");
+        let db = turso::Builder::new_local(path.to_str().context("fixture path")?)
+            .read_only(true)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute("BEGIN", ()).await?;
+        const CHAT: i64 = -1004242;
+        // The authored ordered source catalogue names three distinct actor
+        // kinds even when the ordinary user and channel share a message.
+        let at = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")?.with_timezone(&Utc);
+        let exact = [
+            (
+                0,
+                0,
+                0,
+                10,
+                r#"[{"total_count":2,"type":{"emoji":"👍","type":"emoji"}},{"total_count":3,"type":{"custom_emoji_id":"90071992547409931234","type":"custom_emoji"}},{"total_count":5,"type":{"type":"paid"}}]"#,
+            ),
+            (
+                1,
+                7002,
+                4,
+                2,
+                r#"[{"custom_emoji_id":"90071992547409931234","type":"custom_emoji"},{"emoji":"👍","type":"emoji"}]"#,
+            ),
+            (
+                2,
+                -1007777,
+                3,
+                2,
+                r#"[{"emoji":"👍","type":"emoji"},{"custom_emoji_id":"90071992547409931234","type":"custom_emoji"}]"#,
+            ),
+        ];
+        for (kind, actor, seq, total, payload) in exact {
+            let row = read_ordered_state_on(&conn, CHAT, 101, kind, actor)
+                .await?
+                .context("authored state row")?;
+            assert_eq!(
+                (row.at, row.origin, row.bot, row.seq, row.total),
+                (at, 0, 0, seq, total)
+            );
+            assert_eq!(row.payload, payload);
+        }
+        let zero = read_ordered_state_on(&conn, CHAT, 102, 0, 0)
+            .await?
+            .context("explicit zero aggregate")?;
+        assert_eq!(
+            (zero.at, zero.origin, zero.bot, zero.seq, zero.total),
+            (at + chrono::Duration::seconds(1), 0, 0, 0, 0)
+        );
+        assert_eq!(zero.payload, "[]");
+        for (chat, message, kind, actor) in [
+            (CHAT - 1, 101, 0, 0),
+            (CHAT, 102, 1, 7002),
+            (CHAT, 101, 2, 7002),
+            (CHAT, 999, 0, 0),
+        ] {
+            assert!(
+                read_ordered_state_on(&conn, chat, message, kind, actor)
+                    .await?
+                    .is_none()
+            );
+        }
+        conn.execute("COMMIT", ()).await?;
+        drop(conn);
+        drop(db);
+        for (name, expected, _) in pins {
+            ensure!(
+                digest(&std::fs::read(source.join(name))?) == expected,
+                "source fixture changed"
+            );
+        }
+        Ok(())
     }
 }

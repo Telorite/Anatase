@@ -646,6 +646,18 @@ jobs:
           QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
 
+      - name: Exercise canonical search record projection and ordered reaction reader
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in features::search::repo::tests::search_run_storage_projection_preserves_json_shape_and_order features::search::repo::tests::search_run_storage_projection_preserves_null_and_latency_boundaries; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+          name=db::telegram::archive_row::embedded::reaction::native79_source_fixture::native79_ordered_reaction_row_read_only
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+
       - name: Run Clippy on the combined rules profile
         run: cargo clippy --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets -- -D warnings
 
