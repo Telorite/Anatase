@@ -117,6 +117,22 @@ def run(cli, out):
     assert floor_text.startswith(prefix) and floor_text.endswith(suffix)
     floor = json.loads(floor_text[len(prefix):-len(suffix)])
     assert len(floor["serial_floors"]) == 35 and floor["observation_first_candidate"] > 0
+    # Cross-check the full authored source contract and exact allocator identities,
+    # rather than treating the two catalogue counts as an authority signal.
+    source_contract = SOURCE.parents[2] / "tools/turso-migration/real-schema/unified-ordered-rules-v1-source-contract.json"
+    header = json.loads(snapshot.read_text().splitlines()[0])
+    contract = json.loads(source_contract.read_text())
+    assert header["tables"] == contract
+    table_names = {table["name"] for table in contract}
+    source_sequences = json.loads(sequences.read_text())["evidence"]["sequences"]
+    source_owners = {(seq["table_name"], seq["column_name"]) for seq in source_sequences}
+    assert len(source_owners) == len(source_sequences) == 36
+    observation = ("telegram_profile_identity_observations", "observation_id")
+    serial_owners = {(item["table"], "id") for item in floor["serial_floors"]}
+    assert observation in source_owners
+    assert len(serial_owners) == len(floor["serial_floors"])
+    assert serial_owners == source_owners - {observation}
+    assert {table for table, _ in source_owners} <= table_names
     target.chmod(0o600)
     wal.chmod(0o600)
     before = {name: pin(path) for name, path in (("main", target), ("wal", wal))}
@@ -134,9 +150,23 @@ def run(cli, out):
     assert wrong == "Error: post-floor approved pin digest mismatch", wrong
     report = json.loads(invoke("post-floor", audit_args + [pin(pins_path)["sha256"]]))
     assert report["rows"] == 270 and report["batches"] == 80 and len(report["table_counts"]) == 79
+    assert set(report["table_counts"]) == table_names
     assert report["foreign_keys"] == 33 and report["serial_floors"] == 35
     assert report["observation_allocator_verified"] is True
     assert report["writable_target_supported"] is False
+    # Same genuine approved synthetic pins, same paths, different immutable
+    # audit epochs. Legacy66 is the storage-verification core also required by
+    # the existing Cursed origin constructor; no owner or transport is created
+    # here. The ordered67 storage-only audit must refuse the Rules79 inputs too.
+    for tag, legacy_command in (
+        ("legacy66-refusal", "audit-post-floor-composite-voice-v3"),
+        ("ordered67-refusal", "audit-post-floor-composite-voice-v3-ordered-reactions-v1"),
+    ):
+        refused = invoke(tag, [legacy_command, *audit_args[1:], pin(pins_path)["sha256"]], fails=True)
+        assert refused == "Error: post-floor artifact precheck rejected", refused
+        assert {"main": pin(target), "wal": pin(wal)} == before
+        for sidecar in ("target.db-shm", "target.db-journal"):
+            assert not (out / sidecar).exists(), sidecar
     assert {"main": pin(target), "wal": pin(wal)} == before
     for sidecar in ("target.db-shm", "target.db-journal"):
         assert not (out / sidecar).exists(), sidecar
@@ -147,7 +177,8 @@ def run(cli, out):
     result = independent_readback(snapshot, independent / "local.db")
     assert {"main": pin(target), "wal": pin(wal)} == before
     print(json.dumps({**result, "batches": 80, "foreign_keys": 33, "allocators": 36,
-                      "wrong_pin_refused": True, "writable_target_supported": False}, sort_keys=True))
+                      "wrong_pin_refused": True, "old_storage_epochs_refused": 2,
+                      "exact_catalogue_and_allocator_identities": True, "writable_target_supported": False}, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -47,3 +47,12 @@ the direct-final profile. The canonical SELECT now has one definition for
 both the fixture view and table-backed test readers; the stable native
 manifest is unchanged. The legacy reader and ordered fixture owner gates
 are unchanged. No production selection or access is enabled.
+
+The dense CLI lane also cross-checks the exact authored source catalogue and
+all allocator owner identities, and sends the unchanged, valid Rules79 pins
+to both older storage-audit epochs. Each must refuse before changing the
+main/WAL or creating a sidecar. Legacy66 is the verification core used by the
+existing Cursed source-owner constructor. This checks that prerequisite only;
+it does not exercise owner admission, rule-pin transaction through an owner,
+or the commit-to-local-offset boundary on Rules79. Neither old nor new
+read-only storage evidence authorizes serving.

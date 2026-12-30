@@ -374,3 +374,168 @@ async fn dense_import_canonical_activity_sources() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires exact generated dense native79 post-floor pair"]
+async fn dense_import_canonical_rank_ties_after_reopen() -> anyhow::Result<()> {
+    let (temp, source) = copy_dense_fixture()?;
+    let path = temp.path().join("target.db");
+    let path = path.to_str().context("fixture path")?;
+    const CHAT: i64 = -1004242;
+    const AT: &str = "2026-01-02 00:00:00+00:00";
+    // Real imported rows: 101 and 201 have identical microsecond archive
+    // times, 202 is newer, and 500 belongs to December. Their message IDs
+    // deliberately do not sort in the same order as their archive times.
+    // Only the disposable copy receives independent synthetic state facts;
+    // no writer/owner or event replay is claimed here.
+    {
+        let db = Builder::new_local(path).build().await?;
+        let mut conn = db.connect()?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await?;
+        let state = "INSERT INTO telegram_message_reaction_state
+            (chat_id,message_id,actor_kind,actor_id,event_at,origin,bot_id,source_id,reactions,total_count)
+            VALUES(?1,?2,?3,?4,?5,0,0,0,?6,?7)";
+        let actor_payload = |count: usize| {
+            serde_json::to_string(
+                &["👍", "❤️", "🔥", "👏", "🎉", "😁"][..count]
+                    .iter()
+                    .map(|emoji| serde_json::json!({"type":"emoji","emoji":emoji}))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        for (mid, kind, actor, count) in [
+            (500_i64, 0_i64, 0_i64, 10usize),
+            (201, 0, 0, 10),
+            (201, 1, 7002, 2),
+            (202, 1, 7001, 6),
+            (202, 2, -1007777, 4),
+            (505, 0, 0, 99), // nonhuman author, must never enter either rank
+        ] {
+            let payload = if kind == 0 {
+                "[]".to_owned()
+            } else {
+                actor_payload(count)
+            };
+            assert_eq!(
+                tx.execute(
+                    state,
+                    turso::params![CHAT, mid, kind, actor, AT, payload, count as i64]
+                )
+                .await?,
+                1
+            );
+        }
+        tx.commit().await?;
+    }
+
+    for after_removal in [false, true] {
+        if after_removal {
+            let db = Builder::new_local(path).build().await?;
+            let mut conn = db.connect()?;
+            let tx = conn
+                .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+                .await?;
+            // One aggregate becomes zero despite a retained actor, and one
+            // channel actor withdraws its state; the old compatibility source
+            // is intentionally untouched. No new history event is asserted.
+            assert_eq!(tx.execute("UPDATE telegram_message_reaction_state SET total_count=0 WHERE chat_id=?1 AND message_id=201 AND actor_kind=0 AND actor_id=0", (CHAT,)).await?, 1);
+            assert_eq!(tx.execute("UPDATE telegram_message_reaction_state SET reactions='[]',total_count=0 WHERE chat_id=?1 AND message_id=202 AND actor_kind=2 AND actor_id=-1007777", (CHAT,)).await?, 1);
+            tx.commit().await?;
+        }
+        let db = Builder::new_local(path).read_only(true).build().await?;
+        let conn = db.connect()?;
+        conn.execute("BEGIN", ()).await?;
+        // Rank oracle uses authored facts, not SQL returned by the reader.
+        // Message comparator: total DESC, created_at DESC, message ID DESC.
+        // Refresh comparator: maximum by author, then author ID ASC.
+        type ExpectedRanks<'a> = (&'a [i64], &'a [(i32, i64)], &'a [(i64, i64, i64)]);
+        let (authors, messages, expected_activity): ExpectedRanks<'_> = if after_removal {
+            (
+                &[7001, 7199, 7002],
+                &[(101, 10), (500, 10), (202, 6)],
+                &[
+                    (7002, 5, 6),
+                    (7001, 3, 10),
+                    (7199, 1, 10),
+                    (7101, 1, 0),
+                    (7102, 1, 0),
+                    (7103, 1, 0),
+                ],
+            )
+        } else {
+            (
+                &[7001, 7002, 7199],
+                &[(202, 10), (201, 10), (101, 10), (500, 10)],
+                &[
+                    (7002, 5, 10),
+                    (7001, 3, 20),
+                    (7199, 1, 10),
+                    (7101, 1, 0),
+                    (7102, 1, 0),
+                    (7103, 1, 0),
+                ],
+            )
+        };
+        for limit in [0_i64, 1, 2, 3, 4, 20] {
+            let (ids, rows) = top_reacted_pair_v2_fixture(&conn, CHAT, limit).await?;
+            let k = usize::try_from(limit)?;
+            assert_eq!(ids.as_slice(), &authors[..k.min(authors.len())]);
+            assert_eq!(
+                rows.iter()
+                    .map(|r| (r.message_id, r.total_count))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                &messages[..k.min(messages.len())]
+            );
+            let old = top_reacted_current(&conn, CHAT, limit).await?;
+            assert_eq!(
+                old.iter()
+                    .map(|r| (r.message_id, r.total_count))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                &[(101, 10)][..k.min(1)]
+            );
+        }
+        let canonical = ReactionRankingSource::OrderedFixture;
+        let grouped = ranked_alltime_grouped(&conn, CHAT, 20, false, canonical)
+            .await?
+            .context("table-backed grouped path must qualify")?;
+        assert_eq!(
+            grouped
+                .into_iter()
+                .map(|r| (r.user_id, r.messages, r.reactions_received))
+                .collect::<Vec<_>>()
+                .as_slice(),
+            expected_activity
+        );
+        let ordinary = ranked_message_users_from(&conn, CHAT, 20, false, None, canonical).await?;
+        assert_eq!(
+            ordinary
+                .into_iter()
+                .map(|r| (r.user_id, r.messages, r.reactions_received))
+                .collect::<Vec<_>>()
+                .as_slice(),
+            expected_activity
+        );
+        for &(user, _, expected) in expected_activity {
+            assert_eq!(
+                user_activity_from(&conn, CHAT, user, false, canonical)
+                    .await?
+                    .activity
+                    .reactions_received,
+                expected
+            );
+        }
+        conn.execute("COMMIT", ()).await?;
+    }
+    for (name, expected, _) in DENSE_PINS {
+        ensure!(
+            digest(&fs::read(source.join(name))?) == expected,
+            "original fixture changed"
+        );
+    }
+    Ok(())
+}

@@ -548,7 +548,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in features::stats::turso::dense_fixture::dense_import_stats_ordinary_readers features::stats::turso::dense_fixture::dense_import_canonical_activity_sources; do
+          for name in features::stats::turso::dense_fixture::dense_import_stats_ordinary_readers features::stats::turso::dense_fixture::dense_import_canonical_activity_sources features::stats::turso::dense_fixture::dense_import_canonical_rank_ties_after_reopen; do
             QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
               python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
           done
