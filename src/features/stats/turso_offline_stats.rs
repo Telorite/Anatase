@@ -890,7 +890,7 @@ async fn diagnose_rank(conn: &Connection, chat: i64, label: &'static str) -> Res
     let started = Instant::now();
     let grouped = tokio::time::timeout(
         std::time::Duration::from_secs(600),
-        ranked_alltime_grouped(conn, chat, usize::MAX, false),
+        ranked_alltime_grouped(conn, chat, usize::MAX, false, ReactionRankingSource::Legacy),
     )
     .await
     .context("grouped diagnostic timeout")?;
@@ -906,6 +906,7 @@ async fn diagnose_rank(conn: &Connection, chat: i64, label: &'static str) -> Res
                 usize::MAX,
                 false,
                 None,
+                ReactionRankingSource::Legacy,
             ))
             .await
             .0?,
@@ -918,6 +919,7 @@ async fn diagnose_rank(conn: &Connection, chat: i64, label: &'static str) -> Res
                 usize::MAX,
                 false,
                 None,
+                ReactionRankingSource::Legacy,
             ))
             .await
             .0?,
@@ -1131,7 +1133,7 @@ async fn run_oracle(mode: OfflineMode) -> Result<()> {
     ensure!(
         spec.format == "anatase-offline-cursed-stats-spec-v1"
             && spec.scope_chat_id < 0
-            && spec.as_of.timestamp_subsec_nanos() % 1000 == 0,
+            && spec.as_of.timestamp_subsec_nanos().is_multiple_of(1000),
         "offline spec mode or cutoff invalid"
     );
     let pins: StoragePins = pinned_json(&i.pins, &spec.post_floor_pins_sha256, 16384)?;
@@ -1245,9 +1247,9 @@ async fn run_oracle(mode: OfflineMode) -> Result<()> {
                 }
                 let aggregate=if matches!(mode,OfflineMode::SearchIndexScoreRecheck){
                     ensure!(std::env::var("ANATASE_OFFLINE_SEARCH_SCORE_RECHECK_ACK").ok().as_deref()==Some("same-overlap-private-direct-only"),"private same-ID score acknowledgment required");
-                    crate::features::search_turso::projection::audit_private_index_score_recheck(&conn,&i.target,&output,snapshot,capture,scope,usize::try_from(pg_count)?,&pool,fts_mode).await?
+                    crate::features::search_turso::projection::audit_private_index_score_recheck(&conn,&i.target,&output,(snapshot,capture,scope,usize::try_from(pg_count)?),&pool,fts_mode).await?
                 }else{
-                    crate::features::search_turso::projection::audit_private_index_capacity(&conn,&i.target,&output,snapshot,capture,scope,usize::try_from(pg_count)?,Some(&pool),fts_mode).await?
+                    crate::features::search_turso::projection::audit_private_index_capacity(&conn,&i.target,&output,(snapshot,capture,scope,usize::try_from(pg_count)?),Some(&pool),fts_mode).await?
                 };
                 // Aggregate counters/timers only, no derived paths or row data.
                 aggregate.report();

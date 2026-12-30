@@ -1386,6 +1386,119 @@ pub async fn save_message_reaction(
     Ok(())
 }
 
+/// A verified per-bot Telegram Update identity. The event date remains
+/// the primary version because update IDs may restart after inactivity.
+#[derive(Clone, Copy)]
+pub(crate) struct ReactionUpdateIdentity {
+    bot_id: i64,
+    update_id: u32,
+}
+impl ReactionUpdateIdentity {
+    pub(crate) fn new(bot_id: i64, update_id: u32) -> Self {
+        Self { bot_id, update_id }
+    }
+}
+
+pub(crate) async fn save_message_reaction_ordered(
+    pool: &PgPool,
+    reaction: &MessageReactionUpdated,
+    identity: ReactionUpdateIdentity,
+) -> anyhow::Result<()> {
+    let p = ReactionEventProjection::from_update(reaction)?;
+    if let Some(user) = reaction.user() {
+        upsert_user_profile(pool, user).await?;
+    }
+    let mut tx = pool.begin().await?;
+    let inserted = sqlx::query(
+        r#"
+        insert into telegram_message_reactions
+            (chat_id, message_id, user_id, actor_chat_id, old_reactions, new_reactions,
+             raw_json, event_at, reaction_bot_id, reaction_update_id)
+        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        on conflict (reaction_bot_id, reaction_update_id, event_at)
+            where reaction_bot_id is not null do nothing
+        "#,
+    )
+    .bind(p.chat_id)
+    .bind(p.message_id)
+    .bind(p.user_id)
+    .bind(p.actor_chat_id)
+    .bind(&p.old_reactions)
+    .bind(&p.new_reactions)
+    .bind(&p.raw_json)
+    .bind(p.event_at)
+    .bind(identity.bot_id)
+    .bind(i64::from(identity.update_id))
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        // A replay of this identity must be the same archived event, not
+        // a different message/actor or reaction payload. PostgreSQL's unique
+        // index serializes concurrent inserts before this subsequent read.
+        let same: bool = sqlx::query_scalar(
+            r#"
+            select chat_id = $1 and message_id = $2
+               and user_id is not distinct from $3
+               and actor_chat_id is not distinct from $4
+               and old_reactions = $5 and new_reactions = $6
+            from telegram_message_reactions
+            where event_at = $7 and reaction_bot_id = $8 and reaction_update_id = $9
+            "#,
+        )
+        .bind(p.chat_id)
+        .bind(p.message_id)
+        .bind(p.user_id)
+        .bind(p.actor_chat_id)
+        .bind(&p.old_reactions)
+        .bind(&p.new_reactions)
+        .bind(p.event_at)
+        .bind(identity.bot_id)
+        .bind(i64::from(identity.update_id))
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(same, "conflicting reaction journal update identity");
+    }
+    // The state projection is an AFTER INSERT trigger on the journal: both
+    // writes commit or fail together, including conflicts and stale events.
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn save_message_reaction_count_ordered(
+    pool: &PgPool,
+    reaction_count: &MessageReactionCountUpdated,
+    identity: ReactionUpdateIdentity,
+) -> anyhow::Result<()> {
+    let p = ReactionCountProjection::from_update(reaction_count)?;
+    sqlx::query(
+        r#"
+        insert into telegram_message_reaction_counts
+            (chat_id, message_id, reactions, total_count, raw_json, event_at,
+             reaction_bot_id, reaction_update_id)
+        values ($1,$2,$3,$4,$5,$6,$7,$8)
+        on conflict (chat_id, message_id) do update set
+            reactions = excluded.reactions,
+            total_count = excluded.total_count,
+            raw_json = excluded.raw_json,
+            event_at = excluded.event_at,
+            updated_at = now(),
+            reaction_bot_id = excluded.reaction_bot_id,
+            reaction_update_id = excluded.reaction_update_id
+        "#,
+    )
+    .bind(p.chat_id)
+    .bind(p.message_id)
+    .bind(p.reactions)
+    .bind(p.total_count)
+    .bind(p.raw_json)
+    .bind(p.event_at)
+    .bind(identity.bot_id)
+    .bind(i64::from(identity.update_id))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn save_message_reaction_count(
     pool: &PgPool,
     reaction_count: &MessageReactionCountUpdated,
@@ -1402,7 +1515,9 @@ pub async fn save_message_reaction_count(
             total_count = excluded.total_count,
             raw_json = excluded.raw_json,
             event_at = excluded.event_at,
-            updated_at = now()
+            updated_at = now(),
+            reaction_bot_id = null,
+            reaction_update_id = null
         "#,
     )
     .bind(p.chat_id)

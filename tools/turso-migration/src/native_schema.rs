@@ -52,6 +52,10 @@ pub enum NativeImportPolicy {
     /// Exact 66-table full coherent Gemma, Ask and report correction epoch.
     UnifiedCompositeV2,
     UnifiedCompositeVoiceV3,
+    /// Exact 67-table ordered reaction source. Direct-final only, never serving.
+    UnifiedCompositeVoiceV3OrderedReactionsV1,
+    /// Exact 79-table offline rules storage domain. Direct-final only.
+    UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -661,6 +665,7 @@ fn validate_unified_data_policy(
     gemma_v2: bool,
     composite: bool,
     voice_v3: bool,
+    ordered_reactions: bool,
 ) -> Result<()> {
     let cat: UnifiedCatalog =
         serde_json::from_str(include_str!("../real-schema/unified-source-contract.json"))?;
@@ -671,7 +676,13 @@ fn validate_unified_data_policy(
     if composite {
         expected.insert("ask_gateway_delivery");
     }
-    let count = if composite {
+    if ordered_reactions {
+        expected.insert("telegram_message_reaction_state");
+        validate_ordered_reaction_source_schema(source_tables)?;
+    }
+    let count = if ordered_reactions {
+        67
+    } else if composite {
         66
     } else if gemma_v2 {
         65
@@ -730,7 +741,9 @@ fn validate_unified_data_policy(
     require_authored_domain_objects(
         objects,
         &names,
-        if voice_v3 {
+        if ordered_reactions {
+            include_str!("../real-schema/composite_voice_v3_ordered_reactions_v1_native.sql")
+        } else if voice_v3 {
             include_str!("../real-schema/composite_voice_v3_native.sql")
         } else if composite {
             include_str!("../real-schema/composite_v2_native.sql")
@@ -820,11 +833,156 @@ fn validate_report_delivery_v2_policy(
     )
 }
 
+// The ordered receipt is a separate source epoch, not an extension of a
+// previously admitted 66-table receipt. Pin the new state and metadata.
+fn validate_ordered_reaction_source_schema(source_tables: &[TableSchema]) -> Result<()> {
+    use crate::model::TargetKind;
+    let state = source_tables
+        .iter()
+        .find(|t| t.name == "telegram_message_reaction_state")
+        .context("missing authoritative reaction state relation")?;
+    let fields = [
+        ("chat_id", "bigint", "int8", TargetKind::Integer),
+        ("message_id", "integer", "int4", TargetKind::Integer),
+        ("actor_kind", "integer", "int4", TargetKind::Integer),
+        ("actor_id", "bigint", "int8", TargetKind::Integer),
+        (
+            "event_at",
+            "timestamp with time zone",
+            "timestamptz",
+            TargetKind::Text,
+        ),
+        ("origin", "integer", "int4", TargetKind::Integer),
+        ("bot_id", "bigint", "int8", TargetKind::Integer),
+        ("source_id", "bigint", "int8", TargetKind::Integer),
+        ("reactions", "jsonb", "jsonb", TargetKind::Text),
+        ("total_count", "bigint", "int8", TargetKind::Integer),
+    ];
+    if state.columns.len() != fields.len()
+        || state.primary_key != ["chat_id", "message_id", "actor_kind", "actor_id"]
+        || !state.foreign_keys.is_empty()
+        || state
+            .columns
+            .iter()
+            .zip(fields)
+            .any(|(c, (name, ty, udt, target))| {
+                c.name != name
+                    || c.data_type != ty
+                    || c.udt_name != udt
+                    || c.nullable
+                    || c.target != target
+            })
+    {
+        bail!("ordered reaction state source schema drift");
+    }
+    for name in [
+        "telegram_message_reactions",
+        "telegram_message_reaction_counts",
+    ] {
+        let t = source_tables
+            .iter()
+            .find(|t| t.name == name)
+            .context("missing reaction source")?;
+        for key in ["reaction_bot_id", "reaction_update_id"] {
+            if !t.column(key).is_some_and(|c| {
+                c.data_type == "bigint"
+                    && c.udt_name == "int8"
+                    && c.nullable
+                    && c.target == TargetKind::Integer
+            }) {
+                bail!("ordered reaction source metadata drift");
+            }
+        }
+    }
+    Ok(())
+}
+
+// Closed 79-table catalogue from independently exported, actual synthetic PG16
+// migrations. Compare every table's source columns, types, key order, unique
+// constraints and FK topology; a count or presence of tables cannot admit it.
+fn validate_ordered_rules_policy(
+    source_tables: &[TableSchema],
+    objects: &[SchemaObject],
+) -> Result<()> {
+    let expected: Vec<TableSchema> = serde_json::from_str(include_str!(
+        "../real-schema/unified-ordered-rules-v1-source-contract.json"
+    ))?;
+    let expected_map: BTreeMap<_, _> = expected.iter().map(|t| (t.name.as_str(), t)).collect();
+    let actual_map: BTreeMap<_, _> = source_tables.iter().map(|t| (t.name.as_str(), t)).collect();
+    if expected.len() != 79
+        || expected_map.len() != 79
+        || source_tables.len() != 79
+        || actual_map != expected_map
+    {
+        bail!(
+            "ordered rules direct-final source catalogue differs from the exact authored profile"
+        );
+    }
+    validate_ordered_reaction_source_schema(source_tables)?;
+    let manual: Vec<_> = source_tables
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.name.as_str(),
+                "manual_moderation_actions"
+                    | "manual_moderation_batches"
+                    | "manual_moderation_events"
+                    | "manual_moderation_operations"
+                    | "manual_sender_chat_operations"
+            )
+        })
+        .cloned()
+        .collect();
+    validate_manual_moderation_policy(&manual, objects)?;
+    let names = actual_map.keys().copied().collect();
+    require_authored_domain_objects(
+        objects,
+        &names,
+        include_str!("../real-schema/unified_ordered_rules_v1_native.sql"),
+    )
+}
+
+pub(crate) fn ordered_rules_sequence_columns() -> Result<BTreeSet<(String, String)>> {
+    let mut expected = unified_sequence_columns()?;
+    for t in ["rule_audit_log", "rule_outbox", "rule_rewards"] {
+        if !expected.insert((t.into(), "id".into())) {
+            bail!("rules sequence inventory collision");
+        }
+    }
+    if expected.len() != 36 {
+        bail!("rules sequence inventory mismatch");
+    }
+    Ok(expected)
+}
+
 fn validate_import_policy(
     policy: Option<NativeImportPolicy>,
     source_tables: &[TableSchema],
     objects: &[SchemaObject],
 ) -> Result<()> {
+    let rules_policy =
+        policy == Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1);
+    let ordered_policy = policy
+        == Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1)
+        || rules_policy;
+    let ordered_source = source_tables.iter().any(|t| {
+        t.name == "telegram_message_reaction_state"
+            || (matches!(
+                t.name.as_str(),
+                "telegram_message_reactions" | "telegram_message_reaction_counts"
+            ) && (t.column("reaction_bot_id").is_some()
+                || t.column("reaction_update_id").is_some()))
+    });
+    if ordered_source != ordered_policy {
+        bail!("ordered reaction source requires its explicit versioned import policy");
+    }
+    let rules_source = source_tables.iter().any(|t| {
+        t.name.starts_with("rule_")
+            || (t.name == "telegram_update_inbox" && t.column("admission_version").is_some())
+    });
+    if rules_policy != (ordered_source && rules_source) {
+        bail!("ordered rules source requires its exact versioned direct-final policy");
+    }
     let has_generation_schema = source_tables.iter().any(|t| {
         t.name == "telegram_gemma2_claim_clock"
             || (t.name == "telegram_message_embeddings_gemma2"
@@ -838,6 +996,8 @@ fn validate_import_policy(
                     | NativeImportPolicy::UnifiedDataGemma2V2
                     | NativeImportPolicy::UnifiedCompositeV2
                     | NativeImportPolicy::UnifiedCompositeVoiceV3
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
             )
         )
     {
@@ -853,6 +1013,8 @@ fn validate_import_policy(
                 NativeImportPolicy::AskDeliveryV2
                     | NativeImportPolicy::UnifiedCompositeV2
                     | NativeImportPolicy::UnifiedCompositeVoiceV3
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
             )
         )
     {
@@ -874,6 +1036,8 @@ fn validate_import_policy(
                 NativeImportPolicy::ReportDeliveryV2
                     | NativeImportPolicy::UnifiedCompositeV2
                     | NativeImportPolicy::UnifiedCompositeVoiceV3
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
             )
         )
     {
@@ -892,7 +1056,7 @@ fn validate_import_policy(
                 q.contains("full_text_delivery_state") || q.contains("full_text_message_id")
             })
     });
-    let policy_v3 = policy == Some(NativeImportPolicy::UnifiedCompositeVoiceV3);
+    let policy_v3 = policy == Some(NativeImportPolicy::UnifiedCompositeVoiceV3) || ordered_policy;
     if source_v3 != policy_v3
         || target_v3 != policy_v3
         || policy_v3
@@ -918,13 +1082,13 @@ fn validate_import_policy(
             validate_manual_moderation_policy(source_tables, objects)
         }
         Some(NativeImportPolicy::UnifiedDataV1) => {
-            validate_unified_data_policy(source_tables, objects, false, false, false)
+            validate_unified_data_policy(source_tables, objects, false, false, false, false)
         }
         Some(NativeImportPolicy::Gemma2GenerationV2) => {
             validate_gemma2_selected_policy(source_tables, objects)
         }
         Some(NativeImportPolicy::UnifiedDataGemma2V2) => {
-            validate_unified_data_policy(source_tables, objects, true, false, false)
+            validate_unified_data_policy(source_tables, objects, true, false, false, false)
         }
         Some(NativeImportPolicy::AskDeliveryV2) => {
             validate_ask_delivery_v2_policy(source_tables, objects)
@@ -933,10 +1097,16 @@ fn validate_import_policy(
             validate_report_delivery_v2_policy(source_tables, objects)
         }
         Some(NativeImportPolicy::UnifiedCompositeV2) => {
-            validate_unified_data_policy(source_tables, objects, true, true, false)
+            validate_unified_data_policy(source_tables, objects, true, true, false, false)
         }
         Some(NativeImportPolicy::UnifiedCompositeVoiceV3) => {
-            validate_unified_data_policy(source_tables, objects, true, true, true)
+            validate_unified_data_policy(source_tables, objects, true, true, true, false)
+        }
+        Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1) => {
+            validate_unified_data_policy(source_tables, objects, true, true, true, true)
+        }
+        Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1) => {
+            validate_ordered_rules_policy(source_tables, objects)
         }
     }
 }
@@ -996,7 +1166,10 @@ pub(crate) async fn validate_objects(
             conn,
             table,
             ddl,
-            policy.is_some() && table.name == "manual_moderation_actions",
+            (policy.is_some() && table.name == "manual_moderation_actions")
+                || (policy
+                    == Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1)
+                    && table.name == "rule_rewards"),
         )
         .await?;
     }
@@ -1371,6 +1544,79 @@ mod policy_tests {
             "\"objects\":[],\"import_policy\":\"unknown\""
         ))
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn ordered_rules_catalogue_refuses_drift_and_cross_epoch() -> Result<()> {
+        let source: Vec<TableSchema> = serde_json::from_str(include_str!(
+            "../real-schema/unified-ordered-rules-v1-source-contract.json"
+        ))?;
+        let db = turso::Builder::new_local(":memory:").build().await?;
+        let conn = db.connect()?;
+        conn.execute_batch(include_str!(
+            "../real-schema/unified_ordered_rules_v1_native.sql"
+        ))
+        .await?;
+        let (objects, meta) = read_objects(&conn).await?;
+        assert_eq!(meta, 0);
+        let policy = Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1);
+        validate_objects(&conn, &source, &objects, policy).await?;
+        assert_eq!(source.len(), 79);
+        assert_eq!(unified_sequence_columns()?.len(), 33);
+        assert_eq!(
+            ordered_rules_sequence_columns()?
+                .difference(&unified_sequence_columns()?)
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            ["rule_audit_log", "rule_outbox", "rule_rewards"]
+                .map(|t| (t.into(), "id".into()))
+                .into_iter()
+                .collect()
+        );
+        let rewards = source
+            .iter()
+            .position(|t| t.name == "rule_rewards")
+            .unwrap();
+        let mut cases = vec![];
+        let mut missing = source.clone();
+        missing.remove(rewards);
+        cases.push(missing);
+        let mut extra = source.clone();
+        extra.push(source[rewards].clone());
+        cases.push(extra);
+        let mut name = source.clone();
+        name[rewards].name = "rule_other".into();
+        cases.push(name);
+        let mut pk = source.clone();
+        pk[rewards].primary_key = vec!["chat_id".into()];
+        cases.push(pk);
+        let mut fk = source.clone();
+        fk[rewards].foreign_keys.clear();
+        cases.push(fk);
+        let mut ty = source.clone();
+        ty[rewards].columns[0].udt_name = "int4".into();
+        cases.push(ty);
+        let mut nullable = source.clone();
+        nullable[rewards].columns[0].nullable = true;
+        cases.push(nullable);
+        let mut unique = source.clone();
+        unique[rewards].uniques.clear();
+        cases.push(unique);
+        for changed in cases {
+            let err = validate_ordered_rules_policy(&changed, &objects).unwrap_err();
+            assert!(err.to_string().contains("source catalogue differs"));
+        }
+        assert!(validate_import_policy(None, &source, &objects).is_err());
+        assert!(validate_import_policy(
+            Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1),
+            &source,
+            &objects
+        )
+        .is_err());
+        let mut missing_index = objects.clone();
+        missing_index.retain(|o| o.name != "rule_active");
+        assert!(validate_ordered_rules_policy(&source, &missing_index).is_err());
+        Ok(())
     }
 
     #[test]

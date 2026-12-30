@@ -932,22 +932,21 @@ impl<'a> MutableShadowOwner<'a> {
         if saved.applied
             && msg.edit_date().is_some()
             && self.config.chat_allows(self.fixture.chat, |c| c.moderation)
+            && let Some(author) = msg.from.as_ref().filter(|u| !u.is_bot)
         {
-            if let Some(author) = msg.from.as_ref().filter(|u| !u.is_bot) {
-                let user = i64::try_from(author.id.0)?;
-                // Archive has already committed. Refresh error cannot roll
-                // it back or acknowledge a QR wakeup.
-                let result = self.direct_refresh(user, rollback_refresh).await;
-                if rollback_refresh {
-                    ensure!(
-                        result
-                            .as_ref()
-                            .is_err_and(|e| e.to_string() == "synthetic direct refresh rollback"),
-                        "direct refresh did not reach injected rollback"
-                    );
-                }
-                refreshed = result.is_ok();
+            let user = i64::try_from(author.id.0)?;
+            // Archive has already committed. Refresh error cannot roll
+            // it back or acknowledge a QR wakeup.
+            let result = self.direct_refresh(user, rollback_refresh).await;
+            if rollback_refresh {
+                ensure!(
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.to_string() == "synthetic direct refresh rollback"),
+                    "direct refresh did not reach injected rollback"
+                );
             }
+            refreshed = result.is_ok();
         }
         Ok((saved, refreshed))
     }

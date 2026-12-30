@@ -2081,6 +2081,115 @@ fn fallback_accepts_only_our_bare_stats_commands() {
     }
 }
 
+/// Layout probe for the exact inner futures reached by the production
+/// command/replay path. Tests only construct/drop these futures, never poll.
+#[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn report_ask_inner_future_layout(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    msg: &Message,
+    state: &AppState,
+) -> anyhow::Result<()> {
+    let gateway = GatewayStore::for_state(state, msg.chat.id.0)?;
+    let store = AskStore::Postgres(state.require_postgres_pool()?);
+    let service = AskService::new_selected(
+        store,
+        &state.config,
+        msg.chat.id.0,
+        &state.llm_formatter,
+        &state.render_time,
+    );
+    let actor = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or_default();
+    let input = AskCommandInput {
+        chat_id: msg.chat.id.0,
+        scope_chat_id: msg.chat.id.0,
+        command_message_id: msg.id.0,
+        requester_user_id: actor,
+        requester_identity: "synthetic".into(),
+        question: "synthetic layout only".into(),
+        reply_to_message_id: None,
+        reply_context: None,
+        reply_image_base64: None,
+        sandbox_files: Vec::new(),
+        allow_mutations: false,
+    };
+    macro_rules! layout {
+        ($label:literal,$future:expr) => {{
+            let future = $future;
+            println!("{}={}", $label, std::mem::size_of_val(&future));
+            drop(future);
+        }};
+    }
+    layout!("ask_service_execute", service.execute(input, None));
+    layout!(
+        "actions_dispatch_ask",
+        actions::dispatch_ask(
+            bot,
+            msg,
+            state,
+            Command::Ask("synthetic layout only".into())
+        )
+    );
+
+    layout!(
+        "actions_dispatch",
+        actions::dispatch(
+            bot,
+            msg,
+            state,
+            Command::Ask("synthetic layout only".into())
+        )
+    );
+    layout!(
+        "legacy_command_scoped",
+        handle_command_scoped(
+            bot.clone(),
+            msg.clone(),
+            Command::Ask("synthetic layout only".into()),
+            state.clone()
+        )
+    );
+    layout!(
+        "legacy_command",
+        handle_command(
+            bot.clone(),
+            msg.clone(),
+            Command::Ask("synthetic layout only".into()),
+            state.clone()
+        )
+    );
+    layout!(
+        "native_command_work",
+        native_command_work(
+            bot,
+            msg,
+            state,
+            Command::Ask("synthetic layout only".into()),
+            0
+        )
+    );
+    layout!(
+        "run_ask_command",
+        run_ask_command(
+            bot,
+            msg,
+            state,
+            "synthetic layout only",
+            AskRunContext {
+                store,
+                gateway: &gateway,
+                claim_token: uuid::Uuid::nil(),
+                delivery_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                delivery: None,
+            }
+        )
+    );
+    layout!(
+        "handle_ask_command",
+        handle_ask_command(bot, msg, state, "synthetic layout only")
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "ask")]
@@ -2646,113 +2755,4 @@ mod tests {
         assert_eq!(outcome, "rich_delivery_unknown");
         assert_eq!(certainty, Some(DeliveryCertainty::Unknown));
     }
-}
-
-/// Layout probe for the exact inner futures reached by the production
-/// command/replay path. Tests only construct/drop these futures, never poll.
-#[cfg(all(test, feature = "ask", feature = "turso-ops", feature = "search-turso"))]
-pub(crate) fn report_ask_inner_future_layout(
-    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
-    msg: &Message,
-    state: &AppState,
-) -> anyhow::Result<()> {
-    let gateway = GatewayStore::for_state(state, msg.chat.id.0)?;
-    let store = AskStore::Postgres(state.require_postgres_pool()?);
-    let service = AskService::new_selected(
-        store,
-        &state.config,
-        msg.chat.id.0,
-        &state.llm_formatter,
-        &state.render_time,
-    );
-    let actor = msg.from.as_ref().map(|u| u.id.0 as i64).unwrap_or_default();
-    let input = AskCommandInput {
-        chat_id: msg.chat.id.0,
-        scope_chat_id: msg.chat.id.0,
-        command_message_id: msg.id.0,
-        requester_user_id: actor,
-        requester_identity: "synthetic".into(),
-        question: "synthetic layout only".into(),
-        reply_to_message_id: None,
-        reply_context: None,
-        reply_image_base64: None,
-        sandbox_files: Vec::new(),
-        allow_mutations: false,
-    };
-    macro_rules! layout {
-        ($label:literal,$future:expr) => {{
-            let future = $future;
-            println!("{}={}", $label, std::mem::size_of_val(&future));
-            drop(future);
-        }};
-    }
-    layout!("ask_service_execute", service.execute(input, None));
-    layout!(
-        "actions_dispatch_ask",
-        actions::dispatch_ask(
-            bot,
-            msg,
-            state,
-            Command::Ask("synthetic layout only".into())
-        )
-    );
-
-    layout!(
-        "actions_dispatch",
-        actions::dispatch(
-            bot,
-            msg,
-            state,
-            Command::Ask("synthetic layout only".into())
-        )
-    );
-    layout!(
-        "legacy_command_scoped",
-        handle_command_scoped(
-            bot.clone(),
-            msg.clone(),
-            Command::Ask("synthetic layout only".into()),
-            state.clone()
-        )
-    );
-    layout!(
-        "legacy_command",
-        handle_command(
-            bot.clone(),
-            msg.clone(),
-            Command::Ask("synthetic layout only".into()),
-            state.clone()
-        )
-    );
-    layout!(
-        "native_command_work",
-        native_command_work(
-            bot,
-            msg,
-            state,
-            Command::Ask("synthetic layout only".into()),
-            0
-        )
-    );
-    layout!(
-        "run_ask_command",
-        run_ask_command(
-            bot,
-            msg,
-            state,
-            "synthetic layout only",
-            AskRunContext {
-                store,
-                gateway: &gateway,
-                claim_token: uuid::Uuid::nil(),
-                delivery_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                delivery: None,
-            }
-        )
-    );
-    layout!(
-        "handle_ask_command",
-        handle_ask_command(bot, msg, state, "synthetic layout only")
-    );
-    Ok(())
 }

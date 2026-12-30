@@ -74,6 +74,12 @@ impl PreparedSource {
             crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3 => {
                 NativeImportDomain::UnifiedCompositeVoiceV3
             }
+            crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1 => {
+                NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
+            }
+            crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1 => {
+                NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+            }
         });
         Self::prepare_domain(input, manifest, domain).await
     }
@@ -118,6 +124,12 @@ impl PreparedSource {
             Some(NativeImportDomain::UnifiedCompositeVoiceV3) => {
                 Some(crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3)
             }
+            Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1) => Some(
+                crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1,
+            ),
+            Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1) => Some(
+                crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
+            ),
             _ => None,
         };
         if manifest.evidence.import_policy != required_policy {
@@ -212,6 +224,8 @@ impl PreparedSource {
                 NativeImportDomain::AskDeliveryV2
                     | NativeImportDomain::UnifiedCompositeV2
                     | NativeImportDomain::UnifiedCompositeVoiceV3
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
             )
         ) {
             validate_ask_delivery_owners(&header, &ranges, &mut reader).await?;
@@ -579,13 +593,38 @@ async fn consume_batch(
 /// immutable spool for the same range. First insert only the nullable self
 /// pointer as NULL, then fill exact pointers after all IDs exist, then prove
 /// complete original row parity before returning a checksum to the ledger.
-async fn consume_manual_actions_batch(
+#[derive(Clone, Copy)]
+enum NullableSelfPointer {
+    ManualAction,
+    RuleReward,
+}
+impl NullableSelfPointer {
+    fn layout(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::ManualAction => (
+                "manual_moderation_actions",
+                "supersedes_action_id",
+                "SELECT COUNT(*) FROM manual_moderation_actions",
+                "PRAGMA foreign_key_check(manual_moderation_actions)",
+            ),
+            Self::RuleReward => (
+                "rule_rewards",
+                "compensates_id",
+                "SELECT COUNT(*) FROM rule_rewards",
+                "PRAGMA foreign_key_check(rule_rewards)",
+            ),
+        }
+    }
+}
+async fn consume_nullable_self_pointer_batch(
     conn: &Connection,
     cursor: &mut BatchCursor,
     table: &TableSchema,
     n: usize,
+    pointer: NullableSelfPointer,
 ) -> Result<String> {
-    if table.name != "manual_moderation_actions"
+    let (name, column, count_sql, fk_sql) = pointer.layout();
+    if table.name != name
         || cursor.batch_remaining != n
         || !cursor.self_ref[cursor.current]
         || cursor.table_remaining != 0
@@ -603,7 +642,7 @@ async fn consume_manual_actions_batch(
         digest.update(serde_json::to_vec(&row.values)?);
         digest.update(b"\0");
         row.values
-            .insert("supersedes_action_id".into(), LogicalValue::Null)
+            .insert(column.into(), LogicalValue::Null)
             .context("missing manual moderation pointer")?;
         if insert
             .execute(turso::params_from_iter(row_params(table, &row.values)?))
@@ -616,10 +655,18 @@ async fn consume_manual_actions_batch(
     drop(insert);
     let end = cursor.reader.stream_position()?;
     cursor.reader.seek(SeekFrom::Start(start))?;
-    let mut fill = manual_action_pointer::prepare(conn).await?;
+    let mut fill = match pointer {
+        NullableSelfPointer::ManualAction => manual_action_pointer::prepare(conn).await?,
+        NullableSelfPointer::RuleReward => {
+            conn.prepare(
+                "UPDATE rule_rewards SET compensates_id=?1 WHERE id=?2 AND compensates_id IS NULL",
+            )
+            .await?
+        }
+    };
     for _ in 0..n {
         let row = read_source_row(&mut cursor.reader, table)?;
-        match row.values.get("supersedes_action_id") {
+        match row.values.get(column) {
             Some(LogicalValue::Null) => {}
             Some(LogicalValue::Int(ptr)) => {
                 let Some(LogicalValue::Int(id)) = row.values.get("id") else {
@@ -641,14 +688,10 @@ async fn consume_manual_actions_batch(
             bail!("manual moderation staged row differs from immutable source");
         }
     }
-    if cursor.reader.stream_position()? != end
-        || scalar_count(conn, "SELECT COUNT(*) FROM manual_moderation_actions").await? != n
-    {
+    if cursor.reader.stream_position()? != end || scalar_count(conn, count_sql).await? != n {
         bail!("manual moderation staged row cardinality mismatch");
     }
-    let mut violations = conn
-        .query("PRAGMA foreign_key_check(manual_moderation_actions)", ())
-        .await?;
+    let mut violations = conn.query(fk_sql, ()).await?;
     if violations.next().await?.is_some() {
         bail!("manual moderation staged FK violation");
     }
@@ -1015,10 +1058,20 @@ pub async fn import_native_streamed_snapshot_domain(
                     | NativeImportDomain::UnifiedDataGemma2V2
                     | NativeImportDomain::UnifiedCompositeV2
                     | NativeImportDomain::UnifiedCompositeVoiceV3
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
             )
         ) && table.name == "manual_moderation_actions"
+            || (domain == Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1)
+                && table.name == "rule_rewards")
         {
-            match consume_manual_actions_batch(&tx, &mut cursor, table, count).await {
+            let pointer = if table.name == "rule_rewards" {
+                NullableSelfPointer::RuleReward
+            } else {
+                NullableSelfPointer::ManualAction
+            };
+            match consume_nullable_self_pointer_batch(&tx, &mut cursor, table, count, pointer).await
+            {
                 Ok(checksum) => checksum,
                 Err(error) => {
                     if let Err(rollback) = tx.rollback().await {

@@ -1391,19 +1391,20 @@ async fn exercise_v12_common_terminal(
     assert_eq!(intake.pending(state).await.unwrap().1.len(), 0);
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            let calls = profile_calls.lock().unwrap();
-            let complete = [
-                "getchat",
-                "getuserprofilephotos",
-                "getuserpersonalchatmessages",
-            ]
-            .iter()
-            .all(|method| {
-                calls
-                    .iter()
-                    .any(|(actor, name)| *actor == AUTHOR && name.as_str() == *method)
-            });
-            drop(calls);
+            let complete = {
+                let calls = profile_calls.lock().unwrap();
+                [
+                    "getchat",
+                    "getuserprofilephotos",
+                    "getuserpersonalchatmessages",
+                ]
+                .iter()
+                .all(|method| {
+                    calls
+                        .iter()
+                        .any(|(actor, name)| *actor == AUTHOR && name.as_str() == *method)
+                })
+            };
             let snapshot = health.snapshot();
             if complete
                 && count(c,"SELECT count(*) FROM telegram_user_profiles WHERE telegram_user_id=? AND username=? AND profile_refreshed_at IS NOT NULL",(AUTHOR,format!("recovered_{AUTHOR}"))).await == 1

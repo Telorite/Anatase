@@ -151,8 +151,8 @@ async fn activity_parity(conn: &Connection) {
         );
         let metrics = expected.entry((row.get(0).unwrap(), day)).or_default();
         metrics[0] += 1;
-        for i in 1..5 {
-            metrics[i] += row.get::<i64>(i + 1).unwrap();
+        for (i, metric) in metrics.iter_mut().enumerate().take(5).skip(1) {
+            *metric += row.get::<i64>(i + 1).unwrap();
         }
     }
     drop(rows);

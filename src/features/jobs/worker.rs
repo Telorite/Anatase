@@ -46,6 +46,8 @@ pub enum WorkerId {
     PollInbox,
     OutgoingArchive,
     UpdateInboxPrune,
+    #[cfg(feature = "rules")]
+    Rules,
     Unknown,
 }
 
@@ -74,6 +76,8 @@ impl WorkerId {
             Self::PollInbox => "poll_inbox",
             Self::OutgoingArchive => "outgoing_archive",
             Self::UpdateInboxPrune => "update_inbox_prune",
+            #[cfg(feature = "rules")]
+            Self::Rules => "rules",
             Self::HealthArchive => "health_archive",
             Self::Unknown => "unknown",
         }
@@ -207,6 +211,7 @@ impl WorkerSupervisor {
     /// and draining siblings. This is not a physical process or ACK fence,
     /// and does not change ordinary production supervision.
     #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     pub(crate) async fn supervise_selected_phase<F, T>(&mut self, future: F) -> anyhow::Result<T>
     where
         F: Future<Output = T>,
@@ -295,11 +300,13 @@ impl WorkerSupervisor {
     }
 
     #[cfg(all(feature = "turso-ops", feature = "search-turso", feature = "voice"))]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     pub(crate) fn selected_registration_fresh(&self) -> bool {
         self.worker_ids.is_empty() && self.tasks.is_empty() && !*self.shutdown.borrow()
     }
 
     #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     pub(crate) fn selected_registered_total(&self) -> usize {
         self.worker_ids.len()
     }
@@ -312,6 +319,7 @@ impl WorkerSupervisor {
             && self.selected_abnormal_exits == 0
     }
     #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     pub(crate) fn registered_count(&self, id: WorkerId) -> usize {
         self.worker_ids
             .values()
@@ -324,6 +332,7 @@ impl WorkerSupervisor {
     /// validate the current owner, immutable profile and live queue identities.
     /// In particular it cannot authorize an actual source or listener.
     #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     pub(crate) fn require_cursed_native_worker_census(
         &self,
         voice_enabled: bool,

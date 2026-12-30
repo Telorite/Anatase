@@ -135,10 +135,9 @@ async fn resolve_alias_current(
     if !ambiguous
         && let Some((id, kind)) = candidate
         && kind == "user"
+        && exists(conn, "SELECT EXISTS(SELECT 1 FROM telegram_chat_users WHERE chat_id=?1 AND telegram_user_id=?2)", scope, id).await?
     {
-        if exists(conn, "SELECT EXISTS(SELECT 1 FROM telegram_chat_users WHERE chat_id=?1 AND telegram_user_id=?2)", scope, id).await? {
-                result = Some(id);
-            }
+        result = Some(id);
     }
     Ok(result)
 }

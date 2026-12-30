@@ -1229,87 +1229,87 @@ where
         .is_none()
     );
     assert_eq!(h.dependent_counts(id).await, (0, 0, 0));
-    let (mock, receipt) = confirmed_mock(h.repo(), &job, 4001).await;
-    let mut stale = job.clone();
-    stale.attempts += 1;
-    assert_eq!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &stale,
-            &receipt,
-            completed(&stale, 4001, &attempts, &search)
-        )
-        .await
-        .unwrap(),
-        CasResult::LeaseLost
-    );
-    let mut forged = job.clone();
-    forged.source_channel_id = -567;
-    assert_eq!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &forged,
-            &receipt,
-            completed(&forged, 4001, &attempts, &search)
-        )
-        .await
-        .unwrap(),
-        CasResult::LeaseLost
-    );
-    assert_eq!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &job,
-            &receipt,
-            completed(&job, 4002, &attempts, &search)
-        )
-        .await
-        .unwrap(),
-        CasResult::LeaseLost
-    );
-    // Even a receipt minted for the fabricated job must be rejected by
-    // persisted identity checks, not only caller-side receipt matching.
-    let (forged_mock, forged_receipt) = confirmed_mock(h.repo(), &forged, 4001).await;
-    assert_eq!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &forged,
-            &forged_receipt,
-            completed(&forged, 4001, &attempts, &search)
-        )
-        .await
-        .unwrap(),
-        CasResult::LeaseLost
-    );
-    assert_eq!(forged_mock.count(), 1);
-    // Source PG CAS permits a confirmed receipt to win despite expiry
-    // if recovery has not yet changed state. Preserve both race orders.
-    h.pass_sending_deadline(id).await;
-    assert_eq!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &job,
-            &receipt,
-            completed(&job, 4001, &attempts, &search)
-        )
-        .await
-        .unwrap(),
-        CasResult::Applied
-    );
-    assert_eq!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &job,
-            &receipt,
-            completed(&job, 4001, &attempts, &search)
-        )
-        .await
-        .unwrap(),
-        CasResult::LeaseLost
-    );
-    assert_eq!(mock.count(), 1);
-    drop(receipt);
-    drop(forged_receipt);
+    {
+        let (mock, receipt) = confirmed_mock(h.repo(), &job, 4001).await;
+        let mut stale = job.clone();
+        stale.attempts += 1;
+        assert_eq!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &stale,
+                &receipt,
+                completed(&stale, 4001, &attempts, &search)
+            )
+            .await
+            .unwrap(),
+            CasResult::LeaseLost
+        );
+        let mut forged = job.clone();
+        forged.source_channel_id = -567;
+        assert_eq!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &forged,
+                &receipt,
+                completed(&forged, 4001, &attempts, &search)
+            )
+            .await
+            .unwrap(),
+            CasResult::LeaseLost
+        );
+        assert_eq!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &job,
+                &receipt,
+                completed(&job, 4002, &attempts, &search)
+            )
+            .await
+            .unwrap(),
+            CasResult::LeaseLost
+        );
+        // Even a receipt minted for the fabricated job must be rejected by
+        // persisted identity checks, not only caller-side receipt matching.
+        let (forged_mock, forged_receipt) = confirmed_mock(h.repo(), &forged, 4001).await;
+        assert_eq!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &forged,
+                &forged_receipt,
+                completed(&forged, 4001, &attempts, &search)
+            )
+            .await
+            .unwrap(),
+            CasResult::LeaseLost
+        );
+        assert_eq!(forged_mock.count(), 1);
+        // Source PG CAS permits a confirmed receipt to win despite expiry
+        // if recovery has not yet changed state. Preserve both race orders.
+        h.pass_sending_deadline(id).await;
+        assert_eq!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &job,
+                &receipt,
+                completed(&job, 4001, &attempts, &search)
+            )
+            .await
+            .unwrap(),
+            CasResult::Applied
+        );
+        assert_eq!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &job,
+                &receipt,
+                completed(&job, 4001, &attempts, &search)
+            )
+            .await
+            .unwrap(),
+            CasResult::LeaseLost
+        );
+        assert_eq!(mock.count(), 1);
+    }
     assert_eq!(h.dependent_counts(id).await, (1, 1, 0));
 
     let id = create_post_comment_job(h.repo(), params(ROUTE.0, ROUTE.1, 301, "recovery wins"))
@@ -1325,67 +1325,70 @@ where
         begin_post_comment_delivery(h.repo(), &job).await.unwrap(),
         CasResult::Applied
     );
-    let (mock, receipt) = confirmed_mock(h.repo(), &job, 4002).await;
-    h.pass_sending_deadline(id).await;
-    assert!(
-        claim_next_post_comment_job(h.repo())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        inspect_post_comment_job(h.repo(), id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "delivery_unknown"
-    );
-    assert_eq!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &job,
-            &receipt,
-            completed(&job, 4002, &attempts, &search)
-        )
-        .await
-        .unwrap(),
-        CasResult::LeaseLost
-    );
-    // A real newer operator generation can enter sending, but the prior
-    // receipt remains stale even before the new outcome is persisted.
-    let operator = claim_delivery_unknown_post_comment_for_operator_retry(h.repo(), id, audit())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        begin_post_comment_delivery(h.repo(), &operator)
+    let mock = {
+        let (mock, receipt) = confirmed_mock(h.repo(), &job, 4002).await;
+        h.pass_sending_deadline(id).await;
+        assert!(
+            claim_next_post_comment_job(h.repo())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            inspect_post_comment_job(h.repo(), id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "delivery_unknown"
+        );
+        assert_eq!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &job,
+                &receipt,
+                completed(&job, 4002, &attempts, &search)
+            )
             .await
             .unwrap(),
-        CasResult::Applied
-    );
-    assert_eq!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &job,
-            &receipt,
-            completed(&job, 4002, &attempts, &search)
-        )
-        .await
-        .unwrap(),
-        CasResult::LeaseLost
-    );
-    assert_eq!(
-        mark_operator_retry_post_comment_terminal_failed(
-            h.repo(),
-            &operator,
-            CommentErrorKind::Transient
-        )
-        .await
-        .unwrap(),
-        CasResult::Applied
-    );
-    drop(receipt);
+            CasResult::LeaseLost
+        );
+        // A real newer operator generation can enter sending, but the prior
+        // receipt remains stale even before the new outcome is persisted.
+        let operator =
+            claim_delivery_unknown_post_comment_for_operator_retry(h.repo(), id, audit())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            begin_post_comment_delivery(h.repo(), &operator)
+                .await
+                .unwrap(),
+            CasResult::Applied
+        );
+        assert_eq!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &job,
+                &receipt,
+                completed(&job, 4002, &attempts, &search)
+            )
+            .await
+            .unwrap(),
+            CasResult::LeaseLost
+        );
+        assert_eq!(
+            mark_operator_retry_post_comment_terminal_failed(
+                h.repo(),
+                &operator,
+                CommentErrorKind::Transient
+            )
+            .await
+            .unwrap(),
+            CasResult::Applied
+        );
+        mock
+    };
     assert_eq!(h.dependent_counts(id).await, (0, 0, 2));
     assert_eq!(mock.count(), 1);
 
@@ -1408,18 +1411,20 @@ where
     // after the sent CAS and generation insertion, exercising rollback.
     h.inject_conflicting_history(&job).await;
     assert_eq!(h.dependent_counts(id).await, (0, 1, 0));
-    let (mock, receipt) = confirmed_mock(h.repo(), &job, 4003).await;
-    assert!(
-        finalize_archived_post_comment_sent(
-            h.repo(),
-            &job,
-            &receipt,
-            completed(&job, 4003, &attempts, &search)
-        )
-        .await
-        .is_err()
-    );
-    drop(receipt);
+    let mock = {
+        let (mock, receipt) = confirmed_mock(h.repo(), &job, 4003).await;
+        assert!(
+            finalize_archived_post_comment_sent(
+                h.repo(),
+                &job,
+                &receipt,
+                completed(&job, 4003, &attempts, &search)
+            )
+            .await
+            .is_err()
+        );
+        mock
+    };
     assert_eq!(h.dependent_counts(id).await, (0, 1, 0));
     let state = inspect_post_comment_job(h.repo(), id)
         .await

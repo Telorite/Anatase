@@ -298,6 +298,25 @@ pub(super) async fn ranked_message_users_current(
     ascending: bool,
     window: Option<ReportWindow>,
 ) -> anyhow::Result<Vec<TopMessage>> {
+    ranked_message_users_from(
+        conn,
+        scope_chat_id,
+        limit,
+        ascending,
+        window,
+        ReactionRankingSource::Legacy,
+    )
+    .await
+}
+
+async fn ranked_message_users_from(
+    conn: &Connection,
+    scope_chat_id: i64,
+    limit: i64,
+    ascending: bool,
+    window: Option<ReportWindow>,
+    source: ReactionRankingSource,
+) -> anyhow::Result<Vec<TopMessage>> {
     let limit = usize::try_from(limit).context("invalid ranking limit")?;
     if let Some(window) = window {
         ensure!(window.start_at <= window.end_at, "invalid ranking window");
@@ -306,12 +325,13 @@ pub(super) async fn ranked_message_users_current(
         // The grouped path is only an optimization. A suspect dynamic
         // scalar or engine SUM error falls back to the existing typed,
         // checked row-fold, retaining its exact fail-closed behavior.
-        if let Ok(Some(best)) = ranked_alltime_grouped(conn, scope_chat_id, limit, ascending).await
+        if let Ok(Some(best)) =
+            ranked_alltime_grouped(conn, scope_chat_id, limit, ascending, source).await
         {
             return Ok(best);
         }
     }
-    ranked_message_users_raw(conn, scope_chat_id, limit, ascending, window).await
+    ranked_message_users_raw(conn, scope_chat_id, limit, ascending, window, source).await
 }
 
 // Exact preexisting fallback, split only so the read-only diagnostic can
@@ -322,12 +342,14 @@ async fn ranked_message_users_raw(
     limit: usize,
     ascending: bool,
     window: Option<ReportWindow>,
+    source: ReactionRankingSource,
 ) -> anyhow::Result<Vec<TopMessage>> {
     // Scope and human population match repo::ranked_message_users. The
     // current archive ranking deliberately does not filter deleted/spam.
     // Do not import search visibility rules or additional new media flags.
+    let sql = source.rank_sql(RANK_RAW_SQL);
     let mut rows = conn
-        .query(RANK_RAW_SQL, (scope_chat_id, TELEGRAM_SERVICE_USER_ID))
+        .query(sql.as_ref(), (scope_chat_id, TELEGRAM_SERVICE_USER_ID))
         .await?;
     // One active author, at most caller's K ranked rows. Exact timestamp
     // parsing avoids SQLite/Turso julianday/strftime rounding at boundaries.
@@ -431,7 +453,15 @@ pub(crate) async fn actual_top_message_rows_on(
     };
     #[cfg(test)]
     ensure!(
-        rows == ranked_message_users_raw(conn, scope, k, false, window).await?,
+        rows == ranked_message_users_raw(
+            conn,
+            scope,
+            k,
+            false,
+            window,
+            ReactionRankingSource::Legacy
+        )
+        .await?,
         "actual message ranking disagrees with exact original source fold"
     );
     Ok(rows)
@@ -658,12 +688,23 @@ pub(super) async fn ranked_refresh_source_ids(
     limit: i64,
     reacted: bool,
 ) -> anyhow::Result<Vec<i64>> {
+    ranked_refresh_from(conn, chat, limit, reacted, ReactionRankingSource::Legacy).await
+}
+
+async fn ranked_refresh_from(
+    conn: &Connection,
+    chat: i64,
+    limit: i64,
+    reacted: bool,
+    reaction_source: ReactionRankingSource,
+) -> anyhow::Result<Vec<i64>> {
     let source = if reacted {
-        "SELECT m.user_id FROM telegram_message_reaction_counts rc JOIN telegram_messages m ON m.chat_id=rc.chat_id AND m.message_id=rc.message_id LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id WHERE rc.chat_id=?1 AND rc.total_count>0 AND {human_message_filter} GROUP BY m.user_id ORDER BY max(rc.total_count) DESC,m.user_id ASC LIMIT ?3"
+        "SELECT m.user_id FROM {reaction_totals} rc JOIN telegram_messages m ON m.chat_id=rc.chat_id AND m.message_id=rc.message_id LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id WHERE rc.chat_id=?1 AND rc.total_count>0 AND {human_message_filter} GROUP BY m.user_id ORDER BY max(rc.total_count) DESC,m.user_id ASC LIMIT ?3"
     } else {
         "SELECT m.user_id FROM telegram_messages m LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id WHERE m.chat_id=?1 AND {human_message_filter} GROUP BY m.user_id ORDER BY count(*) DESC,m.user_id ASC LIMIT ?3"
     };
-    let sql = super::repo::with_human_message_filter(source, "?2");
+    let sql = super::repo::with_human_message_filter(source, "?2")
+        .replace("{reaction_totals}", reaction_source.relation().as_ref());
     let mut rows = conn
         .query(&sql, (chat, TELEGRAM_SERVICE_USER_ID, limit))
         .await?;
@@ -798,8 +839,10 @@ async fn ranked_alltime_grouped(
     chat: i64,
     limit: usize,
     ascending: bool,
+    source: ReactionRankingSource,
 ) -> anyhow::Result<Option<Vec<TopMessage>>> {
-    let Some(mut rows) = ranked_alltime_grouped_unfilled(conn, chat, limit, ascending).await?
+    let Some(mut rows) =
+        ranked_alltime_grouped_unfilled(conn, chat, limit, ascending, source).await?
     else {
         return Ok(None);
     };
@@ -813,9 +856,11 @@ async fn ranked_alltime_grouped_unfilled(
     chat: i64,
     limit: usize,
     ascending: bool,
+    source: ReactionRankingSource,
 ) -> anyhow::Result<Option<Vec<TopMessage>>> {
+    let sql = source.rank_sql(RANK_GROUPED_SQL);
     let mut rows = conn
-        .query(RANK_GROUPED_SQL, (chat, TELEGRAM_SERVICE_USER_ID))
+        .query(sql.as_ref(), (chat, TELEGRAM_SERVICE_USER_ID))
         .await?;
     let mut best = Vec::with_capacity(limit.min(64));
     while let Some(row) = rows.next().await? {
@@ -861,14 +906,75 @@ pub(super) async fn top_reacted_current(
     chat: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<super::repo::TopReactedMessage>> {
+    top_reacted_from(conn, chat, limit, ReactionRankingSource::Legacy).await
+}
+#[derive(Clone, Copy)]
+enum ReactionRankingSource {
+    Legacy,
+    #[cfg(test)]
+    OrderedFixture,
+}
+impl ReactionRankingSource {
+    // The existing exact legacy SQL is unchanged. Only the closed test
+    // source selects the same canonical table-backed relation as /topreact.
+    fn rank_sql(self, sql: &'static str) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Legacy => sql.into(),
+            #[cfg(test)]
+            Self::OrderedFixture => sql
+                .replace("telegram_message_reaction_counts", self.relation().as_ref())
+                .into(),
+        }
+    }
+
+    fn relation(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Legacy => "telegram_message_reaction_counts".into(),
+            #[cfg(test)]
+            Self::OrderedFixture => crate::db::ordered_reaction_totals_relation(false).into(),
+        }
+    }
+}
+/// Test-only ranking entry over an explicitly prepared ordered fixture;
+/// no runtime selection or readiness inference is added.
+#[cfg(test)]
+pub(crate) async fn top_reacted_v2_fixture(
+    conn: &Connection,
+    chat: i64,
+    limit: i64,
+) -> anyhow::Result<Vec<super::repo::TopReactedMessage>> {
+    top_reacted_from(conn, chat, limit, ReactionRankingSource::OrderedFixture).await
+}
+/// The fixture owner validates exact layout, materialization, and chat scope
+/// in a retained read transaction before calling; neither query can pick a
+/// different relation. Not available to a serving selector.
+#[cfg(test)]
+pub(crate) async fn top_reacted_pair_v2_fixture(
+    conn: &Connection,
+    chat: i64,
+    limit: i64,
+) -> anyhow::Result<(Vec<i64>, Vec<super::repo::TopReactedMessage>)> {
+    let source = ReactionRankingSource::OrderedFixture;
+    let ids = ranked_refresh_from(conn, chat, limit, true, source).await?;
+    let rows = top_reacted_from(conn, chat, limit, source).await?;
+    Ok((ids, rows))
+}
+async fn top_reacted_from(
+    conn: &Connection,
+    chat: i64,
+    limit: i64,
+    source: ReactionRankingSource,
+) -> anyhow::Result<Vec<super::repo::TopReactedMessage>> {
     use super::repo::TopReactedMessage;
     use crate::db::turso_time::parse_canonical_timestamp;
     let limit = usize::try_from(limit).context("invalid reaction ranking limit")?;
     let sql = super::repo::with_human_message_filter(
         r#"SELECT m.message_id,m.user_id,p.username,p.first_name,p.last_name,coalesce(p.is_bot,0),coalesce(s.status,'unknown'),coalesce(s.is_admin,0),coalesce(s.is_present,0),m.text,m.has_photo,m.has_video,m.has_document,m.has_audio,m.has_voice,m.has_sticker,m.has_animation,rc.total_count,m.created_at
-       FROM telegram_message_reaction_counts rc JOIN telegram_messages m ON m.chat_id=rc.chat_id AND m.message_id=rc.message_id LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=m.chat_id AND s.telegram_user_id=m.user_id WHERE rc.chat_id=?1 AND rc.total_count>0 AND {human_message_filter}"#,
+       FROM {reaction_totals} rc JOIN telegram_messages m ON m.chat_id=rc.chat_id AND m.message_id=rc.message_id LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=m.chat_id AND s.telegram_user_id=m.user_id WHERE rc.chat_id=?1 AND rc.total_count>0 AND {human_message_filter}"#,
         "?2",
     );
+    // Relation is selected only from the closed enum above, never input.
+    let sql = sql.replace("{reaction_totals}", source.relation().as_ref());
     let mut rows = conn.query(&sql, (chat, TELEGRAM_SERVICE_USER_ID)).await?;
     let mut best: Vec<(DateTime<Utc>, TopReactedMessage)> = Vec::with_capacity(limit.min(64));
     while let Some(row) = rows.next().await? {
@@ -1281,12 +1387,14 @@ async fn user_activity_messages_scan(
     comments: bool,
     zone: &teloxide::utils::time::TimeContext,
     fast: bool,
+    source: ReactionRankingSource,
 ) -> anyhow::Result<MessageActivity> {
     let reply_expr = if comments {
         "m.reply_to_message_id IS NOT NULL AND EXISTS (SELECT 1 FROM post_comment_jobs job WHERE job.discussion_chat_id=m.chat_id AND job.status='sent' AND job.bot_comment_message_id=m.reply_to_message_id)"
     } else {
         "0"
     };
+    let reaction_totals = source.relation();
     let sql = format!(
         r#"
             SELECT m.created_at,m.reply_to_message_id IS NOT NULL,coalesce(m.has_links,0),
@@ -1294,7 +1402,7 @@ async fn user_activity_messages_scan(
               coalesce(m.has_voice,0),coalesce(rc.total_count,0),{reply_expr}
             FROM telegram_messages m
             LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id
-            LEFT JOIN telegram_message_reaction_counts rc ON rc.chat_id=m.chat_id AND rc.message_id=m.message_id
+            LEFT JOIN {reaction_totals} rc ON rc.chat_id=m.chat_id AND rc.message_id=m.message_id
             WHERE m.chat_id=?1 AND m.user_id=?2 AND m.source_channel_id IS NULL
               AND m.user_id<>?3 AND coalesce(p.is_bot,0)=0
         "#
@@ -1331,9 +1439,26 @@ pub(super) async fn user_activity_current(
     user_id: i64,
     comments: bool,
 ) -> anyhow::Result<UserActivitySummary> {
+    user_activity_from(
+        conn,
+        scope,
+        user_id,
+        comments,
+        ReactionRankingSource::Legacy,
+    )
+    .await
+}
+
+async fn user_activity_from(
+    conn: &Connection,
+    scope: i64,
+    user_id: i64,
+    comments: bool,
+    source: ReactionRankingSource,
+) -> anyhow::Result<UserActivitySummary> {
     let zone = teloxide::utils::time::TimeContext::from_name("Europe/Moscow")?;
     let (activity, days, replies_to_bot) =
-        user_activity_messages_scan(conn, scope, user_id, comments, &zone, true).await?;
+        user_activity_messages_scan(conn, scope, user_id, comments, &zone, true, source).await?;
     user_activity_with_events(
         conn,
         scope,
@@ -1641,14 +1766,12 @@ pub(super) fn verified_reactions(raw: &str) -> anyhow::Result<Vec<ArchivedReacti
     values
         .into_iter()
         .map(|value| {
-            if let Some(fields) = value.as_object() {
-                if fields.len() == 2
-                    && fields.get("type").and_then(|v| v.as_str()) == Some("custom_emoji")
-                {
-                    if let Some(id) = fields.get("document_id").and_then(|v| v.as_str()) {
-                        return Ok(ArchivedReactionIdentity::DesktopDocument(id.to_owned()));
-                    }
-                }
+            if let Some(fields) = value.as_object()
+                && fields.len() == 2
+                && fields.get("type").and_then(|v| v.as_str()) == Some("custom_emoji")
+                && let Some(id) = fields.get("document_id").and_then(|v| v.as_str())
+            {
+                return Ok(ArchivedReactionIdentity::DesktopDocument(id.to_owned()));
             }
             let reaction: teloxide::types::ReactionType = serde_json::from_value(value.clone())
                 .context("unsupported archived reaction type")?;
@@ -1829,6 +1952,10 @@ impl RawNameFold {
         }
     }
 }
+
+#[cfg(all(test, feature = "search-turso"))]
+#[path = "turso_dense_fixture.rs"]
+mod dense_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -2296,6 +2423,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_reaction_rank_pair_preserves_legacy_source() -> anyhow::Result<()> {
+        let db = Builder::new_local(":memory:").build().await?;
+        let conn = db.connect()?;
+        // Imported native timestamp literals use canonical PostgreSQL text
+        // (including microseconds and UTC offset), not generic RFC3339.
+        // No ordered state table or view is installed in this fixture.
+        conn.execute_batch(r#"
+            CREATE TABLE telegram_user_profiles(telegram_user_id INTEGER PRIMARY KEY,username TEXT,first_name TEXT,last_name TEXT,is_bot INTEGER);
+            CREATE TABLE telegram_chat_member_snapshots(chat_id INTEGER,telegram_user_id INTEGER,status TEXT,is_admin INTEGER,is_present INTEGER,PRIMARY KEY(chat_id,telegram_user_id));
+            CREATE TABLE telegram_message_reaction_counts(chat_id INTEGER,message_id INTEGER,total_count INTEGER,PRIMARY KEY(chat_id,message_id));
+            CREATE TABLE telegram_messages(chat_id INTEGER,message_id INTEGER,user_id INTEGER,source_channel_id INTEGER,created_at TEXT,text TEXT,has_photo INTEGER,has_video INTEGER,has_document INTEGER,has_audio INTEGER,has_voice INTEGER,has_sticker INTEGER,has_animation INTEGER,raw_json TEXT,PRIMARY KEY(chat_id,message_id));
+            INSERT INTO telegram_user_profiles VALUES(10,NULL,'Alice',NULL,0),(20,NULL,'Bob',NULL,0),(30,NULL,'Bot',NULL,1);
+            INSERT INTO telegram_messages VALUES
+            (-42,2,10,NULL,'2026-03-10 00:00:00.123456+00:00','synthetic',0,0,0,0,0,0,0,'{}'),
+            (-42,3,20,NULL,'2026-03-10 00:00:00.123457+00:00','synthetic',0,0,0,0,0,0,0,'{}'),
+            (-42,4,30,NULL,'2026-03-10 00:00:00.123458+00:00','synthetic',0,0,0,0,0,0,0,'{}'),
+            (-42,5,10,-99,'2026-03-10 00:00:00.123459+00:00','synthetic',0,0,0,0,0,0,0,'{}'),
+            (-43,2,20,NULL,'2026-03-10 00:00:00.123460+00:00','synthetic',0,0,0,0,0,0,0,'{}');
+            INSERT INTO telegram_message_reaction_counts VALUES(-42,2,7),(-42,3,7),(-42,4,100),(-42,5,100),(-42,999,100),(-43,2,100);
+        "#).await?;
+        // Equal author maxima refresh by ascending user ID; equal reaction
+        // totals rank by descending date, not by author order.
+        for limit in [0, 1, 2, 20] {
+            let ids = ranked_refresh_source_ids(&conn, -42, limit, true).await?;
+            let rows = top_reacted_current(&conn, -42, limit).await?;
+            let n = usize::try_from(limit)?.min(2);
+            assert_eq!(ids.as_slice(), &[10, 20][..n]);
+            assert_eq!(
+                rows.iter()
+                    .map(|m| (m.message_id, m.total_count))
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                &[(3, 7), (2, 7)][..n],
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn native_rankings_exact_windows_and_fail_closed_pins() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("ranking.db");
@@ -2334,7 +2500,7 @@ mod tests {
         for ascending in [false, true] {
             for k in [1, 2, 20] {
                 assert_eq!(
-                    ranked_alltime_grouped(&conn, -42, k, ascending)
+                    ranked_alltime_grouped(&conn, -42, k, ascending, ReactionRankingSource::Legacy)
                         .await?
                         .unwrap(),
                     ranked_message_users_current(&conn, -42, k as i64, ascending, Some(broad))
@@ -2349,7 +2515,7 @@ mod tests {
         )
         .await?;
         assert!(
-            ranked_alltime_grouped(&conn, -42, 1, false)
+            ranked_alltime_grouped(&conn, -42, 1, false, ReactionRankingSource::Legacy)
                 .await?
                 .is_none()
         );
@@ -2382,7 +2548,7 @@ mod tests {
         // fold, so they must select that path instead of altering semantics.
         conn.execute("UPDATE telegram_message_reaction_counts SET total_count=-1 WHERE chat_id=-42 AND message_id=3",()).await?;
         assert!(
-            ranked_alltime_grouped(&conn, -42, 20, false)
+            ranked_alltime_grouped(&conn, -42, 20, false, ReactionRankingSource::Legacy)
                 .await?
                 .is_none()
         );
@@ -2823,7 +2989,8 @@ mod tests {
             // Fixed independently calculated counts (occurrences, messages).
             // Each class uses a separate synthetic scope; no accidental query
             // overlap between tests. Deleted/spam flags remain historical.
-            let known: &[(&str,&str,&[(i64,&str)],&[(i64,i64,i64)])]=&[
+            type KnownCase<'a> = (&'a str, &'a str, &'a [(i64, &'a str)], &'a [(i64, i64, i64)]);
+            let known: &[KnownCase<'_>]=&[
                 ("phrase","оля, что ты сделала",&[(alice,"Оля, что ты сделала! ОЛЯ — что ты сделала"),(bob,"оля что ты сделала"),(bob,"оля чтоты сделала"),(bob,"оля https://example.test что ты сделала"),(alice,"/topword оля что ты сделала")],&[(alice,2,1),(bob,1,1)]),
                 ("overlap_yo","ёж ёж",&[(alice,"ЁЖ––ёж… ЁЖ"),(bob,"ёж ЕЖ"),(bob,"Ёж <tg://resolve?domain=ёж> ёж"),(bob,"ёж ☃ ёж")],&[(alice,2,1),(bob,1,1)]),
                 ("url_and_commands","watch",&[(alice,"https://example.test/watch"),(alice,"example.test/watch"),(alice,"/watch@fixture_bot watch"),(bob,"/topword@fixture_bot watch watch"),(bob,"/watch@ bad"),(bob,"www.example.test/watch")],&[(alice,2,2),(bob,1,1)]),
@@ -3063,6 +3230,11 @@ mod tests {
         }.await;
         sqlx::query("delete from post_comment_jobs where discussion_chat_id=$1")
             .bind(chat)
+            .execute(&pool)
+            .await?;
+        // Fixture deletes historical facts and current projection together.
+        sqlx::query("delete from telegram_message_reaction_state where chat_id=any($1)")
+            .bind(vec![chat, foreign])
             .execute(&pool)
             .await?;
         sqlx::query("delete from telegram_message_reactions where chat_id=any($1)")

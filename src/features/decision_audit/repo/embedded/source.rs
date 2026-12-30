@@ -385,12 +385,10 @@ pub(super) async fn captcha_current(c: &Connection, r: &NativeDecisionRecord) ->
         .input_json
         .get("_repeated_offer")
         .filter(|v| !v.is_null())
+        && (evidence["version"] != repeated_offer::VERSION
+            || !repeated_current(c, job, &text, created, evidence, true).await?)
     {
-        if evidence["version"] != repeated_offer::VERSION
-            || !repeated_current(c, job, &text, created, evidence, true).await?
-        {
-            return Ok(false);
-        }
+        return Ok(false);
     }
     topic_current(c, job).await
 }

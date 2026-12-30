@@ -351,7 +351,7 @@ fn summary_sql(comments: bool) -> String {
         bot_comment_reactions as (
             select coalesce(sum(rc.total_count), 0)::bigint as total
             from bot_comments j
-            left join telegram_message_reaction_counts rc
+            left join (select * from telegram_message_reaction_totals where chat_id = $1) rc
               on rc.chat_id = j.discussion_chat_id
              and rc.message_id = j.bot_comment_message_id
         ),
@@ -387,8 +387,8 @@ fn summary_sql(comments: bool) -> String {
             where r.chat_id = $1 and r.event_at >= b.start_at and r.event_at < b.end_at
         ),
         reaction_counts as (
-            select rc.* from telegram_message_reaction_counts rc, bounds b
-            where rc.chat_id = $1 and rc.event_at >= b.start_at and rc.event_at < b.end_at
+            select rc.* from telegram_message_reaction_state rc, bounds b
+            where rc.actor_kind = 0 and rc.chat_id = $1 and rc.event_at >= b.start_at and rc.event_at < b.end_at
         ),
 
         member_events as (
@@ -562,7 +562,7 @@ pub async fn bot_comments_for_period(
         left join human_messages m on m.chat_id = j.discussion_chat_id
           and m.created_at > j.sent_at and m.created_at <= j.sent_at + interval '30 minutes'
             and m.message_id <> j.bot_comment_message_id
-        left join telegram_message_reaction_counts rc on rc.chat_id = j.discussion_chat_id and rc.message_id = j.bot_comment_message_id
+        left join (select * from telegram_message_reaction_totals where chat_id = $1) rc on rc.chat_id = j.discussion_chat_id and rc.message_id = j.bot_comment_message_id
         where j.discussion_chat_id = $1 and j.status = 'sent'
           and j.sent_at >= (select start_at from bounds) and j.sent_at < (select end_at from bounds)
         group by j.source_message_id, g.response, j.sent_at
@@ -719,7 +719,7 @@ async fn ranked_message_users(
         from telegram_messages m
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
         left join telegram_chat_member_snapshots s on s.chat_id = m.chat_id and s.telegram_user_id = m.user_id
-        left join telegram_message_reaction_counts rc on rc.chat_id = m.chat_id and rc.message_id = m.message_id
+        left join (select * from telegram_message_reaction_totals where chat_id = $1) rc on rc.chat_id = m.chat_id and rc.message_id = m.message_id
         left join lateral (
             select coalesce(nullif(tm.raw_json #>> '{{from,first_name}}', ''), nullif(tm.raw_json ->> 'from', '')) as display_name
             from telegram_messages tm
@@ -899,7 +899,7 @@ pub async fn top_reacted_messages(
                p.last_name, coalesce(p.is_bot, false) as is_bot, coalesce(s.status, 'unknown') as status,
                coalesce(s.is_admin, false) as is_admin, coalesce(s.is_present, false) as is_present,
                m.text, m.has_photo, m.has_video, m.has_document, m.has_audio, m.has_voice, m.has_sticker, m.has_animation, rc.total_count
-        from telegram_message_reaction_counts rc
+        from (select * from telegram_message_reaction_totals where chat_id = $1) rc
         join telegram_messages m on m.chat_id = rc.chat_id and m.message_id = rc.message_id
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
         left join telegram_chat_member_snapshots s on s.chat_id = m.chat_id and s.telegram_user_id = m.user_id
@@ -953,7 +953,7 @@ pub async fn top_reacted_user_ids(
     limit: i64,
 ) -> anyhow::Result<Vec<i64>> {
     let sql = r#"
-        select m.user_id from telegram_message_reaction_counts rc
+        select m.user_id from (select * from telegram_message_reaction_totals where chat_id = $1) rc
         join telegram_messages m on m.chat_id = rc.chat_id and m.message_id = rc.message_id
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
         where rc.chat_id = $1 and rc.total_count > 0 and {human_message_filter}
@@ -1074,7 +1074,7 @@ pub async fn user_activity(
                    {replies} as replies_to_bot,
                    {user_activity_reactions_received_aggregate}
             from human_messages m
-            left join telegram_message_reaction_counts rc
+            left join (select * from telegram_message_reaction_totals where chat_id = $1) rc
               on rc.chat_id = m.chat_id and rc.message_id = m.message_id
         )
         select mc.messages, mc.replies, mc.links, mc.media, mc.voices, mc.active_days,

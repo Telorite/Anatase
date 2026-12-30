@@ -597,7 +597,9 @@ async fn import_reactions(
                     total_count = excluded.total_count,
                     raw_json = excluded.raw_json,
                     event_at = excluded.event_at,
-                    updated_at = now()
+                    updated_at = now(),
+                    reaction_bot_id = null,
+                    reaction_update_id = null
                 "#,
             )
             .bind(chat_id)

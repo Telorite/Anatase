@@ -35,6 +35,8 @@ pub enum NativeImportDomain {
     UnifiedDataGemma2V2,
     UnifiedCompositeV2,
     UnifiedCompositeVoiceV3,
+    UnifiedCompositeVoiceV3OrderedReactionsV1,
+    UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
 }
 
 impl NativeImportDomain {
@@ -126,12 +128,22 @@ impl NativeImportDomain {
                 }
                 Ok(())
             }
-            Self::UnifiedCompositeV2 | Self::UnifiedCompositeVoiceV3
+            Self::UnifiedCompositeV2
+            | Self::UnifiedCompositeVoiceV3
+            | Self::UnifiedCompositeVoiceV3OrderedReactionsV1
+            | Self::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
                 if manifest.evidence.import_policy
-                    == Some(if self == Self::UnifiedCompositeVoiceV3 {
-                        NativeImportPolicy::UnifiedCompositeVoiceV3
-                    } else {
-                        NativeImportPolicy::UnifiedCompositeV2
+                    == Some(match self {
+                        Self::UnifiedCompositeVoiceV3 => {
+                            NativeImportPolicy::UnifiedCompositeVoiceV3
+                        }
+                        Self::UnifiedCompositeVoiceV3OrderedReactionsV1 => {
+                            NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1
+                        }
+                        Self::UnifiedCompositeVoiceV3OrderedReactionsRulesV1 => {
+                            NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+                        }
+                        _ => NativeImportPolicy::UnifiedCompositeV2,
                     }) =>
             {
                 manifest.require_header(header)?;
@@ -217,8 +229,60 @@ impl NativeImportDomain {
                 }
                 validate_unified_row(row, table)
             }
-            Self::UnifiedCompositeV2 | Self::UnifiedCompositeVoiceV3 => match row.table.as_str() {
-                "voice_transcription_jobs" if self == Self::UnifiedCompositeVoiceV3 => {
+            Self::UnifiedCompositeVoiceV3OrderedReactionsRulesV1 => {
+                // Storage-only: keep existing per-domain checks. The new rules
+                // rows are shape-checked by the exact source contract, typed
+                // bindings, timestamp validation and native table constraints.
+                if matches!(
+                    row.table.as_str(),
+                    "rule_revisions"
+                        | "rule_scope_state"
+                        | "rule_event_progress"
+                        | "rule_event_dedup"
+                        | "rule_rewards"
+                        | "rule_timers"
+                        | "rule_outbox"
+                        | "rule_message_likes"
+                        | "rule_flood_events"
+                        | "rule_first_text_claims"
+                        | "rule_audit_log"
+                        | "rule_reaction_events"
+                ) {
+                    validate_combined_archive_row(row, table)?;
+                    for col in &table.columns {
+                        if col.is_json()
+                            && !matches!(row.values.get(&col.name), Some(LogicalValue::Null))
+                        {
+                            let _: serde_json::Value = serde_json::from_str(text(row, &col.name)?)
+                                .context("rules source JSON value invalid")?;
+                        }
+                    }
+                    Ok(())
+                } else {
+                    Self::UnifiedCompositeVoiceV3OrderedReactionsV1.validate_row(row, table)
+                }
+            }
+            Self::UnifiedCompositeV2
+            | Self::UnifiedCompositeVoiceV3
+            | Self::UnifiedCompositeVoiceV3OrderedReactionsV1 => match row.table.as_str() {
+                "telegram_message_reaction_state"
+                    if self == Self::UnifiedCompositeVoiceV3OrderedReactionsV1 =>
+                {
+                    validate_ordered_reaction_state(row)
+                }
+                "telegram_message_reactions" | "telegram_message_reaction_counts"
+                    if self == Self::UnifiedCompositeVoiceV3OrderedReactionsV1 =>
+                {
+                    validate_ordered_reaction_metadata(row)?;
+                    validate_combined_archive_row(row, table)
+                }
+                "voice_transcription_jobs"
+                    if matches!(
+                        self,
+                        Self::UnifiedCompositeVoiceV3
+                            | Self::UnifiedCompositeVoiceV3OrderedReactionsV1
+                    ) =>
+                {
                     validate_voice_v3_document_row(row)
                 }
                 "telegram_gemma2_claim_clock" => Ok(()),
@@ -245,6 +309,8 @@ impl Gemma2GenerationEvidence {
                     | NativeImportDomain::UnifiedDataGemma2V2
                     | NativeImportDomain::UnifiedCompositeV2
                     | NativeImportDomain::UnifiedCompositeVoiceV3
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
             )
         )
         .then(Self::default)
@@ -448,6 +514,55 @@ fn validate_reaction_key(s: &str) -> Result<()> {
     }
     Ok(())
 }
+fn validate_ordered_reaction_metadata(row: &SnapshotRow) -> Result<()> {
+    match (
+        row.values.get("reaction_bot_id"),
+        row.values.get("reaction_update_id"),
+    ) {
+        (Some(LogicalValue::Null), Some(LogicalValue::Null)) => Ok(()),
+        (Some(LogicalValue::Int(bot)), Some(LogicalValue::Int(update)))
+            if *bot > 0 && (0..=i64::from(u32::MAX)).contains(update) =>
+        {
+            Ok(())
+        }
+        _ => bail!("invalid ordered reaction source identity"),
+    }
+}
+
+fn validate_ordered_reaction_state(row: &SnapshotRow) -> Result<()> {
+    let get = |name| match row.values.get(name) {
+        Some(LogicalValue::Int(value)) => Ok(*value),
+        _ => bail!("ordered reaction state integer is missing"),
+    };
+    let kind = get("actor_kind")?;
+    let actor = get("actor_id")?;
+    let origin = get("origin")?;
+    let bot = get("bot_id")?;
+    let id = get("source_id")?;
+    let total = get("total_count")?;
+    timestamp(text(row, "event_at")?)?;
+    let raw = text(row, "reactions")?;
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    let len = value
+        .as_array()
+        .context("ordered reaction state payload is not an array")?
+        .len();
+    if total < 0
+        || !((kind == 0 && actor == 0)
+            || ((kind == 1 || kind == 2) && actor != 0 && i64::try_from(len)? == total))
+        || !((origin == 0 && bot == 0 && id >= 0)
+            || (origin == 1 && bot > 0 && (0..=i64::from(u32::MAX)).contains(&id)))
+    {
+        bail!("invalid ordered reaction current state");
+    }
+    if kind != 0 {
+        validate_reaction_key(raw)?;
+    } else if serde_json::to_string(&canonicalize_json_value(&value))? != raw {
+        bail!("ordered aggregate payload is not canonical JSON text");
+    }
+    Ok(())
+}
+
 fn validate_reaction(row: &SnapshotRow) -> Result<()> {
     if row.table == "telegram_message_reactions" {
         validate_reaction_key(text(row, "new_reactions")?)?;
@@ -1583,6 +1698,88 @@ fn validate_unified_row(row: &SnapshotRow, table: &TableSchema) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_reaction_current_state_rejects_incompatible_facts() {
+        let state = |kind, actor, origin, bot, seq, total, payload: &str| SnapshotRow {
+            table: "telegram_message_reaction_state".into(),
+            values: [
+                ("actor_kind".into(), LogicalValue::Int(kind)),
+                ("actor_id".into(), LogicalValue::Int(actor)),
+                ("origin".into(), LogicalValue::Int(origin)),
+                ("bot_id".into(), LogicalValue::Int(bot)),
+                ("source_id".into(), LogicalValue::Int(seq)),
+                ("total_count".into(), LogicalValue::Int(total)),
+                ("reactions".into(), LogicalValue::Text(payload.into())),
+                (
+                    "event_at".into(),
+                    LogicalValue::Text("2026-01-01 00:00:00+00:00".into()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let paid = r#"[{"type":"paid"}]"#;
+        for valid in [
+            state(0, 0, 0, 0, 0, 9, "[]"),
+            state(0, 0, 1, 91, 7, 0, "[]"),
+            state(1, 7, 1, 91, 8, 1, paid),
+            state(2, 7, 0, 0, 42, 0, "[]"),
+        ] {
+            validate_ordered_reaction_state(&valid).unwrap();
+        }
+        for invalid in [
+            state(0, 7, 1, 91, 8, 1, paid),
+            state(1, 0, 1, 91, 8, 1, paid),
+            state(3, 7, 1, 91, 8, 1, paid),
+            state(1, 7, 1, 91, 8, 2, paid),
+            state(1, 7, 0, 91, 8, 1, paid),
+            state(1, 7, 1, 0, 8, 1, paid),
+            state(1, 7, 1, 91, i64::from(u32::MAX) + 1, 1, paid),
+            state(1, 7, 1, 91, 8, -1, paid),
+            state(1, 7, 1, 91, 8, 0, "{}"),
+            state(1, 7, 1, 91, 8, 1, r#"[{"type":"future"}]"#),
+        ] {
+            assert!(validate_ordered_reaction_state(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn ordered_reaction_source_metadata_requires_complete_scoped_identity() {
+        let row = |bot, update| SnapshotRow {
+            table: "telegram_message_reactions".into(),
+            values: [
+                ("reaction_bot_id".into(), bot),
+                ("reaction_update_id".into(), update),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert!(
+            validate_ordered_reaction_metadata(&row(LogicalValue::Null, LogicalValue::Null))
+                .is_ok()
+        );
+        assert!(validate_ordered_reaction_metadata(&row(
+            LogicalValue::Int(93),
+            LogicalValue::Int(0)
+        ))
+        .is_ok());
+        assert!(validate_ordered_reaction_metadata(&row(
+            LogicalValue::Int(93),
+            LogicalValue::Null
+        ))
+        .is_err());
+        assert!(validate_ordered_reaction_metadata(&row(
+            LogicalValue::Int(0),
+            LogicalValue::Int(1)
+        ))
+        .is_err());
+        assert!(validate_ordered_reaction_metadata(&row(
+            LogicalValue::Int(93),
+            LogicalValue::Int(-1)
+        ))
+        .is_err());
+    }
+
     #[test]
     fn reaction_typed_keys_canonical_only() {
         for valid in [

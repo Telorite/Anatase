@@ -358,6 +358,11 @@ async fn disposable_reaction_and_member_updates_reach_handlers_postgres_and_mcp(
                 .bind(reaction_message_id)
                 .execute(&pool)
                 .await?;
+            query("delete from telegram_message_reaction_state where chat_id = $1 and message_id = $2")
+                .bind(chat_id)
+                .bind(reaction_message_id)
+                .execute(&pool)
+                .await?;
             query("delete from telegram_chat_member_events where chat_id = $1 and telegram_user_id = $2 and actor_user_id = $3")
                 .bind(chat_id)
                 .bind(member_user_id)

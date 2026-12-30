@@ -708,20 +708,20 @@ async fn run_legacy() {
         "bb9624675ebcfef5affd05a6f13655d0c876aacf8bb2d9b6847c02d1fb4422d5",
     ]
     .map(str::to_owned);
-    run_common(
+    run_common(CommonFixture {
         source,
         activated,
         expected_hashes,
-        fixture_expected(),
-        plan(),
-        237,
-        None,
-        false,
-        false,
-        false,
-        false,
-        false,
-    )
+        fixture: fixture_expected(),
+        plan: plan(),
+        expected_total: 237,
+        approved_origin: None,
+        revision_probe: false,
+        mcp_probe: false,
+        durable_probe: false,
+        activity_composed: false,
+        reaction_composed: false,
+    })
     .await;
 }
 #[cfg_attr(not(feature = "search-turso"), allow(dead_code))]
@@ -898,23 +898,23 @@ async fn run_corrective_impl_mode(
     );
     let (source, activated, hashes, expected, plan, origin) = corrective_inputs(epoch);
     let total_rows = expected_rows(&expected).values().sum();
-    run_common(
+    run_common(CommonFixture {
         source,
         activated,
-        hashes,
-        expected,
+        expected_hashes: hashes,
+        fixture: expected,
         plan,
-        total_rows,
-        Some(origin),
+        expected_total: total_rows,
+        approved_origin: Some(origin),
         revision_probe,
         mcp_probe,
         durable_probe,
         activity_composed,
         reaction_composed,
-    )
+    })
     .await;
 }
-async fn run_common(
+struct CommonFixture {
     source: PathBuf,
     activated: PathBuf,
     expected_hashes: [String; 4],
@@ -927,7 +927,22 @@ async fn run_common(
     durable_probe: bool,
     activity_composed: bool,
     reaction_composed: bool,
-) {
+}
+async fn run_common(input: CommonFixture) {
+    let CommonFixture {
+        source,
+        activated,
+        expected_hashes,
+        fixture,
+        plan,
+        expected_total,
+        approved_origin,
+        revision_probe,
+        mcp_probe,
+        durable_probe,
+        activity_composed,
+        reaction_composed,
+    } = input;
     #[cfg(not(feature = "search-turso"))]
     let _ = (&approved_origin, reaction_composed);
     let before = [
@@ -2989,7 +3004,8 @@ mod topword_dispatch {
         // failed lookup unchanged, and future C member state not regressed.
         let db = native.native_archive_database().unwrap();
         let c = db.connect().unwrap();
-        let pg_rows:Vec<(i64,String,Option<String>,Option<String>,Option<bool>)>=sqlx::query_as("SELECT p.telegram_user_id,p.first_name,p.username,s.status,s.is_present FROM telegram_user_profiles p LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=$1 AND s.telegram_user_id=p.telegram_user_id WHERE p.telegram_user_id BETWEEN 998001 AND 998003 ORDER BY p.telegram_user_id").bind(RANK_CHAT).fetch_all(pg.require_postgres_pool().unwrap()).await.unwrap();
+        type ProfileSnapshotRow = (i64, String, Option<String>, Option<String>, Option<bool>);
+        let pg_rows:Vec<ProfileSnapshotRow>=sqlx::query_as("SELECT p.telegram_user_id,p.first_name,p.username,s.status,s.is_present FROM telegram_user_profiles p LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=$1 AND s.telegram_user_id=p.telegram_user_id WHERE p.telegram_user_id BETWEEN 998001 AND 998003 ORDER BY p.telegram_user_id").bind(RANK_CHAT).fetch_all(pg.require_postgres_pool().unwrap()).await.unwrap();
         let mut rs=c.query("SELECT p.telegram_user_id,p.first_name,p.username,s.status,s.is_present FROM telegram_user_profiles p LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=?1 AND s.telegram_user_id=p.telegram_user_id WHERE p.telegram_user_id BETWEEN 998001 AND 998003 ORDER BY p.telegram_user_id",(RANK_CHAT,)).await.unwrap();
         let mut actual = Vec::new();
         while let Some(r) = rs.next().await.unwrap() {

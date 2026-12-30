@@ -120,7 +120,7 @@ impl TursoVoiceRepository {
 
     /// The scope and Database are derived from the exact current revision
     /// reader. A broader multi-chat voice scope is not silently authorized.
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) async fn from_revision_reader_with_clock(
         reader: &crate::features::search_turso::readiness::RevisionBoundNativeReader,
         chat_id: i64,
@@ -135,7 +135,7 @@ impl TursoVoiceRepository {
         .await
     }
 
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) async fn from_revision_writer_with_clock(
         writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
         identity_floor: i64,

@@ -2,8 +2,8 @@
 //! FTS index. Completely synthetic source; no readiness manifest, provider,
 //! routing, source writer, activation or real archive input.
 use super::{
-    FtsBuildMode, IndexDoc, PublicFacts, SourceIdentity, build_snapshot, build_snapshot_with_fts,
-    insert_batch,
+    FtsBuildMode, IndexDoc, ProjectionBuild, ProjectionOrigin, PublicFacts, SourceIdentity,
+    build_snapshot, build_snapshot_with_fts, insert_batch,
 };
 use crate::features::{
     chat_read_api::{
@@ -227,29 +227,37 @@ async fn build(
     let generation = if matches!(mode, FtsBuildMode::DeferredFresh) {
         build_snapshot(
             source,
-            parent,
-            CHAT,
-            SNAPSHOT,
-            CAPTURE,
-            Some(EMBEDDINGGEMMA2_MODEL_ID),
-            true,
-            false,
-            None,
-            &SourceIdentity::Imported,
+            ProjectionBuild {
+                output_parent: parent,
+                scope_chat_id: CHAT,
+                expected_model: Some(EMBEDDINGGEMMA2_MODEL_ID),
+                public_metadata: true,
+                native_digest: false,
+            },
+            ProjectionOrigin {
+                snapshot_id: SNAPSHOT,
+                capture_seq: CAPTURE,
+                revision_gate: None,
+                origin: &SourceIdentity::Imported,
+            },
         )
         .await?
     } else {
         build_snapshot_with_fts(
             source,
-            parent,
-            CHAT,
-            SNAPSHOT,
-            CAPTURE,
-            Some(EMBEDDINGGEMMA2_MODEL_ID),
-            true,
-            false,
-            None,
-            &SourceIdentity::Imported,
+            ProjectionBuild {
+                output_parent: parent,
+                scope_chat_id: CHAT,
+                expected_model: Some(EMBEDDINGGEMMA2_MODEL_ID),
+                public_metadata: true,
+                native_digest: false,
+            },
+            ProjectionOrigin {
+                snapshot_id: SNAPSHOT,
+                capture_seq: CAPTURE,
+                revision_gate: None,
+                origin: &SourceIdentity::Imported,
+            },
             mode,
         )
         .await?

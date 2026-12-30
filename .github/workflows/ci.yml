@@ -378,12 +378,224 @@ jobs:
           E2E_PSQL=psql \
           python3 scripts/e2e_mock_gate.py
 
+  rules-opt-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.2-pg16-bookworm
+        env:
+          POSTGRES_DB: anatase_rules_synthetic
+          POSTGRES_USER: postgres
+          # Disposable service only; the Rust test requires a local trust URL.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d anatase_rules_synthetic"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Verify the pinned DJS guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          guest_dir="$(mktemp -d "$RUNNER_TEMP/anatase-djs.XXXXXX")"
+          npm pack --ignore-scripts --json --pack-destination "$guest_dir" @earendil-works/djs@0.3.1 > "$guest_dir/pack.json"
+          python3 - "$guest_dir" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+          import tarfile
+
+          root = pathlib.Path(sys.argv[1])
+          metadata = json.loads((root / "pack.json").read_text())
+          # npm 12 returns an object keyed by package name; older npm returns a list.
+          if isinstance(metadata, dict) and set(metadata) == {"@earendil-works/djs"}:
+              package = metadata["@earendil-works/djs"]
+          elif isinstance(metadata, list) and len(metadata) == 1:
+              package = metadata[0]
+          else:
+              raise SystemExit("unexpected DJS package metadata")
+          if package.get("name") != "@earendil-works/djs" or package.get("version") != "0.3.1":
+              raise SystemExit("unexpected DJS package identity")
+          filename = package["filename"]
+          if pathlib.Path(filename).name != filename:
+              raise SystemExit("unexpected DJS package filename")
+          with tarfile.open(root / filename, "r:gz") as archive:
+              member, = [
+                  member for member in archive.getmembers()
+                  if member.isfile() and pathlib.PurePosixPath(member.name).name == "djs.wasm"
+              ]
+              if member.size != 1_168_286:
+                  raise SystemExit("unexpected DJS guest size")
+              guest = archive.extractfile(member).read(1_168_287)
+          if len(guest) != 1_168_286 or hashlib.sha256(guest).hexdigest() != (
+              "92f779fe54042d253f8557600ce5838038f39b426c0c99a30fbd0b1e9960664e"
+          ):
+              raise SystemExit("unexpected DJS guest contents")
+          (root / "djs.wasm").write_bytes(guest)
+          PY
+          printf 'ANATASE_DJS_WASM=%s/djs.wasm\n' "$guest_dir" >> "$GITHUB_ENV"
+
+      - name: Check independent opt-in feature builds
+        run: |
+          cargo check --locked --no-default-features --features rules --lib --bin rulesctl
+          cargo check --locked --no-default-features --features rules-djs --lib --bin rulesctl
+          cargo check --locked --no-default-features --features rules-turso --lib --bin rulesctl
+
+      - name: Materialize exact generated native79 rules fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.test_prepare_native79_fixture
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/anatase-native79.XXXXXX")"
+          python3 scripts/prepare_native79_fixture.py rules "$fixture_dir"
+          printf 'ANATASE_TEST_NATIVE79_FIXTURE_DIR=%s\n' "$fixture_dir" >> "$GITHUB_ENV"
+          reverse_root="$(mktemp -d "$RUNNER_TEMP/anatase-native79-reverse.XXXXXX")"
+          reverse_dir="$reverse_root/native79-reverse-fixture"
+          python3 scripts/prepare_native79_fixture.py reverse "$reverse_dir"
+          printf 'ANATASE_SYNTHETIC_REVERSE79_DIR=%s\n' "$reverse_dir" >> "$GITHUB_ENV"
+          delete_root="$(mktemp -d "$RUNNER_TEMP/anatase-native79-delete.XXXXXX")"
+          delete_dir="$delete_root/native79-reverse-fixture"
+          python3 scripts/prepare_native79_fixture.py reverse-deletes "$delete_dir"
+          printf 'ANATASE_SYNTHETIC_REVERSE79_DELETE_DIR=%s\n' "$delete_dir" >> "$GITHUB_ENV"
+          dense_dir="$(mktemp -d "$RUNNER_TEMP/anatase-native79-runtime-dense.XXXXXX")"
+          python3 scripts/prepare_native79_fixture.py dense-runtime "$dense_dir"
+          printf 'ANATASE_TEST_NATIVE79_DENSE_RUNTIME_DIR=%s\n' "$dense_dir" >> "$GITHUB_ENV"
+
+      - name: Execute every opt-in rules test, including isolated database and VM tests
+        env:
+          RULES_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/anatase_rules_synthetic
+        shell: bash
+        run: |
+          set -euo pipefail
+          inventory="$RUNNER_TEMP/anatase-rules-test-list.txt"
+          cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib features::rules:: -- --list --include-ignored > "$inventory"
+          expected_names="$(python3 - "$inventory" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          names = [
+              match.group(1) for line in lines
+              if (match := re.fullmatch(r"(features::rules::\S+): test", line))
+          ]
+          required = {
+              "features::rules::tests::sqlite_transactions",
+              "features::rules::tests::pg_transactions",
+              "features::rules::tests::turso_transactions_and_reopen",
+              "features::rules::tests::review_vm_capacity_redelivery",
+              "features::rules::tests::review_flow_stop_conflict_retries_same_revision_before_tail",
+              "features::rules::tests::atomic_reload_recovery_redelivery_and_rollback",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_drains_active_and_buffered_events",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_with_idle_queue_and_live_sender",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_stalled_head_remains_supervisor_bounded",
+              "features::rules::tests::scripts::three_pairs_match_plans_state_and_transport",
+              "features::rules::tests::scripts::wire_replay_keeps_pinned_djs_revision_after_turso_reopen",
+              "features::rules::tests::legacy_turso_inbox_retains_unfinished_rules",
+              "features::rules::tests::legacy_turso_inbox_partial_rules_schema_refuses_prune",
+              "features::rules::tests::imported_native79_rules_storage_lifecycle_preserves_source_clocks",
+              "features::rules::tests::imported_native79_rules_reaction_and_flood_deletions",
+              "features::rules::tests::imported_native79_generic_inbox_refuses_before_mutation",
+              "features::rules::tests::scripts::imported_native79_atomic_receipt_pin_and_rule_recovery",
+              "features::rules::tests::sqlite_complete_and_legacy_clock_contract",
+              "features::rules::tests::turso_complete_and_legacy_clock_contract",
+              "features::rules::store_turso::embedded_connection_tests::clocked_reward_reference_is_enforced_on_each_connection",
+          }
+          if len(names) != len(set(names)) or not required.issubset(names):
+              raise SystemExit(f"missing or duplicate rules inventory: {sorted(required - set(names))}")
+          summary = [
+              (int(match.group(1)), int(match.group(2))) for line in lines
+              if (match := re.fullmatch(r"(\d+) tests?, (\d+) benchmarks?", line))
+          ]
+          if summary != [(len(names), 0)]:
+              raise SystemExit(f"unexpected rules inventory summary: {summary}")
+          print(" ".join(sorted(names)))
+          PY
+          )"
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide \
+          QUALITY_EXPECTED_NAMES="$expected_names" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib features::rules:: -- --include-ignored --test-threads=1
+
+      - name: Exercise the exact generated canonical reaction ranking
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=db::telegram::archive_row::embedded::tests::reaction_archive::ordered_native_fixture_rank_pair_generated_reference
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+
+      - name: Exercise ordinary stats on the exact imported dense native79 pair
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in features::stats::turso::dense_fixture::dense_import_stats_ordinary_readers features::stats::turso::dense_fixture::dense_import_canonical_activity_sources; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+          done
+
+      - name: Run both exact native79 reverse reconciliations on separate disposable databases
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          original_dir="$ANATASE_SYNTHETIC_REVERSE79_DIR"
+          for variant in original deletes; do
+            case "$variant" in
+              original)
+                database=synthetic_catalogue79
+                fixture_dir="$original_dir"
+                name=turso::reverse_rehearsal::reverse_native79_rules::synthetic_native79_rules_reverse_reconciliation
+                ;;
+              deletes)
+                database=synthetic_catalogue79_deletes
+                fixture_dir="$ANATASE_SYNTHETIC_REVERSE79_DELETE_DIR"
+                name=turso::reverse_rehearsal::reverse_native79_rules::synthetic_native79_rule_deletions_reverse
+                ;;
+            esac
+            psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+              -c "CREATE DATABASE $database"
+            url="postgres://postgres@127.0.0.1:$PGPORT/$database"
+            ENV_FILE=/dev/null DATABASE_URL="$url" ANATASE_EXPECTED_DATABASE_NAME="$database" \
+              cargo run --locked --features turso-ops,search-turso,rules-djs,rules-turso --bin migrate
+            psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d "$database" -v ON_ERROR_STOP=1 \
+              -c "CREATE SCHEMA reverse79_fixture; CREATE TABLE reverse79_fixture.provenance(marker text primary key); INSERT INTO reverse79_fixture.provenance VALUES('synthetic-native79-rules-fixture-dec30')"
+            QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+            QUALITY_EXPECTED_NAMES="$name" ANATASE_SYNTHETIC_REVERSE79_SEED_FROM_EMPTY=1 \
+            ANATASE_SYNTHETIC_REVERSE79_DIR="$fixture_dir" ANATASE_SYNTHETIC_REVERSE79_PG_URL="$url" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
+          done
+
+      - name: Run Clippy on the combined rules profile
+        run: cargo clippy --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets -- -D warnings
+
   # Keep the existing required "rust" check name; a skipped or cancelled
   # lane must not be reported as a successful aggregate.
   rust:
     name: rust
     runs-on: ubuntu-latest
-    needs: [unit, fuzz, features, postgres, embedded-turso]
+    needs: [unit, fuzz, features, postgres, embedded-turso, rules-opt-in]
     if: ${{ always() }}
     steps:
       - name: Require every parallel CI job to succeed
@@ -393,15 +605,17 @@ jobs:
           FEATURES_RESULT: ${{ needs.features.result }}
           POSTGRES_RESULT: ${{ needs.postgres.result }}
           TURSO_RESULT: ${{ needs.embedded-turso.result }}
+          RULES_RESULT: ${{ needs.rules-opt-in.result }}
         run: |
           set -euo pipefail
-          printf 'unit=%s fuzz=%s features=%s postgres=%s turso=%s\n' \
-            "$UNIT_RESULT" "$FUZZ_RESULT" "$FEATURES_RESULT" "$POSTGRES_RESULT" "$TURSO_RESULT"
+          printf 'unit=%s fuzz=%s features=%s postgres=%s turso=%s rules=%s\n' \
+            "$UNIT_RESULT" "$FUZZ_RESULT" "$FEATURES_RESULT" "$POSTGRES_RESULT" "$TURSO_RESULT" "$RULES_RESULT"
           test "$UNIT_RESULT" = success
           test "$FUZZ_RESULT" = success
           test "$FEATURES_RESULT" = success
           test "$POSTGRES_RESULT" = success
           test "$TURSO_RESULT" = success
+          test "$RULES_RESULT" = success
 
   embedded-turso:
     runs-on: ubuntu-latest
@@ -448,6 +662,11 @@ jobs:
         run: |
           cargo check --offline --locked --no-default-features --features turso-ops,search-turso --tests
           cargo check --offline --locked --no-default-features --features turso-origin-audit --tests
+      - name: Check production defaults combined with Turso and DJS
+        working-directory: .
+        run: |
+          cargo check --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets
+          cargo check --offline --locked --features turso-origin-audit,rules-djs,rules-turso --tests
 
       - name: Exercise auto-comment on embedded Turso
         working-directory: .
@@ -461,6 +680,15 @@ jobs:
       - name: Build the locked A snapshot and replay CLI
         working-directory: .
         run: cargo build --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration"
+
+      - name: Qualify dense native79 import and resume on pinned synthetic data
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.test_prepare_native79_fixture
+          root="$(mktemp -d "$RUNNER_TEMP/anatase-native79-dense.XXXXXX")"
+          python3 scripts/run_native79_dense.py "$RUNNER_TEMP/anatase-turso-migration/debug/anatase-turso-migration" "$root/fixture"
 
       - name: Verify capture and replay on a fresh synthetic database
         working-directory: tools/turso-migration

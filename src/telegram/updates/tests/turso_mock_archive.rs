@@ -1102,8 +1102,7 @@ async fn staged_count_effect_v3_rolls_back_effect_and_preserves_arrival_order() 
                 state.archive_bot_id,
                 &state.config,
                 stage,
-                claim,
-                update,
+                (claim, update),
                 probe,
             )
             .await
@@ -1146,7 +1145,7 @@ async fn staged_count_effect_v3_rolls_back_effect_and_preserves_arrival_order() 
         };
         reference
             .archive_ingress
-            .reaction_count(event, &reference.config)
+            .reaction_count(event, &reference.config, None)
             .await
             .unwrap();
     }
@@ -1373,8 +1372,7 @@ async fn staged_reaction_effect_v4_preserves_identity_dedup_and_atomic_receipts(
                 state.archive_bot_id,
                 &state.config,
                 stage,
-                claim,
-                update,
+                (claim, update),
                 probe,
             )
             .await
@@ -1459,12 +1457,12 @@ async fn staged_reaction_effect_v4_preserves_identity_dedup_and_atomic_receipts(
         match &event.kind {
             UpdateKind::MessageReaction(event) => reference
                 .archive_ingress
-                .reaction(event, &reference.config)
+                .reaction(event, &reference.config, None)
                 .await
                 .unwrap(),
             UpdateKind::MessageReactionCount(event) => reference
                 .archive_ingress
-                .reaction_count(event, &reference.config)
+                .reaction_count(event, &reference.config, None)
                 .await
                 .unwrap(),
             _ => panic!("fixture kind"),
@@ -1749,8 +1747,7 @@ async fn staged_archive_effects_v5_preserves_member_history_and_mixed_receipts()
                 state.archive_bot_id,
                 &state.config,
                 stage,
-                claim,
-                update,
+                (claim, update),
                 probe,
             )
             .await
@@ -1894,12 +1891,12 @@ async fn staged_archive_effects_v5_preserves_member_history_and_mixed_receipts()
                 .unwrap(),
             UpdateKind::MessageReaction(e) => reference
                 .archive_ingress
-                .reaction(e, &reference.config)
+                .reaction(e, &reference.config, None)
                 .await
                 .unwrap(),
             UpdateKind::MessageReactionCount(e) => reference
                 .archive_ingress
-                .reaction_count(e, &reference.config)
+                .reaction_count(e, &reference.config, None)
                 .await
                 .unwrap(),
             _ => panic!("fixture kind"),
@@ -2205,8 +2202,7 @@ async fn first_text_effect_complete(
             state.archive_bot_id,
             &state.config,
             stage,
-            claim,
-            update,
+            (claim, update),
             probe,
         )
         .await
@@ -2309,7 +2305,7 @@ async fn staged_archive_effects_v6_first_text_atomic_activity_and_identity() {
             }
             UpdateKind::MessageReactionCount(e) => reference
                 .archive_ingress
-                .reaction_count(e, &reference.config)
+                .reaction_count(e, &reference.config, None)
                 .await
                 .unwrap(),
             _ => panic!("fixture kind"),

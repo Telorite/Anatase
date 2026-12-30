@@ -101,13 +101,14 @@ pub(super) fn validate_message_user_ids(msg: &Message) -> anyhow::Result<()> {
         msg.from.as_ref(),
         msg.reply_to_message().and_then(|r| r.from.as_ref()),
         msg.via_bot.as_ref(),
-    ] {
-        if let Some(user) = user {
-            ensure!(
-                i64::try_from(user.id.0).is_ok(),
-                "Telegram user ID does not fit archive identity"
-            );
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(
+            i64::try_from(user.id.0).is_ok(),
+            "Telegram user ID does not fit archive identity"
+        );
     }
     Ok(())
 }

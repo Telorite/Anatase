@@ -91,44 +91,42 @@ async fn dispatch_inner(
     const TOP_USAGE: &str = "Использование: /topmsg 2d, 3w или 2m. d — дни, w — недели, m — по 30 дней. Без аргумента — весь архив.";
     const USAGE: &str = "Укажи слово или фразу до 64 знаков. Например: /topword привет, как дела";
     #[cfg(feature = "turso-ops")]
-    if let Some(key) = native_key {
-        if matches!(&request, Request::Reactions(_))
-            && render == anatase_commands::StatsRender::Html
-        {
-            let stage = state
-                .native_topword
-                .as_ref()
-                .ok_or_else(|| native_unavailable("native stats binding missing"))?;
-            if !matches!(
-                audience,
-                crate::telegram::service_messages::MessageAudience::Public
-            ) {
-                return Err(native_unavailable(
-                    "native stats pages require public audience",
-                ));
-            }
-            // Do not refresh/recompute current ranks when replaying a frozen
-            // vector. Only the known-not-sent first attempt renders once.
-            if !stage
-                .has_frozen_pages(key)
-                .await
-                .map_err(|_| native_unavailable("native stats page batch unavailable"))?
-            {
-                let result = request.handle(&engine, &rankings, &users).await;
-                let Ok(Report::Ranked(data @ crate::engine::RankingReport::Reactions(_, _))) =
-                    result
-                else {
-                    return Err(native_unavailable("native reaction report unavailable"));
-                };
-                let pages =
-                    crate::features::stats::report::render_ranking_reports(&strings, data, render);
-                stage
-                    .freeze_pages(key, pages)
-                    .await
-                    .map_err(|_| native_unavailable("native stats page freeze unavailable"))?;
-            }
-            return send_native_pages(bot, msg.chat.id, stage, key).await;
+    if let Some(key) = native_key
+        && matches!(&request, Request::Reactions(_))
+        && render == anatase_commands::StatsRender::Html
+    {
+        let stage = state
+            .native_topword
+            .as_ref()
+            .ok_or_else(|| native_unavailable("native stats binding missing"))?;
+        if !matches!(
+            audience,
+            crate::telegram::service_messages::MessageAudience::Public
+        ) {
+            return Err(native_unavailable(
+                "native stats pages require public audience",
+            ));
         }
+        // Do not refresh/recompute current ranks when replaying a frozen
+        // vector. Only the known-not-sent first attempt renders once.
+        if !stage
+            .has_frozen_pages(key)
+            .await
+            .map_err(|_| native_unavailable("native stats page batch unavailable"))?
+        {
+            let result = request.handle(&engine, &rankings, &users).await;
+            let Ok(Report::Ranked(data @ crate::engine::RankingReport::Reactions(_, _))) = result
+            else {
+                return Err(native_unavailable("native reaction report unavailable"));
+            };
+            let pages =
+                crate::features::stats::report::render_ranking_reports(&strings, data, render);
+            stage
+                .freeze_pages(key, pages)
+                .await
+                .map_err(|_| native_unavailable("native stats page freeze unavailable"))?;
+        }
+        return send_native_pages(bot, msg.chat.id, stage, key).await;
     }
     let result = request.handle(&engine, &rankings, &users).await;
     #[cfg(feature = "turso-ops")]
@@ -148,7 +146,7 @@ async fn dispatch_inner(
         }
         enum PreparedReport {
             Ranking(crate::engine::RankingReport),
-            Chat(i64, crate::features::stats::types::ChatStatsReportData),
+            Chat(i64, Box<crate::features::stats::types::ChatStatsReportData>),
             User(String),
             WordUsage,
         }
@@ -168,7 +166,7 @@ async fn dispatch_inner(
             Ok(Report::Chat((scope, mut data))) => {
                 crate::features::stats::report::prepare_chat_member_count(bot, scope, &mut data)
                     .await;
-                PreparedReport::Chat(scope, data)
+                PreparedReport::Chat(scope, Box::new(data))
             }
             Ok(Report::User(data)) if stage.supports_personal_reports() => PreparedReport::User(
                 crate::features::stats::report::prepare_user_stats_report(
@@ -205,7 +203,7 @@ async fn dispatch_inner(
                 crate::features::stats::report::send_chat_stats_receipt(
                     bot,
                     msg.chat.id,
-                    (scope, data),
+                    (scope, *data),
                     &state.render_time,
                     render,
                     &strings,

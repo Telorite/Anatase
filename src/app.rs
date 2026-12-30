@@ -714,32 +714,52 @@ async fn prepare_dispatcher(
     // The chosen mode owns both replay and its resulting graph/retention.
     // There is no implicit fall-through from receipt-backed replay to the
     // generic inbox graph or prune worker.
-    let builder = finish_prepared_dispatcher(
+    let builder = match finish_prepared_dispatcher(
         workers,
         bot,
         state,
         profile_refresh_queue,
         verified_id,
         inbox_mode,
-    );
+    )
+    .await
+    {
+        Ok(builder) => builder,
+        Err(err) => {
+            workers.shutdown_and_drain().await;
+            return Err(err);
+        }
+    };
     Ok((builder, replayed))
 }
 
 /// Shared graph/dependency construction after successful, owner-appropriate
 /// replay. This only prepares the builder; it opens no listener.
-fn finish_prepared_dispatcher(
+async fn finish_prepared_dispatcher(
     workers: &mut WorkerSupervisor,
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     state: AppState,
     profile_refresh_queue: crate::features::user_profiles::enrichment::ProfileRefreshQueue,
     verified_id: i64,
     inbox_mode: PreparedInboxMode,
-) -> PreparedDispatcherBuilder {
+) -> anyhow::Result<PreparedDispatcherBuilder> {
     let _ = verified_id;
-    match inbox_mode {
+    Ok(match inbox_mode {
         PreparedInboxMode::Postgres => {
             spawn_inbox_retention(workers, state.inbox.clone());
-            Dispatcher::builder(bot, production_update_router())
+            let handler = production_update_router();
+            // Programmable rules retain their existing PostgreSQL owner.
+            // Selected native fixtures are deliberately not admitted here.
+            #[cfg(feature = "rules")]
+            let handler = features::rules::ingress::attach(
+                handler,
+                workers,
+                &state,
+                state.require_postgres_pool()?,
+                verified_id,
+            )
+            .await;
+            Dispatcher::builder(bot, handler)
                 .dependencies(dptree::deps![state, profile_refresh_queue])
         }
         #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
@@ -777,7 +797,7 @@ fn finish_prepared_dispatcher(
                 intake
             ])
         }
-    }
+    })
 }
 
 /// Local use of the shared startup tail. The caller supplies its strictly

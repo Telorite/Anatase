@@ -1594,18 +1594,18 @@ impl TextClaimStage {
         drop(rows);
         let mut first_text_ids = std::collections::BTreeSet::new();
         for id in ids {
-            if self.is_selected_mixed_v12() {
-                if let Some(payload) = self.stats_marker(conn, id).await? {
-                    let update: Update = serde_json::from_value(payload)?;
-                    let UpdateKind::Message(msg) = update.kind else {
-                        anyhow::bail!("stats origin mismatch")
-                    };
-                    ensure!(
-                        first_text_ids.insert((msg.chat.id.0, msg.id.0)),
-                        "duplicate stats message identity"
-                    );
-                    continue;
-                }
+            if self.is_selected_mixed_v12()
+                && let Some(payload) = self.stats_marker(conn, id).await?
+            {
+                let update: Update = serde_json::from_value(payload)?;
+                let UpdateKind::Message(msg) = update.kind else {
+                    anyhow::bail!("stats origin mismatch")
+                };
+                ensure!(
+                    first_text_ids.insert((msg.chat.id.0, msg.id.0)),
+                    "duplicate stats message identity"
+                );
+                continue;
             }
             let (r, _, _, payload) = self.state(conn, id).await?.context("missing claim state")?;
             if self.is_archive_effects_v6()
@@ -2198,9 +2198,11 @@ impl TextClaimStage {
         &self,
         claim: &Claim,
         update: &Update,
-        reaction: &crate::db::telegram::TursoReactionRepository,
-        member: &crate::db::telegram::TursoMembershipRepository,
-        archive: &crate::db::telegram::TursoArchiveRepository,
+        (reaction, member, archive): (
+            &crate::db::telegram::TursoReactionRepository,
+            &crate::db::telegram::TursoMembershipRepository,
+            &crate::db::telegram::TursoArchiveRepository,
+        ),
         config: &crate::config::Config,
         rollback_probe: bool,
     ) -> Result<()> {
@@ -2221,9 +2223,11 @@ impl TextClaimStage {
         &self,
         claim: &Claim,
         update: &Update,
-        reaction: &crate::db::telegram::TursoReactionRepository,
-        member: &crate::db::telegram::TursoMembershipRepository,
-        archive: &crate::db::telegram::TursoArchiveRepository,
+        (reaction, member, archive): (
+            &crate::db::telegram::TursoReactionRepository,
+            &crate::db::telegram::TursoMembershipRepository,
+            &crate::db::telegram::TursoArchiveRepository,
+        ),
         config: &crate::config::Config,
         rollback_probe: bool,
     ) -> Result<()> {
@@ -2244,9 +2248,11 @@ impl TextClaimStage {
         &self,
         claim: &Claim,
         update: &Update,
-        reaction: &crate::db::telegram::TursoReactionRepository,
-        member: &crate::db::telegram::TursoMembershipRepository,
-        archive: &crate::db::telegram::TursoArchiveRepository,
+        (reaction, member, archive): (
+            &crate::db::telegram::TursoReactionRepository,
+            &crate::db::telegram::TursoMembershipRepository,
+            &crate::db::telegram::TursoArchiveRepository,
+        ),
         config: &crate::config::Config,
         rollback_probe: bool,
     ) -> Result<()> {
@@ -2268,9 +2274,11 @@ impl TextClaimStage {
         &self,
         claim: &Claim,
         update: &Update,
-        reaction: &crate::db::telegram::TursoReactionRepository,
-        member: &crate::db::telegram::TursoMembershipRepository,
-        archive: &crate::db::telegram::TursoArchiveRepository,
+        (reaction, member, archive): (
+            &crate::db::telegram::TursoReactionRepository,
+            &crate::db::telegram::TursoMembershipRepository,
+            &crate::db::telegram::TursoArchiveRepository,
+        ),
         voice: &crate::features::voice::repo::embedded::TursoVoiceRepository,
         config: &crate::config::Config,
         rollback_probe: bool,

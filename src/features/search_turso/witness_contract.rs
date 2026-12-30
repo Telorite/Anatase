@@ -457,14 +457,11 @@ pub(crate) fn reserve_from_genesis(
 /// Propose the sealed successor after independent closure evidence.
 /// No filesystem, provider, process or DB state is observed or changed.
 pub(crate) fn seal_state(
-    reserved_raw: &[u8],
-    reserved_sha: &str,
-    intent_raw: &[u8],
-    intent_sha: &str,
+    (reserved_raw, reserved_sha): (&[u8], &str),
+    (intent_raw, intent_sha): (&[u8], &str),
     expected: &Binding,
     now: i64,
-    closure_raw: &[u8],
-    closure_sha: &str,
+    (closure_raw, closure_sha): (&[u8], &str),
 ) -> anyhow::Result<ProposedState> {
     let mut state: State = decode_pinned(reserved_raw, reserved_sha)?;
     state.validate()?;

@@ -1,22 +1,21 @@
 use anatase_turso_migration::native_schema::{
-    NativeImportPolicy, capture_native_schema_manifest,
-    capture_native_schema_manifest_streamed_with_policy, read_native_schema_manifest,
-    write_native_schema_manifest,
+    capture_native_schema_manifest, capture_native_schema_manifest_streamed_with_policy,
+    read_native_schema_manifest, write_native_schema_manifest, NativeImportPolicy,
 };
 use anatase_turso_migration::sequences::{
     audit_sequence_manifest, audit_sequence_manifest_streamed, capture_sequence_manifest,
     capture_sequence_manifest_streamed, read_sequence_manifest, write_sequence_manifest,
 };
 use anatase_turso_migration::turso::{
-    NativeImportDomain, import_native_snapshot, import_native_streamed_snapshot_domain,
-    replay_native_cascade_rehearsal, replay_native_changes,
+    import_native_snapshot, import_native_streamed_snapshot_domain,
+    replay_native_cascade_rehearsal, replay_native_changes, NativeImportDomain,
 };
 use anatase_turso_migration::{
-    ImportOptions, ReplayOptions, audit_live, audit_snapshot_data, build_plan,
-    export_snapshot_to_file, export_snapshot_to_file_ordered, import_snapshot, install_capture,
-    read_snapshot_file, render_plan, replay_changes,
+    audit_live, audit_snapshot_data, build_plan, export_snapshot_to_file,
+    export_snapshot_to_file_ordered, import_snapshot, install_capture, read_snapshot_file,
+    render_plan, replay_changes, ImportOptions, ReplayOptions,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 
 struct Args {
@@ -80,16 +79,18 @@ fn print_usage() {
          anatase-turso-migration audit-sequences-streamed --snapshot FINAL --source-quiesced true --manifest sequences.json\n\
          anatase-turso-migration seed-core-observation-id-floor-streamed --snapshot FINAL --manifest sequences.json --native-manifest schema.json --target-path local-copy.db --target-quiesced true\n\
          anatase-turso-migration seed-wal-id-floors-streamed --snapshot FINAL --manifest sequences.json --native-manifest schema.json --target-path local.db --target-quiesced true\n\
+         anatase-turso-migration seed-unified-composite-voice-v3-ordered-reactions-v1-id-floors-streamed --snapshot FINAL --manifest sequences.json --native-manifest schema.json --target-path local.db --target-quiesced true\n\
          anatase-turso-migration seed-wal-id-floors --snapshot FINAL --manifest sequences.json --target-path local.db --target-quiesced true\n\
          anatase-turso-migration init-unified-composite-voice-v3-schema --workspace PRIVATE_EMPTY_DIR\n\
          anatase-turso-migration audit-post-floor-composite-voice-v3 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
+         anatase-turso-migration audit-post-floor-composite-voice-v3-ordered-reactions-v1 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration audit-offline-cursed-rag --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration audit-offline-cursed-rag-vectors --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration create-offline-stats-index-copy --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path BASELINE_DISPOSABLE_COPY --derived-target-path NEW_DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration audit-offline-stats-projection-copy --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path BASELINE_DISPOSABLE_COPY --derived-target-path NEW_DISPOSABLE_COPY --derived-main-sha256 SHA --derived-wal-sha256 SHA_OR_ABSENT --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration capture-native-schema --snapshot SNAPSHOT --reference-path EMPTY_DB --out schema.json\n\
          anatase-turso-migration capture-native-schema-streamed --snapshot SNAPSHOT --reference-path EMPTY_DB --out schema.json\n\
-         anatase-turso-migration import-native-streamed --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true [--batch-size N] [--domain voice-v1|reaction-v1|membership-v1|manual-moderation-v1|archive-combined-v1|archive-derived-storage-v1|spam-label-v1|audit-action-storage-v1|combined-decision-storage-v1|combined-decision-avatar-review-storage-v1|archive-combined-url-v1|archive-ask-dispatch-v1|ask-storage-v1|voice-v2-legacy-upgrade|archive-combined-qr-gemma2-v1|core-identity-storage-v1|moderation-reports-storage-v1|avatar-storage-v1|research-storage-v1|unified-data-v1|gemma2-generation-v2|unified-data-gemma2-v2|ask-delivery-v2|report-delivery-v2|unified-composite-v2|unified-composite-voice-v3]\n\
+         anatase-turso-migration import-native-streamed --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true [--batch-size N] [--domain voice-v1|reaction-v1|membership-v1|manual-moderation-v1|archive-combined-v1|archive-derived-storage-v1|spam-label-v1|audit-action-storage-v1|combined-decision-storage-v1|combined-decision-avatar-review-storage-v1|archive-combined-url-v1|archive-ask-dispatch-v1|ask-storage-v1|voice-v2-legacy-upgrade|archive-combined-qr-gemma2-v1|core-identity-storage-v1|moderation-reports-storage-v1|avatar-storage-v1|research-storage-v1|unified-data-v1|gemma2-generation-v2|unified-data-gemma2-v2|ask-delivery-v2|report-delivery-v2|unified-composite-v2|unified-composite-voice-v3|unified-composite-voice-v3-ordered-reactions-v1|unified-composite-voice-v3-ordered-reactions-rules-v1]\n\
          anatase-turso-migration import-native --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true [--batch-size N]\n\
          anatase-turso-migration replay-native --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true [--batch-size N]\n\
          anatase-turso-migration replay-native-cascade-rehearsal --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true\n\
@@ -154,6 +155,8 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&receipt)?);
         }
         "audit-post-floor-composite-voice-v3"
+        | "audit-post-floor-composite-voice-v3-ordered-reactions-v1"
+        | "audit-post-floor-ordered-rules-v1"
         | "audit-offline-cursed-rag"
         | "audit-offline-cursed-rag-vectors"
         | "create-offline-stats-index-copy"
@@ -186,9 +189,11 @@ async fn main() -> Result<()> {
                 );
             }
             use anatase_turso_migration::turso::post_floor::{
-                PostFloorAuditInputs, audit_offline_cursed_rag, audit_offline_cursed_rag_vectors,
+                audit_offline_cursed_rag, audit_offline_cursed_rag_vectors,
                 audit_offline_stats_projection_copy, audit_post_floor_composite_voice_v3,
-                create_offline_stats_index_copy,
+                audit_post_floor_composite_voice_v3_ordered_reactions_v1,
+                audit_post_floor_ordered_rules_v1, create_offline_stats_index_copy,
+                PostFloorAuditInputs,
             };
             use std::path::Path;
             let audit_inputs = PostFloorAuditInputs {
@@ -222,6 +227,13 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string(&report)?);
             } else if args.command == "audit-offline-cursed-rag" {
                 let report = audit_offline_cursed_rag(&audit_inputs).await?;
+                println!("{}", serde_json::to_string(&report)?);
+            } else if args.command == "audit-post-floor-composite-voice-v3-ordered-reactions-v1" {
+                let report =
+                    audit_post_floor_composite_voice_v3_ordered_reactions_v1(&audit_inputs).await?;
+                println!("{}", serde_json::to_string(&report)?);
+            } else if args.command == "audit-post-floor-ordered-rules-v1" {
+                let report = audit_post_floor_ordered_rules_v1(&audit_inputs).await?;
                 println!("{}", serde_json::to_string(&report)?);
             } else {
                 let report = audit_post_floor_composite_voice_v3(&audit_inputs).await?;
@@ -360,6 +372,12 @@ async fn main() -> Result<()> {
                 Some("unified-composite-voice-v3") => {
                     Some(NativeImportPolicy::UnifiedCompositeVoiceV3)
                 }
+                Some("unified-composite-voice-v3-ordered-reactions-v1") => {
+                    Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1)
+                }
+                Some("unified-composite-voice-v3-ordered-reactions-rules-v1") => {
+                    Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1)
+                }
                 Some(other) => bail!("unsupported native capture domain {other}"),
             };
             let manifest = capture_native_schema_manifest_streamed_with_policy(
@@ -421,6 +439,12 @@ async fn main() -> Result<()> {
                 Some("unified-composite-v2") => Some(NativeImportDomain::UnifiedCompositeV2),
                 Some("unified-composite-voice-v3") => {
                     Some(NativeImportDomain::UnifiedCompositeVoiceV3)
+                }
+                Some("unified-composite-voice-v3-ordered-reactions-v1") => {
+                    Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1)
+                }
+                Some("unified-composite-voice-v3-ordered-reactions-rules-v1") => {
+                    Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1)
                 }
                 Some("ask-storage-v1") => Some(NativeImportDomain::AskStorageV1),
                 Some("voice-v2-legacy-upgrade") => Some(NativeImportDomain::VoiceV2LegacyUpgrade),
@@ -587,6 +611,38 @@ async fn main() -> Result<()> {
                 .await?;
             println!(
                 "unified_composite_voice_v3_id_floors={} writable_target_supported=false",
+                serde_json::to_string(&report)?
+            );
+        }
+        "seed-unified-composite-voice-v3-ordered-reactions-v1-id-floors-streamed" => {
+            if required(&args, "target-quiesced")? != "true" {
+                bail!("ordered reaction 67 floor rehearsal requires --target-quiesced true");
+            }
+            let manifest = read_sequence_manifest(required(&args, "manifest")?)?;
+            let native = read_native_schema_manifest(required(&args, "native-manifest")?)?;
+            let report =
+                anatase_turso_migration::id_floor::seed_unified_composite_voice_v3_ordered_reactions_v1_id_floors_streamed(
+                    required(&args, "snapshot")?,
+                    &manifest,
+                    &native,
+                    required(&args, "target-path")?,
+                    true,
+                )
+                .await?;
+            println!(
+                "ordered_reaction_v1_id_floors={} writable_target_supported=false",
+                serde_json::to_string(&report)?
+            );
+        }
+        "seed-unified-ordered-rules-v1-id-floors-streamed" => {
+            if required(&args, "target-quiesced")? != "true" {
+                bail!("ordered rules floor rehearsal requires --target-quiesced true");
+            }
+            let manifest = read_sequence_manifest(required(&args, "manifest")?)?;
+            let native = read_native_schema_manifest(required(&args, "native-manifest")?)?;
+            let report = anatase_turso_migration::id_floor::seed_unified_ordered_rules_v1_id_floors_streamed(required(&args, "snapshot")?, &manifest, &native, required(&args, "target-path")?, true).await?;
+            println!(
+                "ordered_rules_v1_id_floors={} writable_target_supported=false",
                 serde_json::to_string(&report)?
             );
         }

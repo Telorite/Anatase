@@ -148,7 +148,9 @@ async fn canonical_objects(activity_days: bool, reaction_totals: bool) -> anyhow
     canonical_objects_selected(activity_days, reaction_totals, false).await
 }
 fn objects_selected(activity_days: bool, reaction_totals: bool, shared_lexical: bool) -> Objects {
-    let mut result = objects(activity_days, reaction_totals);
+    let result = objects(activity_days, reaction_totals);
+    #[cfg(any(test, feature = "turso-origin-audit"))]
+    let mut result = result;
     #[cfg(any(test, feature = "turso-origin-audit"))]
     if shared_lexical {
         result.insert(
@@ -1446,6 +1448,7 @@ impl Activation {
             composed: false,
         })
     }
+    #[cfg(test)]
     pub(crate) fn lexical_profile(&self) -> PgLexicalProfile {
         self.profile
     }

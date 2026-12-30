@@ -163,13 +163,12 @@ fn overlay(poll: &Value, events: Vec<(String, Option<Value>)>) -> Value {
         }
     }
     for (id, data) in events {
-        if let Some(data) = data {
-            if !old
+        if let Some(data) = data
+            && !old
                 .iter()
                 .any(|item| field_text(item, "persistent_id").as_deref() == Some(id.as_str()))
-            {
-                merged.push(data);
-            }
+        {
+            merged.push(data);
         }
     }
     Value::Array(merged)

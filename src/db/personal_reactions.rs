@@ -148,6 +148,110 @@ pub(super) async fn capture_snapshot(
     );
     Ok(fact)
 }
+// One definition of the canonical totals, shared by the old test fixture
+// view and the direct-final imported table reader. The imported profile
+// intentionally owns tables and indexes only; it need not install a view.
+#[cfg(test)]
+const ORDERED_TOTALS_SELECT: &str = "
+ SELECT chat_id,message_id,
+ coalesce(max(CASE WHEN actor_kind=0 THEN total_count END),sum(CASE WHEN actor_kind!=0 THEN total_count END)) AS total_count,
+ max(CASE WHEN actor_kind=0 THEN 1 ELSE 0 END) AS has_aggregate
+ FROM telegram_message_reaction_state";
+
+#[cfg(test)]
+pub(crate) fn ordered_reaction_totals_relation(single_message: bool) -> String {
+    let predicate = if single_message {
+        "chat_id=?1 AND message_id=?2"
+    } else {
+        "chat_id=?1"
+    };
+    format!("({ORDERED_TOTALS_SELECT} WHERE {predicate} GROUP BY chat_id,message_id)")
+}
+
+#[cfg(test)]
+pub(super) fn ordered_reaction_totals_view_ddl() -> String {
+    format!(
+        "CREATE VIEW telegram_message_reaction_totals AS{ORDERED_TOTALS_SELECT} GROUP BY chat_id,message_id"
+    )
+}
+
+/// Experimental ordered epoch only. The canonical current relation is
+/// authoritative, including its zero aggregate and actor-only totals. Keep
+/// source receipt/activation distinct from the existing personal V5 program.
+#[cfg(test)]
+pub(super) async fn capture_state_v2(
+    conn: &Connection,
+    chat: i64,
+    message: i64,
+) -> anyhow::Result<Option<Fact>> {
+    let relation = ordered_reaction_totals_relation(true);
+    let sql = format!(
+        "SELECT m.user_id,rc.total_count FROM telegram_messages m
+         JOIN {relation} rc ON rc.chat_id=m.chat_id AND rc.message_id=m.message_id
+         WHERE m.chat_id=?1 AND m.message_id=?2
+           AND m.user_id IS NOT NULL AND m.source_channel_id IS NULL"
+    );
+    let mut rows = conn.query(&sql, (chat, message)).await?;
+    let fact = match rows.next().await? {
+        Some(row) => snapshot_fact(row.get(0)?, row.get_value(1)?),
+        None => None,
+    };
+    ensure!(
+        rows.next().await?.is_none(),
+        "nonunique canonical reaction total"
+    );
+    Ok(fact)
+}
+
+/// Only the isolated ordered fixture may materialize these facts; the old
+/// Activation/source epoch and exact receipt layout are intentionally untouched.
+#[cfg(test)]
+pub(super) async fn bootstrap_state_v2_fixture(conn: &Connection, chat: i64) -> anyhow::Result<()> {
+    let mut existing = conn
+        .query(
+            "SELECT 1 FROM native_personal_reaction_totals WHERE chat_id=?1 LIMIT 1",
+            (chat,),
+        )
+        .await?;
+    ensure!(
+        existing.next().await?.is_none(),
+        "ordered fixture already materialized"
+    );
+    drop(existing);
+    let mut facts = Deltas::new();
+    let relation = ordered_reaction_totals_relation(false);
+    let sql = format!(
+        "SELECT m.user_id,rc.total_count FROM {relation} rc
+         JOIN telegram_messages m ON m.chat_id=rc.chat_id AND m.message_id=rc.message_id
+         WHERE rc.chat_id=?1 AND m.user_id IS NOT NULL AND m.source_channel_id IS NULL"
+    );
+    let mut rows = conn.query(&sql, (chat,)).await?;
+    while let Some(row) = rows.next().await? {
+        transition(
+            &mut facts,
+            None,
+            snapshot_fact(row.get(0)?, row.get_value(1)?),
+        )?;
+    }
+    drop(rows);
+    let mut rows = conn
+        .query(
+            "SELECT user_id,old_reactions,new_reactions FROM telegram_message_reactions
+         WHERE chat_id=?1 AND user_id IS NOT NULL",
+            (chat,),
+        )
+        .await?;
+    while let Some(row) = rows.next().await? {
+        transition(
+            &mut facts,
+            None,
+            event_fact(row.get(0)?, row.get_value(1)?, row.get_value(2)?),
+        )?;
+    }
+    drop(rows);
+    apply(conn, chat, facts).await
+}
+
 // Event rows have independent authored meaning (no required message parent).
 // Duplicate suppression must use actual inserted id, never incoming payload.
 pub(super) async fn capture_event(

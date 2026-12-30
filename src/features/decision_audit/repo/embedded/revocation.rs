@@ -175,10 +175,11 @@ pub(crate) async fn after_message_change(
             (old.chat, i64::from(old.message)),
         )
         .await?;
-    if let Some(row) = rows.next().await? {
-        if row.get::<Option<String>>(0)? == old.text && optional_time(&row, 1)? == old.edited {
-            return Ok(());
-        }
+    if let Some(row) = rows.next().await?
+        && row.get::<Option<String>>(0)? == old.text
+        && optional_time(&row, 1)? == old.edited
+    {
+        return Ok(());
     }
     drop(rows);
     let Some(user) = old.user else { return Ok(()) };

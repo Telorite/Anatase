@@ -195,6 +195,7 @@ impl AppState {
     /// the stable-order aggregate and the existing single-report receipt
     /// ledger. Other configured domains are refused by archive admission;
     /// no production flags are silently erased here.
+    #[cfg(test)]
     pub(crate) async fn with_staged_native_personal_reports_at(
         mut self,
         path: &Path,
@@ -554,6 +555,7 @@ impl AppState {
             .await
     }
 
+    #[cfg(test)]
     async fn bind_selected_personal_reports(
         mut self,
         chat: i64,

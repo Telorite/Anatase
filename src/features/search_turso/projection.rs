@@ -439,15 +439,19 @@ async fn build_generation(
     let conn = source.connect()?;
     build_from_connection(
         &conn,
-        output_parent,
-        scope_chat_id,
-        audited_snapshot_id,
-        audited_capture_seq,
-        expected_model,
-        public_metadata,
-        false,
-        None,
-        &SourceIdentity::Imported,
+        ProjectionBuild {
+            output_parent,
+            scope_chat_id,
+            expected_model,
+            public_metadata,
+            native_digest: false,
+        },
+        ProjectionOrigin {
+            snapshot_id: audited_snapshot_id,
+            capture_seq: audited_capture_seq,
+            revision_gate: None,
+            origin: &SourceIdentity::Imported,
+        },
     )
     .await
 }
@@ -477,17 +481,21 @@ pub(super) async fn build_native_generation(
     };
     build_from_connection(
         &conn,
-        output_parent,
-        pin.scope_chat_id,
-        &pin.snapshot_id,
-        pin.capture_seq,
-        pin.gemma2_model.as_deref(),
-        true,
-        true,
-        revision_gate,
-        revision_gate
-            .map(RevisionGate::source)
-            .unwrap_or(&SourceIdentity::Imported),
+        ProjectionBuild {
+            output_parent,
+            scope_chat_id: pin.scope_chat_id,
+            expected_model: pin.gemma2_model.as_deref(),
+            public_metadata: true,
+            native_digest: true,
+        },
+        ProjectionOrigin {
+            snapshot_id: &pin.snapshot_id,
+            capture_seq: pin.capture_seq,
+            revision_gate,
+            origin: revision_gate
+                .map(RevisionGate::source)
+                .unwrap_or(&SourceIdentity::Imported),
+        },
     )
     .await
 }
@@ -507,48 +515,50 @@ pub(super) async fn build_projected_baseline(
     let conn = native.connect()?;
     build_from_connection(
         &conn,
-        output_parent,
-        pin.scope_chat_id,
-        &pin.snapshot_id,
-        pin.capture_seq,
-        pin.gemma2_model.as_deref(),
-        true,
-        true,
-        None,
-        &SourceIdentity::AuditedProjection(proof.clone()),
+        ProjectionBuild {
+            output_parent,
+            scope_chat_id: pin.scope_chat_id,
+            expected_model: pin.gemma2_model.as_deref(),
+            public_metadata: true,
+            native_digest: true,
+        },
+        ProjectionOrigin {
+            snapshot_id: &pin.snapshot_id,
+            capture_seq: pin.capture_seq,
+            revision_gate: None,
+            origin: &SourceIdentity::AuditedProjection(proof.clone()),
+        },
     )
     .await
 }
 
-async fn build_from_connection(
-    conn: &Connection,
-    output_parent: &Path,
+#[derive(Clone, Copy)]
+struct ProjectionBuild<'a> {
+    output_parent: &'a Path,
     scope_chat_id: i64,
-    audited_snapshot_id: &str,
-    audited_capture_seq: i64,
-    expected_model: Option<&str>,
+    expected_model: Option<&'a str>,
     public_metadata: bool,
     native_digest: bool,
-    revision_gate: Option<&RevisionGate>,
-    origin: &SourceIdentity,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectionOrigin<'a> {
+    snapshot_id: &'a str,
+    capture_seq: i64,
+    revision_gate: Option<&'a RevisionGate>,
+    origin: &'a SourceIdentity,
+}
+
+async fn build_from_connection(
+    conn: &Connection,
+    build: ProjectionBuild<'_>,
+    source: ProjectionOrigin<'_>,
 ) -> anyhow::Result<ShadowGeneration> {
     // All source rows and metadata share the same source snapshot. Source
     // may advance while a native generation builds; each read and publish
     // revalidates the resulting generation before use.
     conn.execute("BEGIN", ()).await?;
-    let result = build_snapshot(
-        conn,
-        output_parent,
-        scope_chat_id,
-        audited_snapshot_id,
-        audited_capture_seq,
-        expected_model,
-        public_metadata,
-        native_digest,
-        revision_gate,
-        origin,
-    )
-    .await;
+    let result = build_snapshot(conn, build, source).await;
     let finish = conn
         .execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }, ())
         .await;
@@ -565,45 +575,25 @@ async fn build_from_connection(
 
 async fn build_snapshot(
     conn: &Connection,
-    output_parent: &Path,
-    scope_chat_id: i64,
-    audited_snapshot_id: &str,
-    audited_capture_seq: i64,
-    expected_model: Option<&str>,
-    public_metadata: bool,
-    native_digest: bool,
-    revision_gate: Option<&RevisionGate>,
-    origin: &SourceIdentity,
+    build: ProjectionBuild<'_>,
+    source: ProjectionOrigin<'_>,
 ) -> anyhow::Result<ShadowGeneration> {
-    build_snapshot_with_fts(
-        conn,
-        output_parent,
-        scope_chat_id,
-        audited_snapshot_id,
-        audited_capture_seq,
-        expected_model,
-        public_metadata,
-        native_digest,
-        revision_gate,
-        origin,
-        FtsBuildMode::DeferredFresh,
-    )
-    .await
+    build_snapshot_with_fts(conn, build, source, FtsBuildMode::DeferredFresh).await
 }
 
 async fn build_snapshot_with_fts(
     conn: &Connection,
-    output_parent: &Path,
-    scope_chat_id: i64,
-    audited_snapshot_id: &str,
-    audited_capture_seq: i64,
-    expected_model: Option<&str>,
-    public_metadata: bool,
-    native_digest: bool,
-    revision_gate: Option<&RevisionGate>,
-    origin: &SourceIdentity,
+    build: ProjectionBuild<'_>,
+    source: ProjectionOrigin<'_>,
     fts_mode: FtsBuildMode,
 ) -> anyhow::Result<ShadowGeneration> {
+    let ProjectionOrigin {
+        snapshot_id: audited_snapshot_id,
+        capture_seq: audited_capture_seq,
+        revision_gate,
+        origin,
+    } = source;
+    let scope_chat_id = build.scope_chat_id;
     let (snapshot_id, capture_seq) = if origin.receipt_sha256().is_some() {
         ensure!(
             origin.matches_scope(scope_chat_id),
@@ -632,13 +622,9 @@ async fn build_snapshot_with_fts(
     };
     build_verified_snapshot(
         conn,
-        output_parent,
-        scope_chat_id,
+        build,
         snapshot_id,
         capture_seq,
-        expected_model,
-        public_metadata,
-        native_digest,
         revision_token,
         fts_mode,
     )
@@ -703,13 +689,15 @@ pub(super) async fn build_actual_index_on(
     verify_actual_index_source_on(conn, pin, source, revision).await?;
     build_verified_snapshot(
         conn,
-        output_parent,
-        pin.scope_chat_id,
+        ProjectionBuild {
+            output_parent,
+            scope_chat_id: pin.scope_chat_id,
+            expected_model: pin.gemma2_model.as_deref(),
+            public_metadata: true,
+            native_digest: true,
+        },
         pin.snapshot_id.clone(),
         pin.capture_seq,
-        pin.gemma2_model.as_deref(),
-        true,
-        true,
         Some(revision.clone()),
         FtsBuildMode::DeferredFresh,
     )
@@ -721,16 +709,19 @@ pub(super) async fn build_actual_index_on(
 /// snapshot. No changes to the existing document/digest/FTS program.
 async fn build_verified_snapshot(
     conn: &Connection,
-    output_parent: &Path,
-    scope_chat_id: i64,
+    build: ProjectionBuild<'_>,
     snapshot_id: String,
     capture_seq: i64,
-    expected_model: Option<&str>,
-    public_metadata: bool,
-    native_digest: bool,
     revision_token: Option<RevisionToken>,
     fts_mode: FtsBuildMode,
 ) -> anyhow::Result<ShadowGeneration> {
+    let ProjectionBuild {
+        output_parent,
+        scope_chat_id,
+        expected_model,
+        public_metadata,
+        native_digest,
+    } = build;
     let mut digest = native_digest
         .then(|| ContentDigest::new(&snapshot_id, capture_seq, scope_chat_id, expected_model))
         .transpose()?;

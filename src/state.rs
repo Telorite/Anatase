@@ -385,7 +385,7 @@ impl AppState {
             .await
     }
 
-    #[cfg(feature = "turso-ops")]
+    #[cfg(all(test, feature = "turso-ops"))]
     pub(crate) async fn with_staged_personal_archive_mode(
         self,
         path: &std::path::Path,

@@ -4,6 +4,7 @@
 //! coverage is separately staged. Full comparison remains available.
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "turso-origin-audit"))]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use turso::{Connection, Database};
@@ -16,8 +17,10 @@ const SOURCES: &[&str] = &[
     "voice_transcription_jobs",
     "telegram_message_embeddings_gemma2",
 ];
+#[cfg(any(test, feature = "turso-origin-audit"))]
 const MAX: i64 = i64::MAX;
 
+#[cfg(any(test, feature = "turso-origin-audit"))]
 const CREATE: &str = "CREATE TABLE _anatase_native_search_revision_v1(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch TEXT NOT NULL,snapshot_id TEXT NOT NULL,capture_seq INTEGER NOT NULL CHECK(typeof(capture_seq)='integer' AND capture_seq>=0),source_schema_sha256 TEXT NOT NULL,schema_cookie INTEGER NOT NULL CHECK(typeof(schema_cookie)='integer' AND schema_cookie>=-1),mode TEXT NOT NULL CHECK(mode IN ('wal','mvcc')),revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>=0))";
 
 #[derive(Clone, Default)]
@@ -29,7 +32,7 @@ pub(super) enum SourceIdentity {
     #[cfg(all(test, feature = "turso-ops"))]
     AuditedPersonal {
         proof: crate::db::native_stage::AuditedProjectionProof,
-        activation: crate::db::personal_words::Activation,
+        activation: Box<crate::db::personal_words::Activation>,
     },
     /// Real full66 imported-source verification, distinct from partial
     /// audited fixture plans. This variant is cold/read-only until a real
@@ -141,6 +144,8 @@ impl SourceIdentity {
         }
     }
     pub(super) fn matches_scope(&self, scope: i64) -> bool {
+        #[cfg(not(any(test, all(feature = "turso-origin-audit", unix))))]
+        let _ = scope;
         match self {
             Self::Imported => true,
             #[cfg(all(feature = "turso-origin-audit", unix))]
@@ -234,6 +239,7 @@ impl RevisionToken {
         Ok(next)
     }
 
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     pub(crate) const fn revision(&self) -> i64 {
         self.revision
     }
@@ -244,6 +250,7 @@ struct ProgramObject {
     name: String,
     kind: &'static str,
     table: String,
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     sql: String,
 }
 
@@ -255,21 +262,24 @@ fn program() -> Vec<ProgramObject> {
         name: TABLE.into(),
         kind: "table",
         table: TABLE.into(),
+        #[cfg(any(test, feature = "turso-origin-audit"))]
         sql: CREATE.into(),
     }];
     for table in SOURCES {
-        for (verb, suffix) in [("INSERT", "ins"), ("UPDATE", "upd"), ("DELETE", "del")] {
+        for (_verb, suffix) in [("INSERT", "ins"), ("UPDATE", "upd"), ("DELETE", "del")] {
             let name = format!("{PREFIX}_{table}_{suffix}");
             // Checked singleton increment in the same source statement.
             // At overflow or missing row, rollback the whole transaction,
             // not merely a partial archive mutation.
+            #[cfg(any(test, feature = "turso-origin-audit"))]
             let sql = format!(
-                "CREATE TRIGGER {name} AFTER {verb} ON {table} BEGIN SELECT RAISE(ROLLBACK,'native search revision unavailable') WHERE NOT EXISTS(SELECT 1 FROM {TABLE} WHERE singleton=1 AND typeof(revision)='integer' AND revision>=0 AND revision<{MAX}); UPDATE {TABLE} SET revision=revision+1 WHERE singleton=1; END"
+                "CREATE TRIGGER {name} AFTER {_verb} ON {table} BEGIN SELECT RAISE(ROLLBACK,'native search revision unavailable') WHERE NOT EXISTS(SELECT 1 FROM {TABLE} WHERE singleton=1 AND typeof(revision)='integer' AND revision>=0 AND revision<{MAX}); UPDATE {TABLE} SET revision=revision+1 WHERE singleton=1; END"
             );
             objects.push(ProgramObject {
                 name,
                 kind: "trigger",
                 table: (*table).into(),
+                #[cfg(any(test, feature = "turso-origin-audit"))]
                 sql,
             });
         }
@@ -277,7 +287,7 @@ fn program() -> Vec<ProgramObject> {
     // Guards prevent accidental metadata reset (including INSERT OR REPLACE)
     // and identity mutation. A direct +1 is harmless overinvalidation.
     // These are also transaction-local AFTER triggers, not runtime callbacks.
-    for (verb, suffix, when) in [
+    for (_verb, suffix, _when) in [
         ("INSERT", "guard_insert", ""),
         ("DELETE", "guard_delete", ""),
         (
@@ -287,13 +297,15 @@ fn program() -> Vec<ProgramObject> {
         ),
     ] {
         let name = format!("{PREFIX}_{suffix}");
+        #[cfg(any(test, feature = "turso-origin-audit"))]
         let sql = format!(
-            "CREATE TRIGGER {name} AFTER {verb} ON {TABLE}{when} BEGIN SELECT RAISE(ROLLBACK,'native search revision reset forbidden'); END"
+            "CREATE TRIGGER {name} AFTER {_verb} ON {TABLE}{_when} BEGIN SELECT RAISE(ROLLBACK,'native search revision reset forbidden'); END"
         );
         objects.push(ProgramObject {
             name,
             kind: "trigger",
             table: TABLE.into(),
+            #[cfg(any(test, feature = "turso-origin-audit"))]
             sql,
         });
     }
@@ -358,6 +370,7 @@ async fn schema_cookie(conn: &Connection) -> anyhow::Result<i64> {
     ensure!(value >= 0, "invalid schema cookie");
     Ok(value)
 }
+#[cfg(any(test, feature = "turso-origin-audit"))]
 fn normalize_generated_sql(sql: &str) -> &str {
     // Only trim outer whitespace / one terminal optional statement delimiter.
     // Do not collapse literals, case or internal whitespace: any semantic
@@ -367,6 +380,7 @@ fn normalize_generated_sql(sql: &str) -> &str {
         .unwrap_or(sql.trim())
         .trim_end()
 }
+#[cfg(any(test, feature = "turso-origin-audit"))]
 async fn schema_object(conn: &Connection, name: &str) -> anyhow::Result<(String, String, String)> {
     let mut rows = conn
         .query(
@@ -385,6 +399,7 @@ async fn schema_object(conn: &Connection, name: &str) -> anyhow::Result<(String,
     );
     Ok(result)
 }
+#[cfg(any(test, feature = "turso-origin-audit"))]
 async fn source_schema(conn: &Connection) -> anyhow::Result<String> {
     let mut hash = Sha256::new();
     hash.update(b"anatase-native-search-projection-schema-v1");
@@ -401,6 +416,7 @@ async fn source_schema(conn: &Connection) -> anyhow::Result<String> {
     }
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
+#[cfg(any(test, feature = "turso-origin-audit"))]
 async fn reserved_names(conn: &Connection) -> anyhow::Result<BTreeSet<String>> {
     let mut rows=conn.query(
         "SELECT name FROM sqlite_schema WHERE substr(name,1,?1)=?2 OR (type='trigger' AND tbl_name=?2)",
@@ -419,6 +435,7 @@ async fn reserved_names(conn: &Connection) -> anyhow::Result<BTreeSet<String>> {
 /// (core/translate/trigger.rs::create_trigger_to_sql). Use that exact parser/
 /// renderer to produce the trusted reference in an independent in-memory DB,
 /// never infer expected SQL from the actual potentially drifted archive.
+#[cfg(any(test, feature = "turso-origin-audit"))]
 async fn canonical_program() -> anyhow::Result<Vec<ProgramObject>> {
     let reference = turso::Builder::new_local(":memory:").build().await?;
     let conn = reference.connect()?;
@@ -456,9 +473,8 @@ fn authored_trigger_names(
 ) -> BTreeSet<String> {
     objects
         .iter()
-        .filter_map(|((kind, name), (target, _))| {
-            (kind == "trigger" && target == table).then(|| name.clone())
-        })
+        .filter(|((kind, _), (target, _))| kind == "trigger" && target == table)
+        .map(|((_, name), _)| name.clone())
         .collect()
 }
 
@@ -523,6 +539,7 @@ async fn require_program_triggers_with(
     Ok(())
 }
 
+#[cfg(any(test, feature = "turso-origin-audit"))]
 async fn verify_revision_program(
     conn: &Connection,
     authored_extra: impl Fn(&str) -> BTreeSet<String>,
@@ -563,6 +580,7 @@ async fn verify_revision_program(
     Ok(hash)
 }
 
+#[cfg(any(test, feature = "turso-origin-audit"))]
 async fn verify_program(conn: &Connection, source: &SourceIdentity) -> anyhow::Result<String> {
     #[allow(unused_mut)]
     let mut hash =
@@ -682,6 +700,7 @@ async fn token_on(
 /// No existing import schema or data are rewritten. Activation is an explicit
 /// quiescent, post-audit operation on the same runtime Database handle. It
 /// refuses all pre-existing reserved objects; restart must use open/verify.
+#[cfg(test)]
 async fn install(
     native: &Database,
     snapshot: &str,
@@ -724,6 +743,7 @@ async fn install(
     RevisionGate::open_bound(native.clone(), snapshot, capture, source).await
 }
 
+#[cfg(test)]
 async fn prepare_revision(
     conn: &Connection,
     snapshot: &str,
@@ -737,6 +757,7 @@ async fn prepare_revision(
     })
     .await
 }
+#[cfg(any(test, feature = "turso-origin-audit"))]
 async fn prepare_revision_with_epoch(
     conn: &Connection,
     snapshot: &str,
@@ -769,6 +790,7 @@ async fn prepare_revision_with_epoch(
     }
     Ok(())
 }
+#[cfg(any(test, feature = "turso-origin-audit"))]
 pub(crate) async fn seal_revision_cookie(conn: &Connection) -> anyhow::Result<()> {
     // A single unobservable bootstrap sentinel is finalized after all
     // DDL in this transaction. Guard permits this exact one-time update,
@@ -783,6 +805,7 @@ pub(crate) async fn seal_revision_cookie(conn: &Connection) -> anyhow::Result<()
     Ok(())
 }
 
+#[cfg(test)]
 async fn seal_revision(conn: &Connection, source: &SourceIdentity) -> anyhow::Result<()> {
     seal_revision_cookie(conn).await?;
     verify_program(conn, source).await?;
@@ -885,6 +908,7 @@ pub(crate) struct RevisionGate {
 impl RevisionGate {
     /// Reopen existing explicitly activated runtime metadata; never install
     /// or repair a missing trigger/epoch automatically.
+    #[cfg(test)]
     pub(crate) async fn open(
         native: Database,
         snapshot: &str,
@@ -893,6 +917,7 @@ impl RevisionGate {
         Self::open_bound(native, snapshot, capture, SourceIdentity::Imported).await
     }
 
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     async fn open_bound(
         native: Database,
         snapshot: &str,
@@ -1165,6 +1190,7 @@ impl RevisionGate {
     /// Installation is callable only through the staged readiness activation
     /// path, which performs initial full comparison before and after the
     /// atomic trigger install. Runtime starts never call it automatically.
+    #[cfg(test)]
     pub(super) async fn activate(
         native: Database,
         snapshot: &str,
@@ -1231,7 +1257,10 @@ impl RevisionGate {
             .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
             .await?;
         proof.validate_initial_on(&tx).await?;
-        let source = SourceIdentity::AuditedPersonal { proof, activation };
+        let source = SourceIdentity::AuditedPersonal {
+            proof,
+            activation: Box::new(activation),
+        };
         source.verify_origin(&tx, snapshot, capture).await?;
         let SourceIdentity::AuditedPersonal { proof, activation } = &source else {
             unreachable!()
@@ -1265,7 +1294,10 @@ impl RevisionGate {
             proof.database(),
             snapshot,
             capture,
-            SourceIdentity::AuditedPersonal { proof, activation },
+            SourceIdentity::AuditedPersonal {
+                proof,
+                activation: Box::new(activation),
+            },
         )
         .await
     }
@@ -1273,7 +1305,7 @@ impl RevisionGate {
     pub(crate) fn personal_activation(&self) -> Option<crate::db::personal_words::Activation> {
         #[cfg(all(test, feature = "turso-ops"))]
         if let SourceIdentity::AuditedPersonal { activation, .. } = &self.source {
-            return Some(activation.clone());
+            return Some(activation.as_ref().clone());
         }
         None
     }
@@ -1315,6 +1347,7 @@ impl RevisionGate {
         );
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn database(&self) -> Database {
         self.native.clone()
     }
@@ -1380,6 +1413,7 @@ impl RevisionGate {
         self.in_snapshot(conn).await?;
         require_program_triggers(conn, tables, &self.source).await
     }
+    #[cfg(any(test, feature = "turso-origin-audit"))]
     pub(crate) async fn current(&self) -> anyhow::Result<RevisionToken> {
         let conn = self.native.connect()?;
         conn.execute("BEGIN", ()).await?;

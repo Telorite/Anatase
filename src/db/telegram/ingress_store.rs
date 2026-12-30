@@ -39,6 +39,16 @@ struct CursedRagBinding {
     profile: Option<Arc<super::profile_refresh_native::AuditedProfileProbe>>,
 }
 
+// Only existing test-only composed readers can supply these same three
+// inputs. Bundling them does not create an alternate owner or selector.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+struct NativeReaderFixture<'a> {
+    reader: Option<&'a crate::features::search_turso::readiness::RevisionBoundNativeReader>,
+    embedding_profile:
+        Option<crate::features::chat_retrieval::native_stage::NativeEmbeddingProfile>,
+    cursed_rag: Option<CursedRagBinding>,
+}
+
 #[cfg(feature = "turso-ops")]
 pub(crate) struct NativeArchiveIngress {
     db: turso::Database,
@@ -59,6 +69,14 @@ pub(crate) struct NativeArchiveIngress {
     // finish), not just each local SQL transaction. No claim about
     // concurrent other-process writers or complete dispatcher scheduling.
     gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(feature = "turso-ops")]
+struct NativeModeOptions {
+    qr_floor: Option<i64>,
+    ask_stage: bool,
+    projection: Option<crate::db::native_stage::NativeProjectionPlan>,
+    personal: Option<crate::db::personal_words::Activation>,
 }
 
 impl ArchiveIngressStore {
@@ -198,13 +216,13 @@ impl ArchiveIngressStore {
             return binding.require_config(_config);
         }
         #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
-        if let Self::Native(store) = self {
-            if let Some(binding) = &store.cursed_rag {
-                anyhow::ensure!(
-                    std::ptr::eq(_config, binding.config.as_ref()),
-                    "Cursed local owner configuration changed"
-                );
-            }
+        if let Self::Native(store) = self
+            && let Some(binding) = &store.cursed_rag
+        {
+            anyhow::ensure!(
+                std::ptr::eq(_config, binding.config.as_ref()),
+                "Cursed local owner configuration changed"
+            );
         }
         Ok(())
     }
@@ -623,8 +641,7 @@ impl ArchiveIngressStore {
         bot_id: Option<i64>,
         config: &Config,
         stage: &crate::db::inbox::TextClaimStage,
-        claim: &crate::db::inbox::Claim,
-        update: &Update,
+        (claim, update): (&crate::db::inbox::Claim, &Update),
         rollback_probe: bool,
     ) -> anyhow::Result<()> {
         let Self::Native(store) = self else {
@@ -716,8 +733,7 @@ impl ArchiveIngressStore {
         bot_id: Option<i64>,
         config: &Config,
         stage: &crate::db::inbox::TextClaimStage,
-        claim: &crate::db::inbox::Claim,
-        update: &Update,
+        (claim, update): (&crate::db::inbox::Claim, &Update),
         rollback_probe: bool,
     ) -> anyhow::Result<()> {
         let Self::Native(store) = self else {
@@ -811,8 +827,7 @@ impl ArchiveIngressStore {
         bot_id: Option<i64>,
         config: &Config,
         stage: &crate::db::inbox::TextClaimStage,
-        claim: &crate::db::inbox::Claim,
-        update: &Update,
+        (claim, update): (&crate::db::inbox::Claim, &Update),
         rollback_probe: bool,
     ) -> anyhow::Result<()> {
         let Self::Native(store) = self else {
@@ -934,8 +949,7 @@ impl ArchiveIngressStore {
         bot_id: Option<i64>,
         config: &Config,
         stage: &crate::db::inbox::TextClaimStage,
-        claim: &crate::db::inbox::Claim,
-        update: &Update,
+        (claim, update): (&crate::db::inbox::Claim, &Update),
         rollback_probe: bool,
     ) -> anyhow::Result<()> {
         let Self::Native(store) = self else {
@@ -977,9 +991,7 @@ impl ArchiveIngressStore {
             .complete_archive_effects_v6(
                 claim,
                 update,
-                &store.reaction,
-                &store.member,
-                &store.archive,
+                (&store.reaction, &store.member, &store.archive),
                 config,
                 rollback_probe,
             )
@@ -1157,11 +1169,8 @@ impl ArchiveIngressStore {
             state,
             queue,
             stage,
-            claim,
-            update,
-            rollback_probe,
-            false,
-            None,
+            (claim, update),
+            (rollback_probe, false, None),
         )
         .await
     }
@@ -1179,11 +1188,8 @@ impl ArchiveIngressStore {
             state,
             queue,
             stage,
-            claim,
-            update,
-            rollback_probe,
-            true,
-            None,
+            (claim, update),
+            (rollback_probe, true, None),
         )
         .await
     }
@@ -1201,11 +1207,8 @@ impl ArchiveIngressStore {
             state,
             queue,
             stage,
-            claim,
-            update,
-            false,
-            true,
-            Some(marker),
+            (claim, update),
+            (false, true, Some(marker)),
         )
         .await
     }
@@ -1215,11 +1218,8 @@ impl ArchiveIngressStore {
         state: &crate::state::AppState,
         queue: &crate::features::user_profiles::enrichment::ProfileRefreshQueue,
         stage: &crate::db::inbox::TextClaimStage,
-        claim: &crate::db::inbox::Claim,
-        update: &Update,
-        rollback_probe: bool,
-        durable: bool,
-        hold: Option<&std::path::Path>,
+        (claim, update): (&crate::db::inbox::Claim, &Update),
+        (rollback_probe, durable, hold): (bool, bool, Option<&std::path::Path>),
     ) -> anyhow::Result<()> {
         let Self::Native(store) = self else {
             anyhow::bail!("native claim owner required")
@@ -1434,9 +1434,7 @@ impl ArchiveIngressStore {
             .complete_mixed_v9(
                 claim,
                 update,
-                &store.reaction,
-                &store.member,
-                &store.archive,
+                (&store.reaction, &store.member, &store.archive),
                 &state.config,
                 rollback_probe,
             )
@@ -1525,9 +1523,7 @@ impl ArchiveIngressStore {
             .complete_mixed_v10(
                 claim,
                 update,
-                &store.reaction,
-                &store.member,
-                &store.archive,
+                (&store.reaction, &store.member, &store.archive),
                 &state.config,
                 rollback_probe,
             )
@@ -1786,7 +1782,7 @@ impl ArchiveIngressStore {
             stage.is_selected_mixed_v11(),
             "v11 archive completion requires v11"
         );
-        self.complete_mixed_voice_fixture(state, queue, stage, claim, update, rollback_probe, 11)
+        self.complete_mixed_voice_fixture(state, queue, stage, (claim, update), rollback_probe, 11)
             .await
     }
     #[cfg(all(
@@ -1800,8 +1796,7 @@ impl ArchiveIngressStore {
         state: &crate::state::AppState,
         queue: &crate::features::user_profiles::enrichment::ProfileRefreshQueue,
         stage: &crate::db::inbox::TextClaimStage,
-        claim: &crate::db::inbox::Claim,
-        update: &Update,
+        (claim, update): (&crate::db::inbox::Claim, &Update),
         rollback_probe: bool,
         version: u8,
     ) -> anyhow::Result<()> {
@@ -1833,9 +1828,7 @@ impl ArchiveIngressStore {
             .complete_mixed_v11(
                 claim,
                 update,
-                &store.reaction,
-                &store.member,
-                &store.archive,
+                (&store.reaction, &store.member, &store.archive),
                 voice,
                 &state.config,
                 rollback_probe,
@@ -1928,7 +1921,7 @@ impl ArchiveIngressStore {
         update: &Update,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(stage.is_selected_mixed_v12(), "v12 archive owner required");
-        self.complete_mixed_voice_fixture(state, queue, stage, claim, update, false, 12)
+        self.complete_mixed_voice_fixture(state, queue, stage, (claim, update), false, 12)
             .await
     }
     #[cfg(all(
@@ -2199,9 +2192,13 @@ impl ArchiveIngressStore {
         &self,
         event: &MessageReactionUpdated,
         _config: &Config,
+        identity: Option<ReactionUpdateIdentity>,
     ) -> anyhow::Result<()> {
         match self {
-            Self::Postgres(pool) => save_message_reaction(pool, event).await,
+            Self::Postgres(pool) => match identity {
+                Some(identity) => save_message_reaction_ordered(pool, event, identity).await,
+                None => save_message_reaction(pool, event).await,
+            },
             #[cfg(all(feature = "turso-origin-audit", unix))]
             Self::Actual(_) => {
                 anyhow::bail!("actual receipt owner requires observed held transaction")
@@ -2214,9 +2211,13 @@ impl ArchiveIngressStore {
         &self,
         event: &MessageReactionCountUpdated,
         _config: &Config,
+        identity: Option<ReactionUpdateIdentity>,
     ) -> anyhow::Result<()> {
         match self {
-            Self::Postgres(pool) => save_message_reaction_count(pool, event).await,
+            Self::Postgres(pool) => match identity {
+                Some(identity) => save_message_reaction_count_ordered(pool, event, identity).await,
+                None => save_message_reaction_count(pool, event).await,
+            },
             #[cfg(all(feature = "turso-origin-audit", unix))]
             Self::Actual(_) => {
                 anyhow::bail!("actual receipt owner requires observed held transaction")
@@ -2492,7 +2493,17 @@ impl ArchiveIngressStore {
         config: &Config,
     ) -> anyhow::Result<(Self, InboxStore)> {
         Self::open_native_mode(
-            path, chat_id, bot_id, floors, config, None, false, None, None,
+            path,
+            chat_id,
+            bot_id,
+            floors,
+            config,
+            NativeModeOptions {
+                qr_floor: None,
+                ask_stage: false,
+                projection: None,
+                personal: None,
+            },
         )
         .await
     }
@@ -2508,7 +2519,17 @@ impl ArchiveIngressStore {
         config: &Config,
     ) -> anyhow::Result<(Self, InboxStore)> {
         Self::open_native_mode(
-            path, chat_id, bot_id, floors, config, None, true, None, None,
+            path,
+            chat_id,
+            bot_id,
+            floors,
+            config,
+            NativeModeOptions {
+                qr_floor: None,
+                ask_stage: true,
+                projection: None,
+                personal: None,
+            },
         )
         .await
     }
@@ -2531,10 +2552,12 @@ impl ArchiveIngressStore {
             bot_id,
             floors,
             config,
-            Some(qr_floor),
-            false,
-            None,
-            None,
+            NativeModeOptions {
+                qr_floor: Some(qr_floor),
+                ask_stage: false,
+                projection: None,
+                personal: None,
+            },
         )
         .await
     }
@@ -2555,10 +2578,12 @@ impl ArchiveIngressStore {
             bot_id,
             plan.archive,
             config,
-            plan.qr_revision_floor,
-            false,
-            Some(plan),
-            None,
+            NativeModeOptions {
+                qr_floor: plan.qr_revision_floor,
+                ask_stage: false,
+                projection: Some(plan),
+                personal: None,
+            },
         )
         .await
     }
@@ -2583,10 +2608,12 @@ impl ArchiveIngressStore {
             bot_id,
             plan.archive,
             config,
-            plan.qr_revision_floor,
-            false,
-            Some(plan),
-            Some(activation),
+            NativeModeOptions {
+                qr_floor: plan.qr_revision_floor,
+                ask_stage: false,
+                projection: Some(plan),
+                personal: Some(activation),
+            },
         )
         .await
     }
@@ -2598,11 +2625,14 @@ impl ArchiveIngressStore {
         bot_id: i64,
         floors: NativeArchiveFloors,
         config: &Config,
-        qr_floor: Option<i64>,
-        ask_stage: bool,
-        projection: Option<crate::db::native_stage::NativeProjectionPlan>,
-        personal: Option<crate::db::personal_words::Activation>,
+        options: NativeModeOptions,
     ) -> anyhow::Result<(Self, InboxStore)> {
+        let NativeModeOptions {
+            qr_floor,
+            ask_stage,
+            projection,
+            personal,
+        } = options;
         validate_stage_config(config, chat_id, ask_stage)?;
         anyhow::ensure!(
             projection.is_none_or(|plan| plan.rag.is_none()),
@@ -2623,18 +2653,17 @@ impl ArchiveIngressStore {
             .await?;
         Self::open_native_database(
             db,
-            chat_id,
-            bot_id,
+            (chat_id, bot_id),
             floors,
             qr_floor,
             projection,
             personal,
             #[cfg(all(test, feature = "search-turso"))]
-            None,
-            #[cfg(all(test, feature = "search-turso"))]
-            None,
-            #[cfg(all(test, feature = "search-turso"))]
-            None,
+            NativeReaderFixture {
+                reader: None,
+                embedding_profile: None,
+                cursed_rag: None,
+            },
         )
         .await
     }
@@ -2731,15 +2760,16 @@ impl ArchiveIngressStore {
         };
         Self::open_native_database(
             gate.database(),
-            chat_id,
-            bot_id,
+            (chat_id, bot_id),
             plan.archive,
             plan.qr_revision_floor,
             Some(plan),
             Some(activation),
-            Some(reader),
-            embedding_profile,
-            cursed_rag,
+            NativeReaderFixture {
+                reader: Some(reader),
+                embedding_profile,
+                cursed_rag,
+            },
         )
         .await
     }
@@ -2747,20 +2777,19 @@ impl ArchiveIngressStore {
     #[cfg(feature = "turso-ops")]
     async fn open_native_database(
         db: turso::Database,
-        chat_id: i64,
-        bot_id: i64,
+        (chat_id, bot_id): (i64, i64),
         floors: NativeArchiveFloors,
         qr_floor: Option<i64>,
         projection: Option<crate::db::native_stage::NativeProjectionPlan>,
         personal: Option<crate::db::personal_words::Activation>,
-        #[cfg(all(test, feature = "search-turso"))] reader: Option<
-            &crate::features::search_turso::readiness::RevisionBoundNativeReader,
-        >,
-        #[cfg(all(test, feature = "search-turso"))] embedding_profile: Option<
-            crate::features::chat_retrieval::native_stage::NativeEmbeddingProfile,
-        >,
-        #[cfg(all(test, feature = "search-turso"))] cursed_rag: Option<CursedRagBinding>,
+        #[cfg(all(test, feature = "search-turso"))] fixture: NativeReaderFixture<'_>,
     ) -> anyhow::Result<(Self, InboxStore)> {
+        #[cfg(all(test, feature = "search-turso"))]
+        let NativeReaderFixture {
+            reader,
+            embedding_profile,
+            cursed_rag,
+        } = fixture;
         if projection.is_some_and(|plan| plan.profile_observation_floor.is_some()) {
             #[cfg(all(test, feature = "search-turso"))]
             anyhow::ensure!(

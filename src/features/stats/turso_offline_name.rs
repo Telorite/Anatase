@@ -53,10 +53,10 @@ async fn batch_names(
     while let Some(row) = rows.next().await? {
         let actor = row.get::<i64>(0)?;
         let state = folds.get_mut(&actor).context("unexpected batch actor")?;
-        if let Ok(fold) = state {
-            if let Err(e) = fold.push(&row, 1, 2) {
-                *state = Err(e);
-            }
+        if let Ok(fold) = state
+            && let Err(e) = fold.push(&row, 1, 2)
+        {
+            *state = Err(e);
         }
     }
     Ok(folds
@@ -133,7 +133,7 @@ async fn unfilled(
     let selected = if projection {
         ranked_alltime_projection_unfilled(conn, chat, k, asc).await?
     } else {
-        ranked_alltime_grouped_unfilled(conn, chat, k, asc).await?
+        ranked_alltime_grouped_unfilled(conn, chat, k, asc, ReactionRankingSource::Legacy).await?
     };
     selected
         .context("unsafe source facts; name-path benchmark requires exact grouped/projected fold")

@@ -24,6 +24,8 @@ pub use native_import_origin::{
 pub mod native_stage;
 #[cfg(feature = "turso-ops")]
 mod personal_reactions;
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) use personal_reactions::ordered_reaction_totals_relation;
 #[cfg(feature = "turso-ops")]
 pub(crate) mod personal_words;
 pub mod polls;

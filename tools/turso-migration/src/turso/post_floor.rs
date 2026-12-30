@@ -80,6 +80,82 @@ impl From<Option<i64>> for LegacyAuditSelection {
     }
 }
 pub const POST_FLOOR_PINS_FORMAT: &str = "anatase-composite-voice-v3-post-floor-pins-v1";
+pub const ORDERED_REACTIONS_POST_FLOOR_PINS_FORMAT: &str =
+    "anatase-composite-voice-v3-ordered-reactions-v1-post-floor-pins-v1";
+pub const ORDERED_RULES_POST_FLOOR_PINS_FORMAT: &str =
+    "anatase-composite-voice-v3-ordered-reactions-rules-v1-post-floor-pins-v1";
+
+/// Explicit immutable storage-audit contract; never infer the epoch from
+/// files or database contents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostFloorEpoch {
+    Legacy66,
+    Ordered67,
+    Rules79,
+}
+
+impl PostFloorEpoch {
+    fn pins_format(self) -> &'static str {
+        match self {
+            Self::Legacy66 => POST_FLOOR_PINS_FORMAT,
+            Self::Ordered67 => ORDERED_REACTIONS_POST_FLOOR_PINS_FORMAT,
+            Self::Rules79 => ORDERED_RULES_POST_FLOOR_PINS_FORMAT,
+        }
+    }
+
+    fn import_policy(self) -> crate::native_schema::NativeImportPolicy {
+        use crate::native_schema::NativeImportPolicy;
+        match self {
+            Self::Legacy66 => NativeImportPolicy::UnifiedCompositeVoiceV3,
+            Self::Ordered67 => NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1,
+            Self::Rules79 => NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
+        }
+    }
+
+    fn import_domain(self) -> streaming::NativeImportDomain {
+        use streaming::NativeImportDomain;
+        match self {
+            Self::Legacy66 => NativeImportDomain::UnifiedCompositeVoiceV3,
+            Self::Ordered67 => NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1,
+            Self::Rules79 => NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
+        }
+    }
+
+    fn storage_format(self) -> &'static str {
+        match self {
+            Self::Legacy66 => "anatase-composite-voice-v3-post-floor-storage-audit-v1",
+            Self::Ordered67 => {
+                "anatase-composite-voice-v3-ordered-reactions-v1-post-floor-storage-audit-v1"
+            }
+            Self::Rules79 => {
+                "anatase-composite-voice-v3-ordered-reactions-rules-v1-post-floor-storage-audit-v1"
+            }
+        }
+    }
+
+    fn relation_count(self) -> usize {
+        match self {
+            Self::Legacy66 => 66,
+            Self::Ordered67 => 67,
+            Self::Rules79 => 79,
+        }
+    }
+
+    fn serial_count(self) -> usize {
+        match self {
+            Self::Legacy66 | Self::Ordered67 => 32,
+            Self::Rules79 => 35,
+        }
+    }
+
+    fn floor_prefix(self) -> &'static str {
+        match self {
+            Self::Legacy66 => "unified_composite_voice_v3_id_floors=",
+            Self::Ordered67 => "ordered_reaction_v1_id_floors=",
+            Self::Rules79 => "ordered_rules_v1_id_floors=",
+        }
+    }
+}
 const OBSERVATION: &str = "__turso_internal_seq_anatase_profile_observation_ids";
 const OBSERVATION_DDL: &str = "CREATE TABLE \"__turso_internal_seq_anatase_profile_observation_ids\"(value INTEGER PRIMARY KEY,is_called INTEGER,start INTEGER,inc INTEGER,min INTEGER,max INTEGER,cycle INTEGER)";
 
@@ -167,41 +243,51 @@ impl VerifiedPostFloorOrigin {
     /// The consistency check operates solely on already verified in-memory
     /// evidence, not a second file/row scan.
     fn validate_evidence(&self) -> Result<()> {
-        let Self { reconciled, pins } = self;
-        let ReconciledImport {
-            header,
-            manifest,
-            sequences,
-            floors,
-            storage,
-            ..
-        } = reconciled;
-        if pins.format != POST_FLOOR_PINS_FORMAT
-            || !valid_sha(&header.snapshot_id)
-            || !valid_sha(&header.rows_sha256)
-            || header.source_schema != "public"
-            || header.tables.len() != storage.table_counts.len()
-            || manifest.evidence.source_tables != header.tables
-            || manifest.evidence.source_schema != header.source_schema
-            || sequences.evidence.snapshot_id != header.snapshot_id
-            || sequences.evidence.snapshot_rows_sha256 != header.rows_sha256
-            || sequences.evidence.watermark_change_seq != header.watermark_change_seq
-            || sequences.evidence.source_schema != header.source_schema
-            || sequences.evidence.sequences.len() != storage.serial_floors + 1
-            || floors.serial_floors.len() != storage.serial_floors
-            || !(1..i64::MAX).contains(&floors.observation_first_candidate)
-            || !storage.observation_allocator_verified
-            || storage.writable_target_supported
-        {
-            bail!("verified post-floor origin evidence mismatch");
-        }
-        Ok(())
+        validate_reconciled_evidence(&self.reconciled, &self.pins, PostFloorEpoch::Legacy66)
     }
 
     fn into_storage_audit(self) -> Result<PostFloorAudit> {
         self.validate_evidence()?;
         Ok(self.reconciled.storage)
     }
+}
+
+fn validate_reconciled_evidence(
+    reconciled: &ReconciledImport,
+    pins: &PostFloorPins,
+    epoch: PostFloorEpoch,
+) -> Result<()> {
+    let ReconciledImport {
+        header,
+        manifest,
+        sequences,
+        floors,
+        storage,
+        ..
+    } = reconciled;
+    if pins.format != epoch.pins_format()
+        || manifest.evidence.import_policy != Some(epoch.import_policy())
+        || storage.format != epoch.storage_format()
+        || header.tables.len() != epoch.relation_count()
+        || !valid_sha(&header.snapshot_id)
+        || !valid_sha(&header.rows_sha256)
+        || header.source_schema != "public"
+        || header.tables.len() != storage.table_counts.len()
+        || manifest.evidence.source_tables != header.tables
+        || manifest.evidence.source_schema != header.source_schema
+        || sequences.evidence.snapshot_id != header.snapshot_id
+        || sequences.evidence.snapshot_rows_sha256 != header.rows_sha256
+        || sequences.evidence.watermark_change_seq != header.watermark_change_seq
+        || sequences.evidence.source_schema != header.source_schema
+        || sequences.evidence.sequences.len() != storage.serial_floors + 1
+        || floors.serial_floors.len() != storage.serial_floors
+        || !(1..i64::MAX).contains(&floors.observation_first_candidate)
+        || !storage.observation_allocator_verified
+        || storage.writable_target_supported
+    {
+        bail!("verified post-floor origin evidence mismatch");
+    }
+    Ok(())
 }
 
 /// Non-serializable in-process bridge for the unpublished application's
@@ -576,10 +662,14 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 fn validate_components(i: &PostFloorAuditInputs, p: &PostFloorPins) -> Result<()> {
-    if p.format != POST_FLOOR_PINS_FORMAT
-        || !i.target_quiesced
-        || !valid_sha(i.approved_pins_sha256)
-    {
+    validate_components_for_epoch(i, p, PostFloorEpoch::Legacy66)
+}
+fn validate_components_for_epoch(
+    i: &PostFloorAuditInputs,
+    p: &PostFloorPins,
+    epoch: PostFloorEpoch,
+) -> Result<()> {
+    if p.format != epoch.pins_format() || !i.target_quiesced || !valid_sha(i.approved_pins_sha256) {
         bail!("invalid post-floor pins or target not quiesced");
     }
     let wal = sidecar(i.target, "-wal");
@@ -663,16 +753,32 @@ async fn verify_post_floor_schema_with_actual(
     overlay: OfflineOverlay,
     actual: Option<&ActualInitialOverlay>,
 ) -> Result<()> {
+    verify_post_floor_schema_for_epoch(conn, manifest, overlay, actual, PostFloorEpoch::Legacy66)
+        .await
+}
+
+async fn verify_post_floor_schema_for_epoch(
+    conn: &Connection,
+    manifest: &NativeSchemaManifest,
+    overlay: OfflineOverlay,
+    actual: Option<&ActualInitialOverlay>,
+    epoch: PostFloorEpoch,
+) -> Result<()> {
     ensure!(
         actual.is_none() || matches!(overlay, OfflineOverlay::None),
         "mixed actual/offline overlay forbidden"
     );
+    ensure!(
+        epoch == PostFloorEpoch::Legacy66
+            || (actual.is_none() && matches!(overlay, OfflineOverlay::None)),
+        "ordered-reaction post-floor audit permits no runtime or offline overlay"
+    );
     manifest.validate()?;
     native_schema::require_wal(conn).await?;
-    if manifest.evidence.import_policy
-        != Some(crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3)
+    if manifest.evidence.import_policy != Some(epoch.import_policy())
+        || manifest.evidence.source_tables.len() != epoch.relation_count()
     {
-        bail!("post-floor schema requires exact voice-v3 import policy")
+        bail!("post-floor schema requires exact selected import policy")
     };
     let (mut objects, meta_count) = native_schema::read_objects(conn).await?;
     if meta_count != 4 {
@@ -894,6 +1000,32 @@ pub async fn audit_post_floor_composite_voice_v3(
         .into_storage_audit()
 }
 
+/// Immutable read-only post-floor qualification for the explicit ordered-
+/// reaction 67-table source. Returns aggregate evidence only; never mints
+/// the legacy in-process origin or a runtime/overlay/serving capability.
+pub async fn audit_post_floor_composite_voice_v3_ordered_reactions_v1(
+    i: &PostFloorAuditInputs<'_>,
+) -> Result<PostFloorAudit> {
+    let epoch = PostFloorEpoch::Ordered67;
+    let (reconciled, pins, _, _) =
+        reconcile_exact_post_floor(i, false, false, None, LegacyAuditSelection::None, epoch)
+            .await?;
+    validate_reconciled_evidence(&reconciled, &pins, epoch)?;
+    Ok(reconciled.storage)
+}
+
+/// Distinct aggregate-only 79-table proof. No origin or serving capability is returned.
+pub async fn audit_post_floor_ordered_rules_v1(
+    i: &PostFloorAuditInputs<'_>,
+) -> Result<PostFloorAudit> {
+    let epoch = PostFloorEpoch::Rules79;
+    let (reconciled, pins, _, _) =
+        reconcile_exact_post_floor(i, false, false, None, LegacyAuditSelection::None, epoch)
+            .await?;
+    validate_reconciled_evidence(&reconciled, &pins, epoch)?;
+    Ok(reconciled.storage)
+}
+
 /// Separate aggregate-only diagnostic. Current model and status counts are
 /// evidence, never runtime admission: the exact original import carries no
 /// native revision activation or provider/worker proof.
@@ -947,6 +1079,45 @@ async fn audit_exact_post_floor(
     Option<RagStorageDetail>,
     Option<VectorProjectionDetail>,
 )> {
+    let (reconciled, pins, detail, vectors) = reconcile_exact_post_floor(
+        i,
+        rag,
+        vectors,
+        scope_chat_id,
+        legacy_selection,
+        PostFloorEpoch::Legacy66,
+    )
+    .await?;
+    // Only the exact original path and full immutable pre/post pin envelope
+    // can mint this value. Overlay and ordered67 audits never reach here.
+    Ok((
+        VerifiedPostFloorOrigin { reconciled, pins },
+        detail,
+        vectors,
+    ))
+}
+
+async fn reconcile_exact_post_floor(
+    i: &PostFloorAuditInputs<'_>,
+    rag: bool,
+    vectors: bool,
+    scope_chat_id: Option<i64>,
+    legacy_selection: LegacyAuditSelection,
+    epoch: PostFloorEpoch,
+) -> Result<(
+    ReconciledImport,
+    PostFloorPins,
+    Option<RagStorageDetail>,
+    Option<VectorProjectionDetail>,
+)> {
+    ensure!(
+        epoch == PostFloorEpoch::Legacy66
+            || (!rag
+                && !vectors
+                && scope_chat_id.is_none()
+                && matches!(legacy_selection, LegacyAuditSelection::None)),
+        "ordered-reaction post-floor evidence is storage-only"
+    );
     // Strip every internal error chain from the public diagnostic boundary.
     let pin_meta =
         private_regular(i.pins).map_err(|_| anyhow::anyhow!("post-floor pins unavailable"))?;
@@ -960,9 +1131,9 @@ async fn audit_exact_post_floor(
     };
     let pins: PostFloorPins = serde_json::from_slice(&pins_bytes)
         .map_err(|_| anyhow::anyhow!("post-floor pins invalid"))?;
-    validate_components(i, &pins)
+    validate_components_for_epoch(i, &pins, epoch)
         .map_err(|_| anyhow::anyhow!("post-floor artifact precheck rejected"))?;
-    let result = verify_target_detail(
+    let result = verify_target_detail_for_epoch(
         i,
         &pins,
         i.target,
@@ -973,18 +1144,13 @@ async fn audit_exact_post_floor(
             scope_chat_id,
             legacy_selection,
         },
+        epoch,
     )
     .await;
-    validate_components(i, &pins)
+    validate_components_for_epoch(i, &pins, epoch)
         .map_err(|_| anyhow::anyhow!("post-floor artifacts changed during audit"))?;
     let (reconciled, detail, vectors) = result?;
-    // Only the exact original path and full immutable pre/post pin envelope
-    // can mint this value. Overlay verification never reaches this branch.
-    Ok((
-        VerifiedPostFloorOrigin { reconciled, pins },
-        detail,
-        vectors,
-    ))
+    Ok((reconciled, pins, detail, vectors))
 }
 
 // Private exact reconciliation. A derived benchmark overlay never returns a
@@ -1030,6 +1196,29 @@ async fn verify_target_detail(
     Option<RagStorageDetail>,
     Option<VectorProjectionDetail>,
 )> {
+    verify_target_detail_for_epoch(
+        i,
+        pins,
+        target,
+        overlay,
+        selection,
+        PostFloorEpoch::Legacy66,
+    )
+    .await
+}
+
+async fn verify_target_detail_for_epoch(
+    i: &PostFloorAuditInputs<'_>,
+    pins: &PostFloorPins,
+    target: &Path,
+    overlay: OfflineOverlay,
+    selection: AuditDetailSelection,
+    epoch: PostFloorEpoch,
+) -> Result<(
+    ReconciledImport,
+    Option<RagStorageDetail>,
+    Option<VectorProjectionDetail>,
+)> {
     let AuditDetailSelection {
         rag,
         vectors,
@@ -1048,7 +1237,7 @@ async fn verify_target_detail(
     // Exact original seed command stdout; never parse arbitrary log lines.
     let report = report_text
         .trim_end_matches('\n')
-        .strip_prefix("unified_composite_voice_v3_id_floors=")
+        .strip_prefix(epoch.floor_prefix())
         .and_then(|s| s.strip_suffix(" writable_target_supported=false"))
         .context("post-floor seed report format rejected")?;
     let report: CoreIdentityFloor = serde_json::from_str(report)
@@ -1056,7 +1245,7 @@ async fn verify_target_detail(
     let source = streaming::PreparedSource::prepare_domain(
         utf8(i.snapshot)?,
         &manifest,
-        Some(streaming::NativeImportDomain::UnifiedCompositeVoiceV3),
+        Some(epoch.import_domain()),
     )
     .await
     .map_err(|_| anyhow::anyhow!("post-floor source validation rejected"))?;
@@ -1075,20 +1264,30 @@ async fn verify_target_detail(
     require_target_fk(&conn)
         .await
         .map_err(|_| anyhow::anyhow!("post-floor FK mode rejected"))?;
-    verify_post_floor_schema(&conn, &manifest, overlay)
+    verify_post_floor_schema_for_epoch(&conn, &manifest, overlay, None, epoch)
         .await
         .map_err(|_| anyhow::anyhow!("post-floor schema rejected"))?;
     let batches = streaming::verify_direct_final_payload(&conn, &source)
         .await
         .map_err(|_| anyhow::anyhow!("post-floor row or ledger reconciliation rejected"))?;
-    crate::id_floor::verify_composite_voice_v3_post_floor(
-        &conn,
-        &source.header,
-        &sequences,
-        &report,
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("post-floor allocator proof rejected"))?;
+    let allocator_result = if epoch == PostFloorEpoch::Rules79 {
+        crate::id_floor::verify_ordered_rules_v1_post_floor(
+            &conn,
+            &source.header,
+            &sequences,
+            &report,
+        )
+        .await
+    } else {
+        crate::id_floor::verify_composite_voice_v3_post_floor(
+            &conn,
+            &source.header,
+            &sequences,
+            &report,
+        )
+        .await
+    };
+    allocator_result.map_err(|_| anyhow::anyhow!("post-floor allocator proof rejected"))?;
     // Capture only the small independently verified import batch ledger
     // for the scoped in-process origin. Old CLI/global reports and full
     // payload verification remain unchanged; no second source payload scan.
@@ -1187,7 +1386,7 @@ async fn verify_target_detail(
         acc.checked_add(*n).context("post-floor row count overflow")
     })?;
     let storage = PostFloorAudit {
-        format: "anatase-composite-voice-v3-post-floor-storage-audit-v1",
+        format: epoch.storage_format(),
         writable_target_supported: false,
         approved_pins_sha256: i.approved_pins_sha256.into(),
         rows,
@@ -1199,7 +1398,7 @@ async fn verify_target_detail(
             .iter()
             .map(|t| t.foreign_keys.len())
             .sum(),
-        serial_floors: 32,
+        serial_floors: epoch.serial_count(),
         observation_allocator_verified: true,
     };
     Ok((

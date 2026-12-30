@@ -705,9 +705,15 @@ async fn actual_native_manual_moderation_mock_and_undo() {
         reapply: false,
     };
     assert_eq!(
-        execute_undo_claimed(&store, &world, undo_batch, actor, &[claim.clone()])
-            .await
-            .unwrap(),
+        execute_undo_claimed(
+            &store,
+            &world,
+            undo_batch,
+            actor,
+            std::slice::from_ref(&claim)
+        )
+        .await
+        .unwrap(),
         vec![UndoExecutionOutcome::Restored {
             user_id: user,
             previous_action: None

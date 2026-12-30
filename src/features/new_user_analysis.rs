@@ -39,7 +39,7 @@ pub(crate) mod profile_context;
 pub(crate) mod shadow_context_native;
 use profile_context::looks_like_feminine_first_name;
 
-#[cfg(any(test, feature = "turso-ops"))]
+#[cfg(test)]
 pub(crate) use audit_fingerprint::link_target_fingerprint;
 use audit_fingerprint::{
     FingerprintCalculator, has_long_first_comment, load_latest_long_message_evidence,

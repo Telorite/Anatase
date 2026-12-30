@@ -2,9 +2,11 @@
 //! archive/poll writers without widening the opt-in moderation feature.
 //! A build without the model cannot safely mutate a Decision closure.
 
+#[cfg(all(test, feature = "moderation"))]
+pub(crate) use crate::features::decision_audit::repo::embedded::revocation::has_closure;
 #[cfg(feature = "moderation")]
 pub(crate) use crate::features::decision_audit::repo::embedded::revocation::{
-    OldMessageSource, after_message_change, before_message_change, has_closure,
+    OldMessageSource, after_message_change, before_message_change,
 };
 #[cfg(all(test, feature = "moderation", feature = "search-turso"))]
 pub(crate) use crate::features::decision_audit::repo::embedded::revocation::{

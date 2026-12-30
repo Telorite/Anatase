@@ -63,25 +63,24 @@ pub(crate) fn classify(
     {
         return Plan::OwnerMismatch;
     }
-    if let UpdateKind::Message(msg) = &update.kind {
-        if let Some(cmd) =
+    if let UpdateKind::Message(msg) = &update.kind
+        && let Some(cmd) =
             super::parse_bot_command_with_usernames(msg, names.iter().map(String::as_str))
-        {
-            if !matches!(&cmd, Command::Transcribe) {
-                let key_ok = state.native_topword.as_ref().is_some_and(|stats| {
-                    stats.key(state, msg, &cmd, i64::from(update.id.0)).is_ok()
-                });
-                return match (&cmd, key_ok) {
-                    (Command::Ping(_), true) => Plan::HealthAwaitingOwnership,
-                    // Unsupported ping variants or actors are not promoted to
-                    // a health route; no fallback to legacy PG handling.
-                    (Command::Ping(_), false) => Plan::HealthUnavailable,
-                    (_, true) if stage.is_selected_mixed_v12() => Plan::StatsV12,
-                    (_, true) => Plan::StatsAwaitingOwnership,
-                    _ => Plan::Unsupported,
-                };
-            }
-        }
+        && !matches!(&cmd, Command::Transcribe)
+    {
+        let key_ok = state
+            .native_topword
+            .as_ref()
+            .is_some_and(|stats| stats.key(state, msg, &cmd, i64::from(update.id.0)).is_ok());
+        return match (&cmd, key_ok) {
+            (Command::Ping(_), true) => Plan::HealthAwaitingOwnership,
+            // Unsupported ping variants or actors are not promoted to
+            // a health route; no fallback to legacy PG handling.
+            (Command::Ping(_), false) => Plan::HealthUnavailable,
+            (_, true) if stage.is_selected_mixed_v12() => Plan::StatsV12,
+            (_, true) => Plan::StatsAwaitingOwnership,
+            _ => Plan::Unsupported,
+        };
     }
     match &update.kind {
         UpdateKind::Message(_)

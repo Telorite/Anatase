@@ -169,20 +169,50 @@ pub async fn pending_updates(
         .collect())
 }
 
+// Shared correlation for ordinary PostgreSQL and legacy embedded inboxes.
+// It is deliberately conservative across chats and fail-closed for a NULL
+// progress status; versioned actual receipts have a separate owner contract.
+macro_rules! ordinary_rule_retention_guard {
+    ($delete:literal, $schema:literal) => {
+        concat!(
+            $delete,
+            " and not exists (select 1 from ",
+            $schema,
+            "rule_event_progress as p",
+            " where p.bot_id = i.bot_id and p.event_id = cast(i.update_id as text)",
+            " and (p.status <> 'completed' or p.status is null))"
+        )
+    };
+}
+
+/// Prune old archive receipts unless already committed rule progress for
+/// the same bot and numeric Telegram update identity is still non-completed.
+///
+/// This deliberately preserves halted too: its terminal meaning is not
+/// yet defined by the rule pin API. The inbox has no independently admitted
+/// chat/epoch column; a matching bot/update in any chat therefore retains
+/// conservatively. Timer event IDs are separately prefixed.
+///
+/// This is a guard over the DELETE statement's visible progress, not an
+/// atomic receipt/pin admission or owner fence. A rule pin not yet persisted
+/// when pruning starts is not covered. The rules table is in the unconditional
+/// main migration journal for this branch, even with rules disabled.
 pub async fn prune_done(pool: &PgPool, retention_days: i64) -> anyhow::Result<u64> {
-    let result = sqlx::query(
-        "delete from public.telegram_update_inbox \
-         where status = 'done' and processed_at < now() - ($1::bigint * interval '1 day')",
-    )
+    let result = sqlx::query(ordinary_rule_retention_guard!(
+        "delete from public.telegram_update_inbox as i \
+             where i.status = 'done' and i.processed_at < now() - ($1::bigint * interval '1 day')",
+        "public."
+    ))
     .bind(retention_days)
     .execute(pool)
     .await?;
-    // Dead-lettered rows retain their payload for operator inspection
-    // for a bounded window, then are pruned by age too.
-    let dead = sqlx::query(
-        "delete from public.telegram_update_inbox \
-         where status = 'dead' and received_at < now() - interval '30 days'",
-    )
+    // Dead-lettered archive rows remain subject to the same rule-progress
+    // guard, then age out after 30 days once no non-completed pin is visible.
+    let dead = sqlx::query(ordinary_rule_retention_guard!(
+        "delete from public.telegram_update_inbox as i \
+             where i.status = 'dead' and i.received_at < now() - interval '30 days'",
+        "public."
+    ))
     .execute(pool)
     .await?;
     Ok(result.rows_affected() + dead.rows_affected())

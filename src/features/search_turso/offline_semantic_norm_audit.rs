@@ -436,12 +436,13 @@ pub(crate) async fn audit_selected_scope_norms(
             let text = text_distance(conn, &d.text, &query_text).await;
             result.blob.record(blob, expected);
             result.text.record(text, expected);
-            if let (Some(a), Some(b)) = (blob, text) {
-                if a.is_finite() && b.is_finite() {
-                    let delta = (a - b).abs();
-                    result.blob_text_finite_delta_gt_epsilon += usize::from(delta > EPS);
-                    max_f64(&mut result.max_blob_text_finite_delta, delta);
-                }
+            if let (Some(a), Some(b)) = (blob, text)
+                && a.is_finite()
+                && b.is_finite()
+            {
+                let delta = (a - b).abs();
+                result.blob_text_finite_delta_gt_epsilon += usize::from(delta > EPS);
+                max_f64(&mut result.max_blob_text_finite_delta, delta);
             }
         }
     }

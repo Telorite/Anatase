@@ -442,7 +442,7 @@ impl TursoInbox {
                     .context("inbox cutoff overflow")?,
             )
         };
-        let conn = self.connect()?;
+        let mut conn = self.connect()?;
         refuse_actual_generic(&conn).await?;
         #[cfg(test)]
         self.refuse_v12_generic(&conn).await?;
@@ -459,13 +459,77 @@ impl TursoInbox {
             "native inbox retention requires FK enforcement"
         );
         drop(mode);
-        Ok(conn
-            .execute(
-                "DELETE FROM telegram_update_inbox WHERE
-            (status='done' AND processed_at<?) OR (status='dead' AND received_at<?)",
+        // A standalone legacy archive may have no rules schema. If rules
+        // tables exist, require the progress relation instead of pruning
+        // through a partial layout. Inspect and delete in the same writer
+        // transaction so concurrent schema creation cannot split the check.
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await?;
+        refuse_actual_generic(&tx).await?;
+        #[cfg(test)]
+        self.refuse_v12_generic(&tx).await?;
+        let mut objects = tx.query(
+            "select name,type from sqlite_schema where name glob 'rule_*' and type in ('table','view')",
+            (),
+        ).await?;
+        let (mut any_rules, mut progress_table) = (false, false);
+        while let Some(row) = objects.next().await? {
+            any_rules = true;
+            if row.get::<String>(0)? == "rule_event_progress" {
+                anyhow::ensure!(
+                    row.get::<String>(1)? == "table",
+                    "invalid rules progress relation"
+                );
+                progress_table = true;
+            }
+        }
+        drop(objects);
+        anyhow::ensure!(
+            !any_rules || progress_table,
+            "partial rules schema refuses inbox prune"
+        );
+        let removed = if progress_table {
+            let mut columns = tx
+                .query("PRAGMA table_info(rule_event_progress)", ())
+                .await?;
+            let mut required = std::collections::BTreeSet::new();
+            while let Some(row) = columns.next().await? {
+                let name = row.get::<String>(1)?;
+                let expected = match name.as_str() {
+                    "bot_id" => Some("INTEGER"),
+                    "event_id" | "status" => Some("TEXT"),
+                    _ => None,
+                };
+                if let Some(expected) = expected {
+                    anyhow::ensure!(
+                        row.get::<String>(2)?.eq_ignore_ascii_case(expected)
+                            && row.get::<i64>(3)? == 1,
+                        "invalid rules progress column"
+                    );
+                    required.insert(name);
+                }
+            }
+            drop(columns);
+            anyhow::ensure!(required.len() == 3, "incomplete rules progress columns");
+            tx.execute(
+                ordinary_rule_retention_guard!(
+                    "DELETE FROM telegram_update_inbox AS i WHERE \
+                     ((i.status='done' AND i.processed_at<?) OR (i.status='dead' AND i.received_at<?))",
+                    ""
+                ),
+                (cutoff(retention_days)?,cutoff(30)?),
+            ).await?
+        } else {
+            tx.execute(
+                "DELETE FROM telegram_update_inbox WHERE \
+                 (status='done' AND processed_at<?) OR (status='dead' AND received_at<?)",
                 (cutoff(retention_days)?, cutoff(30)?),
             )
-            .await?)
+            .await?
+        };
+        tx.commit().await?;
+        Ok(removed)
     }
 }
 

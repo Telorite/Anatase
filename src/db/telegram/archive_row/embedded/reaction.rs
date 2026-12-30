@@ -2,6 +2,11 @@
 //! wire projections and native source catalog (source IDs preserved).
 use super::*;
 
+// The ordered epoch is authored and exercised only in isolated fixtures.
+// Historical 66-table receipt owners and the production selector cannot enter.
+#[cfg(test)]
+mod ordered_fixture;
+
 // No message foreign key in the PG source: reactions may arrive before
 // archive messages or for messages older than the bot's archive.
 pub const NATIVE_REACTIONS_DDL: &str = "CREATE TABLE telegram_message_reactions (

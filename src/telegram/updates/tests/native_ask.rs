@@ -315,7 +315,8 @@ fn actual_native_ask_dispatcher_fixture(
         let rich=body["rich_message"].to_string();let is_final=rich.contains("Fixture final");
         let (id,text,edited)=match method.as_str(){
             "sendrichmessage" if body["reply_parameters"]["message_id"].as_i64()==Some(i64::from(COMMAND)) && !is_final=>{sends.fetch_add(1,Ordering::SeqCst);(if case==DeliveryCase::AcceptedZeroPreview{0}else{PREVIEW},"Preview",false)},
-            "editmessagetext" if body["message_id"].as_i64()==Some(i64::from(PREVIEW))=>{if is_final{finals.fetch_add(1,Ordering::SeqCst);if case==DeliveryCase::UnknownFinal{return (axum::http::StatusCode::OK,Json(json!({"ok":true,"result":{"synthetic_accepted_but_ack_lost":true}})));} if case==DeliveryCase::RejectedRichFallback{return (axum::http::StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error_code":400,"description":"Bad Request: synthetic typed rich rejection"})));}(PREVIEW,"Fixture final",true)}else{(PREVIEW,"Preview",true)}},
+            "editmessagetext" if body["message_id"].as_i64()==Some(i64::from(PREVIEW))=>{if is_final{finals.fetch_add(1,Ordering::SeqCst);if case==DeliveryCase::UnknownFinal{return (axum::http::StatusCode::OK,Json(json!({"ok":true,"result":{"synthetic_accepted_but_ack_lost":true}})));}
+                if case==DeliveryCase::RejectedRichFallback{return (axum::http::StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error_code":400,"description":"Bad Request: synthetic typed rich rejection"})));}(PREVIEW,"Fixture final",true)}else{(PREVIEW,"Preview",true)}},
             "sendmessage"=>{forget.fetch_add(1,Ordering::SeqCst);(PREVIEW+2,if case==DeliveryCase::RejectedRichFallback{"Fixture final"}else{"Контекст удалён"},false)},
             _=>return bad(),
         };
@@ -579,11 +580,12 @@ fn actual_native_ask_dispatcher_fixture(
             drop(rows);
         }
 
-        let calls = requests.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        let observed = calls[1].to_string();
-        assert!(observed.contains(SEARCH_MARKER) && !observed.contains(HIDDEN_MARKER));
-        drop(calls);
+        {
+            let calls = requests.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            let observed = calls[1].to_string();
+            assert!(observed.contains(SEARCH_MARKER) && !observed.contains(HIDDEN_MARKER));
+        }
         let mut rows=c.query("SELECT status,delivery_outcome,tool_call_count FROM ask_runs WHERE chat_id=?1 AND command_message_id=?2 AND requester_user_id=?3",(CHAT,i64::from(COMMAND),ACTOR)).await?;
         let row = rows.next().await?.context("native audit run")?;
         assert_eq!(row.get::<String>(0)?, "completed");

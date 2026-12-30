@@ -187,41 +187,32 @@ fn external_witness_one_reserved_intent_one_seal() -> anyhow::Result<()> {
         let altered = serde_json::to_vec(&changed)?;
         assert!(
             seal_state(
-                &current,
-                &reserved_sha,
-                &raw,
-                &intent_sha,
+                (&current, &reserved_sha),
+                (&raw, &intent_sha),
                 &expected,
                 19,
-                &altered,
-                &close_sha
+                (&altered, &close_sha)
             )
             .is_err()
         );
     }
     assert!(
         seal_state(
-            &current,
-            &reserved_sha,
-            &raw,
-            &intent_sha,
+            (&current, &reserved_sha),
+            (&raw, &intent_sha),
             &expected,
             20,
-            &close_raw,
-            &close_sha
+            (&close_raw, &close_sha)
         )
         .is_err()
     );
     assert_eq!(current_raw(&store)?, reserved);
     let sealed = serde_json::to_vec(&seal_state(
-        &current,
-        &reserved_sha,
-        &raw,
-        &intent_sha,
+        (&current, &reserved_sha),
+        (&raw, &intent_sha),
         &expected,
         19,
-        &close_raw,
-        &close_sha,
+        (&close_raw, &close_sha),
     )?)?;
     store.publish_bytes(&sealed, None)?;
     drop(store);
@@ -232,14 +223,11 @@ fn external_witness_one_reserved_intent_one_seal() -> anyhow::Result<()> {
     assert_eq!(state.phase, Phase::Sealed);
     assert!(
         seal_state(
-            &current,
-            &digest(&sealed),
-            &raw,
-            &intent_sha,
+            (&current, &digest(&sealed)),
+            (&raw, &intent_sha),
             &expected,
             19,
-            &close_raw,
-            &close_sha
+            (&close_raw, &close_sha)
         )
         .is_err()
     );

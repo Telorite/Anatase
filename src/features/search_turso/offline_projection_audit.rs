@@ -436,6 +436,9 @@ mod tests {
         use super::super::offline_index_capacity_audit::audit_private_index_capacity;
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
+        // The owner-private source directory is part of the production audit
+        // contract; establish it before writing this synthetic fixture.
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
         let path = temp.path().join("synthetic.db");
         fixture(&path).await?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
@@ -453,10 +456,7 @@ mod tests {
             &conn,
             &path,
             &output,
-            "synthetic-capacity-snapshot",
-            9,
-            SCOPE,
-            9,
+            ("synthetic-capacity-snapshot", 9, SCOPE, 9),
             None,
             mode,
         )
@@ -479,10 +479,7 @@ mod tests {
                 &conn,
                 &path,
                 &output,
-                "wrong-synthetic-snapshot",
-                9,
-                SCOPE,
-                9,
+                ("wrong-synthetic-snapshot", 9, SCOPE, 9),
                 None,
                 mode,
             )
@@ -496,10 +493,7 @@ mod tests {
                 &conn,
                 &path,
                 &output,
-                "synthetic-capacity-snapshot",
-                9,
-                SCOPE,
-                8,
+                ("synthetic-capacity-snapshot", 9, SCOPE, 8),
                 None,
                 mode,
             )
@@ -511,10 +505,7 @@ mod tests {
                 &conn,
                 &path,
                 &output,
-                "synthetic-capacity-snapshot",
-                9,
-                -1002,
-                1,
+                ("synthetic-capacity-snapshot", 9, -1002, 1),
                 None,
                 mode,
             )
@@ -530,10 +521,7 @@ mod tests {
                 &conn,
                 &path,
                 &output,
-                "synthetic-capacity-snapshot",
-                9,
-                SCOPE,
-                9,
+                ("synthetic-capacity-snapshot", 9, SCOPE, 9),
                 None,
                 mode,
             )
@@ -547,10 +535,7 @@ mod tests {
                 &conn,
                 &path,
                 another.path(),
-                "synthetic-capacity-snapshot",
-                9,
-                SCOPE,
-                9,
+                ("synthetic-capacity-snapshot", 9, SCOPE, 9),
                 None,
                 mode,
             )

@@ -210,6 +210,9 @@ fn row_json(t: &TableSchema, row: &Row) -> Result<Json> {
             "unsupported source type"
         );
         let v = match row.get(&c.name).context("missing typed value")? {
+            // A missing JSONB key represents SQL NULL, while an explicit
+            // JSON null must remain present for the typed extraction below.
+            LogicalValue::Null if c.udt_name == "jsonb" => continue,
             LogicalValue::Null => Json::Null,
             LogicalValue::Int(v) => json!(v),
             LogicalValue::Bool(v) => json!(v),
@@ -234,7 +237,28 @@ async fn write_row(
         .iter()
         .map(|c| quote_identifier(&c.name))
         .collect::<Result<Vec<_>>>()?;
-    let from = format!("jsonb_populate_record(NULL::{table}, $1::jsonb) AS src");
+    // jsonb_populate_record converts explicit JSON null to SQL NULL, even
+    // for JSONB columns. Extract those columns from the original object
+    // with bound keys; the missing-key/explicit-null distinction survives.
+    let mut jsonb_keys = Vec::new();
+    let projections = t
+        .columns
+        .iter()
+        .zip(&names)
+        .map(|(c, n)| {
+            if c.udt_name == "jsonb" {
+                jsonb_keys.push(&c.name);
+                let param = jsonb_keys.len() + 1;
+                format!("($1::jsonb -> ${param}::text) AS {n}")
+            } else {
+                format!("typed.{n}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let from = format!(
+        "(SELECT {projections} FROM jsonb_populate_record(NULL::{table}, $1::jsonb) AS typed) AS src"
+    );
     let sql = if let Some(old) = before {
         let sets = t
             .columns
@@ -263,11 +287,11 @@ async fn write_row(
                 .join(", ")
         )
     };
-    let changed = sqlx::query(sqlx::AssertSqlSafe(sql))
-        .bind(row_json(t, after)?)
-        .execute(conn)
-        .await?
-        .rows_affected();
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(row_json(t, after)?);
+    for key in jsonb_keys {
+        query = query.bind(key);
+    }
+    let changed = query.execute(conn).await?.rows_affected();
     ensure!(changed == 1, "unexpected affected-row count");
     Ok(())
 }
@@ -883,3 +907,11 @@ mod reverse_observation;
 // Separate synthetic native-only receipt preservation/refusal proof.
 #[path = "reverse_receipts.rs"]
 mod reverse_receipts;
+
+// Independent SQL NULL / JSON null reverse writer class.
+#[path = "reverse_json_null.rs"]
+mod reverse_json_null;
+
+// Separate exact synthetic native79 DJS after-image lane (never a production API).
+#[path = "reverse_native79_rules.rs"]
+mod reverse_native79_rules;

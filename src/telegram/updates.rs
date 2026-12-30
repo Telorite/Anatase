@@ -122,13 +122,13 @@ pub async fn handle_message_reaction(
     // Record only managed-ingest traffic (same check the inner
     // handler runs first); unmanaged updates leave no inbox trace.
     if !managed_chat_allows(&state.config, reaction.chat.id.0, |chat| chat.ingest) {
-        return handle_message_reaction_inner(reaction, state).await;
+        return handle_message_reaction_inner(reaction, state, update.id.0).await;
     }
     let gate = inbox_gate(&state, &update, "message_reaction").await?;
     if matches!(gate, InboxGate::Skip) {
         return Ok(());
     }
-    let result = handle_message_reaction_inner(reaction, state.clone()).await;
+    let result = handle_message_reaction_inner(reaction, state.clone(), update.id.0).await;
     inbox_finish(&state, &gate, update.id.0, &result).await;
     result
 }
@@ -136,6 +136,7 @@ pub async fn handle_message_reaction(
 async fn handle_message_reaction_inner(
     reaction: MessageReactionUpdated,
     state: AppState,
+    update_id: u32,
 ) -> ResponseResult<()> {
     if !managed_chat_allows(&state.config, reaction.chat.id.0, |chat| chat.ingest) {
         return Ok(());
@@ -146,7 +147,13 @@ async fn handle_message_reaction_inner(
     loop {
         match state
             .archive_ingress
-            .reaction(&reaction, &state.config)
+            .reaction(
+                &reaction,
+                &state.config,
+                state
+                    .archive_bot_id
+                    .map(|id| crate::db::telegram::ReactionUpdateIdentity::new(id, update_id)),
+            )
             .await
         {
             Ok(()) => return Ok(()),
@@ -172,13 +179,14 @@ pub async fn handle_message_reaction_count(
 ) -> ResponseResult<()> {
     let _archive_delivery = archive_delivery_guard(&state).await?;
     if !managed_chat_allows(&state.config, reaction_count.chat.id.0, |chat| chat.ingest) {
-        return handle_message_reaction_count_inner(reaction_count, state).await;
+        return handle_message_reaction_count_inner(reaction_count, state, update.id.0).await;
     }
     let gate = inbox_gate(&state, &update, "message_reaction_count").await?;
     if matches!(gate, InboxGate::Skip) {
         return Ok(());
     }
-    let result = handle_message_reaction_count_inner(reaction_count, state.clone()).await;
+    let result =
+        handle_message_reaction_count_inner(reaction_count, state.clone(), update.id.0).await;
     inbox_finish(&state, &gate, update.id.0, &result).await;
     result
 }
@@ -186,6 +194,7 @@ pub async fn handle_message_reaction_count(
 async fn handle_message_reaction_count_inner(
     reaction_count: MessageReactionCountUpdated,
     state: AppState,
+    update_id: u32,
 ) -> ResponseResult<()> {
     if !managed_chat_allows(&state.config, reaction_count.chat.id.0, |chat| chat.ingest) {
         return Ok(());
@@ -196,7 +205,13 @@ async fn handle_message_reaction_count_inner(
     loop {
         match state
             .archive_ingress
-            .reaction_count(&reaction_count, &state.config)
+            .reaction_count(
+                &reaction_count,
+                &state.config,
+                state
+                    .archive_bot_id
+                    .map(|id| crate::db::telegram::ReactionUpdateIdentity::new(id, update_id)),
+            )
             .await
         {
             Ok(()) => return Ok(()),

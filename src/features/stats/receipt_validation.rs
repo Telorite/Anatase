@@ -4,7 +4,9 @@
 use crate::db::{inbox::MAX_INBOX_ATTEMPTS, turso_time::parse_canonical_timestamp};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use teloxide::types::{Message, Update, UpdateKind};
+use teloxide::types::Message;
+#[cfg(any(test, feature = "turso-origin-audit"))]
+use teloxide::types::{Update, UpdateKind};
 use turso::Connection;
 
 #[derive(Clone, Copy)]
@@ -27,6 +29,7 @@ pub(super) const ERROR_ADDRESS_MISSING: &str = "native_topword_address_missing";
 pub(super) const ERROR_REJECTED: &str = "native_topword_rejected";
 pub(super) const ERROR_RETRY_EXHAUSTED: &str = "telegram_retry_exhausted";
 
+#[cfg(feature = "turso-origin-audit")]
 pub(crate) fn actual_dead_error_matches(state: &str, attempts: i64, error: Option<&str>) -> bool {
     match (state, error) {
         ("unknown", Some(ERROR_UNKNOWN))
@@ -37,11 +40,16 @@ pub(crate) fn actual_dead_error_matches(state: &str, attempts: i64, error: Optio
     }
 }
 
+#[cfg(any(test, feature = "turso-origin-audit"))]
 pub(crate) struct StatsMarker {
     pub(crate) canonical: serde_json::Value,
+    #[cfg(feature = "turso-origin-audit")]
     pub(crate) state: String,
+    #[cfg(feature = "turso-origin-audit")]
     pub(crate) phase: &'static str,
+    #[cfg(feature = "turso-origin-audit")]
     pub(crate) status: &'static str,
+    #[cfg(feature = "turso-origin-audit")]
     pub(crate) completed: Option<String>,
 }
 
@@ -166,6 +174,7 @@ pub(crate) fn validate_intent_state(
     Ok(())
 }
 
+#[cfg(any(test, feature = "turso-origin-audit"))]
 pub(crate) async fn stats_marker_on(
     conn: &Connection,
     bot: i64,
@@ -222,9 +231,13 @@ pub(crate) async fn stats_marker_on(
     );
     Ok(Some(StatsMarker {
         canonical,
+        #[cfg(feature = "turso-origin-audit")]
         state,
+        #[cfg(feature = "turso-origin-audit")]
         phase,
+        #[cfg(feature = "turso-origin-audit")]
         status,
+        #[cfg(feature = "turso-origin-audit")]
         completed,
     }))
 }

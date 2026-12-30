@@ -710,7 +710,8 @@ async fn verify_legacy_report_migration(pool: &PgPool) {
     .execute(&mut *tx)
     .await
     .unwrap();
-    let rows: Vec<(i64,String,i32,Option<i32>,Option<String>,String)>=sqlx::query_as("SELECT d.report_id,d.status,d.attempt_count,d.telegram_message_id,d.error_kind,r.status FROM telegram_report_deliveries d JOIN telegram_reports r ON r.id=d.report_id ORDER BY d.report_id").fetch_all(&mut *tx).await.unwrap();
+    type DeliveryRow = (i64, String, i32, Option<i32>, Option<String>, String);
+    let rows: Vec<DeliveryRow>=sqlx::query_as("SELECT d.report_id,d.status,d.attempt_count,d.telegram_message_id,d.error_kind,r.status FROM telegram_report_deliveries d JOIN telegram_reports r ON r.id=d.report_id ORDER BY d.report_id").fetch_all(&mut *tx).await.unwrap();
     assert_eq!(
         rows,
         vec![

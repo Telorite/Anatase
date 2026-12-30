@@ -395,7 +395,7 @@ impl TursoArchiveRepository {
     /// Explicit staged writer admission for the exact Gemma v2 projection.
     /// The reader has already proved manifest/index/scope and current source
     /// token. Obtain the Database only from that gate, not a second handle.
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) async fn from_revision_reader_with_gemma2_worker(
         reader: &crate::features::search_turso::readiness::RevisionBoundNativeReader,
         chat_id: i64,
@@ -414,7 +414,7 @@ impl TursoArchiveRepository {
         .await
     }
 
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) async fn from_revision_writer_with_gemma2_worker(
         writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
         message_id_floor: i64,

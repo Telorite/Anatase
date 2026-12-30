@@ -279,6 +279,71 @@ impl TursoAskAudit {
 }
 
 #[cfg(test)]
+/// Strict tiny fixture decoder for Telorite's text-only multipart form.
+/// Uses the actual declared boundary and rejects duplicate/non-JSON
+/// fields; does not provide generic multipart/server functionality.
+pub(crate) fn fixture_rich_request(
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> Option<serde_json::Value> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?;
+    if content_type.starts_with("application/json") {
+        return serde_json::from_slice(body).ok();
+    }
+    let mut fields = content_type.split(';');
+    if fields.next()?.trim() != "multipart/form-data" {
+        return None;
+    }
+    let boundary = fields
+        .find_map(|field| field.trim().strip_prefix("boundary="))?
+        .trim_matches('"');
+    if boundary.is_empty() || boundary.len() > 128 {
+        return None;
+    }
+    let delimiter = format!("--{boundary}");
+    let text = std::str::from_utf8(body).ok()?;
+    let mut parts = text.split(&delimiter);
+    if !parts.next()?.is_empty() {
+        return None;
+    }
+    let mut result = serde_json::Map::new();
+    let mut closed = false;
+    for part in parts {
+        if part == "--\r\n" || part == "--" {
+            closed = true;
+            break;
+        }
+        let part = part.strip_prefix("\r\n")?.strip_suffix("\r\n")?;
+        let (header, value) = part.split_once("\r\n\r\n")?;
+        let disposition = header.lines().find(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("content-disposition:")
+        })?;
+        if disposition.contains("filename=") {
+            return None;
+        }
+        let name = disposition
+            .split(';')
+            .find_map(|attr| attr.trim().strip_prefix("name="))?
+            .trim_matches('"');
+        if name.is_empty()
+            || result
+                .insert(name.to_owned(), serde_json::from_str(value).ok()?)
+                .is_some()
+        {
+            return None;
+        }
+    }
+    closed.then_some(serde_json::Value::Object(result))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::features::ask::types::ToolCallStatus;
@@ -1092,14 +1157,15 @@ models = ["fixture"]
             "diagnostic read-only path must not write memory"
         );
         let id = answer.ask_run_id.context("missing staged worker audit")?;
-        let requests = requests.lock().unwrap();
-        ensure!(requests.len() == 2, "expected actual model tool round-trip");
-        let observed = requests[1].to_string();
-        ensure!(
-            observed.contains(&marker) && !observed.contains(&hidden),
-            "canonical RMCP search scope violated"
-        );
-        drop(requests);
+        {
+            let requests = requests.lock().unwrap();
+            ensure!(requests.len() == 2, "expected actual model tool round-trip");
+            let observed = requests[1].to_string();
+            ensure!(
+                observed.contains(&marker) && !observed.contains(&hidden),
+                "canonical RMCP search scope violated"
+            );
+        }
         let c = audit.connect().await?;
         let mut rows=c.query("SELECT status,step_count,tool_call_count,model,completed_at FROM ask_runs WHERE id=?",(id,)).await?;
         let row = rows.next().await?.unwrap();
@@ -1182,69 +1248,4 @@ models = ["fixture"]
         );
         Ok(())
     }
-}
-
-#[cfg(test)]
-/// Strict tiny fixture decoder for Telorite's text-only multipart form.
-/// Uses the actual declared boundary and rejects duplicate/non-JSON
-/// fields; does not provide generic multipart/server functionality.
-pub(crate) fn fixture_rich_request(
-    headers: &axum::http::HeaderMap,
-    body: &[u8],
-) -> Option<serde_json::Value> {
-    if body.len() > 64 * 1024 {
-        return None;
-    }
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)?
-        .to_str()
-        .ok()?;
-    if content_type.starts_with("application/json") {
-        return serde_json::from_slice(body).ok();
-    }
-    let mut fields = content_type.split(';');
-    if fields.next()?.trim() != "multipart/form-data" {
-        return None;
-    }
-    let boundary = fields
-        .find_map(|field| field.trim().strip_prefix("boundary="))?
-        .trim_matches('"');
-    if boundary.is_empty() || boundary.len() > 128 {
-        return None;
-    }
-    let delimiter = format!("--{boundary}");
-    let text = std::str::from_utf8(body).ok()?;
-    let mut parts = text.split(&delimiter);
-    if !parts.next()?.is_empty() {
-        return None;
-    }
-    let mut result = serde_json::Map::new();
-    let mut closed = false;
-    for part in parts {
-        if part == "--\r\n" || part == "--" {
-            closed = true;
-            break;
-        }
-        let part = part.strip_prefix("\r\n")?.strip_suffix("\r\n")?;
-        let (header, value) = part.split_once("\r\n\r\n")?;
-        let disposition = header.lines().find(|line| {
-            line.to_ascii_lowercase()
-                .starts_with("content-disposition:")
-        })?;
-        if disposition.contains("filename=") {
-            return None;
-        }
-        let name = disposition
-            .split(';')
-            .find_map(|attr| attr.trim().strip_prefix("name="))?
-            .trim_matches('"');
-        if name.is_empty()
-            || result
-                .insert(name.to_owned(), serde_json::from_str(value).ok()?)
-                .is_some()
-        {
-            return None;
-        }
-    }
-    closed.then_some(serde_json::Value::Object(result))
 }

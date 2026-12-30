@@ -2,7 +2,7 @@
 //! a disposable owner-private directory adjacent to the pinned source file.
 //! Never create a ReadyEntry/manifest, bind a generation, publish or serve it.
 use super::{
-    FtsBuildMode, SourceIdentity, build_snapshot_with_fts,
+    FtsBuildMode, ProjectionBuild, ProjectionOrigin, SourceIdentity, build_snapshot_with_fts,
     offline_projection_audit::audit_selected_scope_projection,
     offline_semantic_exact_oracle::exact_oracle,
     offline_semantic_score_recheck::{ScoreRecheckSummary, recheck_overlap},
@@ -326,10 +326,7 @@ pub(crate) async fn audit_private_index_capacity(
     source: &Connection,
     source_path: &Path,
     output_parent: &Path,
-    snapshot_id: &str,
-    capture_seq: i64,
-    scope: i64,
-    source_rows: usize,
+    source_identity: (&str, i64, i64, usize),
     pg: Option<&PgPool>,
     fts_mode: CapacityFtsMode,
 ) -> anyhow::Result<CapacityAggregate> {
@@ -337,10 +334,7 @@ pub(crate) async fn audit_private_index_capacity(
         source,
         source_path,
         output_parent,
-        snapshot_id,
-        capture_seq,
-        scope,
-        source_rows,
+        source_identity,
         pg,
         fts_mode,
         false,
@@ -353,10 +347,7 @@ pub(crate) async fn audit_private_index_score_recheck(
     source: &Connection,
     source_path: &Path,
     output_parent: &Path,
-    snapshot_id: &str,
-    capture_seq: i64,
-    scope: i64,
-    source_rows: usize,
+    source_identity: (&str, i64, i64, usize),
     pg: &PgPool,
     fts_mode: CapacityFtsMode,
 ) -> anyhow::Result<CapacityAggregate> {
@@ -364,10 +355,7 @@ pub(crate) async fn audit_private_index_score_recheck(
         source,
         source_path,
         output_parent,
-        snapshot_id,
-        capture_seq,
-        scope,
-        source_rows,
+        source_identity,
         Some(pg),
         fts_mode,
         true,
@@ -379,10 +367,7 @@ async fn audit_private_index_inner(
     source: &Connection,
     source_path: &Path,
     output_parent: &Path,
-    snapshot_id: &str,
-    capture_seq: i64,
-    scope: i64,
-    source_rows: usize,
+    (snapshot_id, capture_seq, scope, source_rows): (&str, i64, i64, usize),
     pg: Option<&PgPool>,
     fts_mode: CapacityFtsMode,
     recheck: bool,
@@ -399,7 +384,7 @@ async fn audit_private_index_inner(
         // Exact existing importer builder. This source conn already owns BEGIN
         // read-only snapshot, so do not call build_from_connection (BEGIN again).
         // Imported identity still verifies its actual source metadata.
-        let generation=build_snapshot_with_fts(source,staged.path(),scope,snapshot_id,capture_seq,Some(EMBEDDINGGEMMA2_MODEL_ID),true,false,None,&SourceIdentity::Imported,fts_mode.builder_mode()).await?;
+        let generation=build_snapshot_with_fts(source, ProjectionBuild { output_parent: staged.path(), scope_chat_id: scope, expected_model: Some(EMBEDDINGGEMMA2_MODEL_ID), public_metadata: true, native_digest: false }, ProjectionOrigin { snapshot_id, capture_seq, revision_gate: None, origin: &SourceIdentity::Imported }, fts_mode.builder_mode()).await?;
         let build_ms=started.elapsed().as_millis();
         ensure!(generation.message_count==source_rows && generation.snapshot_id==snapshot_id && generation.capture_seq==capture_seq && generation.native_content_digest.is_none() && generation.revision_token.is_none(),"unqualified disposable generation identity");
         ensure!(generation.index_path.starts_with(staged.path()) && generation.index_path.canonicalize()?==generation.index_path,"unexpected disposable index location");

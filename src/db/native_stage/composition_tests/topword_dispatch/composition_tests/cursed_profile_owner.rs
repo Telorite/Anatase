@@ -508,10 +508,12 @@ async fn run_with_forward_copy(
             &mut state,
             &db,
             &local,
-            &bot,
-            &rag,
-            &gemma,
-            voice,
+            GroupedProviders {
+                profile_bot: &bot,
+                rag: &rag,
+                gemma: &gemma,
+                voice,
+            },
             command_clock,
             full,
         )
@@ -2832,6 +2834,13 @@ async fn exercise_reopened_pings(state: &mut AppState, ping: &PingFixture) {
     state.health_archive = None;
 }
 
+struct GroupedProviders<'a> {
+    profile_bot: &'a Bot,
+    rag: &'a CursedRagFixture,
+    gemma: &'a CursedGemmaFixture,
+    voice: &'a crate::features::voice::pipeline::CursedVoiceFixture,
+}
+
 /// One supervisor, one V11 owner, real dispatcher queue and unchanged
 /// profile flags. The only provider substitution is the already-qualified
 /// loopback transport on the shared voice worker loop.
@@ -2839,13 +2848,16 @@ async fn exercise_grouped_workers(
     state: &mut AppState,
     db: &turso::Database,
     local: &Local,
-    profile_bot: &Bot,
-    rag: &CursedRagFixture,
-    gemma: &CursedGemmaFixture,
-    voice: &crate::features::voice::pipeline::CursedVoiceFixture,
+    providers: GroupedProviders<'_>,
     clock: Arc<std::sync::atomic::AtomicI64>,
     full: bool,
 ) {
+    let GroupedProviders {
+        profile_bot,
+        rag,
+        gemma,
+        voice,
+    } = providers;
     use crate::features::jobs::worker::WorkerId;
     let health = Arc::new(crate::features::health::HealthRegistry::new());
     crate::features::health::HealthRegistry::install_global(health.clone());

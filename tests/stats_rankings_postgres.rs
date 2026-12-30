@@ -24,7 +24,17 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
         create table telegram_chat_member_snapshots (
            chat_id bigint, telegram_user_id bigint, status text, is_admin bool, is_present bool);
         create table telegram_message_reaction_counts (
-           chat_id bigint, message_id int, total_count int);
+           chat_id bigint not null, message_id int not null, total_count bigint not null default 0,
+           reactions jsonb not null default '[]', raw_json jsonb not null default '{}',
+           event_at timestamptz not null default now(), updated_at timestamptz not null default now(),
+           primary key(chat_id,message_id));
+        create table telegram_message_reactions (
+           id bigserial primary key, chat_id bigint not null, message_id int not null,
+           user_id bigint, actor_chat_id bigint, old_reactions jsonb not null default '[]',
+           new_reactions jsonb not null default '[]', raw_json jsonb not null default '{}',
+           event_at timestamptz not null default now());
+        create unique index telegram_message_reactions_unique_event_idx on telegram_message_reactions
+           (chat_id,message_id,coalesce(user_id,0),coalesce(actor_chat_id,0),event_at,new_reactions);
         create table telegram_messages (
            chat_id bigint not null, message_id int not null, user_id bigint, source_channel_id bigint,
            text text, created_at timestamptz not null default now(), raw_json jsonb,
@@ -53,6 +63,35 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
           (88,5,2,'after','2026-03-18T00:00:00Z'),
           (89,1,2,'other chat','2026-03-11T00:00:00Z');
     "#).execute(&pool).await?;
+
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261227120000_unified_reaction_state.sql"
+    ))
+    .execute(&pool)
+    .await?;
+    // One observer's latest non-aggregate list contributes current state,
+    // removal replaces the previous list and no second source is needed.
+    sqlx::raw_sql(
+        r#"
+        insert into telegram_message_reactions(chat_id,message_id,user_id,new_reactions,event_at)
+        values (42,1,100,'[{"type":"emoji","emoji":"👍"}]','2026-03-10T00:00:00Z'),
+               (42,1,101,'[{"type":"emoji","emoji":"🔥"}]','2026-03-10T00:00:00Z'),
+               (42,1,100,'[]','2026-03-10T00:00:01Z'),
+               (43,1,100,'[{"type":"emoji","emoji":"👍"}]','2026-03-10T00:00:00Z');
+        insert into telegram_message_reaction_counts(chat_id,message_id,total_count,reactions)
+        values (42,2,9,'[]');
+    "#,
+    )
+    .execute(&pool)
+    .await?;
+    let top =
+        tg_ai_bot_teloxide::features::stats::repo::top_reacted_messages(&pool, 42, 20).await?;
+    assert_eq!(
+        top.iter()
+            .map(|r| (r.message_id, r.total_count))
+            .collect::<Vec<_>>(),
+        [(2, 9), (1, 1)]
+    );
 
     let phrase = top_word_users(&pool, 42, "живая вода", 20).await?;
     let compact = |rows: Vec<_>| {

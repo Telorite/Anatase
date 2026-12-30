@@ -908,11 +908,18 @@ impl TursoSearchReadModel {
                 "SELECT logical_key, message_id, user_id, author_name, text, created_at, reply_to \
                  FROM docs WHERE chat_id = ? AND deleted = 0 AND logical_key IN ({placeholders})"
             );
-            let params = std::iter::once(Value::Integer(self.scope_chat_id))
-                .chain(chunk.iter().map(|(key, _)| Value::Text(key.clone())));
+            // The owned binding vector must not capture the iterator's borrowed
+            // chunk in an opaque IntoParams type across the async call.
+            let params: Vec<Value> = std::iter::once(Value::Integer(self.scope_chat_id))
+                .chain(
+                    chunk
+                        .iter()
+                        .map(|(key, _): &(String, f64)| Value::Text(key.clone())),
+                )
+                .collect();
             let mut rows = self
                 .conn
-                .query(sql.as_str(), params_from_iter(params))
+                .query(sql.as_str(), params)
                 .await
                 .context("turso ranked candidate materialize failed")?;
             while let Some(row) = rows.next().await.context("turso rows failed")? {
@@ -2403,6 +2410,58 @@ mod tests {
         assert_ne!(first.messages[0].message_id, second.messages[0].message_id);
         assert_eq!(second.next_offset, None);
         assert!(!second.has_more);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hybrid_materialization_chunk_boundaries_preserve_exact_keys() -> anyhow::Result<()> {
+        let m = model().await;
+        let cases = [
+            ("небосвод", 0),
+            ("калина", 1),
+            ("тополь", 255),
+            ("ромашка", 256),
+            ("фиалка", 257),
+            ("геодезия", 513),
+        ];
+        let docs: Vec<_> = (1..=513)
+            .map(|id| {
+                let text = cases
+                    .iter()
+                    .filter(|(_, n)| id <= *n)
+                    .map(|(word, _)| *word)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                doc(-1001, id, &text, i64::from(id), vec![1.0, 0.0])
+            })
+            .collect();
+        let progress = m.index_batch(&docs, docs.len()).await?;
+        assert_eq!(progress.applied, docs.len());
+        for (word, expected) in cases {
+            let mut req = request(word, MessageMatch::Hybrid);
+            req.limit = 50;
+            let mut seen = std::collections::BTreeSet::new();
+            loop {
+                let page = m.search_messages(&req, None).await?;
+                assert_eq!(page.total_count, i64::from(expected), "{word}");
+                for message in &page.messages {
+                    assert!(seen.insert(message.message_id), "duplicate for {word}");
+                }
+                match page.next_offset {
+                    Some(next) => {
+                        assert!(page.has_more);
+                        assert_eq!(next, req.offset + page.messages.len() as i64);
+                        assert!(next > req.offset);
+                        req.offset = next;
+                    }
+                    None => {
+                        assert!(!page.has_more);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(seen, (1..=expected).collect(), "{word}");
+        }
         Ok(())
     }
 

@@ -468,6 +468,7 @@ async fn open_entry(entry: ReadyEntry) -> anyhow::Result<super::TursoSearchReadM
 /// the immutable audited generation on open; repeat verify_native_source
 /// before every independent tool read so a subsequent archive commit cannot
 /// masquerade as a current projection.
+#[cfg(test)]
 pub(crate) async fn open_native_manifest(
     path: &Path,
     instance: &str,
@@ -510,6 +511,7 @@ async fn open_native_entry(
 /// the checked transaction program on the quiescent same handle, re-prove
 /// identical projected facts at one verified epoch/revision. Runtime startup
 /// never calls this automatically.
+#[cfg(test)]
 pub(crate) async fn activate_native_revision(
     native: turso::Database,
     pin: &ShadowPin,
@@ -1303,6 +1305,7 @@ pub(crate) async fn reopen_durable_projection_mode(
 /// cannot accidentally pass a separately opened source or bypass the token
 /// check by retrieving the raw index model. The real tool authorization and
 /// scope are still required outside this storage adapter.
+#[cfg(test)]
 pub(crate) struct RevisionBoundNativeReader {
     #[cfg(all(test, feature = "turso-ops", feature = "public-mcp"))]
     instance_id: String,
@@ -1313,11 +1316,13 @@ pub(crate) struct RevisionBoundNativeReader {
 /// The exact scope and token already bound by a verified revision reader.
 /// Each repository constructor rechecks freshness before obtaining the sole
 /// gate; retaining this handle does not confer authority across revisions.
+#[cfg(test)]
 pub(crate) struct RevisionWriterBinding {
     gate: Arc<RevisionGate>,
     token: RevisionToken,
     scope_chat_id: i64,
 }
+#[cfg(test)]
 impl RevisionWriterBinding {
     pub(crate) fn scope_chat_id(&self) -> i64 {
         self.scope_chat_id
@@ -1332,6 +1337,7 @@ impl RevisionWriterBinding {
     }
 }
 
+#[cfg(test)]
 impl RevisionBoundNativeReader {
     /// Staged public surface is exactly the manifest's discussion instance;
     /// there is no grant for a source channel or caller-supplied scope.
@@ -1635,6 +1641,7 @@ impl RevisionBoundNativeReader {
     }
 }
 
+#[cfg(test)]
 async fn open_revision_entry(
     entry: ReadyEntry,
     digest: Option<String>,
@@ -1752,11 +1759,17 @@ pub(crate) struct NativeSearchPublisher {
 
 #[derive(Debug)]
 pub(crate) struct NativeGenerationReceipt {
+    #[cfg(test)]
     pub index_file: PathBuf,
+    #[cfg(test)]
     pub content_digest: String,
+    #[cfg(test)]
     pub snapshot_id: String,
+    #[cfg(test)]
     pub capture_seq: i64,
+    #[cfg(test)]
     pub message_count: usize,
+    #[cfg(test)]
     pub revision_token: Option<RevisionToken>,
 }
 
@@ -1792,6 +1805,7 @@ impl NativeSearchPublisher {
 
     /// Explicit revision publisher derives the only native handle from the
     /// already activated/reopened gate, not a separately supplied Database.
+    #[cfg(test)]
     pub(crate) fn new_revision(
         gate: Arc<RevisionGate>,
         pin: ShadowPin,
@@ -1826,6 +1840,7 @@ impl NativeSearchPublisher {
         open_native_entry(entry, digest, &self.native).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn open_revision_current(&self) -> anyhow::Result<RevisionBoundNativeReader> {
         let gate = self
             .revision_gate
@@ -1939,11 +1954,17 @@ impl NativeSearchPublisher {
         fs::File::open(generated_dir)?.sync_all()?;
         fs::File::open(&self.output_parent)?.sync_all()?;
         let receipt = NativeGenerationReceipt {
+            #[cfg(test)]
             index_file: entry.index_file.clone(),
+            #[cfg(test)]
             content_digest: digest.clone(),
+            #[cfg(test)]
             snapshot_id: generation.snapshot_id,
+            #[cfg(test)]
             capture_seq: generation.capture_seq,
+            #[cfg(test)]
             message_count: generation.message_count,
+            #[cfg(test)]
             revision_token: generation.revision_token.clone(),
         };
         let native_manifest = NativeManifest {

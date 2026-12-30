@@ -1103,10 +1103,7 @@ impl NativeProjectionPlan {
     /// arbitrary prefixed tables or extra indexes/triggers are not admitted.
     fn engine_allocator_objects(
         self,
-    ) -> anyhow::Result<(
-        BTreeSet<String>,
-        std::collections::BTreeMap<(String, String), (String, String)>,
-    )> {
+    ) -> anyhow::Result<(BTreeSet<String>, crate::db::personal_words::Objects)> {
         use crate::db::turso_native::norm_ddl;
         let allocators: BTreeSet<_> = self
             .objects()?
@@ -1144,6 +1141,7 @@ impl NativeProjectionPlan {
         Ok((allocators, objects))
     }
 
+    #[cfg(test)]
     pub(crate) async fn validate_profile_observation_floor(
         self,
         conn: &turso::Connection,

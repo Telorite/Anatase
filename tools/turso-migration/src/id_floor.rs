@@ -576,6 +576,42 @@ pub async fn seed_unified_composite_voice_v3_id_floors_streamed(
     .await
 }
 
+pub async fn seed_unified_composite_voice_v3_ordered_reactions_v1_id_floors_streamed(
+    snapshot_path: &str,
+    manifest: &SequenceManifest,
+    native_manifest: &NativeSchemaManifest,
+    target_path: &str,
+    target_quiesced: bool,
+) -> Result<CoreIdentityFloor> {
+    seed_explicit_observation_allocator(
+        snapshot_path,
+        manifest,
+        native_manifest,
+        target_path,
+        target_quiesced,
+        crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1,
+    )
+    .await
+}
+
+pub async fn seed_unified_ordered_rules_v1_id_floors_streamed(
+    snapshot_path: &str,
+    manifest: &SequenceManifest,
+    native_manifest: &NativeSchemaManifest,
+    target_path: &str,
+    target_quiesced: bool,
+) -> Result<CoreIdentityFloor> {
+    seed_explicit_observation_allocator(
+        snapshot_path,
+        manifest,
+        native_manifest,
+        target_path,
+        target_quiesced,
+        crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
+    )
+    .await
+}
+
 async fn seed_explicit_observation_allocator(
     snapshot_path: &str,
     manifest: &SequenceManifest,
@@ -598,8 +634,13 @@ async fn seed_explicit_observation_allocator(
             | crate::turso::NativeImportDomain::UnifiedDataGemma2V2
             | crate::turso::NativeImportDomain::UnifiedCompositeV2
             | crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3
+            | crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
     );
-    let expected: BTreeSet<(String, String)> = if unified {
+    let rules =
+        domain == crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1;
+    let expected: BTreeSet<(String, String)> = if rules {
+        crate::native_schema::ordered_rules_sequence_columns()?
+    } else if unified {
         crate::native_schema::unified_sequence_columns()?
     } else {
         [
@@ -611,7 +652,13 @@ async fn seed_explicit_observation_allocator(
         .map(|(table, column)| (table.into(), column.into()))
         .collect()
     };
-    let required_count = if unified { 33 } else { 3 };
+    let required_count = if rules {
+        36
+    } else if unified {
+        33
+    } else {
+        3
+    };
     let actual = evidence
         .sequences
         .iter()
@@ -759,8 +806,44 @@ pub(crate) async fn verify_composite_voice_v3_post_floor(
     manifest: &SequenceManifest,
     report: &CoreIdentityFloor,
 ) -> Result<()> {
+    verify_exact_post_floor(
+        conn,
+        header,
+        manifest,
+        report,
+        crate::native_schema::unified_sequence_columns()?,
+        33,
+    )
+    .await
+}
+
+/// Separate 79-table storage-only floor verification. Never used by a runtime owner.
+pub(crate) async fn verify_ordered_rules_v1_post_floor(
+    conn: &Connection,
+    header: &SnapshotHeader,
+    manifest: &SequenceManifest,
+    report: &CoreIdentityFloor,
+) -> Result<()> {
+    verify_exact_post_floor(
+        conn,
+        header,
+        manifest,
+        report,
+        crate::native_schema::ordered_rules_sequence_columns()?,
+        36,
+    )
+    .await
+}
+
+async fn verify_exact_post_floor(
+    conn: &Connection,
+    header: &SnapshotHeader,
+    manifest: &SequenceManifest,
+    report: &CoreIdentityFloor,
+    expected: BTreeSet<(String, String)>,
+    required_count: usize,
+) -> Result<()> {
     require_manifest_header(header, manifest)?;
-    let expected = crate::native_schema::unified_sequence_columns()?;
     let actual = manifest
         .evidence
         .sequences
@@ -768,10 +851,10 @@ pub(crate) async fn verify_composite_voice_v3_post_floor(
         .map(|seq| (seq.table_name.clone(), seq.column_name.clone()))
         .collect::<BTreeSet<_>>();
     if header.source_schema != "public"
-        || expected.len() != 33
+        || expected.len() != required_count
         || actual != expected
-        || manifest.evidence.sequences.len() != 33
-        || report.serial_floors.len() != 32
+        || manifest.evidence.sequences.len() != required_count
+        || report.serial_floors.len() != required_count - 1
     {
         bail!("post-floor source or report allocator inventory mismatch");
     }
@@ -833,7 +916,7 @@ pub(crate) async fn verify_composite_voice_v3_post_floor(
             bail!("post-floor serial evidence mismatch");
         }
     }
-    if !reports.is_empty() || names.len() != 32 {
+    if !reports.is_empty() || names.len() != required_count - 1 {
         bail!("serial report inventory mismatch");
     }
     let mut rows = conn

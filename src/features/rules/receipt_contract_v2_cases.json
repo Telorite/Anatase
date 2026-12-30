@@ -1,0 +1,28 @@
+{
+  "cases": {
+    "legacy_paired_no_admission": {
+      "expected_model_ack": false,
+      "model_result": "unqualified-or-unsupported-provenance"
+    },
+    "legacy_unpinned_no_admission": {
+      "expected_model_ack": false,
+      "model_result": "unqualified-or-unsupported-provenance"
+    },
+    "original_pin_mismatch": {
+      "model_mutant_rejected": "original receipt rewritten"
+    },
+    "receipt_rollback_no_facts": {
+      "expected_model_ack": false,
+      "model_result": "rolled-back"
+    },
+    "source_epoch_collision": {
+      "expected_model_ack": false,
+      "model_result": "source-collision"
+    },
+    "unknown_commit_reopen_original": {
+      "expected_model_ack": true,
+      "model_result": "existing-original"
+    }
+  },
+  "model_sha256": "6968c85e3179fedff3c1c1a2c3ac80858ed03f4278f0a79ed4b7e5be42befd03"
+}

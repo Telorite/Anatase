@@ -232,7 +232,7 @@ pub(crate) async fn read_staged_voice_source(
     )?)?;
     anyhow::ensure!(
         rows.next().await?.is_none()
-            && VoiceMedia::from_message(&stored).as_ref() == Some(&requested),
+            && VoiceMedia::from_message(&stored).as_ref() == Some(requested),
         "native reply source revision mismatch"
     );
     drop(rows);
