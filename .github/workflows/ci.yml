@@ -545,6 +545,31 @@ jobs:
           QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
 
+      - name: Exercise native archive, membership, polls, reactions and worker recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix=db::telegram::archive_row::embedded::tests
+          for suffix in \
+            archive_row_native_reopen_sequence_floors_and_history \
+            archive_row_preserves_imported_id_and_rolls_back_history_failure \
+            archive_row_identity_activity_and_intents_are_insert_only_and_restart_safe \
+            archive_row_identity_activity_overflow_rolls_back_coupled_writes \
+            archive_row_preserves_enriched_identity_and_references \
+            membership_archive::membership_archive_native_history_snapshot_and_reopen \
+            membership_archive::membership_archive_imported_invalid_time_rolls_back_coupled_event \
+            poll_archive::archive_poll_actual_parent_replay_edits_and_maintenance_survive_reopen \
+            poll_archive::archive_poll_parent_failure_rolls_back_replay_and_inbox_consumption \
+            poll_archive::archive_poll_confirmed_own_bot_acknowledgment_replays_and_keeps_delivery_metadata \
+            reaction_archive::reaction_archive_native_restart_dedup_profiles_and_stale_snapshot \
+            reaction_archive::ordered_native_fixture_import_current_state_and_personal_deltas \
+            gemma_worker_lifecycle::native_gemma2_legacy_ready_zero_clock_first_claim_reopen \
+            derived_worker_lifecycle::native_shadow_queue_scope_order_failure_reclaim_rollback_and_reopen; do
+            name="$prefix::$suffix"
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+
       - name: Exercise ordinary stats on the exact imported dense native79 pair
         shell: bash
         run: |
