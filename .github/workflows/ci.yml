@@ -623,6 +623,29 @@ jobs:
               python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
           done
 
+      - name: Compare native history ranking with actual disposable PostgreSQL
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_history_rank'
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d synthetic_history_rank -v ON_ERROR_STOP=1 \
+            -c "CREATE SCHEMA history_rank_fixture; CREATE TABLE history_rank_fixture.provenance(marker text primary key); INSERT INTO history_rank_fixture.provenance VALUES('synthetic-history-rank-v1')"
+          name=features::memory::service::native_history::tests::native_history_relevant_notes_actual_pg_differential
+          ANATASE_SYNTHETIC_HISTORY_RANK_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_history_rank" \
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+
+      - name: Exercise URL evidence reader on the exact dense native79 copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=db::telegram::archive_row::embedded::derived_workers::native79_source_fixture::native79_latest_link_evidence_read_only
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+
       - name: Run Clippy on the combined rules profile
         run: cargo clippy --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets -- -D warnings
 

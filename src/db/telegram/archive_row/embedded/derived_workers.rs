@@ -83,8 +83,11 @@ async fn validate_shadow_queue_scope(
 /// the other relationship/context inputs are materialized or that a job
 /// may be acknowledged. `now` is the same transaction cutoff used by a
 /// future complete source loader.
-#[cfg(all(test, feature = "moderation"))]
-async fn latest_shadow_link_evidence(
+// Keep the read kernel available in the private data layer. The validated
+// repository wrapper and materialization/queue mutation remain test-only.
+#[cfg(feature = "moderation")]
+#[allow(dead_code)] // Future qualified same-owner caller, not selected at startup.
+pub(super) async fn latest_shadow_link_evidence(
     conn: &Connection,
     chat_id: i64,
     user_id: i64,
@@ -1054,5 +1057,95 @@ impl TursoArchiveRepository {
             .await?;
         owner.require_worker_transition()?;
         Ok(result)
+    }
+}
+
+#[cfg(all(test, feature = "moderation"))]
+mod native79_source_fixture {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// Existing exact dense import, not a selected archive owner or a new
+    /// URL-shadow worker. Only the private read kernel is exercised here.
+    #[tokio::test]
+    #[ignore = "requires exact generated dense native79 post-floor pair"]
+    async fn native79_latest_link_evidence_read_only() -> anyhow::Result<()> {
+        let source =
+            std::path::PathBuf::from(std::env::var("ANATASE_TEST_NATIVE79_DENSE_RUNTIME_DIR")?);
+        let copy = tempfile::tempdir()?;
+        let pins = [
+            (
+                "target.db",
+                "f5b623197555c7b1de34cee6d294517b7c13e8bc21dabc532a1f5e009134ca13",
+                1691648,
+            ),
+            (
+                "target.db-wal",
+                "5274ba9a61fcf9cf25015bb19b406541662fdb3c4504efbfaab9750baac8b53b",
+                1268992,
+            ),
+        ];
+        let digest = |bytes: &[u8]| {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        for (name, expected, size) in pins {
+            let path = source.join(name);
+            let metadata = std::fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.file_type().is_file() && metadata.len() == size,
+                "synthetic dense fixture only"
+            );
+            let bytes = std::fs::read(path)?;
+            ensure!(digest(&bytes) == expected, "synthetic dense fixture only");
+            std::fs::write(copy.path().join(name), bytes)?;
+        }
+        let path = copy.path().join("target.db");
+        let db = turso::Builder::new_local(path.to_str().context("fixture path")?)
+            .read_only(true)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute("BEGIN", ()).await?;
+        // Both existing URL source tables in Rules79 match the already authored
+        // repository layout. This does not qualify the shadow/derived owner.
+        assert!(crate::db::url_evidence::embedded::validate_optional(&conn).await?);
+        crate::db::url_evidence::embedded::validate_foreign_keys(&conn).await?;
+        let now = DateTime::parse_from_rfc3339("2026-01-02T00:00:00.123456Z")?.with_timezone(&Utc);
+        const CHAT: i64 = -1004242;
+        // Independent source facts: 201 by 7001, text 'see this', distinct
+        // materialized digests a*64 and b*64, current parser2, same exact
+        // archive microsecond as the inclusive 24h cutoff. Hash authored
+        // independently from those values, not from the return of this fn.
+        assert_eq!(latest_shadow_link_evidence(&conn, CHAT, 7001, now).await?, Some((201, Some("url-evidence-v2:5d9db45263c1804c1669dd574d04e79a2f65e752ac601690c5e8c097e581cdbf".into()))));
+        assert!(
+            latest_shadow_link_evidence(&conn, CHAT, 7001, now + chrono::Duration::microseconds(1))
+                .await?
+                .is_none()
+        );
+        // User7002 has a later message202 with a zero-target run, not a URL;
+        // neither the compatibility run nor another scope may supply evidence.
+        assert!(
+            latest_shadow_link_evidence(&conn, CHAT, 7002, now)
+                .await?
+                .is_none()
+        );
+        assert!(
+            latest_shadow_link_evidence(&conn, CHAT - 1, 7001, now)
+                .await?
+                .is_none()
+        );
+        conn.execute("COMMIT", ()).await?;
+        drop(conn);
+        drop(db);
+        for (name, expected, _) in pins {
+            ensure!(
+                digest(&std::fs::read(source.join(name))?) == expected,
+                "source fixture changed"
+            );
+        }
+        Ok(())
     }
 }

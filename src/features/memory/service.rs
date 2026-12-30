@@ -94,40 +94,18 @@ struct MemorySummaryOutput {
     skip_reason: Option<String>,
 }
 
-pub async fn load_relevant_memory_notes(
-    pool: &PgPool,
-    config: &Config,
-    discussion_chat_id: i64,
-    source_channel_id: i64,
-    post_text: &str,
-) -> anyhow::Result<Vec<MemoryNote>> {
-    if !config.rag_enabled {
-        return Ok(Vec::new());
-    }
-
-    let started = std::time::Instant::now();
-    let embedding = match embed_rag_query(config, post_text).await {
-        Ok(embedding) => embedding,
-        Err(err) => {
-            tracing::warn!(%err, "RAG query embedding failed; continue without history");
-            return Ok(Vec::new());
-        }
-    };
-    let embedding = pgvector_literal(&embedding)?;
-    let rows = sqlx::query_as::<
-        _,
-        (
-            i32,
-            String,
-            Vec<String>,
-            Option<String>,
-            Option<String>,
-            f64,
-            f64,
-            f64,
-        ),
-    >(
-        r#"
+// Shared by the actual PostgreSQL reader and the isolated differential fixture.
+type HistoryRankRow = (
+    i32,
+    String,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    f64,
+    f64,
+    f64,
+);
+const RELEVANT_HISTORY_SQL: &str = r#"
         with ranked as (
             select history.source_message_id,
                    history.summary,
@@ -160,17 +138,38 @@ pub async fn load_relevant_memory_notes(
         where similarity >= $6
         order by rank_score desc, source_message_id desc
         limit $7
-        "#,
-    )
-    .bind(&embedding)
-    .bind(&config.rag_embedding_model)
-    .bind(discussion_chat_id)
-    .bind(source_channel_id)
-    .bind(f64::from(config.rag_temporal_half_life_days))
-    .bind(f64::from(config.rag_min_similarity))
-    .bind(i64::try_from(config.rag_top_k).unwrap_or(i64::MAX))
-    .fetch_all(pool)
-    .await;
+        "#;
+
+pub async fn load_relevant_memory_notes(
+    pool: &PgPool,
+    config: &Config,
+    discussion_chat_id: i64,
+    source_channel_id: i64,
+    post_text: &str,
+) -> anyhow::Result<Vec<MemoryNote>> {
+    if !config.rag_enabled {
+        return Ok(Vec::new());
+    }
+
+    let started = std::time::Instant::now();
+    let embedding = match embed_rag_query(config, post_text).await {
+        Ok(embedding) => embedding,
+        Err(err) => {
+            tracing::warn!(%err, "RAG query embedding failed; continue without history");
+            return Ok(Vec::new());
+        }
+    };
+    let embedding = pgvector_literal(&embedding)?;
+    let rows = sqlx::query_as::<_, HistoryRankRow>(RELEVANT_HISTORY_SQL)
+        .bind(&embedding)
+        .bind(&config.rag_embedding_model)
+        .bind(discussion_chat_id)
+        .bind(source_channel_id)
+        .bind(f64::from(config.rag_temporal_half_life_days))
+        .bind(f64::from(config.rag_min_similarity))
+        .bind(i64::try_from(config.rag_top_k).unwrap_or(i64::MAX))
+        .fetch_all(pool)
+        .await;
     let rows = match rows {
         Ok(rows) => rows,
         Err(err) => {

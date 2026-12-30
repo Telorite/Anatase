@@ -1651,6 +1651,241 @@ models=["fixture"]
         }
         bag
     }
+
+    // Real PG16 + pgvector, dedicated disposable fixture only. This is a
+    // differential of the original query, not an independent serving gate.
+    #[tokio::test]
+    #[ignore = "requires fresh dedicated synthetic_history_rank PostgreSQL fixture"]
+    async fn native_history_relevant_notes_actual_pg_differential() {
+        use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
+        const MODEL: &str = "synthetic history rank differential";
+        let dsn = std::env::var("ANATASE_SYNTHETIC_HISTORY_RANK_PG_URL")
+            .expect("fresh dedicated PG16 fixture");
+        let parsed = url::Url::parse(&dsn).unwrap();
+        assert_eq!(parsed.scheme(), "postgres");
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.path(), "/synthetic_history_rank");
+        assert_eq!(parsed.username(), "postgres");
+        assert!(
+            parsed.password().is_none()
+                && parsed.port().is_some()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+        );
+        let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT current_database()::text")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            "synthetic_history_rank"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT marker FROM history_rank_fixture.provenance")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            "synthetic-history-rank-v1"
+        );
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT to_regclass('public.post_history_entries') IS NULL"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        );
+        crate::db::migrate(&pool).await.unwrap();
+
+        fn basis(x: f32, y: f32) -> Vec<f32> {
+            let mut v = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
+            v[0] = x;
+            v[1] = y;
+            v
+        }
+        let query = basis(1.0, 0.0);
+        let alternating = (0..EMBEDDINGGEMMA2_DIMENSIONS)
+            .map(|i| if i % 2 == 0 { 1.0_f32 } else { -1.0 })
+            .collect::<Vec<_>>();
+        let cancellation = (0..EMBEDDINGGEMMA2_DIMENSIONS)
+            .map(|i| match i % 4 {
+                0 => 10_000.0_f32,
+                1 => 10_000.0,
+                2 => 1.0,
+                _ => 1.000_1,
+            })
+            .collect::<Vec<_>>();
+        let (temp, db, clock) = fixture().await;
+        for id in 1..=12 {
+            pg_seed(&pool, CHAT, id, SUMMARY, None).await;
+            seed(&db, &clock, CHAT, id, SUMMARY, None).await;
+        }
+        let mut tx = pool.begin().await.unwrap();
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        // One exact transaction clock for both readers; no wall-time drift.
+        {
+            let c = db.connect().unwrap();
+            for (id, age, vector, model) in [
+                (1_i64, 0_i64, query.clone(), MODEL),
+                (2, -86_400, query.clone(), MODEL),
+                (3, 86_400, query.clone(), MODEL),
+                (4, 0, basis(0.8, 0.6), MODEL),
+                (5, 0, basis(0.799_999_95, 0.6), MODEL),
+                (6, 0, basis(0.800_000_1, 0.6), MODEL),
+                (7, 0, basis(0.0, 1.0), MODEL),
+                (8, 0, basis(-1.0, 0.0), MODEL),
+                (9, 0, cancellation, MODEL),
+                (10, 0, query.clone(), "other model"),
+                (12, 0, query.clone(), MODEL),
+            ] {
+                let created = now - chrono::Duration::seconds(age);
+                let text = pgvector_literal(&vector).unwrap();
+                assert_eq!(sqlx::query("UPDATE post_history_entries SET status='ready',summary=$1,entities=ARRAY['fixture']::text[],used_angle='angle',external_fact='fact',embedding_gemma2=$2::vector,embedding_gemma2_model=$3,created_at=$4 WHERE id=$5")
+                    .bind(SUMMARY).bind(&text).bind(model).bind(created).bind(id)
+                    .execute(&mut *tx).await.unwrap().rows_affected(), 1);
+                let timestamp = canonical_timestamp(created);
+                assert_eq!(c.execute("UPDATE post_history_entries SET status='ready',summary=?1,entities='[\"fixture\"]',used_angle='angle',external_fact='fact',embedding_gemma2=?2,embedding_gemma2_model=?3,created_at=?4 WHERE id=?5",(SUMMARY,text.as_str(),model,timestamp.as_str(),id)).await.unwrap(), 1);
+            }
+            // Same admitted discussion, unrelated source remains excluded.
+            assert_eq!(
+                sqlx::query("UPDATE post_comment_jobs SET source_channel_id=$1 WHERE id=12")
+                    .bind(CHANNEL - 1)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+            assert_eq!(
+                sqlx::query("UPDATE post_history_entries SET source_channel_id=$1 WHERE id=12")
+                    .bind(CHANNEL - 1)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+            assert_eq!(
+                c.execute(
+                    "UPDATE post_comment_jobs SET source_channel_id=?1 WHERE id=12",
+                    (CHANNEL - 1,),
+                )
+                .await
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                c.execute(
+                    "UPDATE post_history_entries SET source_channel_id=?1 WHERE id=12",
+                    (CHANNEL - 1,),
+                )
+                .await
+                .unwrap(),
+                1
+            );
+        }
+        let repo =
+            TursoHistoryRepository::from_database_with_clock(db.clone(), CHAT, 0, 0, move || now)
+                .await
+                .unwrap();
+        let native_before = bag_native(&db).await;
+        let mut cases = 0;
+        for (query_id, vector) in [("basis", query), ("cancellation", alternating)] {
+            let text = pgvector_literal(&vector).unwrap();
+            for minimum in [-1.0_f64, 0.0, 0.799_999_9, 0.8, 0.800_000_1, 1.0] {
+                for limit in [1_usize, 3, 20] {
+                    let actual: Vec<HistoryRankRow> = sqlx::query_as(RELEVANT_HISTORY_SQL)
+                        .bind(&text)
+                        .bind(MODEL)
+                        .bind(CHAT)
+                        .bind(CHANNEL)
+                        .bind(1.0_f64)
+                        .bind(minimum)
+                        .bind(i64::try_from(limit).unwrap())
+                        .fetch_all(&mut *tx)
+                        .await
+                        .unwrap();
+                    let native = repo
+                        .relevant_notes(CHANNEL, MODEL, &vector, 1.0, minimum, limit)
+                        .await
+                        .unwrap();
+                    let context = format!("query={query_id} threshold={minimum} limit={limit}");
+                    // Independent fixture facts: nine ready same-model rows on
+                    // this source, for either valid query at the inclusive
+                    // lower bound. On the basis query the three unit vectors
+                    // rank before the others, with the future-clock tie by ID.
+                    if minimum == -1.0 && limit == 20 {
+                        let mut members = actual.iter().map(|row| row.0).collect::<Vec<_>>();
+                        members.sort_unstable();
+                        assert_eq!(members, (1..=9).collect::<Vec<_>>(), "{context}");
+                        if query_id == "basis" {
+                            assert_eq!(
+                                actual[..3].iter().map(|row| row.0).collect::<Vec<_>>(),
+                                [2, 1, 3],
+                                "{context}"
+                            );
+                        }
+                    }
+                    if query_id == "basis" && minimum == 1.0 && limit == 20 {
+                        assert_eq!(
+                            actual.iter().map(|row| row.0).collect::<Vec<_>>(),
+                            [2, 1, 3],
+                            "{context}"
+                        );
+                    }
+                    // Membership and ordering are exact, even near boundaries;
+                    // a numeric tolerance may not pardon a different result set.
+                    assert_eq!(
+                        actual.iter().map(|row| row.0).collect::<Vec<_>>(),
+                        native
+                            .iter()
+                            .map(|row| row.source_message_id)
+                            .collect::<Vec<_>>(),
+                        "{context}"
+                    );
+                    assert!(
+                        native
+                            .iter()
+                            .all(|n| !matches!(n.source_message_id, 10 | 11 | 12)),
+                        "{context}"
+                    );
+                    for ((_, summary, entities, angle, fact, similarity, temporal, rank), note) in
+                        actual.iter().zip(native)
+                    {
+                        assert_eq!(
+                            (
+                                &note.summary,
+                                &note.entities,
+                                &note.used_angle,
+                                &note.external_fact
+                            ),
+                            (summary, entities, angle, fact),
+                            "{context}"
+                        );
+                        // Display-only tolerance; IDs and inclusion above must agree.
+                        assert!((similarity - note.similarity).abs() <= 2e-6, "{context}");
+                        assert!(
+                            (temporal - note.temporal_coefficient).abs() <= 1e-12,
+                            "{context}"
+                        );
+                        assert!((rank - note.rank_score).abs() <= 2e-6, "{context}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 36);
+        assert_eq!(bag_native(&db).await, native_before);
+        tx.rollback().await.unwrap();
+        drop(repo);
+        drop(db);
+        drop(temp);
+        pool.close().await;
+    }
+
     async fn pg_parity() {
         let _lock = KEY_LOCK.lock().await;
         let _key = Key::new();
