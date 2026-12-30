@@ -623,21 +623,6 @@ jobs:
               python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
           done
 
-      - name: Compare native history ranking with actual disposable PostgreSQL
-        env:
-          PGPORT: ${{ job.services.postgres.ports[5432] }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$PGPORT" =~ ^[0-9]+$ ]]
-          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_history_rank'
-          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d synthetic_history_rank -v ON_ERROR_STOP=1 \
-            -c "CREATE SCHEMA history_rank_fixture; CREATE TABLE history_rank_fixture.provenance(marker text primary key); INSERT INTO history_rank_fixture.provenance VALUES('synthetic-history-rank-v1')"
-          name=features::memory::service::native_history::tests::native_history_relevant_notes_actual_pg_differential
-          ANATASE_SYNTHETIC_HISTORY_RANK_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_history_rank" \
-            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
-            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
-
       - name: Exercise URL evidence reader on the exact dense native79 copy
         shell: bash
         run: |
@@ -660,6 +645,46 @@ jobs:
 
       - name: Run Clippy on the combined rules profile
         run: cargo clippy --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets -- -D warnings
+
+      - name: Exercise exact pgvector distance rounding on native history
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=features::memory::service::native_history::tests::native_history_cosine_preserves_pg_distance_rounding
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+
+      - name: Compare native history ranking with actual disposable PostgreSQL
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          # Diagnostic provenance only: never substitute it for the strict
+          # actual differential; do not dump service environment variables.
+          if [[ "$PG_CONTAINER" =~ ^[0-9a-f]{12,64}$ ]]; then
+            if image="$(docker inspect --type container --format '{{.Image}}' "$PG_CONTAINER")"; then
+              docker image inspect --format 'history-rank image={{.Id}} digests={{json .RepoDigests}} arch={{.Architecture}} os={{.Os}}' "$image" || echo 'history-rank image provenance unavailable'
+            else
+              echo 'history-rank image provenance unavailable'
+            fi
+            docker exec "$PG_CONTAINER" sh -c 'sha256sum /usr/lib/postgresql/16/lib/vector.so && uname -m' || echo 'history-rank extension binary provenance unavailable'
+          else
+            echo 'history-rank container provenance unavailable'
+          fi
+          echo "history-rank runner arch=$(uname -m)"
+          if [[ -r /proc/cpuinfo ]]; then
+            awk '/^flags[[:space:]]*:/ { for(i=1;i<=NF;i++) if($i ~ /^(fma|avx|avx2|avx512f|sse2)$/) print "history-rank numeric cpu flag=" $i; exit }' /proc/cpuinfo || echo 'history-rank cpu flags unavailable'
+          fi
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_history_rank'
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d synthetic_history_rank -v ON_ERROR_STOP=1 \
+            -c "CREATE SCHEMA history_rank_fixture; CREATE TABLE history_rank_fixture.provenance(marker text primary key); INSERT INTO history_rank_fixture.provenance VALUES('synthetic-history-rank-v1')"
+          name=features::memory::service::native_history::tests::native_history_relevant_notes_actual_pg_differential
+          ANATASE_SYNTHETIC_HISTORY_RANK_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_history_rank" \
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact --show-output
 
   # Keep the existing required "rust" check name; a skipped or cancelled
   # lane must not be reported as a successful aggregate.

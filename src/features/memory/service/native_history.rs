@@ -643,7 +643,12 @@ fn history_rank_cosine(a: &[f32], b: &[f32]) -> anyhow::Result<f64> {
         dot.is_finite() && aa.is_finite() && bb.is_finite() && aa > 0.0 && bb > 0.0,
         "native history cosine has invalid accumulation"
     );
-    Ok((f64::from(dot) / (f64::from(aa) * f64::from(bb)).sqrt()).clamp(-1.0, 1.0))
+    let cosine = (f64::from(dot) / (f64::from(aa) * f64::from(bb)).sqrt()).clamp(-1.0, 1.0);
+    // The existing PG query reads 1 - cosine_distance(), not the raw
+    // cosine. Preserve both IEEE-754 subtraction roundings. The scalar
+    // reduction itself is still not an exact portable pgvector profile.
+    let distance = 1.0 - cosine;
+    Ok(1.0 - distance)
 }
 
 fn parse_time(v: &str) -> anyhow::Result<DateTime<Utc>> {
@@ -888,6 +893,25 @@ models=["fixture"]
             .await
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn native_history_cosine_preserves_pg_distance_rounding() {
+        use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
+        let mut query = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
+        query[0] = 1.0;
+        // A single tiny nonzero dot term with unit norms has no reduction
+        // order ambiguity. pgvector's returned distance rounds to 1.0.
+        // The existing SQL subtraction consequently returns exact zero.
+        for tiny in [-1e-20_f32, 1e-20_f32] {
+            let mut candidate = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
+            candidate[0] = tiny;
+            candidate[1] = 1.0;
+            assert_eq!(history_rank_cosine(&query, &candidate).unwrap(), 0.0);
+        }
+        let opposite: Vec<_> = query.iter().map(|value| -*value).collect();
+        assert_eq!(history_rank_cosine(&query, &query).unwrap(), 1.0);
+        assert_eq!(history_rank_cosine(&query, &opposite).unwrap(), -1.0);
     }
 
     #[tokio::test]
@@ -1696,6 +1720,17 @@ models=["fixture"]
             .unwrap()
         );
         crate::db::migrate(&pool).await.unwrap();
+        // The numeric fingerprint describes only this disposable PostgreSQL
+        // image/extension and this Rust test binary, not a production profile.
+        let (pg_version, vector_version): (String, String) =
+            sqlx::query_as("SELECT version(),extversion FROM pg_extension WHERE extname='vector'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        println!(
+            "HISTORY_RANK_NUMERIC_PROFILE pg={pg_version:?} vector={vector_version:?} rust_arch={}",
+            std::env::consts::ARCH
+        );
 
         fn basis(x: f32, y: f32) -> Vec<f32> {
             let mut v = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
@@ -1818,6 +1853,28 @@ models=["fixture"]
                     // lower bound. On the basis query the three unit vectors
                     // rank before the others, with the future-clock tie by ID.
                     if minimum == -1.0 && limit == 20 {
+                        // Use the already observed unfiltered full result.
+                        // Bit fingerprints preserve tiny signed differences
+                        // without changing the exact assertions below.
+                        for row in &actual {
+                            println!(
+                                "HISTORY_RANK_SCORE backend=pg query={query_id} id={} similarity_bits={:016x} temporal_bits={:016x} rank_bits={:016x}",
+                                row.0,
+                                row.5.to_bits(),
+                                row.6.to_bits(),
+                                row.7.to_bits()
+                            );
+                        }
+                        for row in &native {
+                            println!(
+                                "HISTORY_RANK_SCORE backend=native query={query_id} id={} similarity_bits={:016x} temporal_bits={:016x} rank_bits={:016x}",
+                                row.source_message_id,
+                                row.similarity.to_bits(),
+                                row.temporal_coefficient.to_bits(),
+                                row.rank_score.to_bits()
+                            );
+                        }
+
                         let mut members = actual.iter().map(|row| row.0).collect::<Vec<_>>();
                         members.sort_unstable();
                         assert_eq!(members, (1..=9).collect::<Vec<_>>(), "{context}");
