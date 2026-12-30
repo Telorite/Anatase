@@ -383,7 +383,7 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: pgvector/pgvector:0.8.2-pg16-bookworm
+        image: pgvector/pgvector@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
         env:
           POSTGRES_DB: anatase_rules_synthetic
           POSTGRES_USER: postgres
@@ -671,7 +671,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in features::memory::service::native_history::tests::native_history_cosine_preserves_pg_distance_rounding features::memory::service::native_history::tests::native_history_ordered_f64_reference_boundaries; do
+          for name in features::memory::service::native_history::tests::native_history_cosine_preserves_pg_distance_rounding features::memory::service::native_history::tests::native_history_ordered_f64_reference_boundaries features::memory::service::native_history::tests::native_history_pinned_pgvector_fma_profile_exact_bits; do
             QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
               python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
           done
@@ -701,10 +701,24 @@ jobs:
           if [[ -r /proc/cpuinfo ]]; then
             awk '/^flags[[:space:]]*:/ { for(i=1;i<=NF;i++) if($i ~ /^(fma|avx|avx2|avx512f|sse2)$/) print "history-rank numeric cpu flag=" $i; exit }' /proc/cpuinfo || echo 'history-rank cpu flags unavailable'
           fi
+          # Scope-specific numeric qualification: require the actual image,
+          # extension bytes and PG container CPU profile before the test can
+          # select alternative arithmetic. Never use these as owner evidence.
+          [[ "$PG_CONTAINER" =~ ^[0-9a-f]{12,64}$ ]]
+          rank_image="$(docker inspect --type container --format '{{.Image}}' "$PG_CONTAINER")"
+          rank_digest=sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$rank_image" | grep -Fx -e "pgvector/pgvector@$rank_digest" -e "docker.io/pgvector/pgvector@$rank_digest"
+          rank_vector_sha="$(docker exec "$PG_CONTAINER" sha256sum /usr/lib/postgresql/16/lib/vector.so | awk '{print $1}')"
+          [[ "$rank_vector_sha" == 45ca564ea2edd74995be69b775c3355b2b6c461d5fdba7af9b827faf6dd479a2 ]]
+          rank_arch="$(docker exec "$PG_CONTAINER" uname -m)"
+          [[ "$rank_arch" == x86_64 ]]
+          docker exec "$PG_CONTAINER" awk '/^flags[[:space:]]*:/ { for(i=1;i<=NF;i++) { if($i=="fma") f=1; if($i=="avx") a=1 }; exit !(f&&a) } END { if(!(f&&a)) exit 1 }' /proc/cpuinfo
           psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_history_rank'
           psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d synthetic_history_rank -v ON_ERROR_STOP=1 \
             -c "CREATE SCHEMA history_rank_fixture; CREATE TABLE history_rank_fixture.provenance(marker text primary key); INSERT INTO history_rank_fixture.provenance VALUES('synthetic-history-rank-v1')"
           name=features::memory::service::native_history::tests::native_history_relevant_notes_actual_pg_differential
+          ANATASE_SYNTHETIC_HISTORY_RANK_IMAGE_DIGEST="$rank_digest" ANATASE_SYNTHETIC_HISTORY_RANK_VECTOR_SHA256="$rank_vector_sha" \
+            ANATASE_SYNTHETIC_HISTORY_RANK_PG_ARCH="$rank_arch" ANATASE_SYNTHETIC_HISTORY_RANK_PG_FMA=fma+avx \
           ANATASE_SYNTHETIC_HISTORY_RANK_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_history_rank" \
             QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact --show-output

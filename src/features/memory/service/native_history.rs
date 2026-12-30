@@ -62,6 +62,26 @@ fn objects() -> anyhow::Result<Vec<Object>> {
     Ok(result)
 }
 
+// These are arithmetic choices only, never storage or serving authority.
+// This module is compiled only in the existing staged test configuration.
+#[derive(Clone, Copy)]
+enum HistoryRankArithmetic {
+    Scalar,
+    // Qualified only for the specific synthetic PG image/extension and x86
+    // FMA clone, with all independent probe bits checked before selection.
+    PinnedPgvector082X86Fma,
+}
+
+struct HistoryRankRequest<'a> {
+    source_channel_id: i64,
+    model: &'a str,
+    query: &'a [f32],
+    half_life_days: f64,
+    min_similarity: f64,
+    top_k: usize,
+    arithmetic: HistoryRankArithmetic,
+}
+
 pub(crate) struct TursoHistoryRepository {
     db: turso::Database,
     scope_chat: i64,
@@ -360,6 +380,31 @@ impl TursoHistoryRepository {
         min_similarity: f64,
         top_k: usize,
     ) -> anyhow::Result<Vec<MemoryNote>> {
+        self.relevant_notes_with_arithmetic(HistoryRankRequest {
+            source_channel_id,
+            model,
+            query,
+            half_life_days,
+            min_similarity,
+            top_k,
+            arithmetic: HistoryRankArithmetic::Scalar,
+        })
+        .await
+    }
+
+    async fn relevant_notes_with_arithmetic(
+        &self,
+        request: HistoryRankRequest<'_>,
+    ) -> anyhow::Result<Vec<MemoryNote>> {
+        let HistoryRankRequest {
+            source_channel_id,
+            model,
+            query,
+            half_life_days,
+            min_similarity,
+            top_k,
+            arithmetic,
+        } = request;
         ensure!(
             !model.is_empty()
                 && half_life_days.is_finite()
@@ -387,7 +432,7 @@ impl TursoHistoryRepository {
         let mut rows=tx.query("SELECT h.source_message_id,h.summary,h.entities,h.used_angle,h.external_fact,h.embedding_gemma2,h.created_at FROM post_history_entries h JOIN post_comment_jobs j ON j.id=h.post_comment_job_id WHERE j.discussion_chat_id=?1 AND j.source_channel_id=?2 AND h.source_channel_id=?2 AND h.status='ready' AND h.embedding_gemma2 IS NOT NULL AND h.embedding_gemma2_model=?3",(self.scope_chat,source_channel_id,model)).await?;
         while let Some(row) = rows.next().await? {
             let embedding = history_rank_vector(&row.get::<String>(5)?)?;
-            let similarity = history_rank_cosine(query, &embedding)?;
+            let similarity = history_rank_cosine_with_arithmetic(query, &embedding, arithmetic)?;
             if similarity < min_similarity {
                 continue;
             }
@@ -629,16 +674,58 @@ fn history_rank_vector(text: &str) -> anyhow::Result<Vec<f32>> {
 }
 
 fn history_rank_cosine(a: &[f32], b: &[f32]) -> anyhow::Result<f64> {
+    history_rank_cosine_with_arithmetic(a, b, HistoryRankArithmetic::Scalar)
+}
+
+// Mirroring the actual qualified vector.so's .fma clone, only for 512
+// dimensions (no tail). Three eight-lane fused accumulations and the
+// observed high-half-first 8 -> 4 -> 2 -> 1 horizontal reduction.
+// Explicit mul_add defines the fused arithmetic regardless of the native
+// CPU. This is NOT a generic pgvector or cross-platform profile claim.
+fn history_rank_fma8(a: &[f32], b: &[f32]) -> anyhow::Result<(f32, f32, f32)> {
+    use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
+    ensure!(
+        a.len() == EMBEDDINGGEMMA2_DIMENSIONS && b.len() == EMBEDDINGGEMMA2_DIMENSIONS,
+        "pinned native history profile requires exact 512 components"
+    );
+    let (mut dot, mut aa, mut bb) = ([0.0_f32; 8], [0.0_f32; 8], [0.0_f32; 8]);
+    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+        let lane = i % 8;
+        dot[lane] = x.mul_add(y, dot[lane]);
+        aa[lane] = x.mul_add(x, aa[lane]);
+        bb[lane] = y.mul_add(y, bb[lane]);
+    }
+    fn reduce(lanes: [f32; 8]) -> f32 {
+        let a = lanes[0] + lanes[4];
+        let b = lanes[1] + lanes[5];
+        let c = lanes[2] + lanes[6];
+        let d = lanes[3] + lanes[7];
+        (a + c) + (b + d)
+    }
+    Ok((reduce(dot), reduce(aa), reduce(bb)))
+}
+
+fn history_rank_cosine_with_arithmetic(
+    a: &[f32],
+    b: &[f32],
+    arithmetic: HistoryRankArithmetic,
+) -> anyhow::Result<f64> {
     ensure!(
         a.len() == b.len(),
         "native history vector dimension mismatch"
     );
-    let (mut dot, mut aa, mut bb) = (0.0_f32, 0.0_f32, 0.0_f32);
-    for (&x, &y) in a.iter().zip(b) {
-        dot += x * y;
-        aa += x * x;
-        bb += y * y;
-    }
+    let (dot, aa, bb) = match arithmetic {
+        HistoryRankArithmetic::Scalar => {
+            let (mut dot, mut aa, mut bb) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for (&x, &y) in a.iter().zip(b) {
+                dot += x * y;
+                aa += x * x;
+                bb += y * y;
+            }
+            (dot, aa, bb)
+        }
+        HistoryRankArithmetic::PinnedPgvector082X86Fma => history_rank_fma8(a, b)?,
+    };
     ensure!(
         dot.is_finite() && aa.is_finite() && bb.is_finite() && aa > 0.0 && bb > 0.0,
         "native history cosine has invalid accumulation"
@@ -912,6 +999,82 @@ models=["fixture"]
         let opposite: Vec<_> = query.iter().map(|value| -*value).collect();
         assert_eq!(history_rank_cosine(&query, &query).unwrap(), 1.0);
         assert_eq!(history_rank_cosine(&query, &opposite).unwrap(), -1.0);
+    }
+
+    // Pre-authored exact bits from independent dyadic f32 FMA simulation,
+    // also observed in four actual disposable PG probes on the exact image.
+    const HISTORY_FMA_PROBES: [(u32, u32, u64); 4] = [
+        (1, 2, 0xbf9c00a03741af80),
+        (3, 4, 0xbf946f53c076cb00),
+        (7, 11, 0xbf98cd7398d85100),
+        (17, 99, 0xbf9ac7f034c6d440),
+    ];
+    fn history_profile_vector(mut state: u32) -> Vec<f32> {
+        use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
+        (0..EMBEDDINGGEMMA2_DIMENSIONS)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (i32::try_from(state >> 8).unwrap() - 8_388_608) as f32 / 8_388_608.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_history_pinned_pgvector_fma_profile_exact_bits() {
+        use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
+        let arithmetic = HistoryRankArithmetic::PinnedPgvector082X86Fma;
+        for (a, b, expected) in HISTORY_FMA_PROBES {
+            let a = history_profile_vector(a);
+            let b = history_profile_vector(b);
+            assert_eq!(
+                history_rank_cosine_with_arithmetic(&a, &b, arithmetic)
+                    .unwrap()
+                    .to_bits(),
+                expected
+            );
+        }
+        // Independent legacy boundary: the previous scalar score is negative
+        // and excludes this row at zero; the observed pinned PG profile is 0.
+        let alternating = (0..EMBEDDINGGEMMA2_DIMENSIONS)
+            .map(|i| if i % 2 == 0 { 1.0_f32 } else { -1.0 })
+            .collect::<Vec<_>>();
+        let cancellation = (0..EMBEDDINGGEMMA2_DIMENSIONS)
+            .map(|i| [10_000.0_f32, 10_000.0, 1.0, 1.000_1][i % 4])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            history_rank_cosine(&alternating, &cancellation)
+                .unwrap()
+                .to_bits(),
+            0xbdbe600000000000
+        );
+        assert_eq!(
+            history_rank_cosine_with_arithmetic(&alternating, &cancellation, arithmetic)
+                .unwrap()
+                .to_bits(),
+            0
+        );
+        let mut basis = vec![0.0_f32; EMBEDDINGGEMMA2_DIMENSIONS];
+        basis[0] = 1.0;
+        assert_eq!(
+            history_rank_cosine(&basis, &cancellation)
+                .unwrap()
+                .to_bits(),
+            0x3fb00001172c5e08
+        );
+        assert_eq!(
+            history_rank_cosine_with_arithmetic(&basis, &cancellation, arithmetic)
+                .unwrap()
+                .to_bits(),
+            0x3fb000006b5fcea0
+        );
+        // Keep the existing unsupported accumulation behavior, not a
+        // fabricated finite score, in the alternative arithmetic too.
+        for value in [0.0_f32, 1e-30, 1e30, f32::NAN, f32::INFINITY] {
+            let mut invalid = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
+            invalid[0] = value;
+            assert!(history_rank_cosine_with_arithmetic(&basis, &invalid, arithmetic).is_err());
+        }
+        assert!(history_rank_cosine_with_arithmetic(&[1.0], &[1.0], arithmetic).is_err());
     }
 
     #[test]
@@ -1826,6 +1989,52 @@ models=["fixture"]
             v
         }
         let query = basis(1.0, 0.0);
+        // The isolated CI step derives these from its actual disposable
+        // container, not from the native computer's CPU. This metadata is
+        // not an owner receipt. Verify live synthetic score fingerprints
+        // too: neither a tag nor a declared architecture is sufficient.
+        assert_eq!(
+            std::env::var("ANATASE_SYNTHETIC_HISTORY_RANK_IMAGE_DIGEST").unwrap(),
+            "sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc"
+        );
+        assert_eq!(
+            std::env::var("ANATASE_SYNTHETIC_HISTORY_RANK_VECTOR_SHA256").unwrap(),
+            "45ca564ea2edd74995be69b775c3355b2b6c461d5fdba7af9b827faf6dd479a2"
+        );
+        assert_eq!(
+            std::env::var("ANATASE_SYNTHETIC_HISTORY_RANK_PG_ARCH").unwrap(),
+            "x86_64"
+        );
+        assert_eq!(
+            std::env::var("ANATASE_SYNTHETIC_HISTORY_RANK_PG_FMA").unwrap(),
+            "fma+avx"
+        );
+        assert_eq!(vector_version, "0.8.2");
+        assert!(
+            pg_version.starts_with("PostgreSQL 16.14 (Debian 16.14-1.pgdg12+1)")
+                && pg_version.contains("x86_64-pc-linux-gnu")
+        );
+        for (a_seed, b_seed, expected) in HISTORY_FMA_PROBES {
+            let a = pgvector_literal(&history_profile_vector(a_seed)).unwrap();
+            let b = pgvector_literal(&history_profile_vector(b_seed)).unwrap();
+            let actual: f64 = sqlx::query_scalar("SELECT 1.0 - ($1::vector <=> $2::vector)")
+                .bind(a)
+                .bind(b)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                actual.to_bits(),
+                expected,
+                "pinned synthetic PG probe {a_seed}/{b_seed}"
+            );
+            println!(
+                "HISTORY_RANK_PINNED_PROFILE_PROBE seeds={a_seed},{b_seed} bits={:016x}",
+                actual.to_bits()
+            );
+        }
+        let arithmetic = HistoryRankArithmetic::PinnedPgvector082X86Fma;
+
         // Exact finite inputs, distinct from malformed stored data. Observe
         // the original PG arithmetic before the strict membership checks;
         // do not guess what its compiled float32 range behavior is.
@@ -1971,7 +2180,15 @@ models=["fixture"]
                         .await
                         .unwrap();
                     let native = repo
-                        .relevant_notes(CHANNEL, MODEL, &vector, 1.0, minimum, limit)
+                        .relevant_notes_with_arithmetic(HistoryRankRequest {
+                            source_channel_id: CHANNEL,
+                            model: MODEL,
+                            query: &vector,
+                            half_life_days: 1.0,
+                            min_similarity: minimum,
+                            top_k: limit,
+                            arithmetic,
+                        })
                         .await
                         .unwrap();
                     let context = format!("query={query_id} threshold={minimum} limit={limit}");
