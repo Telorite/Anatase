@@ -516,6 +516,7 @@ jobs:
               "features::rules::tests::imported_native79_rules_storage_lifecycle_preserves_source_clocks",
               "features::rules::tests::imported_native79_rules_reaction_and_flood_deletions",
               "features::rules::tests::imported_native79_generic_inbox_refuses_before_mutation",
+              "features::rules::tests::synthetic_future_receipt_immutable_guard_preserves_lifecycle",
               "features::rules::tests::scripts::imported_native79_atomic_receipt_pin_and_rule_recovery",
               "features::rules::tests::sqlite_complete_and_legacy_clock_contract",
               "features::rules::tests::turso_complete_and_legacy_clock_contract",

@@ -56,3 +56,16 @@ existing Cursed source-owner constructor. This checks that prerequisite only;
 it does not exercise owner admission, rule-pin transaction through an owner,
 or the commit-to-local-offset boundary on Rules79. Neither old nor new
 read-only storage evidence authorizes serving.
+
+Both reverse tests additionally extend only their private after-image copies
+with three independently authored storage rows: one v1 receipt with a pinned
+running rule at revision 101 (archive done), one explicit authoritative-disabled
+receipt without rule progress, and the matching progress row for the former.
+The original compressed images and hashes are unchanged. Full typed parity
+therefore covers 16 to 29 rows for normal recovery and 16 to 19 for the deletion
+witness. The existing PostgreSQL immutability trigger must reject a receive-clock
+rewrite of the synthetic v1 row. Capture checks require exactly 16 or 7 changes,
+respectively, in one committed transaction, with every typed OLD/NEW image and
+SQL-NULL bitmap matching the independent row model; rollback and repeat refusal
+leave the capture journal unchanged. These symbolic storage rows do not grant
+owner admission, effect permission, or a polling/ACK capability.

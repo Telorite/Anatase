@@ -161,6 +161,265 @@ async fn capture_shapes(
         .collect())
 }
 
+// These are symbolic storage facts, not an owner receipt or an ACK. Keep
+// both independently pinned historical images unchanged. Extend only their
+// private native after-copy, and compare the actual readback against a
+// separately authored typed model before attempting either reverse mode.
+const PINNED_PAYLOAD: &str = r#"{"message":{"chat":{"id":-22,"type":"group"},"date":1767323045,"message_id":242,"text":"synthetic 🙂"},"update_id":124}"#;
+const DISABLED_PAYLOAD: &str = r#"{"message":{"chat":{"id":-22,"type":"group"},"date":1767323046,"message_id":243,"text":"synthetic disabled"},"update_id":125}"#;
+const PINNED_RECEIVED: &str = "2026-01-02 03:04:05.123456+00:00";
+const DISABLED_RECEIVED: &str = "2026-01-02 03:04:06.654321+00:00";
+const ARCHIVE_DONE: &str = "2026-01-02 03:04:07.001234+00:00";
+
+fn receipt_fixture_rows() -> Vec<(&'static str, Row)> {
+    let integer = LogicalValue::Int;
+    let text = |s: &str| LogicalValue::Text(s.to_owned());
+    let receipt = |pinned| {
+        Row::from([
+            ("bot_id".into(), integer(11)),
+            ("update_id".into(), integer(if pinned { 124 } else { 125 })),
+            ("kind".into(), text("message")),
+            (
+                "payload".into(),
+                text(if pinned {
+                    PINNED_PAYLOAD
+                } else {
+                    DISABLED_PAYLOAD
+                }),
+            ),
+            (
+                "status".into(),
+                text(if pinned { "done" } else { "pending" }),
+            ),
+            ("attempts".into(), integer(if pinned { 1 } else { 0 })),
+            ("last_error".into(), LogicalValue::Null),
+            (
+                "received_at".into(),
+                text(if pinned {
+                    PINNED_RECEIVED
+                } else {
+                    DISABLED_RECEIVED
+                }),
+            ),
+            (
+                "processed_at".into(),
+                if pinned {
+                    text(ARCHIVE_DONE)
+                } else {
+                    LogicalValue::Null
+                },
+            ),
+            ("admission_version".into(), integer(1)),
+            (
+                "source_lineage_id".into(),
+                text("synthetic-reverse79-receipts"),
+            ),
+            ("source_epoch".into(), integer(7)),
+            ("admitted_owner_generation".into(), integer(11)),
+            ("admitted_chat_id".into(), integer(-22)),
+            (
+                "rule_disposition".into(),
+                text(if pinned {
+                    "pinned"
+                } else {
+                    "authoritative_disabled"
+                }),
+            ),
+            (
+                "admitted_rule_revision_id".into(),
+                if pinned {
+                    integer(101)
+                } else {
+                    LogicalValue::Null
+                },
+            ),
+            (
+                "rule_disposition_reason".into(),
+                if pinned {
+                    LogicalValue::Null
+                } else {
+                    text("rules_disabled")
+                },
+            ),
+        ])
+    };
+    vec![
+        ("telegram_update_inbox", receipt(true)),
+        ("telegram_update_inbox", receipt(false)),
+        (
+            "rule_event_progress",
+            Row::from([
+                ("bot_id".into(), integer(11)),
+                ("chat_id".into(), integer(-22)),
+                ("event_id".into(), text("124")),
+                ("revision_id".into(), integer(101)),
+                ("stopped_by_rule_id".into(), LogicalValue::Null),
+                ("status".into(), text("running")),
+                ("updated_at".into(), text(PINNED_RECEIVED)),
+            ]),
+        ),
+    ]
+}
+
+fn add_receipt_model(schemas: &[TableSchema], target: &mut Tables) -> Result<()> {
+    for (name, row) in receipt_fixture_rows() {
+        let t = schemas
+            .iter()
+            .find(|t| t.name == name)
+            .context("receipt fixture table absent")?;
+        let key = t.pk_json(&row)?;
+        ensure!(
+            target
+                .get_mut(name)
+                .context("receipt fixture table absent")?
+                .insert(key, row)
+                .is_none(),
+            "receipt fixture collision"
+        );
+    }
+    Ok(())
+}
+
+async fn insert_receipt_fixture(conn: &Connection) -> Result<()> {
+    // Use real native INSERTs (no mock normalizer) into a private copy. The
+    // existing rule revision is 101; the disabled receipt deliberately has
+    // no matching rule progress. Archive `done` is not rule completion.
+    let sql = "INSERT INTO telegram_update_inbox(bot_id,update_id,kind,payload,status,attempts,received_at,processed_at,admission_version,source_lineage_id,source_epoch,admitted_owner_generation,admitted_chat_id,rule_disposition,admitted_rule_revision_id,rule_disposition_reason) VALUES(11,?, 'message', ?, ?, ?, ?, ?, 1, 'synthetic-reverse79-receipts',7,11,-22,?,?,?)";
+    ensure!(
+        conn.execute(
+            sql,
+            turso::params![
+                124i64,
+                PINNED_PAYLOAD,
+                "done",
+                1i64,
+                PINNED_RECEIVED,
+                Some(ARCHIVE_DONE),
+                "pinned",
+                Some(101i64),
+                None::<&str>
+            ]
+        )
+        .await?
+            == 1,
+        "pinned synthetic receipt insert"
+    );
+    ensure!(
+        conn.execute(
+            sql,
+            turso::params![
+                125i64,
+                DISABLED_PAYLOAD,
+                "pending",
+                0i64,
+                DISABLED_RECEIVED,
+                None::<&str>,
+                "authoritative_disabled",
+                None::<i64>,
+                Some("rules_disabled")
+            ]
+        )
+        .await?
+            == 1,
+        "disabled synthetic receipt insert"
+    );
+    ensure!(conn.execute("INSERT INTO rule_event_progress(bot_id,chat_id,event_id,revision_id,status,updated_at) VALUES(11,-22,'124',101,'running',?)", (PINNED_RECEIVED,)).await? == 1, "synthetic pinned progress insert");
+    Ok(())
+}
+
+// A final row snapshot alone can miss a skipped/duplicated/reverted journal
+// operation. Compare each committed OLD/NEW capture image to the exact
+// frozen/expected model, including the explicit SQL-NULL column bitmap.
+type CaptureRows = BTreeMap<(String, String), (Option<Row>, Option<Row>)>;
+
+async fn require_capture_parity(
+    conn: &mut PgConnection,
+    schemas: &[TableSchema],
+    names: &[String],
+    cursor: i64,
+    before: &Tables,
+    after: &Tables,
+) -> Result<Vec<pg::RawChange>> {
+    let mut desired = CaptureRows::new();
+    for t in schemas {
+        let old = &before[&t.name];
+        let new = &after[&t.name];
+        for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+            if old.get(key) != new.get(key) {
+                desired.insert(
+                    (t.name.clone(), key.clone()),
+                    (old.get(key).cloned(), new.get(key).cloned()),
+                );
+            }
+        }
+    }
+    let changes = pg::fetch_changes_on(conn, "public", names, cursor, 100).await?;
+    ensure!(
+        changes.len() == desired.len() && !changes.is_empty(),
+        "capture number differs from exact row delta"
+    );
+    let mut last = cursor;
+    for c in &changes {
+        ensure!(
+            c.seq > last && c.txid == changes[0].txid,
+            "capture order or transaction split"
+        );
+        last = c.seq;
+        let t = schemas
+            .iter()
+            .find(|t| t.name == c.table)
+            .context("unexpected capture table")?;
+        let decode = |row: &Option<Json>| -> Result<Option<Row>> {
+            row.as_ref()
+                .map(|raw| {
+                    let typed = pg::row_from_json_object(t, raw)?;
+                    let marker = raw
+                        .get("__anatase_capture_v2_sql_nulls")
+                        .and_then(Json::as_array)
+                        .context("missing capture SQL NULL bitmap")?;
+                    let names = marker
+                        .iter()
+                        .map(|v| v.as_str().context("invalid SQL NULL bitmap"))
+                        .collect::<Result<BTreeSet<_>>>()?;
+                    let nulls = typed
+                        .iter()
+                        .filter(|(_, v)| **v == LogicalValue::Null)
+                        .map(|(k, _)| k.as_str())
+                        .collect::<BTreeSet<_>>();
+                    ensure!(names == nulls, "capture NULL bitmap differs from typed row");
+                    Ok(typed)
+                })
+                .transpose()
+        };
+        let old = decode(&c.old_row)?;
+        let new = decode(&c.new_row)?;
+        let operation = match (&old, &new) {
+            (None, Some(_)) => "insert",
+            (Some(_), None) => "delete",
+            (Some(a), Some(b)) => {
+                ensure!(
+                    t.pk_json(a)? == t.pk_json(b)?,
+                    "unexpected capture key rewrite"
+                );
+                "update"
+            }
+            _ => anyhow::bail!("empty capture operation"),
+        };
+        ensure!(c.operation == operation, "capture operation mismatch");
+        let key = t.pk_json(
+            old.as_ref()
+                .or(new.as_ref())
+                .context("capture row missing")?,
+        )?;
+        ensure!(
+            desired.remove(&(t.name.clone(), key)) == Some((old, new)),
+            "capture row-image mismatch"
+        );
+    }
+    ensure!(desired.is_empty(), "uncaptured reverse row delta");
+    Ok(changes)
+}
+
 async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
     let dir = Path::new(&std::env::var("ANATASE_SYNTHETIC_REVERSE79_DIR")?).canonicalize()?;
     ensure!(
@@ -244,7 +503,7 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
         false,
     )
     .await?;
-    let post = open_target(
+    let mut post = open_target(
         tmp.path().join("after.db").to_str().context("after path")?,
         false,
     )
@@ -281,12 +540,30 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
         before == frozen,
         "imported baseline differs from independently exported PostgreSQL"
     );
-    let (apply_after, apply_expected, expected) = if with_rule_deletes {
+    let (mut apply_after, mut apply_expected, mut expected) = if with_rule_deletes {
         deletion_fixture_expected(schemas, &frozen, &after)?
     } else {
         let expected = expected_after(&frozen, &before, &after)?;
         (after.clone(), expected.clone(), expected)
     };
+    for target in [&mut apply_after, &mut apply_expected, &mut expected] {
+        add_receipt_model(schemas, target)?;
+    }
+    let tx = post
+        .conn
+        .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+        .await?;
+    insert_receipt_fixture(&tx).await?;
+    tx.commit().await?;
+    let after = read_native(&post.conn, schemas).await?;
+    ensure!(
+        after == expected,
+        "receipt overlay differs from independently authored model"
+    );
+    ensure!(
+        catalogue(&post.conn).await? == before_catalogue,
+        "receipt overlay changed catalogue"
+    );
     let changed_tables: BTreeSet<&str> = before
         .iter()
         .filter(|(k, v)| after.get(*k) != Some(*v))
@@ -297,6 +574,8 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
             "rule_message_likes",
             "rule_flood_events",
             "rule_reaction_events",
+            "telegram_update_inbox",
+            "rule_event_progress",
         ])
     } else {
         BTreeSet::from([
@@ -307,6 +586,7 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
             "rule_timers",
             "rule_outbox",
             "rule_audit_log",
+            "telegram_update_inbox",
         ])
     };
     ensure!(
@@ -375,8 +655,8 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
                 "invalid synthetic socket path"
             );
             let url = format!(
-            "postgresql://postgres@localhost/synthetic_catalogue79?host={sock_str}&sslmode=disable"
-        );
+                "postgresql://postgres@localhost/synthetic_catalogue79?host={sock_str}&sslmode=disable"
+            );
             (
                 PgConnectOptions::new()
                     .socket(&sock)
@@ -426,12 +706,15 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
         // singleton (before any fixture INSERT). All other payload tables
         // must be empty; the independently exported singleton must match.
         let seedless = read_pg(&mut pg, schemas).await?;
-        ensure!(seedless.get("telegram_gemma2_claim_clock")
+        ensure!(
+            seedless.get("telegram_gemma2_claim_clock")
                 == frozen.get("telegram_gemma2_claim_clock")
-            && seedless["telegram_gemma2_claim_clock"].len() == 1
-            && seedless.iter().all(|(name, rows)|
-                name == "telegram_gemma2_claim_clock" || rows.is_empty()),
-            "synthetic seed requires the exact migration-created singleton and otherwise empty payload tables");
+                && seedless["telegram_gemma2_claim_clock"].len() == 1
+                && seedless
+                    .iter()
+                    .all(|(name, rows)| name == "telegram_gemma2_claim_clock" || rows.is_empty()),
+            "synthetic seed requires the exact migration-created singleton and otherwise empty payload tables"
+        );
 
         ensure!(
             pg::install_capture(&capture_url, "public", &names).await? == 79,
@@ -458,15 +741,11 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
         pg_floors(&mut pg, seq).await? == frozen_seq,
         "fallback allocator drift"
     );
-    let capture_before: i64 = if with_rule_deletes {
-        sqlx::query_scalar(
-            "SELECT coalesce(max(change_seq),0) FROM turso_migration_capture.change_log",
-        )
-        .fetch_one(&mut pg)
-        .await?
-    } else {
-        0
-    };
+    let capture_before: i64 = sqlx::query_scalar(
+        "SELECT coalesce(max(change_seq),0) FROM turso_migration_capture.change_log",
+    )
+    .fetch_one(&mut pg)
+    .await?;
     let mut tx = pg.begin().await?;
     apply(
         &mut tx,
@@ -486,12 +765,10 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
         finish_fixture_deletions(&mut tx, schemas, &expected).await?;
     }
     tx.rollback().await?;
-    if with_rule_deletes {
-        ensure!(
-            capture_shapes(&mut pg, capture_before).await?.is_empty(),
-            "rolled-back deletion capture leaked"
-        );
-    }
+    ensure!(
+        capture_shapes(&mut pg, capture_before).await?.is_empty(),
+        "rolled-back reverse capture leaked"
+    );
     ensure!(
         read_pg(&mut pg, schemas).await? == frozen && pg_floors(&mut pg, seq).await? == frozen_seq,
         "transaction rollback failed"
@@ -515,18 +792,47 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
         finish_fixture_deletions(&mut tx, schemas, &expected).await?;
     }
     tx.commit().await?;
-    if with_rule_deletes {
-        let expected_capture = BTreeMap::from([
+    let expected_capture = if with_rule_deletes {
+        BTreeMap::from([
             (("rule_message_likes".into(), "delete".into()), 1),
             (("rule_flood_events".into(), "delete".into()), 1),
             (("rule_flood_events".into(), "insert".into()), 1),
             (("rule_reaction_events".into(), "insert".into()), 1),
-        ]);
-        ensure!(
-            capture_shapes(&mut pg, capture_before).await? == expected_capture,
-            "capture operations differ from four-row deletion witness"
-        );
-    }
+            (("telegram_update_inbox".into(), "insert".into()), 2),
+            (("rule_event_progress".into(), "insert".into()), 1),
+        ])
+    } else {
+        BTreeMap::from([
+            (("rule_audit_log".into(), "insert".into()), 1),
+            (("rule_event_dedup".into(), "insert".into()), 2),
+            (("rule_event_progress".into(), "insert".into()), 3),
+            (("rule_event_progress".into(), "update".into()), 1),
+            (("rule_outbox".into(), "insert".into()), 1),
+            (("rule_rewards".into(), "insert".into()), 2),
+            (("rule_scope_state".into(), "insert".into()), 1),
+            (("rule_scope_state".into(), "update".into()), 1),
+            (("rule_timers".into(), "insert".into()), 1),
+            (("rule_timers".into(), "update".into()), 1),
+            (("telegram_update_inbox".into(), "insert".into()), 2),
+        ])
+    };
+    ensure!(
+        capture_shapes(&mut pg, capture_before).await? == expected_capture,
+        "capture operation census differs"
+    );
+    let captured =
+        require_capture_parity(&mut pg, schemas, &names, capture_before, &frozen, &expected)
+            .await?;
+    // The real PG migration trigger must reject changing the imported
+    // qualified fixture's original receive time. Do not assign new provenance
+    // to the existing unqualified row or edit any real receipt.
+    let mut immutable = pg.begin().await?;
+    let refused = sqlx::query("UPDATE public.telegram_update_inbox SET received_at=received_at + interval '1 microsecond' WHERE bot_id=11 AND update_id=124").execute(&mut *immutable).await;
+    ensure!(
+        matches!(refused, Err(sqlx::Error::Database(e)) if e.code().as_deref()==Some("23514") && e.constraint()==Some("telegram_update_inbox_provenance_immutable")),
+        "receipt immutability trigger did not refuse"
+    );
+    immutable.rollback().await?;
     ensure!(
         read_pg(&mut pg, schemas).await? == expected,
         "committed reverse row mismatch"
@@ -564,13 +870,23 @@ async fn reconcile_pinned_fixture(with_rule_deletes: bool) -> Result<()> {
             && pg_floors(&mut pg, seq).await? == expected_floors,
         "repeat changed fallback"
     );
+    ensure!(
+        capture_shapes(&mut pg, capture_before).await? == expected_capture
+            && pg::fetch_changes_on(&mut pg, "public", &names, capture_before, 100).await?
+                == captured,
+        "repeat or immutable-refusal changed capture journal"
+    );
     for (name, expected) in pins {
         ensure!(
             digest(&dir.join(name))? == *expected,
             "original fixture changed"
         );
     }
-    eprintln!("synthetic native79 reverse: 79 payload tables, {} before rows, {} after rows, 36 source allocators, {} changed table classes, rollback and repeat refusal",
-        frozen.values().map(BTreeMap::len).sum::<usize>(),expected.values().map(BTreeMap::len).sum::<usize>(), changed_tables.len());
+    eprintln!(
+        "synthetic native79 reverse: 79 payload tables, {} before rows, {} after rows, 36 source allocators, {} changed table classes, rollback and repeat refusal",
+        frozen.values().map(BTreeMap::len).sum::<usize>(),
+        expected.values().map(BTreeMap::len).sum::<usize>(),
+        changed_tables.len()
+    );
     Ok(())
 }

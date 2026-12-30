@@ -1141,6 +1141,240 @@ async fn imported_native79_generic_inbox_refuses_before_mutation() {
     assert_eq!(observe(&path).await, before);
 }
 
+// Capability experiment on a disposable future-schema fixture only. Do not
+// install this guard into any existing pinned native profile or treat it as
+// owner/admission evidence. Canonically stored JSON text is compared as text;
+// PostgreSQL JSONB semantic equivalence is a separate profile contract.
+#[cfg(feature = "rules-turso")]
+#[tokio::test]
+async fn synthetic_future_receipt_immutable_guard_preserves_lifecycle() -> anyhow::Result<()> {
+    use turso::Builder;
+    const GUARD: &str = "fixture immutable receipt";
+    const CLOCK: &str = "2026-01-02 03:04:05.123456+00:00";
+    const LATER: &str = "2026-01-02 03:04:06.123456+00:00";
+    const PROVENANCE: [&str; 8] = [
+        "admission_version",
+        "source_lineage_id",
+        "source_epoch",
+        "admitted_owner_generation",
+        "admitted_chat_id",
+        "rule_disposition",
+        "admitted_rule_revision_id",
+        "rule_disposition_reason",
+    ];
+    const IDENTITY: [&str; 5] = ["bot_id", "update_id", "kind", "payload", "received_at"];
+
+    async fn observe(conn: &turso::Connection) -> anyhow::Result<Vec<Value>> {
+        let mut rows = conn.query("SELECT bot_id, update_id, kind, payload, status, attempts,
+            last_error, received_at, processed_at, admission_version, source_lineage_id, source_epoch,
+            admitted_owner_generation, admitted_chat_id, rule_disposition, admitted_rule_revision_id,
+            rule_disposition_reason FROM receipt_guard_fixture ORDER BY bot_id, update_id", ()).await?;
+        let mut observed = Vec::new();
+        while let Some(row) = rows.next().await? {
+            observed.push(json!([
+                row.get::<i64>(0)?,
+                row.get::<i64>(1)?,
+                row.get::<String>(2)?,
+                row.get::<String>(3)?,
+                row.get::<String>(4)?,
+                row.get::<i64>(5)?,
+                row.get::<Option<String>>(6)?,
+                row.get::<String>(7)?,
+                row.get::<Option<String>>(8)?,
+                row.get::<Option<i64>>(9)?,
+                row.get::<Option<String>>(10)?,
+                row.get::<Option<i64>>(11)?,
+                row.get::<Option<i64>>(12)?,
+                row.get::<Option<i64>>(13)?,
+                row.get::<Option<String>>(14)?,
+                row.get::<Option<i64>>(15)?,
+                row.get::<Option<String>>(16)?
+            ]));
+        }
+        Ok(observed)
+    }
+
+    let temp = dir();
+    let path = temp.path().join("receipt-guard-future.db");
+    let path = path.to_str().unwrap();
+    // Reuse authored columns and shape, rename only this private test table.
+    let schema = include_str!(
+        "../../../tools/turso-migration/real-schema/unified_ordered_rules_v1_native.sql"
+    );
+    let (_, tail) = schema
+        .split_once("CREATE TABLE telegram_update_inbox (")
+        .unwrap();
+    let (columns, _) = tail.split_once(");").unwrap();
+    let difference = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| format!("OLD.{name} IS NOT NEW.{name}"))
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    };
+    let guard = format!(
+        "CREATE TRIGGER receipt_guard_fixture_immutable BEFORE UPDATE ON receipt_guard_fixture
+        FOR EACH ROW WHEN ({}) OR (OLD.admission_version IS NOT NULL AND ({}))
+        BEGIN SELECT RAISE(ABORT, '{GUARD}'); END",
+        difference(&PROVENANCE),
+        difference(&IDENTITY)
+    );
+    let mut expected = vec![
+        json!([
+            11, 1, "message", "{}", "pending", 0, null, CLOCK, null, null, null, null, null, null,
+            null, null, null
+        ]),
+        json!([
+            11,
+            2,
+            "message",
+            "{\"case\":\"pinned\"}",
+            "pending",
+            0,
+            null,
+            CLOCK,
+            null,
+            1,
+            "synthetic",
+            7,
+            8,
+            -22,
+            "pinned",
+            101,
+            null
+        ]),
+        json!([
+            11,
+            3,
+            "message",
+            "{\"case\":\"disabled\"}",
+            "pending",
+            0,
+            null,
+            CLOCK,
+            null,
+            1,
+            "synthetic",
+            7,
+            8,
+            -22,
+            "authoritative_disabled",
+            null,
+            "rules_disabled"
+        ]),
+    ];
+    {
+        let db = Builder::new_local(path).build().await?;
+        let conn = db.connect()?;
+        conn.execute(
+            format!("CREATE TABLE receipt_guard_fixture ({columns});"),
+            (),
+        )
+        .await?;
+        conn.execute(guard.as_str(), ()).await?;
+        conn.execute("INSERT INTO receipt_guard_fixture (bot_id,update_id,kind,payload,received_at) VALUES(11,1,'message','{}',?1)", (CLOCK,)).await?;
+        conn.execute("INSERT INTO receipt_guard_fixture(bot_id,update_id,kind,payload,received_at,admission_version,source_lineage_id,source_epoch,admitted_owner_generation,admitted_chat_id,rule_disposition,admitted_rule_revision_id,rule_disposition_reason) VALUES(11,2,'message',?1,?2,1,'synthetic',7,8,-22,'pinned',101,NULL),(11,3,'message',?3,?2,1,'synthetic',7,8,-22,'authoritative_disabled',NULL,'rules_disabled')", ("{\"case\":\"pinned\"}",CLOCK,"{\"case\":\"disabled\"}")).await?;
+        assert_eq!(observe(&conn).await?, expected);
+        let no_op = PROVENANCE
+            .iter()
+            .chain(IDENTITY.iter())
+            .map(|name| format!("{name}={name}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.execute(format!("UPDATE receipt_guard_fixture SET {no_op}"), ())
+            .await?;
+        assert_eq!(observe(&conn).await?, expected);
+        conn.execute("UPDATE receipt_guard_fixture SET status='done',attempts=1,last_error='fixture',processed_at=?1", (LATER,)).await?;
+        for row in &mut expected {
+            row[4] = json!("done");
+            row[5] = json!(1);
+            row[6] = json!("fixture");
+            row[8] = json!(LATER);
+        }
+        // Established legacy identity behavior remains accepted; provenance
+        // is not implicitly promoted by an ordinary lifecycle operation.
+        conn.execute(
+            "UPDATE receipt_guard_fixture SET kind='edited_message' WHERE update_id=1",
+            (),
+        )
+        .await?;
+        expected[0][2] = json!("edited_message");
+        assert_eq!(observe(&conn).await?, expected);
+    }
+    let db = Builder::new_local(path).build().await?;
+    let conn = db.connect()?;
+    assert_eq!(observe(&conn).await?, expected);
+    // A replacement of immutable identity/provenance on a versioned row
+    // must be rejected specifically by the guard, not the shape CHECK.
+    let protected = [
+        "kind='edited_message'",
+        "payload='{}'",
+        "received_at='2026-01-03 00:00:00+00:00'",
+        "bot_id=12",
+        "update_id=4",
+        "source_lineage_id='different'",
+        "source_epoch=9",
+        "admitted_owner_generation=9",
+        "admitted_chat_id=-23",
+    ];
+    for id in [2_i64, 3] {
+        for change in protected {
+            let error = conn
+                .execute(
+                    format!("UPDATE receipt_guard_fixture SET {change} WHERE update_id=?1"),
+                    (id,),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, turso::Error::Constraint(detail) if detail.contains(GUARD)),
+                "{error}"
+            );
+            assert_eq!(observe(&conn).await?, expected);
+        }
+    }
+    for statement in [
+        "UPDATE receipt_guard_fixture SET admitted_rule_revision_id=102 WHERE update_id=2",
+        "UPDATE receipt_guard_fixture SET rule_disposition='authoritative_disabled',admitted_rule_revision_id=NULL,rule_disposition_reason='rules_disabled' WHERE update_id=2",
+        "UPDATE receipt_guard_fixture SET rule_disposition='pinned',admitted_rule_revision_id=101,rule_disposition_reason=NULL WHERE update_id=3",
+        "UPDATE receipt_guard_fixture SET admission_version=1,source_lineage_id='synthetic',source_epoch=7,admitted_owner_generation=8,admitted_chat_id=-22,rule_disposition='pinned',admitted_rule_revision_id=101 WHERE update_id=1",
+    ] {
+        let error = conn.execute(statement, ()).await.unwrap_err();
+        assert!(
+            matches!(&error, turso::Error::Constraint(detail) if detail.contains(GUARD)),
+            "{error}"
+        );
+        assert_eq!(observe(&conn).await?, expected);
+    }
+    // ABORT preserves earlier statements in a transaction and rolls back
+    // the whole rejected multi-row statement; explicit rollback restores the
+    // previous transaction image. This is only a disposable synthetic DB.
+    conn.execute("BEGIN IMMEDIATE", ()).await?;
+    conn.execute(
+        "UPDATE receipt_guard_fixture SET attempts=2 WHERE update_id=1",
+        (),
+    )
+    .await?;
+    let mut during = expected.clone();
+    during[0][5] = json!(2);
+    let error = conn
+        .execute(
+            "UPDATE receipt_guard_fixture SET kind='message_reaction'",
+            (),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, turso::Error::Constraint(detail) if detail.contains(GUARD)),
+        "{error}"
+    );
+    assert_eq!(observe(&conn).await?, during);
+    conn.execute("ROLLBACK", ()).await?;
+    let observer = db.connect()?;
+    assert_eq!(observe(&observer).await?, expected);
+    Ok(())
+}
+
 #[cfg(feature = "rules-turso")]
 fn copy_pinned_native79_fixture() -> tempfile::TempDir {
     use sha2::{Digest, Sha256};
