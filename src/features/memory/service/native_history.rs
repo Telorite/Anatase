@@ -1970,18 +1970,6 @@ models=["fixture"]
             .unwrap()
         );
         crate::db::migrate(&pool).await.unwrap();
-        // The numeric fingerprint describes only this disposable PostgreSQL
-        // image/extension and this Rust test binary, not a production profile.
-        let (pg_version, vector_version): (String, String) =
-            sqlx::query_as("SELECT version(),extversion FROM pg_extension WHERE extname='vector'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        println!(
-            "HISTORY_RANK_NUMERIC_PROFILE pg={pg_version:?} vector={vector_version:?} rust_arch={}",
-            std::env::consts::ARCH
-        );
-
         fn basis(x: f32, y: f32) -> Vec<f32> {
             let mut v = vec![0.0; EMBEDDINGGEMMA2_DIMENSIONS];
             v[0] = x;
@@ -2009,32 +1997,6 @@ models=["fixture"]
             std::env::var("ANATASE_SYNTHETIC_HISTORY_RANK_PG_FMA").unwrap(),
             "fma+avx"
         );
-        assert_eq!(vector_version, "0.8.2");
-        assert!(
-            pg_version.starts_with("PostgreSQL 16.14 (Debian 16.14-1.pgdg12+1)")
-                && pg_version.contains("x86_64-pc-linux-gnu")
-        );
-        for (a_seed, b_seed, expected) in HISTORY_FMA_PROBES {
-            let a = pgvector_literal(&history_profile_vector(a_seed)).unwrap();
-            let b = pgvector_literal(&history_profile_vector(b_seed)).unwrap();
-            let actual: f64 = sqlx::query_scalar("SELECT 1.0 - ($1::vector <=> $2::vector)")
-                .bind(a)
-                .bind(b)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert_eq!(
-                actual.to_bits(),
-                expected,
-                "pinned synthetic PG probe {a_seed}/{b_seed}"
-            );
-            println!(
-                "HISTORY_RANK_PINNED_PROFILE_PROBE seeds={a_seed},{b_seed} bits={:016x}",
-                actual.to_bits()
-            );
-        }
-        let arithmetic = HistoryRankArithmetic::PinnedPgvector082X86Fma;
-
         // Exact finite inputs, distinct from malformed stored data. Observe
         // the original PG arithmetic before the strict membership checks;
         // do not guess what its compiled float32 range behavior is.
@@ -2065,14 +2027,23 @@ models=["fixture"]
                     error.as_database_error().and_then(|e| e.code())
                 ),
             }
-            let native = history_rank_cosine(a, b).unwrap_err();
-            assert!(
-                native
-                    .to_string()
-                    .contains("native history cosine has invalid accumulation"),
-                "{name}: {native}"
-            );
-            println!("HISTORY_RANK_RANGE backend=native case={name} invalid_accumulation=true");
+            // PG outcomes above are diagnostic, not proof of our error
+            // contract. Each local arithmetic must reject this accumulation
+            // with the exact existing error rather than a different failure.
+            for (profile, mode) in [
+                ("scalar", HistoryRankArithmetic::Scalar),
+                ("pinned_fma", HistoryRankArithmetic::PinnedPgvector082X86Fma),
+            ] {
+                let error = history_rank_cosine_with_arithmetic(a, b, mode).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "native history cosine has invalid accumulation",
+                    "{name}/{profile}"
+                );
+                println!(
+                    "HISTORY_RANK_RANGE backend=native profile={profile} case={name} invalid_accumulation=true"
+                );
+            }
         }
 
         let alternating = (0..EMBEDDINGGEMMA2_DIMENSIONS)
@@ -2092,6 +2063,47 @@ models=["fixture"]
             seed(&db, &clock, CHAT, id, SUMMARY, None).await;
         }
         let mut tx = pool.begin().await.unwrap();
+        // Observe the actual selected PG implementation on the same
+        // connection/transaction as every strict rank query below. The
+        // range diagnostics deliberately stay outside this transaction.
+        // The numeric fingerprint describes only this disposable PostgreSQL
+        // image/extension and this Rust test binary, not a production profile.
+        let (pg_version, vector_version): (String, String) =
+            sqlx::query_as("SELECT version(),extversion FROM pg_extension WHERE extname='vector'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        println!(
+            "HISTORY_RANK_NUMERIC_PROFILE pg={pg_version:?} vector={vector_version:?} rust_arch={}",
+            std::env::consts::ARCH
+        );
+
+        assert_eq!(vector_version, "0.8.2");
+        assert!(
+            pg_version.starts_with("PostgreSQL 16.14 (Debian 16.14-1.pgdg12+1)")
+                && pg_version.contains("x86_64-pc-linux-gnu")
+        );
+        for (a_seed, b_seed, expected) in HISTORY_FMA_PROBES {
+            let a = pgvector_literal(&history_profile_vector(a_seed)).unwrap();
+            let b = pgvector_literal(&history_profile_vector(b_seed)).unwrap();
+            let actual: f64 = sqlx::query_scalar("SELECT 1.0 - ($1::vector <=> $2::vector)")
+                .bind(a)
+                .bind(b)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(
+                actual.to_bits(),
+                expected,
+                "pinned synthetic PG probe {a_seed}/{b_seed}"
+            );
+            println!(
+                "HISTORY_RANK_PINNED_PROFILE_PROBE seeds={a_seed},{b_seed} bits={:016x}",
+                actual.to_bits()
+            );
+        }
+        let arithmetic = HistoryRankArithmetic::PinnedPgvector082X86Fma;
+
         let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
             .fetch_one(&mut *tx)
             .await
@@ -2236,6 +2248,15 @@ models=["fixture"]
                             [2, 1, 3],
                             "{context}"
                         );
+                    }
+                    if query_id == "cancellation" && minimum == 0.0 && limit == 20 {
+                        // Independent observed boundary for the pinned PG
+                        // profile: row 9 must be included with positive zero.
+                        let row = actual
+                            .iter()
+                            .find(|row| row.0 == 9)
+                            .expect("cancellation boundary row 9 missing from PG");
+                        assert_eq!(row.5.to_bits(), 0, "{context}");
                     }
                     // Membership and ordering are exact, even near boundaries;
                     // a numeric tolerance may not pardon a different result set.
