@@ -923,6 +923,10 @@ jobs:
           cargo check --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets
           cargo check --offline --locked --features turso-origin-audit,rules-djs,rules-turso --tests
 
+      - name: Exercise the existing queue lifecycle report on Turso
+        working-directory: .
+        run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib features::jobs::observability::native::tests::report_preserves_queue_populations_and_microsecond_boundaries -- --exact
+
       - name: Exercise auto-comment on embedded Turso
         working-directory: .
         run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,auto-comment --test turso_comment_queue

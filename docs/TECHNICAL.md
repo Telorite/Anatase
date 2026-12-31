@@ -977,7 +977,13 @@ ssh vps-153 "podman cp tg-ai-bot-postgres:/tmp/tg_ai_bot_before_export_import.du
 cargo run --bin job_lifecycle_report
 ```
 
-Команде требуется только `DATABASE_URL`; она не создаёт `Config`, не проверяет LLM/Telegram secrets и не запускает миграции. Все запросы определены в typed read-model `features::jobs::observability` и выполняются внутри `SET TRANSACTION READ ONLY`.
+Для PostgreSQL требуется только `DATABASE_URL`. Для существующего локального файла Turso:
+
+```bash
+cargo run --features turso-ops --bin job_lifecycle_report -- --turso /path/to/target.db
+```
+
+Команда не создаёт `Config`, не проверяет LLM/Telegram secrets и не запускает миграции. Запросы используют общий статический read-model `features::jobs::observability`. PostgreSQL читает в `SET TRANSACTION READ ONLY`; Turso открывается read-only, с одним снимком и фиксированным временем расчёта. Режим `--turso` не загружает `.env` и не переключает backend бота.
 
 Отчёт охватывает `first-comments`, `embeddings`, `post-history` и `reviews`: число jobs и суммарные attempts по статусу, `oldest_ready_age` для старейшей due initial/retry job, безопасные группы `error_kind` с attempts и terminal failures, а также суммарный `lease_reclaim_count`. Expired processing leases не входят в ready-age. Для reviews predicate совпадает с ready-частью production claim: `status = pending`, `risk_score >= review_threshold`, notification `pending/retry_wait` и due time. Неизвестный persisted error kind не выводится: он агрегируется как `other`. Для embeddings отдельно показан текущий счётчик rows с `embedding_batch_cardinality`.
 

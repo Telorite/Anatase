@@ -5,28 +5,36 @@ use tg_ai_bot_teloxide::{
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tg_ai_bot_teloxide::app::load_env_file()?;
-    ensure_no_arguments()?;
-    let pool = build_pool().await?;
-    let report = load_job_lifecycle_report(&pool).await?;
+    let mut arguments = std::env::args_os().skip(1);
+    let report = match arguments.next() {
+        None => {
+            tg_ai_bot_teloxide::app::load_env_file()?;
+            let pool = build_pool().await?;
+            load_job_lifecycle_report(&pool).await?
+        }
+        Some(option) if option == "-h" || option == "--help" => {
+            println!(
+                "Usage: job_lifecycle_report [--turso PATH]\n\nRead-only lifecycle report; without options uses DATABASE_URL. --turso requires an existing local database and the turso-ops feature."
+            );
+            return Ok(());
+        }
+        #[cfg(feature = "turso-ops")]
+        Some(option) if option == "--turso" => {
+            let path = arguments
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--turso requires a database path"))?;
+            anyhow::ensure!(arguments.next().is_none(), "unexpected extra arguments");
+            tg_ai_bot_teloxide::features::jobs::observability::load_native_job_lifecycle_report(
+                std::path::Path::new(&path),
+            )
+            .await?
+        }
+        _ => anyhow::bail!("unknown option; use --help"),
+    };
     for queue in &report {
         print_queue(queue);
     }
     Ok(())
-}
-
-fn ensure_no_arguments() -> anyhow::Result<()> {
-    let mut arguments = std::env::args().skip(1);
-    match arguments.next().as_deref() {
-        None => Ok(()),
-        Some("-h" | "--help") => {
-            println!(
-                "Usage: job_lifecycle_report\n\nRead-only lifecycle report; requires only DATABASE_URL."
-            );
-            std::process::exit(0);
-        }
-        Some(argument) => anyhow::bail!("unknown option: {argument}"),
-    }
 }
 
 fn print_queue(queue: &JobQueueMetrics) {
