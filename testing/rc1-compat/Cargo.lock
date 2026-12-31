@@ -40,6 +40,8 @@ name = "anatase-commands"
 version = "0.1.0"
 dependencies = [
  "anatase-engine-api",
+ "regex",
+ "regex-syntax",
 ]
 
 [[package]]
@@ -3463,6 +3465,7 @@ dependencies = [
  "nedobot-qr",
  "opus-pure",
  "psl",
+ "regex",
  "reqwest",
  "rmcp",
  "serde",

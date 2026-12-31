@@ -5,7 +5,9 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-ALLOWED = {"anatase-engine-api": set(), "anatase-commands": {"anatase-engine-api"}}
+# The command grammar uses the existing pure regex parser/matcher crates.
+# Infrastructure dependencies remain forbidden; engine-api stays dependency-free.
+ALLOWED = {"anatase-engine-api": set(), "anatase-commands": {"anatase-engine-api", "regex", "regex-syntax"}}
 
 
 def check(packages):
