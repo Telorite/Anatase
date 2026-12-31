@@ -3,6 +3,10 @@
 import importlib.util
 from pathlib import Path
 import copy
+import json
+import subprocess
+import sys
+import tempfile
 from datetime import datetime, timezone, timedelta
 import unittest
 spec=importlib.util.spec_from_file_location('receipt',Path(__file__).with_name('check-turso-cutover-receipt.py'))
@@ -106,4 +110,61 @@ class ReceiptTests(unittest.TestCase):
     def test_unknown_key_refused(self):
         r=filled();r['extra']='ignored?'
         self.assertEqual(m.check(r,NOW),['receipt_structure'])
+    def test_every_required_field_missing_refused(self):
+        # Independent structural negative control: every field in the complete
+        # historical fixture is required, including artifact and gate fields.
+        baseline=filled()
+        def paths(node, prefix=()):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    path=prefix+(key,)
+                    yield path
+                    yield from paths(value,path)
+        checked=0
+        for path in paths(baseline):
+            with self.subTest(path=path):
+                receipt=copy.deepcopy(baseline)
+                parent=receipt
+                for key in path[:-1]:
+                    parent=parent[key]
+                del parent[path[-1]]
+                self.assertTrue(m.check(receipt,NOW))
+                checked+=1
+        self.assertEqual(checked,1267)
+
+    def test_all_gate_types_distinguish_synthetic_from_actual(self):
+        for gate, kind in m.GATE_KINDS.items():
+            if kind=='synthetic_runtime_actual':
+                continue
+            with self.subTest(gate=gate):
+                receipt=filled()
+                receipt['gates'][gate]['kind']='synthetic_runtime_actual'
+                self.assertIn(gate+'.actual_pass',m.check(receipt,NOW))
+
+    def test_cli_malformed_and_incomplete_receipts_fail_closed(self):
+        invalid=(b'{"format":1,"format":2}', b'{', b'[]', b'\xff', b' '*(1024*1024+1))
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'synthetic-receipt.json'
+            for raw in (*invalid, json.dumps(m.template()).encode()):
+                with self.subTest(size=len(raw), prefix=raw[:12]):
+                    path.write_bytes(raw)
+                    result=subprocess.run([sys.executable,m.__file__,'--receipt',str(path)],
+                                          capture_output=True,text=True,timeout=10,check=False)
+                    self.assertEqual(result.returncode,2,result.stderr)
+                    report=json.loads(result.stdout)
+                    self.assertFalse(report['receipt_complete'])
+                    self.assertTrue(report['blockers'])
+                    self.assertTrue(report['attestation_only'])
+                    self.assertFalse(report['production_contacted'])
+                    self.assertFalse(report['deployment_authorized'])
+
+    def test_historical_v1_cannot_certify_native79(self):
+        # New catalogue cannot be made compatible by silently replacing a
+        # count in this historical receipt. No new profile is authorized here.
+        for name in ('nedobot','cursed','pvo'):
+            with self.subTest(instance=name):
+                receipt=filled()
+                receipt['instances'][name]['source']['final_public_relations']=79
+                self.assertIn(name+'.composite_relations',m.check(receipt,NOW))
+
 if __name__=='__main__':unittest.main()

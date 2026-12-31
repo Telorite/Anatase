@@ -56,6 +56,12 @@ jobs:
           python3 tests/require_ci_checks.py
           python3 tests/reviewed_spam_training.py
           python3 tests/test_cargo_test_checked.py
+          python3 scripts/test-turso-cutover-receipt.py -v
+          python3 scripts/test-turso-cutover-receipt.py -v \
+            ReceiptTests.test_every_required_field_missing_refused \
+            ReceiptTests.test_all_gate_types_distinguish_synthetic_from_actual \
+            ReceiptTests.test_cli_malformed_and_incomplete_receipts_fail_closed \
+            ReceiptTests.test_historical_v1_cannot_certify_native79
 
       - name: Prepare PostgreSQL integration databases and read-only role
         env:
