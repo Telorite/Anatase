@@ -218,6 +218,20 @@ async fn run_native_actual_first_comment_loopback_runtime() {
         .unwrap()
     );
     assert_eq!(local.wire.lock().unwrap().send_calls.len(), 4);
+    // Staged archive ingress still rejects media-bearing messages. Seed the
+    // existing supported archive source projection for these synthetic IDs;
+    // the real photo-bearing queue input below covers the worker of an
+    // already imported job, not native live photo ingestion.
+    for id in 400..=404 {
+        fixture
+            .source(
+                &restarted,
+                id,
+                "Проверка поста с фото о памяти\nfixture marker",
+            )
+            .await;
+    }
+    exercise_photo_runtime(&local, &restarted, &repo, PreparationMode::StagedNoContext).await;
 }
 
 #[test]

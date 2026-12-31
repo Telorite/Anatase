@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -55,6 +55,8 @@ struct Wire {
     model_calls: Vec<Value>,
     send_calls: Vec<Value>,
     member_calls: usize,
+    file_lookups: Vec<String>,
+    file_downloads: Vec<String>,
     outcomes: VecDeque<SendCase>,
 }
 struct Loopback {
@@ -72,6 +74,7 @@ impl Loopback {
         let wire = Arc::new(Mutex::new(Wire::default()));
         let app = Router::new()
             .route("/v1/chat/completions", post(model))
+            .route("/file/{*path}", get(telegram_file))
             .route("/{*path}", post(telegram))
             .with_state(wire.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -121,6 +124,7 @@ impl Loopback {
         config.ryzen_custom_emoji_id = None;
         config.llm_proxy_url = None;
         config.llm_max_tokens = 256;
+        config.first_comment_max_image_mb = 1;
         config.llm_profiles = Some(
             crate::llm::profiles::LlmProfiles::from_toml(&format!(
                 r#"
@@ -132,7 +136,7 @@ api_key_env = "{TEST_KEY}"
 provider = "fixture"
 model = "local-fixture"
 [models.fixture.capabilities]
-supports_images = false
+supports_images = true
 supports_tools = false
 supports_system_prompt = true
 structured_output = "prompt_only"
@@ -182,6 +186,20 @@ async fn telegram(
         serde_json::from_slice(&body).expect("local Telegram request JSON")
     };
     match path.rsplit('/').next().unwrap().to_ascii_lowercase().as_str(){
+        "getfile" => {
+            let id = request["file_id"].as_str().expect("file ID");
+            wire.lock().unwrap().file_lookups.push(id.to_owned());
+            if id == "lookup-refused" {
+                return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error_code":400,"description":"Bad Request: wrong file identifier"}))).into_response();
+            }
+            let size = match id {
+                "image-ok" => 13,
+                "declared-oversized" => 1024*1024+1,
+                "actual-oversized" | "download-refused" => 1,
+                other => panic!("unexpected fixture file ID {other}"),
+            };
+            Json(json!({"ok":true,"result":{"file_id":id,"file_unique_id":id,"file_size":size,"file_path":format!("photos/{id}.jpg")}})).into_response()
+        }
         "getchatmembercount"=>{
             assert_eq!(request["chat_id"],CHAT);
             wire.lock().unwrap().member_calls+=1;
@@ -216,10 +234,113 @@ async fn telegram(
     }
 }
 
+async fn telegram_file(Path(path): Path<String>, State(wire): State<Arc<Mutex<Wire>>>) -> Response {
+    let id = path
+        .strip_prefix("bot777001:LOCAL_FIXTURE_ONLY/photos/")
+        .and_then(|path| path.strip_suffix(".jpg"))
+        .expect("local file path");
+    wire.lock().unwrap().file_downloads.push(id.to_owned());
+    match id {
+        "image-ok" => b"fixture image".to_vec().into_response(),
+        "actual-oversized" => vec![7u8; 1024 * 1024 + 1].into_response(),
+        "download-refused" => StatusCode::NOT_FOUND.into_response(),
+        other => panic!("unexpected local file download {other}"),
+    }
+}
+
 fn forwarded(id: i32, channel: i64, text: &str, automatic: bool) -> Message {
     serde_json::from_value(json!({"message_id":id,"date":1700000000,"chat":{"id":CHAT,"type":"supergroup","title":"fixture"},
         "sender_chat":{"id":channel,"type":"channel","title":"fixture"},
         "is_automatic_forward":automatic,"forward_origin":{"type":"channel","date":1699999999,"chat":{"id":channel,"type":"channel","title":"fixture"},"message_id":id+1000},"text":text})).unwrap()
+}
+
+const PHOTO_CASES: [&str; 5] = [
+    "image-ok",
+    "declared-oversized",
+    "actual-oversized",
+    "lookup-refused",
+    "download-refused",
+];
+
+fn photo_messages() -> Vec<Message> {
+    PHOTO_CASES.iter().enumerate().map(|(index, id)| {
+        let mut wire = serde_json::to_value(forwarded(400 + index as i32, CHANNEL, "Проверка поста с фото о памяти\nfixture marker", true)).unwrap();
+        let text = wire.as_object_mut().unwrap().remove("text").unwrap();
+        wire["caption"] = text;
+        wire["photo"] = json!([
+            {"file_id":"thumbnail-not-selected","file_unique_id":"thumbnail-not-selected","width":10,"height":10,"file_size":1},
+            {"file_id":id,"file_unique_id":id,"width":100,"height":100,"file_size":13}
+        ]);
+        serde_json::from_value(wire).unwrap()
+    }).collect()
+}
+
+/// Same worker/Telegram/model fixture for both stores, after all existing
+/// text-delivery and restart assertions have already completed.
+async fn exercise_photo_runtime<R: CommentDeliveryRepository>(
+    local: &Loopback,
+    state: &AppState,
+    repo: &R,
+    mode: PreparationMode,
+) {
+    let (model_before, send_before, member_before) = {
+        let wire = local.wire.lock().unwrap();
+        (
+            wire.model_calls.len(),
+            wire.send_calls.len(),
+            wire.member_calls,
+        )
+    };
+    local.script(&[SendCase::Confirmed]);
+    for (index, message) in photo_messages().iter().enumerate() {
+        let id = maybe_comment_post_with_repo(message, state, repo)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            process_next_comment_with_repo(&local.bot(), state, repo, mode)
+                .await
+                .unwrap()
+        );
+        let stored = inspect_post_comment_job(repo, id).await.unwrap().unwrap();
+        assert_eq!(stored.attempts, 1);
+        if index == 0 {
+            assert_eq!(stored.status, "sent");
+            assert_eq!(stored.error_kind, None);
+            assert!(stored.bot_comment_message_id.is_some());
+        } else {
+            assert_eq!(stored.status, "retry_wait");
+            assert_eq!(stored.error_kind.as_deref(), Some("image_unavailable"));
+            assert!(stored.bot_comment_message_id.is_none());
+        }
+    }
+    let wire = local.wire.lock().unwrap();
+    assert_eq!(wire.file_lookups, PHOTO_CASES);
+    assert_eq!(
+        wire.file_downloads,
+        ["image-ok", "actual-oversized", "download-refused"]
+    );
+    assert_eq!(wire.model_calls.len(), model_before + 1);
+    assert_eq!(wire.send_calls.len(), send_before + 1);
+    assert_eq!(wire.member_calls, member_before + 1);
+    assert!(wire.outcomes.is_empty());
+    assert_eq!(
+        wire.send_calls[send_before]["reply_parameters"]["message_id"],
+        400
+    );
+    let parts = wire.model_calls[model_before]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .collect::<Vec<_>>();
+    let images = parts
+        .iter()
+        .filter(|part| part["type"] == "image_url")
+        .map(|part| part["image_url"]["url"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(images, ["data:image/jpeg;base64,Zml4dHVyZSBpbWFnZQ=="]);
 }
 
 struct Outcomes {
@@ -468,6 +589,12 @@ async fn run_postgres_actual_first_comment_loopback_runtime() {
             .unwrap()
     );
     assert_eq!(local.wire.lock().unwrap().send_calls.len(), 4);
+    for msg in photo_messages() {
+        crate::db::telegram::save_telegram_message(&reopened, &msg, &restarted.config)
+            .await
+            .unwrap();
+    }
+    exercise_photo_runtime(&local, &restarted, &reopened, PreparationMode::Postgres).await;
 }
 
 #[path = "runtime_tests/native.rs"]

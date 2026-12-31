@@ -317,6 +317,32 @@ async fn process_post_comment_job<R: CommentDeliveryRepository>(
     prepare_comment_from_context(bot, state, job, input, mode, render_config).await
 }
 
+async fn download_comment_image(
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    job: &PostCommentJob,
+    config: &Config,
+) -> Result<Option<String>, CommentFailure> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        download_photo_base64(bot, job.image_file_id.as_deref(), config),
+    )
+    .await
+    {
+        Err(_) => Err(CommentFailure::new(
+            CommentErrorKind::ImageUnavailable,
+            "image_download_timeout",
+            "image download timed out".to_string(),
+        )),
+        Ok(result) => result.map_err(|err| {
+            CommentFailure::new(
+                CommentErrorKind::ImageUnavailable,
+                "image_download",
+                format!("{err:#}"),
+            )
+        }),
+    }
+}
+
 async fn collect_postgres_comment_context<R: CommentDeliveryRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
@@ -331,27 +357,7 @@ async fn collect_postgres_comment_context<R: CommentDeliveryRepository>(
         )
     })?;
     let config = &state.config;
-    let image_base64 = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        download_photo_base64(bot, job.image_file_id.as_deref(), config),
-    )
-    .await
-    {
-        Err(_) => {
-            return Err(CommentFailure::new(
-                CommentErrorKind::ImageUnavailable,
-                "image_download_timeout",
-                "image download timed out".to_string(),
-            ));
-        }
-        Ok(result) => result.map_err(|err| {
-            CommentFailure::new(
-                CommentErrorKind::ImageUnavailable,
-                "image_download",
-                format!("{err:#}"),
-            )
-        })?,
-    };
+    let image_base64 = download_comment_image(bot, job, config).await?;
     let chat_member_count = get_chat_member_count(bot, job.discussion_chat_id).await;
     let memory_notes = load_relevant_memory_notes(
         pool,
@@ -470,7 +476,6 @@ async fn collect_staged_comment_context<R: CommentDeliveryRepository>(
         || config.chat_retrieval_evidence_enabled
         || config.chat_retrieval_shadow_enabled
         || config.chat_retrieval_embeddings_enabled
-        || job.image_file_id.is_some()
         || owner_preview_chat(config).is_some()
         || !config.chat_allows(job.discussion_chat_id, |chat| chat.ingest)
         || config
@@ -483,6 +488,7 @@ async fn collect_staged_comment_context<R: CommentDeliveryRepository>(
             "unsupported staged first-comment context or route",
         ));
     }
+    let image_base64 = download_comment_image(bot, job, config).await?;
     let chat_member_count = get_chat_member_count(bot, job.discussion_chat_id).await;
     let recent_comments =
         load_recent_bot_comments(repo, job.discussion_chat_id, job.source_channel_id)
@@ -495,7 +501,7 @@ async fn collect_staged_comment_context<R: CommentDeliveryRepository>(
                 )
             })?;
     Ok(CommentPreparation {
-        image_base64: None,
+        image_base64,
         chat_member_count,
         memory_notes: Vec::new(),
         recent_comments,
