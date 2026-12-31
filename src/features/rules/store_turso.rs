@@ -245,6 +245,31 @@ impl TursoRuleStore {
         }
     }
 
+    /// The existing pin query on an already admitted rules connection.
+    /// A caller must supply its independently authorized bot/chat/event scope
+    /// and qualified schema. This is not a new owner or receipt admission API;
+    /// no connection is opened and no caller transaction is begun or closed.
+    /// Restrict write-kernel visibility to the rules module.
+    pub(super) async fn pin_event_on(
+        conn: &turso::Connection,
+        bot: i64,
+        chat: i64,
+        event: &str,
+        revision: i64,
+    ) -> Result<(i64, bool), StoreError> {
+        let row = Self::one_row(
+            conn,
+            "insert into rule_event_progress(bot_id,chat_id,event_id,revision_id,status) \
+             values(?,?,?,?,'running') \
+             on conflict(bot_id,chat_id,event_id) do update set event_id=excluded.event_id \
+             returning revision_id,status",
+            params![bot, chat, event, revision],
+        )
+        .await?
+        .ok_or_else(|| StoreError::System("pin_event returned no row".into()))?;
+        Ok((g_i64(&row, 0)?, g_str(&row, 1)? == "completed"))
+    }
+
     async fn all_rows(
         conn: &turso::Connection,
         sql: &str,
@@ -358,17 +383,7 @@ impl RuleStore for TursoRuleStore {
         revision: i64,
     ) -> Result<(i64, bool), StoreError> {
         let conn = self.conn().await?;
-        let row = Self::one_row(
-            &conn,
-            "insert into rule_event_progress(bot_id,chat_id,event_id,revision_id,status) \
-             values(?,?,?,?,'running') \
-             on conflict(bot_id,chat_id,event_id) do update set event_id=excluded.event_id \
-             returning revision_id,status",
-            params![bot, chat, event, revision],
-        )
-        .await?
-        .ok_or_else(|| StoreError::System("pin_event returned no row".into()))?;
-        Ok((g_i64(&row, 0)?, g_str(&row, 1)? == "completed"))
+        Self::pin_event_on(&conn, bot, chat, event, revision).await
     }
 
     async fn revision(
@@ -1312,6 +1327,101 @@ mod embedded_connection_tests {
             TursoRuleStore::flood_count_24h_on(&conn, 11, -22, "u", 86_500)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn supplied_connection_rule_pin_preserves_scope_clock_and_transaction() {
+        let db = TursoRuleStore::in_memory().await.unwrap();
+        let mut conn = db.conn().await.unwrap();
+        seed_shared_read_fixture(&conn).await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        assert_eq!(
+            TursoRuleStore::pin_event_on(&tx, 11, -22, "rolled-back", 101)
+                .await
+                .unwrap(),
+            (101, false)
+        );
+        assert_eq!(
+            TursoRuleStore::pin_event_on(&tx, 11, -22, "rolled-back", 102)
+                .await
+                .unwrap(),
+            (101, false)
+        );
+        assert!(!tx.is_autocommit().unwrap());
+        tx.rollback().await.unwrap();
+        // Retry through the existing public store after caller rollback:
+        // no revision from the aborted operation survived.
+        assert_eq!(
+            db.pin_event(11, -22, "rolled-back", 102).await.unwrap(),
+            (102, false)
+        );
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        for (bot, chat, revision) in [(11_i64, -22_i64, 101_i64), (12, -22, 102), (11, -23, 102)] {
+            assert_eq!(
+                TursoRuleStore::pin_event_on(&tx, bot, chat, "same-event", revision)
+                    .await
+                    .unwrap(),
+                (revision, false)
+            );
+        }
+        // Use a distinct old clock so an accidental conflict touch cannot be
+        // hidden by two operations in the same SQLite clock tick.
+        tx.execute("update rule_event_progress set status='halted',stopped_by_rule_id='fixture-stop',updated_at='2000-01-01 00:00:00+00:00' where bot_id=11 and chat_id=-22 and event_id='same-event'",()).await.unwrap();
+        assert_eq!(
+            TursoRuleStore::pin_event_on(&tx, 11, -22, "same-event", 102)
+                .await
+                .unwrap(),
+            (101, false)
+        );
+        let row= TursoRuleStore::one_row(&tx,"select status,stopped_by_rule_id,updated_at from rule_event_progress where bot_id=11 and chat_id=-22 and event_id='same-event'",()).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                g_str(&row, 0).unwrap().as_str(),
+                g_str(&row, 1).unwrap().as_str(),
+                g_str(&row, 2).unwrap().as_str()
+            ),
+            ("halted", "fixture-stop", "2000-01-01 00:00:00+00:00")
+        );
+        assert!(!tx.is_autocommit().unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            db.pin_event(11, -22, "same-event", 102).await.unwrap(),
+            (101, false)
+        );
+        assert_eq!(
+            db.pin_event(12, -22, "same-event", 102).await.unwrap(),
+            (102, false)
+        );
+        assert_eq!(
+            db.pin_event(11, -23, "same-event", 102).await.unwrap(),
+            (102, false)
+        );
+        db.mark_event_completed(11, -22, "same-event", 101)
+            .await
+            .unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        assert_eq!(
+            TursoRuleStore::pin_event_on(&tx, 11, -22, "same-event", 102)
+                .await
+                .unwrap(),
+            (101, true)
+        );
+        assert!(!tx.is_autocommit().unwrap());
+        tx.rollback().await.unwrap();
+        assert_eq!(
+            db.pin_event(11, -22, "same-event", 102).await.unwrap(),
+            (101, true)
         );
     }
 

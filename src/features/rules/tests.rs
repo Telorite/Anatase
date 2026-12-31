@@ -3949,10 +3949,15 @@ mod scripts {
                  values(?,?,'message',?,'pending',0,?,1,'fixture-native79',1,11,?,'pinned',1)",
                 turso::params![BOT,id,payload,CLOCK,CHAT],
             ).await?==1,"fixture archive insert");
-            anyhow::ensure!(conn.execute(
-                "insert into rule_event_progress(bot_id,chat_id,event_id,revision_id,status) values(?,?,?,1,'running')",
-                turso::params![BOT,CHAT,id.to_string()],
-            ).await?==1,"fixture rule pin");
+            anyhow::ensure!(
+                TursoRuleStore::pin_event_on(conn, BOT, CHAT, &id.to_string(), 1).await?
+                    == (1, false),
+                "fixture rule pin"
+            );
+            anyhow::ensure!(
+                !conn.is_autocommit()?,
+                "pin must preserve caller transaction"
+            );
             Ok(())
         }
         async fn observed(conn: &turso::Connection, id: i64) -> (i64, i64) {
