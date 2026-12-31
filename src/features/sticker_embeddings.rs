@@ -459,6 +459,32 @@ async fn download_sticker_base64(
     Ok(BASE64.encode(bytes))
 }
 
+// The store-specific operation is borrowed by the caller. Both backends
+// can run the exact same policy without cloning the bot/pool per poll.
+async fn run_sticker_poll_worker<F, Fut>(
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    mut process: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    run_poll_worker(
+        WorkerSpec::new(WorkerId::StickerEmbedding, STICKER_EMBEDDING_POLL),
+        shutdown,
+        || {
+            let iteration = process();
+            async move {
+                match iteration.await {
+                    Ok(true) => PollOutcome::Processed,
+                    Ok(false) => PollOutcome::Idle,
+                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                }
+            }
+        },
+    )
+    .await;
+}
+
 pub fn spawn_worker(
     supervisor: &mut WorkerSupervisor,
     bot: Bot,
@@ -474,17 +500,9 @@ pub fn spawn_worker(
         return;
     }
     supervisor.spawn(WorkerId::StickerEmbedding, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::StickerEmbedding, STICKER_EMBEDDING_POLL),
-            shutdown,
-            || async {
-                match process_next_sticker_embedding(&bot, &pool, &config).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                }
-            },
-        )
+        run_sticker_poll_worker(shutdown, || {
+            process_next_sticker_embedding(&bot, &pool, &config)
+        })
         .await;
     });
 }
@@ -493,6 +511,45 @@ pub fn spawn_worker(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn sticker_worker_honors_error_idle_and_shutdown() {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (events, mut observed) = tokio::sync::mpsc::channel(8);
+        let start = tokio::time::Instant::now();
+        let mut n = 0;
+        let ((), ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                run_sticker_poll_worker(shutdown, || {
+                    let result = match n {
+                        0 => Err(anyhow::anyhow!("synthetic iteration error")),
+                        1 => Ok(true),
+                        _ => Ok(false),
+                    };
+                    n += 1;
+                    events
+                        .try_send(tokio::time::Instant::now() - start)
+                        .unwrap();
+                    std::future::ready(result)
+                }),
+                async {
+                    assert_eq!(observed.recv().await, Some(Duration::ZERO));
+                    // Error waits ten seconds, processed work is immediately
+                    // followed by another iteration, then idle waits five seconds.
+                    let error_delay = Duration::from_secs(10);
+                    let idle_delay = Duration::from_secs(5);
+                    assert_eq!(observed.recv().await, Some(error_delay));
+                    assert_eq!(observed.recv().await, Some(error_delay));
+                    assert_eq!(observed.recv().await, Some(error_delay + idle_delay));
+                    stop.send(true).unwrap();
+                }
+            )
+        })
+        .await
+        .expect("sticker worker must make progress and stop");
+        assert_eq!(n, 4);
+        assert!(observed.try_recv().is_err());
+    }
 
     fn sticker(overrides: Value) -> Value {
         let mut base = json!({

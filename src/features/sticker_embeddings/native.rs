@@ -335,6 +335,78 @@ mod tests {
         sticker_ref_from_object(&json!({"type":"regular","file_id":format!("synthetic-{id}"),"file_unique_id":id,"set_name":"fixture"})).unwrap()
     }
     #[tokio::test]
+    async fn native_sticker_runs_shared_periodic_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = turso::Builder::new_local(tmp.path().join("sticker.db").to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(NATIVE_MESSAGES_DDL, ()).await.unwrap();
+        conn.execute(NATIVE_STICKER_DDL, ()).await.unwrap();
+        let store = NativeStickerStore::from_database(db.clone(), 0)
+            .await
+            .unwrap();
+        conn.execute("INSERT INTO telegram_messages(chat_id,message_id,user_id,is_automatic_forward,text,raw_json,has_photo,has_video,has_document,has_audio,has_voice,has_sticker,has_animation,has_links,is_forwarded,created_at,updated_at,edit_count) VALUES(?1,?2,?3,0,'fixture','{}',0,0,0,0,0,1,0,0,0,?4,?4,0)",(-1002i64,1i64,7001i64,"2026-01-01 00:00:00+00:00")).await.unwrap();
+        assert_eq!(
+            store
+                .enqueue(-1002, 7001, 1, &sticker("shared-worker"))
+                .await
+                .unwrap(),
+            1
+        );
+        let mut cfg = crate::config::test_config();
+        cfg.rag_embedding_model = "sticker-fixture".into();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (observed, mut events) = tokio::sync::mpsc::channel(4);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let ((), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                run_sticker_poll_worker(shutdown, || async {
+                    let result = process_next_sticker_embedding_with(
+                        StickerStore::Native(&store),
+                        &cfg,
+                        |file_id| {
+                            let calls = &calls;
+                            async move {
+                                assert_eq!(file_id, "synthetic-shared-worker");
+                                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Ok(vec_for(0))
+                            }
+                        },
+                    )
+                    .await;
+                    observed
+                        .try_send(result.as_ref().map(|value| *value).map_err(|_| ()))
+                        .unwrap();
+                    result
+                }),
+                async {
+                    assert_eq!(events.recv().await, Some(Ok(true)));
+                    assert_eq!(events.recv().await, Some(Ok(false)));
+                    stop.send(true).unwrap();
+                }
+            )
+        })
+        .await
+        .expect("sticker worker must drain and stop while idle");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(events.try_recv().is_err());
+        let mut rows = conn
+            .query(
+                "SELECT status,attempts,embedding_model FROM sticker_message_embeddings",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "ready");
+        assert_eq!(row.get::<i64>(1).unwrap(), 1);
+        assert_eq!(row.get::<String>(2).unwrap(), cfg.rag_embedding_model);
+        assert!(rows.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     #[ignore = "requires a fresh local disposable PostgreSQL archive_mock_fixture"]
     async fn native_sticker_worker_actual_pg_lifecycle_differential() {
         let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
