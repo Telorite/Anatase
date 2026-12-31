@@ -1014,16 +1014,84 @@ pub async fn audit_post_floor_composite_voice_v3_ordered_reactions_v1(
     Ok(reconciled.storage)
 }
 
-/// Distinct aggregate-only 79-table proof. No origin or serving capability is returned.
-pub async fn audit_post_floor_ordered_rules_v1(
+/// In-process exact Rules79 *storage* verification result. It can only be
+/// constructed after the explicit Rules79 immutable post-floor verification
+/// closes its read-only transaction and rechecks every artifact pin. It is
+/// intentionally not Clone, Serialize, Deserialize, or convertible from an
+/// aggregate report, Legacy66 origin, or Ordered67 verification.
+///
+/// This retains already independently approved artifact identities and their
+/// typed catalogue/allocator reconciliation, not a path or a DB handle. It
+/// does not qualify scope, rule policy, an owner, an epoch of runtime
+/// admission, a writable target, replay, or ACK. Those require a separate
+/// independently verified controller and cannot be inferred from this result.
+pub struct VerifiedRules79ReadOnlyOrigin {
+    reconciled: ReconciledImport,
+    pins: PostFloorPins,
+}
+
+impl VerifiedRules79ReadOnlyOrigin {
+    pub fn header(&self) -> &crate::SnapshotHeader {
+        &self.reconciled.header
+    }
+
+    pub fn native_manifest(&self) -> &NativeSchemaManifest {
+        &self.reconciled.manifest
+    }
+
+    pub fn sequences(&self) -> &crate::sequences::SequenceManifest {
+        &self.reconciled.sequences
+    }
+
+    pub fn floors(&self) -> &CoreIdentityFloor {
+        &self.reconciled.floors
+    }
+
+    pub fn storage(&self) -> &PostFloorAudit {
+        &self.reconciled.storage
+    }
+
+    /// Verified file digests and sizes only; these serializable metadata
+    /// cannot reconstruct this result, authorize a writer, or establish scope.
+    pub fn artifact_pins(&self) -> &PostFloorPins {
+        &self.pins
+    }
+
+    fn into_storage_audit(self) -> PostFloorAudit {
+        self.reconciled.storage
+    }
+}
+
+/// The exact same immutable Rules79 audit, retaining its already reconciled
+/// in-process data rather than losing it to an aggregate-only report. No scope
+/// or legacy-disposition selection; keep the existing Rules79 restriction.
+pub async fn verify_ordered_rules_read_only_origin(
     i: &PostFloorAuditInputs<'_>,
-) -> Result<PostFloorAudit> {
+) -> Result<VerifiedRules79ReadOnlyOrigin> {
     let epoch = PostFloorEpoch::Rules79;
-    let (reconciled, pins, _, _) =
+    let (reconciled, pins, rag, vectors) =
         reconcile_exact_post_floor(i, false, false, None, LegacyAuditSelection::None, epoch)
             .await?;
     validate_reconciled_evidence(&reconciled, &pins, epoch)?;
-    Ok(reconciled.storage)
+    ensure!(
+        rag.is_none()
+            && vectors.is_none()
+            && reconciled.scope.is_none()
+            && reconciled.legacy_disposition.is_none()
+            && reconciled.initial_ledger.is_none(),
+        "Rules79 read-only verification unexpectedly selected scoped evidence"
+    );
+    Ok(VerifiedRules79ReadOnlyOrigin { reconciled, pins })
+}
+
+/// Distinct aggregate-only 79-table CLI proof. No origin or serving capability
+/// is returned across this entry point; the same typed verification backs it.
+pub async fn audit_post_floor_ordered_rules_v1(
+    i: &PostFloorAuditInputs<'_>,
+) -> Result<PostFloorAudit> {
+    Ok(verify_ordered_rules_read_only_origin(i)
+        .await?
+        .into_storage_audit())
 }
 
 /// Separate aggregate-only diagnostic. Current model and status counts are
