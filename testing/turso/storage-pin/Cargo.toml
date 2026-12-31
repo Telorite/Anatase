@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-engine = { package = "turso", version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "b3cf3b3956bc44400e4d4469757b745631dc69c1", default-features = false }
+engine = { package = "turso", version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "aae9ee3b2ecade908fa1483468fdc887c91b8ca9", default-features = false }

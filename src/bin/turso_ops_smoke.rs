@@ -50,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let phase = get("phase").unwrap_or_else(|| "all".to_string());
     let selection = ops_backend_from_value(Some("turso"))?;
     println!(
-        "OPS_SELECTION backend={selection:?} engine=turso-fork-0.9.0-pre.8@b3cf3b39 path={}",
+        "OPS_SELECTION backend={selection:?} engine=turso-fork-0.9.0-pre.8@aae9ee3b path={}",
         path.display()
     );
 
