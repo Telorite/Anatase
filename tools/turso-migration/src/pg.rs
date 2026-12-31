@@ -880,11 +880,12 @@ pub(crate) async fn export_snapshot_with_selected_watermark(
     tables: &[String],
 ) -> Result<(SnapshotData, i64)> {
     let mut rows_by_table: BTreeMap<String, Vec<SnapshotRow>> = BTreeMap::new();
-    let (header, _, selected_watermark) = export_snapshot_rows(
+    let (header, _, selected_watermark, _) = export_snapshot_rows(
         url,
         schema,
         tables,
         SnapshotRowOrder::Legacy,
+        false,
         |table, row| {
             let rows = rows_by_table.entry(table.to_string()).or_default();
             if let Some(row) = row {
@@ -911,7 +912,8 @@ pub(crate) async fn export_snapshot_header(
     tables: &[String],
     order: SnapshotRowOrder,
 ) -> Result<SnapshotHeader> {
-    let (header, _, _) = export_snapshot_rows(url, schema, tables, order, |_, _| Ok(())).await?;
+    let (header, _, _, _) =
+        export_snapshot_rows(url, schema, tables, order, false, |_, _| Ok(())).await?;
     Ok(header)
 }
 
@@ -924,7 +926,16 @@ pub async fn export_snapshot_to_file(
     tables: &[String],
     path: &str,
 ) -> Result<(SnapshotHeader, usize)> {
-    export_snapshot_to_file_with_order(url, schema, tables, path, SnapshotRowOrder::Legacy).await
+    Ok(export_snapshot_to_file_with_order(
+        url,
+        schema,
+        tables,
+        path,
+        SnapshotRowOrder::Legacy,
+        false,
+    )
+    .await?
+    .0)
 }
 
 /// Explicit numeric integer-PK ordering, bound to the snapshot ID.
@@ -935,14 +946,108 @@ pub async fn export_snapshot_to_file_ordered(
     tables: &[String],
     path: &str,
 ) -> Result<(SnapshotHeader, usize)> {
-    export_snapshot_to_file_with_order(
+    Ok(export_snapshot_to_file_with_order(
         url,
         schema,
         tables,
         path,
         SnapshotRowOrder::IntegerPkNumericV1,
+        false,
     )
-    .await
+    .await?
+    .0)
+}
+
+/// The independently stored source scope observed in the exact captured
+/// PostgreSQL snapshot. Historical data only: this is neither permission to
+/// serve a chat nor evidence of its current provisioning after that snapshot.
+/// The snapshot digest does not cover this separately read metadata; an
+/// independent reviewer must pin these facts before using them as evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedSourceScope {
+    instance_id: String,
+    discussion_chat_id: i64,
+    source_channel_id: Option<i64>,
+    snapshot_id: String,
+    rows_sha256: String,
+    watermark_change_seq: i64,
+}
+impl CapturedSourceScope {
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+    pub fn discussion_chat_id(&self) -> i64 {
+        self.discussion_chat_id
+    }
+    pub fn source_channel_id(&self) -> Option<i64> {
+        self.source_channel_id
+    }
+    pub fn snapshot_id(&self) -> &str {
+        &self.snapshot_id
+    }
+    pub fn rows_sha256(&self) -> &str {
+        &self.rows_sha256
+    }
+    pub fn watermark_change_seq(&self) -> i64 {
+        self.watermark_change_seq
+    }
+
+    /// Check association with an independently validated snapshot header.
+    /// Not a validation of the scope itself against current configuration.
+    pub fn matches_header(&self, header: &SnapshotHeader) -> bool {
+        header.source_schema == "public"
+            && self.snapshot_id == header.snapshot_id
+            && self.rows_sha256 == header.rows_sha256
+            && self.watermark_change_seq == header.watermark_change_seq
+    }
+}
+
+/// Same ordinary streamed ordered export, with opt-in read of the singleton
+/// scope in its existing RR READ ONLY transaction. Requires the source role
+/// already to have SELECT on mcp_private.instance_scope; never grants it.
+/// Scope is kept out of the v2 snapshot format and returned separately.
+pub async fn export_snapshot_to_file_ordered_with_scope(
+    url: &str,
+    schema: &str,
+    tables: &[String],
+    path: &str,
+) -> Result<(SnapshotHeader, usize, CapturedSourceScope)> {
+    anyhow::ensure!(
+        schema == "public",
+        "instance scope requires public source schema"
+    );
+    let ((header, rows), scope) = export_snapshot_to_file_with_order(
+        url,
+        schema,
+        tables,
+        path,
+        SnapshotRowOrder::IntegerPkNumericV1,
+        true,
+    )
+    .await?;
+    Ok((
+        header,
+        rows,
+        scope.context("missing captured instance scope")?,
+    ))
+}
+
+async fn read_instance_scope(conn: &mut PgConnection) -> Result<(String, i64, Option<i64>)> {
+    // Do not filter by scope_key: a malformed catalogue containing extra
+    // keys must not be interpreted as a valid singleton.
+    let rows = sqlx::query_as::<_, (bool, String, i64, Option<i64>)>(
+        "SELECT scope_key, instance_id, discussion_chat_id, source_channel_id FROM mcp_private.instance_scope LIMIT 2",
+    ).fetch_all(conn).await.context("read source instance scope")?;
+    let [(key, instance, discussion, channel)] = rows.as_slice() else {
+        bail!("source instance scope must be a singleton");
+    };
+    anyhow::ensure!(
+        *key && !instance.trim().is_empty()
+            && *discussion != 0
+            && channel.is_none_or(|id| id != 0 && id != *discussion),
+        "invalid source instance scope"
+    );
+    Ok((instance.clone(), *discussion, *channel))
 }
 
 async fn export_snapshot_to_file_with_order(
@@ -951,7 +1056,8 @@ async fn export_snapshot_to_file_with_order(
     tables: &[String],
     path: &str,
     order: SnapshotRowOrder,
-) -> Result<(SnapshotHeader, usize)> {
+    capture_scope: bool,
+) -> Result<((SnapshotHeader, usize), Option<CapturedSourceScope>)> {
     let path = Path::new(path);
     let parent = path
         .parent()
@@ -959,14 +1065,15 @@ async fn export_snapshot_to_file_with_order(
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut spool = BufWriter::new(tempfile::tempfile_in(parent)?);
-    let (header, rows, _) = export_snapshot_rows(url, schema, tables, order, |_, row| {
-        if let Some(row) = row {
-            serde_json::to_writer(&mut spool, &row)?;
-            spool.write_all(b"\n")?;
-        }
-        Ok(())
-    })
-    .await?;
+    let (header, rows, _, scope) =
+        export_snapshot_rows(url, schema, tables, order, capture_scope, |_, row| {
+            if let Some(row) = row {
+                serde_json::to_writer(&mut spool, &row)?;
+                spool.write_all(b"\n")?;
+            }
+            Ok(())
+        })
+        .await?;
     spool.flush()?;
     let mut spool = spool.into_inner()?;
     spool.rewind()?;
@@ -987,7 +1094,7 @@ async fn export_snapshot_to_file_with_order(
     complete
         .persist(path)
         .context("publish complete snapshot")?;
-    Ok((header, rows))
+    Ok(((header, rows), scope))
 }
 
 /// Shared capture lock / RR protocol and streaming digest. The sink is called
@@ -997,8 +1104,9 @@ async fn export_snapshot_rows(
     schema: &str,
     tables: &[String],
     order: SnapshotRowOrder,
+    capture_scope: bool,
     mut sink: impl FnMut(&str, Option<SnapshotRow>) -> Result<()>,
-) -> Result<(SnapshotHeader, usize, i64)> {
+) -> Result<(SnapshotHeader, usize, i64, Option<CapturedSourceScope>)> {
     validate_identifier(schema, "schema")?;
     // Capture must exist before any lock/snapshot work.
     {
@@ -1088,6 +1196,11 @@ async fn export_snapshot_rows(
             .execute(&mut lock_conn)
             .await;
 
+        let scope = if capture_scope {
+            Some(read_instance_scope(&mut snap_conn).await?)
+        } else {
+            None
+        };
         let discovered = discover_schema(&mut snap_conn, schema, tables).await?;
 
         let mut digest = Sha256::new();
@@ -1140,6 +1253,17 @@ async fn export_snapshot_rows(
             order,
         )?;
         let rows_sha256 = crate::model::hex_encode(&digest.finalize());
+        let scope =
+            scope.map(
+                |(instance_id, discussion_chat_id, source_channel_id)| CapturedSourceScope {
+                    instance_id,
+                    discussion_chat_id,
+                    source_channel_id,
+                    snapshot_id: snapshot_id.clone(),
+                    rows_sha256: rows_sha256.clone(),
+                    watermark_change_seq: watermark,
+                },
+            );
         Ok((
             SnapshotHeader {
                 format: SNAPSHOT_FORMAT.to_string(),
@@ -1153,6 +1277,7 @@ async fn export_snapshot_rows(
             },
             count,
             selected_watermark,
+            scope,
         ))
     }
     .await;
@@ -1381,5 +1506,159 @@ mod replay_row_tests {
             logical_from_snapshot_text(col, Some(hex)).unwrap(),
             LogicalValue::bytes(&expected)
         );
+    }
+}
+
+#[cfg(test)]
+mod source_scope_capture_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires dedicated local synthetic PostgreSQL scope fixture"]
+    async fn captured_source_scope_exact_snapshot_and_rejection() -> Result<()> {
+        let url = std::env::var("ANATASE_SYNTHETIC_SCOPE_PG_URL")?;
+        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+        anyhow::ensure!(
+            options.get_host() == "127.0.0.1"
+                && options.get_database() == Some("synthetic_scope_capture"),
+            "dedicated local synthetic scope fixture required"
+        );
+        let mut conn = connect_pg(&url).await?;
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&mut conn)
+            .await?;
+        anyhow::ensure!(
+            database == "synthetic_scope_capture",
+            "wrong synthetic scope database"
+        );
+        sqlx::raw_sql("CREATE TABLE public.scope_capture_fixture(id bigint PRIMARY KEY, label text NOT NULL); INSERT INTO public.scope_capture_fixture VALUES(1,'synthetic'); CREATE SCHEMA mcp_private;").execute(&mut conn).await?;
+        let tables = vec!["scope_capture_fixture".to_owned()];
+        install_capture(&url, "public", &tables).await?;
+        sqlx::query("INSERT INTO public.scope_capture_fixture VALUES (2,'synthetic 2')")
+            .execute(&mut conn)
+            .await?;
+        let temp = tempfile::tempdir()?;
+        let ordinary = temp.path().join("ordinary.jsonl");
+        let scoped = temp.path().join("scoped.jsonl");
+        let ordinary = ordinary.to_str().context("ordinary fixture path")?;
+        let scoped_path = scoped.to_str().context("scoped fixture path")?;
+        let ordinary_result =
+            export_snapshot_to_file_ordered(&url, "public", &tables, ordinary).await?;
+        assert_eq!(ordinary_result.1, 2);
+        assert!(
+            export_snapshot_to_file_ordered_with_scope(&url, "public", &tables, scoped_path)
+                .await
+                .is_err()
+        );
+        assert!(!scoped.exists());
+        // Deliberately omit the singleton check constraint here so negative
+        // cases exercise the exporter, not merely PostgreSQL DDL checks.
+        sqlx::raw_sql("CREATE TABLE mcp_private.instance_scope(scope_key boolean NOT NULL, instance_id text NOT NULL, discussion_chat_id bigint NOT NULL, source_channel_id bigint);").execute(&mut conn).await?;
+        for insert in [
+            None,
+            Some("INSERT INTO mcp_private.instance_scope VALUES(true,'synthetic',-10,NULL),(false,'other',-20,NULL)"),
+            Some("INSERT INTO mcp_private.instance_scope VALUES(false,'synthetic',-10,NULL)"),
+            Some("INSERT INTO mcp_private.instance_scope VALUES(true,'  ',-10,NULL)"),
+            Some("INSERT INTO mcp_private.instance_scope VALUES(true,'synthetic',0,NULL)"),
+            Some("INSERT INTO mcp_private.instance_scope VALUES(true,'synthetic',-10,-10)"),
+            Some("INSERT INTO mcp_private.instance_scope VALUES(true,'synthetic',-10,0)"),
+        ] {
+            sqlx::query("DELETE FROM mcp_private.instance_scope").execute(&mut conn).await?;
+            if let Some(insert) = insert { sqlx::query(sqlx::AssertSqlSafe(insert)).execute(&mut conn).await?; }
+            assert!(export_snapshot_to_file_ordered_with_scope(&url,"public",&tables,scoped_path).await.is_err());
+            assert!(!scoped.exists());
+        }
+        sqlx::raw_sql("DELETE FROM mcp_private.instance_scope; INSERT INTO mcp_private.instance_scope VALUES(true,'synthetic instance',-10,-11);").execute(&mut conn).await?;
+        let (header, rows, fact) =
+            export_snapshot_to_file_ordered_with_scope(&url, "public", &tables, scoped_path)
+                .await?;
+        assert_eq!(
+            (
+                fact.instance_id(),
+                fact.discussion_chat_id(),
+                fact.source_channel_id()
+            ),
+            ("synthetic instance", -10, Some(-11))
+        );
+        assert_eq!(
+            (
+                fact.snapshot_id(),
+                fact.rows_sha256(),
+                fact.watermark_change_seq()
+            ),
+            (
+                header.snapshot_id.as_str(),
+                header.rows_sha256.as_str(),
+                header.watermark_change_seq
+            )
+        );
+        assert!(fact.watermark_change_seq() > 0);
+        assert_eq!(rows, 2);
+        let checked =
+            crate::validate_streamed_snapshot(BufReader::new(std::fs::File::open(&scoped)?))?;
+        assert_eq!((header.clone(), rows), checked);
+        assert!(fact.matches_header(&checked.0));
+        for field in 0..4 {
+            let mut changed = header.clone();
+            match field {
+                0 => changed.snapshot_id.push('x'),
+                1 => changed.rows_sha256.push('x'),
+                2 => changed.watermark_change_seq += 1,
+                _ => changed.source_schema.push('x'),
+            }
+            assert!(!fact.matches_header(&changed));
+        }
+        // Existing ordinary exporter still accepts the same source; v2 body
+        // is exactly unchanged (header LSN can advance due to scope writes).
+        let ordinary_body = std::fs::read_to_string(ordinary)?;
+        let scoped_body = std::fs::read_to_string(scoped_path)?;
+        assert_eq!(
+            ordinary_body.split_once('\n').unwrap().1,
+            scoped_body.split_once('\n').unwrap().1
+        );
+        let first: serde_json::Value = serde_json::from_str(scoped_body.lines().next().unwrap())?;
+        assert!(first.get("instance_scope").is_none());
+        // A scope reprovision concurrent with capture must not substitute a
+        // later scope. Block its SELECT after the RR watermark is fixed,
+        // then commit the changed scope before that SELECT can proceed.
+        sqlx::raw_sql("BEGIN; LOCK TABLE mcp_private.instance_scope IN ACCESS EXCLUSIVE MODE; UPDATE mcp_private.instance_scope SET discussion_chat_id=-20, source_channel_id=NULL")
+            .execute(&mut conn).await?;
+        let (task_url, task_tables, task_path) =
+            (url.clone(), tables.clone(), scoped_path.to_owned());
+        let task = tokio::spawn(async move {
+            export_snapshot_to_file_ordered_with_scope(
+                &task_url,
+                "public",
+                &task_tables,
+                &task_path,
+            )
+            .await
+        });
+        let mut monitor = connect_pg(&url).await?;
+        let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'SELECT scope_key, instance_id, discussion_chat_id, source_channel_id FROM mcp_private.instance_scope%')").fetch_one(&mut monitor).await?;
+                if blocked { return Ok::<(), sqlx::Error>(()); }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await;
+        sqlx::query("COMMIT").execute(&mut conn).await?;
+        blocked.context("scope capture did not wait for concurrent reprovision")??;
+        let (during_header, _, during) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
+        assert_eq!(
+            (during.discussion_chat_id(), during.source_channel_id()),
+            (-10, Some(-11))
+        );
+        assert!(during.matches_header(&during_header));
+        let (_, _, next) =
+            export_snapshot_to_file_ordered_with_scope(&url, "public", &tables, scoped_path)
+                .await?;
+        assert_eq!(
+            (next.discussion_chat_id(), next.source_channel_id()),
+            (-20, None)
+        );
+        assert_eq!(fact.discussion_chat_id(), -10);
+        Ok(())
     }
 }
