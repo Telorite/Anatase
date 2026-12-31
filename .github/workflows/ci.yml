@@ -924,6 +924,12 @@ jobs:
           python3 -m unittest scripts.test_prepare_native79_fixture
           root="$(mktemp -d "$RUNNER_TEMP/anatase-native79-dense.XXXXXX")"
           python3 scripts/run_native79_dense.py "$RUNNER_TEMP/anatase-turso-migration/debug/anatase-turso-migration" "$root/fixture"
+          name=exact_rules79_readonly_origin_and_mismatched_catalogue
+          fixture="$(realpath "$root/fixture")"
+          pins_sha="$(sha256sum "$fixture/pins.json" | cut -d ' ' -f1)"
+          ANATASE_TEST_RULES79_DENSE_DIR="$fixture" ANATASE_TEST_RULES79_DENSE_PINS_SHA256="$pins_sha" \
+          QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
 
       - name: Verify capture and replay on a fresh synthetic database
         working-directory: tools/turso-migration

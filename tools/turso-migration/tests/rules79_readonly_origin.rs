@@ -172,7 +172,9 @@ async fn exact_rules79_readonly_origin_and_mismatched_catalogue() -> Result<()> 
     // Deliberately corrupt a disposable copy, not the verified fixture. Its
     // test-only enclosing byte pins match the modified file, so an actual
     // catalogue mismatch must still fail rather than construct the type.
-    let temp = tempfile::tempdir()?;
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let bad = FixturePaths::new(&temp.path().canonicalize()?);
     for (from, to) in fixture.paths().into_iter().zip(bad.paths()) {
         fs::copy(from, to)?;
@@ -191,8 +193,10 @@ async fn exact_rules79_readonly_origin_and_mismatched_catalogue() -> Result<()> 
         .await?;
     }
     let mut bad_pins: PostFloorPins = serde_json::from_slice(&fs::read(&bad.pins)?)?;
+    fs::set_permissions(&bad.target, fs::Permissions::from_mode(0o600))?;
     bad_pins.main = pin(&bad.target)?;
     bad_pins.wal = if bad.wal.exists() {
+        fs::set_permissions(&bad.wal, fs::Permissions::from_mode(0o600))?;
         Some(pin(&bad.wal)?)
     } else {
         None
