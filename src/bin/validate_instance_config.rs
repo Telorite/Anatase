@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
             "{variable} must be set (non-empty)"
         );
     }
+    tg_ai_bot_teloxide::app::validate_ops_backend()?;
     // Mirror the main process's startup-mode parse so a typo'd
     // ANATASE_STARTUP_MIGRATION_MODE fails this pre-restart gate
     // instead of passing validation and failing at startup.

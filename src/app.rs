@@ -924,10 +924,9 @@ where
     result
 }
 
-pub async fn run() -> anyhow::Result<()> {
-    load_environment()?;
-
-    let config = Config::from_env()?;
+/// Check the same backend restriction in the pre-restart validator and
+/// the bot process. This does not select or initialize a backend.
+pub fn validate_ops_backend() -> anyhow::Result<()> {
     // No full Turso runtime exists. Refuse an explicit backend switch
     // rather than silently accepting it while writing to PostgreSQL.
     if let Some(backend) = std::env::var_os("ANATASE_OPS_BACKEND")
@@ -937,6 +936,14 @@ pub async fn run() -> anyhow::Result<()> {
             "ANATASE_OPS_BACKEND supports only postgres for the bot; use the optional Turso shadow manifest for a scoped read-only check"
         );
     }
+    Ok(())
+}
+
+pub async fn run() -> anyhow::Result<()> {
+    load_environment()?;
+
+    let config = Config::from_env()?;
+    validate_ops_backend()?;
     if let Some(manifest) = std::env::var_os("ANATASE_TURSO_SHADOW_MANIFEST") {
         #[cfg(not(feature = "search-turso"))]
         {
