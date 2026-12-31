@@ -18,6 +18,10 @@ pub use actual_initial_overlay::ActualInitialOverlay;
 #[cfg(test)]
 mod initial_catalogue_fixture;
 mod legacy_inbox_disposition;
+mod scope_artifact;
+pub use scope_artifact::{
+    verify_rules79_historical_scope, write_captured_source_scope, VerifiedHistoricalRules79Scope,
+};
 #[cfg(test)]
 mod offline_disposition_diagnostic;
 pub use legacy_inbox_disposition::LegacyInboxDisposition;
@@ -628,6 +632,11 @@ fn file_pin(path: &Path) -> Result<FilePin> {
             bail!("artifact replaced while opening");
         }
     }
+    pin_opened_file(&mut f, before.len())
+}
+/// Compute exact bytes on an already-open file at offset zero. The caller
+/// must establish file identity (or own the just-created private spool).
+pub(crate) fn pin_opened_file(f: &mut File, expected_len: u64) -> Result<FilePin> {
     let mut hasher = Sha256::new();
     let mut bytes = 0u64;
     let mut buf = [0u8; 65536];
@@ -641,7 +650,7 @@ fn file_pin(path: &Path) -> Result<FilePin> {
             .checked_add(n as u64)
             .context("artifact length overflow")?;
     }
-    if bytes != before.len() {
+    if bytes != expected_len {
         bail!("artifact changed while hashing")
     };
     Ok(FilePin {

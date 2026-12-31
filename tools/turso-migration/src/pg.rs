@@ -24,6 +24,7 @@ use crate::model::{
     SnapshotRow, SnapshotRowOrder, TableSchema, TargetKind, CAPTURE_LOCK_KEY, CAPTURE_SCHEMA,
     SNAPSHOT_FORMAT,
 };
+use crate::turso::post_floor::FilePin;
 use anyhow::{bail, Context, Result};
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
@@ -971,6 +972,8 @@ pub struct CapturedSourceScope {
     snapshot_id: String,
     rows_sha256: String,
     watermark_change_seq: i64,
+    wal_lsn: String,
+    snapshot_file: FilePin,
 }
 impl CapturedSourceScope {
     pub fn instance_id(&self) -> &str {
@@ -992,6 +995,13 @@ impl CapturedSourceScope {
         self.watermark_change_seq
     }
 
+    pub fn wal_lsn(&self) -> &str {
+        &self.wal_lsn
+    }
+    pub fn snapshot_file(&self) -> &FilePin {
+        &self.snapshot_file
+    }
+
     /// Check association with an independently validated snapshot header.
     /// Not a validation of the scope itself against current configuration.
     pub fn matches_header(&self, header: &SnapshotHeader) -> bool {
@@ -999,6 +1009,7 @@ impl CapturedSourceScope {
             && self.snapshot_id == header.snapshot_id
             && self.rows_sha256 == header.rows_sha256
             && self.watermark_change_seq == header.watermark_change_seq
+            && self.wal_lsn == header.wal_lsn
     }
 }
 
@@ -1091,6 +1102,24 @@ async fn export_snapshot_to_file_with_order(
     if checked != (header.clone(), rows) {
         bail!("completed spool readback differs from captured snapshot");
     }
+    let scope = if let Some((instance_id, discussion_chat_id, source_channel_id)) = scope {
+        let file = complete.as_file_mut();
+        file.rewind()?;
+        let snapshot_file =
+            crate::turso::post_floor::pin_opened_file(file, file.metadata()?.len())?;
+        Some(CapturedSourceScope {
+            instance_id,
+            discussion_chat_id,
+            source_channel_id,
+            snapshot_id: header.snapshot_id.clone(),
+            rows_sha256: header.rows_sha256.clone(),
+            watermark_change_seq: header.watermark_change_seq,
+            wal_lsn: header.wal_lsn.clone(),
+            snapshot_file,
+        })
+    } else {
+        None
+    };
     complete
         .persist(path)
         .context("publish complete snapshot")?;
@@ -1106,7 +1135,12 @@ async fn export_snapshot_rows(
     order: SnapshotRowOrder,
     capture_scope: bool,
     mut sink: impl FnMut(&str, Option<SnapshotRow>) -> Result<()>,
-) -> Result<(SnapshotHeader, usize, i64, Option<CapturedSourceScope>)> {
+) -> Result<(
+    SnapshotHeader,
+    usize,
+    i64,
+    Option<(String, i64, Option<i64>)>,
+)> {
     validate_identifier(schema, "schema")?;
     // Capture must exist before any lock/snapshot work.
     {
@@ -1253,17 +1287,6 @@ async fn export_snapshot_rows(
             order,
         )?;
         let rows_sha256 = crate::model::hex_encode(&digest.finalize());
-        let scope =
-            scope.map(
-                |(instance_id, discussion_chat_id, source_channel_id)| CapturedSourceScope {
-                    instance_id,
-                    discussion_chat_id,
-                    source_channel_id,
-                    snapshot_id: snapshot_id.clone(),
-                    rows_sha256: rows_sha256.clone(),
-                    watermark_change_seq: watermark,
-                },
-            );
         Ok((
             SnapshotHeader {
                 format: SNAPSHOT_FORMAT.to_string(),
@@ -1509,9 +1532,10 @@ mod replay_row_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod source_scope_capture_tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     #[ignore = "requires dedicated local synthetic PostgreSQL scope fixture"]
@@ -1537,7 +1561,9 @@ mod source_scope_capture_tests {
         sqlx::query("INSERT INTO public.scope_capture_fixture VALUES (2,'synthetic 2')")
             .execute(&mut conn)
             .await?;
-        let temp = tempfile::tempdir()?;
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let ordinary = temp.path().join("ordinary.jsonl");
         let scoped = temp.path().join("scoped.jsonl");
         let ordinary = ordinary.to_str().context("ordinary fixture path")?;
@@ -1598,6 +1624,30 @@ mod source_scope_capture_tests {
             crate::validate_streamed_snapshot(BufReader::new(std::fs::File::open(&scoped)?))?;
         assert_eq!((header.clone(), rows), checked);
         assert!(fact.matches_header(&checked.0));
+        let scope_artifact = temp.path().join("scope.json");
+        crate::turso::post_floor::write_captured_source_scope(&fact, &scope_artifact)?;
+        let bytes = std::fs::read(&scope_artifact)?;
+        let stored: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            stored["snapshot_file"]["sha256"],
+            crate::model::hex_encode(&Sha256::digest(std::fs::read(&scoped)?))
+        );
+        assert_eq!(
+            stored["snapshot_file"]["bytes"],
+            std::fs::metadata(&scoped)?.len()
+        );
+        assert_eq!(stored["snapshot_id"], header.snapshot_id);
+        assert_eq!(stored["rows_sha256"], header.rows_sha256);
+        assert_eq!(stored["watermark_change_seq"], header.watermark_change_seq);
+        assert_eq!(stored["wal_lsn"], header.wal_lsn);
+        assert_eq!(
+            std::fs::metadata(&scope_artifact)?.permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            crate::turso::post_floor::write_captured_source_scope(&fact, &scope_artifact).is_err()
+        );
+        assert_eq!(std::fs::read(&scope_artifact)?, bytes);
         for field in 0..4 {
             let mut changed = header.clone();
             match field {
@@ -1651,7 +1701,7 @@ mod source_scope_capture_tests {
             (-10, Some(-11))
         );
         assert!(during.matches_header(&during_header));
-        let (_, _, next) =
+        let (next_header, _, next) =
             export_snapshot_to_file_ordered_with_scope(&url, "public", &tables, scoped_path)
                 .await?;
         assert_eq!(
@@ -1659,6 +1709,14 @@ mod source_scope_capture_tests {
             (-20, None)
         );
         assert_eq!(fact.discussion_chat_id(), -10);
+        assert!(!fact.matches_header(&next_header));
+        assert_ne!(fact.snapshot_file(), next.snapshot_file());
+        let next_artifact = temp.path().join("next-scope.json");
+        crate::turso::post_floor::write_captured_source_scope(&next, &next_artifact)?;
+        assert_ne!(
+            std::fs::read(&scope_artifact)?,
+            std::fs::read(&next_artifact)?
+        );
         Ok(())
     }
 }

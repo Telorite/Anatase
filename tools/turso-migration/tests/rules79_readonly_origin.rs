@@ -7,8 +7,8 @@ use anatase_turso_migration::{
     model::hex_encode,
     native_schema::NativeImportPolicy,
     turso::post_floor::{
-        verify_ordered_rules_read_only_origin, FilePin, PostFloorAuditInputs, PostFloorPins,
-        ORDERED_RULES_POST_FLOOR_PINS_FORMAT,
+        verify_ordered_rules_read_only_origin, verify_rules79_historical_scope, FilePin,
+        PostFloorAuditInputs, PostFloorPins, ORDERED_RULES_POST_FLOOR_PINS_FORMAT,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -162,6 +162,145 @@ async fn exact_rules79_readonly_origin_and_mismatched_catalogue() -> Result<()> 
     assert!(report.observation_allocator_verified);
     assert!(!report.writable_target_supported);
     assert_eq!(report.approved_pins_sha256, approved);
+
+    // This dense Native79 input is authored offline, not a same-RR PG export.
+    // Its separate sidecar is deliberately TEST-AUTHORED association data:
+    // it tests exact binding, not provenance or production approval. The
+    // actual same-RR capture/writer has a separate local PostgreSQL test.
+    const HISTORICAL_SCOPE: &str = r#"{"format":"anatase-historical-source-scope-v1","source_schema":"public","snapshot_id":"35149ade989c909dbf6ad30b18e27ba7e711c0674c2c165a00be6874b9fdb639","rows_sha256":"5254c10a22de6217f6635c7e3d0a5f16d9828395faae126a2f84ba7f3190ac3e","watermark_change_seq":271,"wal_lsn":"0/1F798D8","snapshot_file":{"sha256":"f9a1e38e3133ae2e532e58acbd280d37e8b95e6fb98489a6173ae512d4b456d7","bytes":369925},"instance_id":"synthetic-scope","discussion_chat_id":-1004242,"source_channel_id":null}"#;
+    const HISTORICAL_SCOPE_SHA: &str =
+        "2183d2203ca7e7f5ce4a50e29b7f1fd20db08ea45565052adbee80fd3b0b5521";
+    let scope_dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let scope_path = scope_dir.path().join("scope.json");
+    fs::write(&scope_path, HISTORICAL_SCOPE)?;
+    fs::set_permissions(&scope_path, fs::Permissions::from_mode(0o600))?;
+    let scope_pin = FilePin {
+        sha256: HISTORICAL_SCOPE_SHA.into(),
+        bytes: HISTORICAL_SCOPE.len() as u64,
+    };
+    let scope = verify_rules79_historical_scope(
+        &origin,
+        &scope_path,
+        &scope_pin,
+        "synthetic-scope",
+        -1004242,
+        None,
+    )?;
+    assert_eq!(
+        (
+            scope.instance_id(),
+            scope.discussion_chat_id(),
+            scope.source_channel_id()
+        ),
+        ("synthetic-scope", -1004242, None)
+    );
+    assert_eq!(scope.snapshot_id(), SNAPSHOT_ID);
+    assert_eq!(scope.scope_pin(), &scope_pin);
+    assert_eq!(scope.storage_pins_sha256(), approved);
+    for (instance, chat, channel) in [
+        ("other", -1004242, None),
+        ("synthetic-scope", -1004243, None),
+        ("synthetic-scope", -1004242, Some(-1004243)),
+    ] {
+        assert!(verify_rules79_historical_scope(
+            &origin,
+            &scope_path,
+            &scope_pin,
+            instance,
+            chat,
+            channel
+        )
+        .is_err());
+    }
+    let wrong_pin = FilePin {
+        sha256: "0".repeat(64),
+        bytes: scope_pin.bytes,
+    };
+    assert!(verify_rules79_historical_scope(
+        &origin,
+        &scope_path,
+        &wrong_pin,
+        "synthetic-scope",
+        -1004242,
+        None
+    )
+    .is_err());
+    for (field, replacement) in [
+        ("snapshot_id", serde_json::json!("bad")),
+        ("rows_sha256", serde_json::json!("bad")),
+        ("watermark_change_seq", serde_json::json!(272)),
+        ("wal_lsn", serde_json::json!("0/0")),
+        (
+            "snapshot_file",
+            serde_json::json!({"sha256":"0".repeat(64),"bytes":369925}),
+        ),
+        ("source_schema", serde_json::json!("wrong")),
+    ] {
+        let mut bad_scope: serde_json::Value = serde_json::from_str(HISTORICAL_SCOPE)?;
+        bad_scope[field] = replacement;
+        fs::write(&scope_path, serde_json::to_vec(&bad_scope)?)?;
+        // Independent expected pin of this explicitly malicious synthetic
+        // mutation cannot make it match the verified snapshot identity.
+        let repinned = pin(&scope_path)?;
+        assert!(verify_rules79_historical_scope(
+            &origin,
+            &scope_path,
+            &repinned,
+            "synthetic-scope",
+            -1004242,
+            None
+        )
+        .is_err());
+    }
+
+    for malformed in [
+        HISTORICAL_SCOPE.replace(r#","source_channel_id":null"#, ""),
+        HISTORICAL_SCOPE.replace(
+            r#""source_channel_id":null"#,
+            r#""source_channel_id":null,"unexpected":true"#,
+        ),
+        HISTORICAL_SCOPE.replace(
+            r#""instance_id":"synthetic-scope""#,
+            r#""instance_id":"synthetic-scope","instance_id":"synthetic-scope""#,
+        ),
+    ] {
+        fs::write(&scope_path, malformed)?;
+        let repinned = pin(&scope_path)?;
+        assert!(verify_rules79_historical_scope(
+            &origin,
+            &scope_path,
+            &repinned,
+            "synthetic-scope",
+            -1004242,
+            None
+        )
+        .is_err());
+    }
+    fs::write(&scope_path, HISTORICAL_SCOPE)?;
+    fs::set_permissions(&scope_path, fs::Permissions::from_mode(0o644))?;
+    assert!(verify_rules79_historical_scope(
+        &origin,
+        &scope_path,
+        &scope_pin,
+        "synthetic-scope",
+        -1004242,
+        None
+    )
+    .is_err());
+    fs::set_permissions(&scope_path, fs::Permissions::from_mode(0o600))?;
+    let alias = scope_dir.path().join("scope-alias.json");
+    std::os::unix::fs::symlink(&scope_path, &alias)?;
+    assert!(verify_rules79_historical_scope(
+        &origin,
+        &alias,
+        &scope_pin,
+        "synthetic-scope",
+        -1004242,
+        None
+    )
+    .is_err());
 
     let wrong = verify_ordered_rules_read_only_origin(&fixture.inputs(&"0".repeat(64)))
         .await
