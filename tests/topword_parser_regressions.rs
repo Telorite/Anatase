@@ -215,6 +215,31 @@ fn class_ast_hints_preserve_nonempty_matches_and_do_not_search() {
 }
 
 #[test]
+fn short_regex_marker_matches_long_form_through_telegram_parser() {
+    use anatase_commands::WordQuery;
+    for (tail, expected) in [
+        ("кот|дом", 1),
+        ("кот[а-яё]*", 2),
+        ("к)от(", 0),
+        ("(?x)кот#пример", 1),
+    ] {
+        let short = args(&format!("-p -e -re {tail}"));
+        let long = args(&format!("-p -e --re {tail}"));
+        assert_eq!(short.query, long.query);
+        assert_eq!(short.hint, long.hint);
+        assert_eq!(short.output.render, long.output.render);
+        assert!(short.output.ephemeral && long.output.ephemeral);
+        assert_eq!(short.query, Some(WordQuery::Regex(tail.into())));
+        let result = WordPattern::compile(&short.query.unwrap().engine_query());
+        if expected == 0 {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(hits(&result.unwrap()), expected);
+        }
+    }
+}
+
+#[test]
 fn parser_and_direct_template_matcher_share_limits() {
     use anatase_engine_api::WordQuery;
     let mask64 = format!("{}*", "я".repeat(63));
@@ -225,7 +250,9 @@ fn parser_and_direct_template_matcher_share_limits() {
         (mask64.clone(), WordQuery::Mask(&mask64), true),
         (mask65.clone(), WordQuery::Mask(&mask65), false),
         (format!("--re {re64}"), WordQuery::Regex(&re64), true),
+        (format!("-re {re64}"), WordQuery::Regex(&re64), true),
         (format!("--re {re65}"), WordQuery::Regex(&re65), false),
+        (format!("-re {re65}"), WordQuery::Regex(&re65), false),
         (
             "* * * * * * * *".into(),
             WordQuery::Mask("* * * * * * * *"),
@@ -247,6 +274,17 @@ fn parser_and_direct_template_matcher_share_limits() {
             false,
         ),
         ("--re а  а".into(), WordQuery::Regex("а  а"), true),
+        (
+            "-re а а а а а а а а".into(),
+            WordQuery::Regex("а а а а а а а а"),
+            true,
+        ),
+        (
+            "-re а а а а а а а а а".into(),
+            WordQuery::Regex("а а а а а а а а а"),
+            false,
+        ),
+        ("-re а  а".into(), WordQuery::Regex("а  а"), true),
     ] {
         assert_eq!(args(&raw).query.is_some(), accepted, "{raw}");
         assert_eq!(WordPattern::compile(&query).is_ok(), accepted, "{raw}");

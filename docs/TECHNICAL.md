@@ -656,7 +656,7 @@ ssh vps-153 "podman exec tg-ai-bot-postgres psql -U tg_ai_bot -d tg_ai_bot -P pa
 /stats_month [-r|-p] [-e]
 /topmsg [-r|-p] [-e]
 /topword <слово|фраза|маска кот*|*> [-r|-p] [-e]
-/topword [-r|-p] [-e] --re шаблон
+/topword [-r|-p] [-e] -re шаблон (или --re)
 /topreact [-r|-p] [-e]
 /bottommsg [-r|-p] [-e]
 /userstats <id|username> [-r|-p] [-e]

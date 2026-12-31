@@ -99,6 +99,16 @@ pub(crate) fn handle_command_update(
     if state.archive_ingress.is_native() && matches!(&cmd, Command::Transcribe) {
         return Box::pin(handle_native_voice_command_update(update, bot, msg, state));
     }
+    #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    if selects_bound_native_ask(
+        state.archive_ingress.is_native(),
+        state.native_ask.is_some(),
+        &cmd,
+    ) {
+        return Box::pin(handle_native_ask_command_update(
+            update, bot, msg, cmd, state,
+        ));
+    }
     #[cfg(feature = "turso-ops")]
     if state.archive_ingress.is_native() && state.native_topword.is_some() {
         return Box::pin(handle_native_topword_command_update(
@@ -113,6 +123,13 @@ pub(crate) fn handle_command_update(
     }
     let _ = update;
     Box::pin(handle_command(bot, msg, cmd, state))
+}
+
+// Dispatch only to an already bound Ask stage. This does not admit a
+// stage, change actor validation, or enable any native startup mode.
+#[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+fn selects_bound_native_ask(native: bool, ask_bound: bool, cmd: &Command) -> bool {
+    native && ask_bound && matches!(cmd, Command::Ask(_) | Command::Forget(_))
 }
 
 #[cfg(all(feature = "voice", feature = "turso-ops"))]
@@ -2192,6 +2209,30 @@ pub(crate) fn report_ask_inner_future_layout(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+    #[test]
+    fn bound_ask_route_precedes_native_stats_without_admitting_a_stage() {
+        for (text, expected) in [
+            ("/ask test", true),
+            ("/forget", true),
+            ("/topword -re кот", false),
+            ("/me", false),
+            ("/ping", false),
+            ("/help", false),
+        ] {
+            let command = Command::parse(text, "bot").unwrap();
+            for native in [false, true] {
+                for ask_bound in [false, true] {
+                    assert_eq!(
+                        super::selects_bound_native_ask(native, ask_bound, &command),
+                        native && ask_bound && expected,
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "ask")]
     use super::ask_fallback_html;
     #[cfg(feature = "ask")]

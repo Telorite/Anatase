@@ -24,9 +24,9 @@ fn request_from_command(command: Command) -> Request {
     }
 }
 
-const TOPWORD_USAGE: &str = "Укажи слово, фразу, маску со звёздочкой или шаблон после --re. Например: /topword привет, как дела; /topword кот*; /topword --re кот[ыа]?";
+const TOPWORD_USAGE: &str = "Укажи слово, фразу, маску со звёздочкой или шаблон после -re (или --re). Например: /topword привет, как дела; /topword кот*; /topword -re кот[ыа]?";
 const TOPWORD_TEMPLATE_INVALID: &str =
-    "Не получилось разобрать шаблон. Пример: /topword --re кот[ыа]?";
+    "Не получилось разобрать шаблон. Пример: /topword -re кот[ыа]?";
 const TOPWORD_TEMPLATE_TIMEOUT: &str = "Не успел посчитать весь архив. Попробуй позже";
 
 fn word_usage_text(hint: &anatase_commands::WordHint) -> String {
@@ -35,7 +35,7 @@ fn word_usage_text(hint: &anatase_commands::WordHint) -> String {
         anatase_commands::WordHint::RegexLike(suggestion) => {
             // The suggestion echoes typed input into an HTML reply.
             format!(
-                "Для шаблона попробуй /topword --re {}",
+                "Для шаблона попробуй /topword -re {}",
                 crate::telegram::render::escape_html(suggestion)
             )
         }
@@ -609,7 +609,7 @@ mod tests {
         use anatase_commands::WordHint;
         assert_eq!(
             super::word_usage_text(&WordHint::RegexLike("[а-яё]+".to_string())),
-            "Для шаблона попробуй /topword --re [а-яё]+"
+            "Для шаблона попробуй /topword -re [а-яё]+"
         );
         let escaped = super::word_usage_text(&WordHint::RegexLike("[<b>]+".to_string()));
         assert!(escaped.contains("[&lt;b&gt;]+"), "{escaped}");
@@ -618,7 +618,7 @@ mod tests {
         assert!(star.contains("/topword *"), "{star}");
         let usage = super::word_usage_text(&WordHint::Usage);
         assert!(usage.contains("/topword"), "{usage}");
-        assert!(usage.contains("--re"), "{usage}");
+        assert!(usage.contains("-re (или --re)"), "{usage}");
         assert!(usage.contains("кот*"), "{usage}");
         // The aborted-scan text is the specification's exact reply and is
         // not the empty-result or usage text.
@@ -626,7 +626,7 @@ mod tests {
             super::TOPWORD_TEMPLATE_TIMEOUT,
             "Не успел посчитать весь архив. Попробуй позже"
         );
-        assert!(super::TOPWORD_TEMPLATE_INVALID.contains("--re"));
+        assert!(super::TOPWORD_TEMPLATE_INVALID.contains("/topword -re "));
         assert_ne!(super::TOPWORD_TEMPLATE_TIMEOUT, usage);
     }
 }

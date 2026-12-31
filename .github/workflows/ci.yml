@@ -87,7 +87,7 @@ jobs:
             QUALITY_EXPECTED_TARGET=src/lib.rs:anatase_commands QUALITY_EXPECTED_NAMES="$name" \
               python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-commands --lib "$name" -- --exact
           done
-          for name in class_ast_hints_preserve_nonempty_matches_and_do_not_search parser_and_direct_template_matcher_share_limits; do
+          for name in class_ast_hints_preserve_nonempty_matches_and_do_not_search parser_and_direct_template_matcher_share_limits short_regex_marker_matches_long_form_through_telegram_parser; do
             QUALITY_EXPECTED_TARGET=tests/topword_parser_regressions.rs:topword_parser_regressions QUALITY_EXPECTED_NAMES="$name" \
               python3 scripts/run_cargo_test_checked.py cargo test --workspace --locked --test topword_parser_regressions "$name" -- --exact
           done
@@ -605,9 +605,64 @@ jobs:
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_uncertain_sending_recovery_without_replay \
             features::memory::service::native_history::tests::native_rag_history_worker_keeps_empty_profile_and_preserves_summary_retry \
             features::stats::turso::tests::native_activity_sparse_reaction_sum_matches_old_and_falls_back \
-            features::stats::turso::tests::native_reaction_rank_pair_preserves_legacy_source; do
+            features::stats::turso::tests::native_reaction_rank_pair_preserves_legacy_source \
+            telegram::command_handler::tests::bound_ask_route_precedes_native_stats_without_admitting_a_stage; do
             QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
               python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+
+      - name: Compare native workers and Ask storage against fresh PostgreSQL fixtures
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Dedicated CI postgres service. Each existing test requires a fresh
+          # named synthetic database; no source or deployment database is used.
+          admin=(psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1)
+          prefix=db::telegram::archive_row::embedded::tests
+          run_case() {
+            local database=$1 key=$2 name=$3
+            case "$database" in
+              archive_mock_fixture|ask_memory_fixture|ask_gateway_fixture|ask_notes_fixture|ask_audit_fixture|poll_contract) ;;
+              *) return 2 ;;
+            esac
+            "${admin[@]}" -c "DROP DATABASE IF EXISTS $database WITH (FORCE)"
+            "${admin[@]}" -c "CREATE DATABASE $database TEMPLATE template0"
+            env "$key=postgres://postgres@127.0.0.1:$PGPORT/$database" \
+              QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+          }
+          for suffix in \
+            derived_archive::native_qr_gemma2_archive_revision_actual_pg_differential \
+            derived_worker_lifecycle::native_qr_worker_actual_pg_lifecycle_differential \
+            derived_worker_lifecycle::native_shadow_queue_actual_pg_failure_lifecycle_differential \
+            derived_worker_lifecycle::staged_latest_shadow_link_source_pg_differential \
+            derived_worker_lifecycle::staged_native_shadow_relationship_source_pg_differential \
+            derived_worker_lifecycle::staged_native_shadow_promotional_source_pg_differential \
+            gemma_worker_lifecycle::native_gemma2_generation_worker_actual_pg_lifecycle_differential \
+            gemma_worker_lifecycle::native_gemma2_qr_shadow_one_owner_actual_pg_differential; do
+            run_case archive_mock_fixture TEST_DATABASE_URL "$prefix::$suffix"
+          done
+          run_case archive_mock_fixture TEST_DATABASE_URL features::sticker_embeddings::native::tests::native_sticker_worker_actual_pg_lifecycle_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::inbox::embedded::tests::postgres_inbox_same_lifecycle
+          for suffix in \
+            archive_row_pg_turso_differential \
+            membership_archive::membership_archive_actual_pg_turso_differential \
+            poll_archive::archive_poll_pg_turso_actual_message_differential \
+            poll_archive::archive_poll_pg_turso_confirmed_poll_differential \
+            reaction_archive::ordered_pg_ingress_preserves_same_second_replacements_and_aggregate_zero \
+            reaction_archive::reaction_archive_actual_pg_turso_differential; do
+            run_case archive_mock_fixture TEST_DATABASE_URL "$prefix::$suffix"
+          done
+          run_case ask_memory_fixture TEST_ASK_MEMORY_DATABASE_URL features::ask::conversation_memory::embedded::tests::postgres_turso_memory_differential
+          run_case ask_memory_fixture TEST_ASK_MEMORY_DATABASE_URL features::ask::conversation_memory::embedded::tests::postgres_turso_owner_expiry_exact_utc_boundary
+          run_case ask_gateway_fixture TEST_ASK_GATEWAY_DATABASE_URL features::ask::gateway::embedded::tests::postgres_gateway_fencing_oracle
+          run_case ask_notes_fixture TEST_ASK_NOTES_DATABASE_URL features::ask::notes::embedded::tests::postgres_notes_write_and_page_oracle
+          run_case ask_audit_fixture TEST_ASK_AUDIT_DATABASE_URL features::ask::repo::embedded::tests::postgres_ask_audit_lifecycle_oracle
+          run_case poll_contract TEST_DATABASE_URL features::first_comment::pipeline::runtime_tests::postgres_actual_first_comment_loopback_runtime
+          for suffix in postgres_actual_gemini_video_groq_fallback postgres_actual_voice_full_transcript_document_fence postgres_actual_voice_loopback_runtime; do
+            run_case poll_contract TEST_DATABASE_URL "features::voice::pipeline::runtime_tests::$suffix"
           done
 
       - name: Exercise scoped native history ranking and reopen

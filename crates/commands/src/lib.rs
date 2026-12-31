@@ -80,9 +80,9 @@ impl WordQuery {
 pub enum WordHint {
     Usage,
     /// Input looks like a regex (character class plus quantifier) but was
-    /// given without `--re`. Carries the suggested `--re` argument.
+    /// given without `-re` or `--re`. Carries the suggested regex argument.
     RegexLike(String),
-    /// `--re *` was given; a bare `/topword *` already means every word.
+    /// `-re *` or `--re *` was given; a bare `/topword *` already means every word.
     RegexStar,
 }
 
@@ -118,7 +118,7 @@ pub fn top_word_template_within_limits(text: &str) -> bool {
     }
     count != 0
 }
-/// Compiled-size cap shared by the `--re` hint validation here and the
+/// Compiled-size cap shared by the regex hint validation here and the
 /// ranking service's template compilation, so a suggestion the bot makes
 /// is measured by exactly the rules the search itself applies.
 pub const TOP_WORD_TEMPLATE_COMPILED_SIZE_LIMIT: usize = 1 << 20;
@@ -211,8 +211,8 @@ struct WordScan {
 }
 
 /// Single scan shared by `WordArgs::from_str` and `parse_top_word_args`.
-/// Output flags are recognized only outside quotes and, for `--re`, only
-/// before it; everything after `--re` is a verbatim regex field. The mode
+/// Output flags are recognized only outside quotes and before a regex mode
+/// marker (`-re` or `--re`); everything after it is a verbatim regex field. The mode
 /// is decided here, before any normalization can drop metacharacters.
 fn scan_top_word(raw: &str) -> WordScan {
     let mut scan = WordScan {
@@ -237,11 +237,11 @@ fn scan_top_word(raw: &str) -> WordScan {
             scan.phrase_tokens.push(part.to_string());
             continue;
         }
-        if part == "--re" {
+        if matches!(part, "-re" | "--re") {
             if scan.phrase_tokens.is_empty() {
                 scan.regex_fields = Some(Vec::new());
             } else {
-                // Output keys belong before `--re`; a late `--re` after
+                // Output keys belong before the marker; a late marker after
                 // phrase tokens is not a mode switch.
                 scan.invalid = true;
             }
@@ -314,7 +314,7 @@ fn build_word_query(scan: WordScan) -> (Option<WordQuery>, Option<WordHint>) {
             return match regex_like_suggestion(cleaned) {
                 Some(suggestion) => (None, Some(WordHint::RegexLike(suggestion))),
                 // No valid template can be suggested safely; generic
-                // usage still points at `--re` without inventing one.
+                // usage still points at `-re` without inventing one.
                 None => (None, Some(WordHint::Usage)),
             };
         }
@@ -501,7 +501,7 @@ fn malformed_quantified_class(field: &str) -> bool {
     false
 }
 
-/// Build a `--re` suggestion that is itself a valid template under the
+/// Build a regex suggestion that is itself a valid template under the
 /// shared limits: every field must compile with `build_template_field`
 /// and must not accept the empty word. The typed expression is kept
 /// unchanged whenever it already satisfies that (`кот[ыа]?` must not
@@ -897,33 +897,59 @@ mod tests {
 
     #[test]
     fn word_regex_mode_keeps_fields_verbatim_after_output_flags() {
-        let args: WordArgs = "-p --re рыжий кот[а-яё]*".parse().unwrap();
-        assert_eq!(args.output.render, StatsRender::Html);
-        assert_eq!(
-            args.query,
-            Some(WordQuery::Regex("рыжий кот[а-яё]*".to_string()))
-        );
-        let args: WordArgs = "-r --re КОт[ЫА]?".parse().unwrap();
+        for marker in ["-re", "--re"] {
+            let args: WordArgs = format!("-p -e {marker} рыжий кот[а-яё]*").parse().unwrap();
+            assert_eq!(args.output.render, StatsRender::Html);
+            assert!(args.output.ephemeral);
+            assert_eq!(
+                args.query,
+                Some(WordQuery::Regex("рыжий кот[а-яё]*".to_string()))
+            );
+            let args: WordArgs = format!("-r {marker} КОт[ЫА]?").parse().unwrap();
+            assert_eq!(args.output.render, StatsRender::Rich);
+            assert_eq!(args.query, Some(WordQuery::Regex("КОт[ЫА]?".to_string())));
+            assert_eq!(
+                parse_top_word_args(&format!("{marker} ёж|еж|ёжик|ежик"))
+                    .unwrap()
+                    .query,
+                WordQuery::Regex("ёж|еж|ёжик|ежик".to_string())
+            );
+            // Keys and additional regex markers after the first marker are
+            // pattern fields, not another mode switch or output flags.
+            let args: WordArgs = format!("{marker} кот -p -e -r -re --re").parse().unwrap();
+            assert_eq!(args.output.render, StatsRender::Rich);
+            assert!(!args.output.ephemeral);
+            assert_eq!(
+                args.query,
+                Some(WordQuery::Regex("кот -p -e -r -re --re".to_string()))
+            );
+            for (open, close) in TOP_WORD_QUOTES {
+                let args: WordArgs = format!("{open}{marker} кот{close}").parse().unwrap();
+                assert_eq!(
+                    args.query.as_ref().and_then(WordQuery::phrase),
+                    Some("re кот")
+                );
+            }
+            // A late marker after phrase tokens never starts a search.
+            let args: WordArgs = format!("кот {marker} кот").parse().unwrap();
+            assert!(args.query.is_none());
+            assert_eq!(args.hint, Some(WordHint::Usage));
+            let args: WordArgs = marker.parse().unwrap();
+            assert_eq!(args.hint, Some(WordHint::Usage));
+            let args: WordArgs = format!("{marker} *").parse().unwrap();
+            assert_eq!(args.hint, Some(WordHint::RegexStar));
+        }
+        // Historical rich output flag is still not a regex marker.
+        let args: WordArgs = "-r кот*".parse().unwrap();
         assert_eq!(args.output.render, StatsRender::Rich);
-        assert_eq!(args.query, Some(WordQuery::Regex("КОт[ЫА]?".to_string())));
-        assert_eq!(
-            parse_top_word_args("--re ёж|еж|ёжик|ежик").unwrap().query,
-            WordQuery::Regex("ёж|еж|ёжик|ежик".to_string())
-        );
-        // Keys after --re are pattern fields, not output flags.
-        let args: WordArgs = "--re кот -p".parse().unwrap();
-        assert_eq!(args.output.render, StatsRender::Rich);
-        assert_eq!(args.query, Some(WordQuery::Regex("кот -p".to_string())));
-        // `--re` inside quotes is literal phrase text, not a mode switch.
-        let args: WordArgs = r#""--re кот""#.parse().unwrap();
-        assert_eq!(
-            args.query.as_ref().and_then(WordQuery::phrase),
-            Some("re кот")
-        );
-        // A late `--re` after phrase tokens never starts a search.
-        let args: WordArgs = "кот --re кот".parse().unwrap();
-        assert!(args.query.is_none());
-        assert_eq!(args.hint, Some(WordHint::Usage));
+        assert_eq!(args.query, Some(WordQuery::Mask("кот*".to_string())));
+        // Not a whole token: neither prefix nor suffix is a mode switch.
+        for raw in ["-read кот", "кот-re"] {
+            assert!(matches!(
+                raw.parse::<WordArgs>().unwrap().query,
+                Some(WordQuery::Phrase(_))
+            ));
+        }
     }
 
     #[test]
