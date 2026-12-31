@@ -227,13 +227,78 @@ impl Invocation<'_> {
 use crate::features::stats::types::{
     TopMessagesReportData, TopReactedReportData, TopWordReportData,
 };
-use anatase_engine_api::{Ranking, Rankings};
+use anatase_engine_api::{Ranking, Rankings, WordQuery};
 
 pub(crate) enum RankingReport {
     Top(TopMessagesReportData),
     Bottom(TopMessagesReportData),
     Reactions(i64, TopReactedReportData),
     Word(TopWordReportData),
+}
+
+/// Starting scan budget for template `/topword` queries from the design:
+/// one shared deadline covers the database read and the Rust counting.
+/// Ordinary phrases keep their single-SQL path and have no deadline here.
+pub(crate) const TOPWORD_TEMPLATE_DEADLINE_SECS: u64 = 10;
+
+static TEMPLATE_SCANS_IN_FLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<i64>>,
+> = std::sync::OnceLock::new();
+
+fn template_scans_in_flight() -> &'static std::sync::Mutex<std::collections::HashSet<i64>> {
+    TEMPLATE_SCANS_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+pub(crate) struct TemplateScanGuard(i64);
+
+/// One heavy template scan per chat at a time. A concurrent second scan
+/// for the same chat is reported like an expired budget (retry later),
+/// never queued unboundedly behind the first.
+fn acquire_template_scan(chat: i64) -> Option<TemplateScanGuard> {
+    let mut in_flight = template_scans_in_flight()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !in_flight.insert(chat) {
+        return None;
+    }
+    Some(TemplateScanGuard(chat))
+}
+
+impl Drop for TemplateScanGuard {
+    fn drop(&mut self) {
+        let mut in_flight = template_scans_in_flight()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        in_flight.remove(&self.0);
+    }
+}
+
+impl RankingService<'_> {
+    fn template_deadline(&self) -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(TOPWORD_TEMPLATE_DEADLINE_SECS)
+    }
+}
+
+/// Deadline expiry is a retryable participant outcome; every other cause
+/// keeps the existing scoped-diagnostics unavailable path.
+fn map_template_error(
+    invocation: &Invocation<'_>,
+    operation: &'static str,
+    cause: anyhow::Error,
+) -> Failure {
+    if cause
+        .downcast_ref::<crate::features::stats::word_pattern::InvalidTemplate>()
+        .is_some()
+    {
+        Failure::InvalidQuery
+    } else if cause
+        .downcast_ref::<crate::features::stats::word_pattern::TemplateTimedOut>()
+        .is_some()
+    {
+        Failure::TimedOut
+    } else {
+        invocation.unavailable(operation, cause)
+    }
 }
 
 /// Refreshes are best effort and may run only after checking the bound scope.
@@ -254,11 +319,54 @@ impl Rankings for RankingService<'_> {
                     return Err(Failure::Denied);
                 }
                 return match query {
-                    Ranking::Word(word) => stage
-                        .rows(id, word, 20)
-                        .await
-                        .map(|rows| RankingReport::Word(service::top_word_report(rows, word)))
-                        .map_err(|cause| self.0.unavailable("native_topword", cause)),
+                    Ranking::Word(query) => {
+                        if let WordQuery::Phrase(word) = query {
+                            stage
+                                .rows(id, word, 20)
+                                .await
+                                .map(|rows| {
+                                    RankingReport::Word(service::top_word_report(rows, word))
+                                })
+                                .map_err(|cause| self.0.unavailable("native_topword", cause))
+                        } else {
+                            match acquire_template_scan(id) {
+                                None => Err(Failure::TimedOut),
+                                Some(_guard) => {
+                                    let deadline = self.template_deadline();
+                                    let remaining = deadline
+                                        .checked_duration_since(std::time::Instant::now())
+                                        .ok_or(Failure::TimedOut)?;
+                                    match tokio::time::timeout(
+                                        remaining,
+                                        stage.rows_template(id, &query, 20, deadline),
+                                    )
+                                    .await
+                                    {
+                                        Err(_) => Err(Failure::TimedOut),
+                                        Ok(result) => result
+                                            .map(|rows| {
+                                                RankingReport::Word(
+                                                    service::top_word_report_with_kind(
+                                                        rows,
+                                                        query.display(),
+                                                        crate::features::stats::word_pattern::WordPattern::kind_of(
+                                                            &query,
+                                                        ),
+                                                    ),
+                                                )
+                                            })
+                                            .map_err(|cause| {
+                                                map_template_error(
+                                                    self.0,
+                                                    "native_topword",
+                                                    cause,
+                                                )
+                                            }),
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Ranking::TopMessages | Ranking::BottomMessages => {
                         let ascending = query == Ranking::BottomMessages;
                         stage
@@ -291,6 +399,33 @@ impl Rankings for RankingService<'_> {
             return Err(Failure::Unavailable);
         }
         let pool = self.0.pool.ok_or(Failure::Unavailable)?;
+        if let Ranking::Word(query) = query {
+            if let WordQuery::Phrase(word) = query {
+                return service::top_word_report_data(pool, id, word, 20)
+                    .await
+                    .map(RankingReport::Word)
+                    .map_err(|cause| self.0.unavailable("ranking", cause));
+            }
+            let _guard = acquire_template_scan(id).ok_or(Failure::TimedOut)?;
+            let deadline = self.template_deadline();
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or(Failure::TimedOut)?;
+            // The budget also caps a database read that never yields a
+            // batch; cooperative checks inside the scan abort earlier
+            // when rows and counting are the slow part.
+            return match tokio::time::timeout(
+                remaining,
+                service::top_word_template_report_data(pool, id, &query, 20, deadline),
+            )
+            .await
+            {
+                Err(_) => Err(Failure::TimedOut),
+                Ok(result) => result
+                    .map(RankingReport::Word)
+                    .map_err(|cause| map_template_error(self.0, "ranking", cause)),
+            };
+        }
         match query {
             Ranking::TopMessages | Ranking::BottomMessages => {
                 service::refresh_top_message_users(self.1, pool, id).await;
@@ -315,9 +450,7 @@ impl Rankings for RankingService<'_> {
                     .await
                     .map(|data| RankingReport::Reactions(id, data))
             }
-            Ranking::Word(word) => service::top_word_report_data(pool, id, word, 20)
-                .await
-                .map(RankingReport::Word),
+            Ranking::Word(_) => unreachable!("word queries are handled above"),
         }
         .map_err(|cause| self.0.unavailable("ranking", cause))
     }
@@ -583,5 +716,48 @@ mod tests {
                 .to_string(),
             "another"
         );
+    }
+
+    #[test]
+    fn template_scan_guard_allows_one_heavy_scan_per_chat() {
+        let chat = -9_424_242;
+        let other = -5_151_515;
+        let first = acquire_template_scan(chat).expect("first scan admitted");
+        assert!(
+            acquire_template_scan(chat).is_none(),
+            "second scan for the same chat"
+        );
+        let second = acquire_template_scan(other).expect("another chat admitted");
+        drop(second);
+        drop(first);
+        assert!(
+            acquire_template_scan(chat).is_some(),
+            "the slot is released with the guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn template_error_mapping_separates_timeout_from_unavailable() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let state = crate::state::AppState::new(pool, crate::config::test_config());
+        let msg=serde_json::from_value(serde_json::json!({"message_id":7,"date":1,"chat":{"id":-1002,"type":"supergroup","title":"fixture"},"text":"/topword *"})).unwrap();
+        let invocation = Invocation::bind(&state, &msg);
+        let timed_out = map_template_error(
+            &invocation,
+            "ranking",
+            anyhow::Error::new(crate::features::stats::word_pattern::TemplateTimedOut),
+        );
+        assert_eq!(timed_out, Failure::TimedOut);
+        let invalid = map_template_error(
+            &invocation,
+            "ranking",
+            anyhow::Error::new(crate::features::stats::word_pattern::InvalidTemplate),
+        );
+        assert_eq!(invalid, Failure::InvalidQuery);
+        let unavailable =
+            map_template_error(&invocation, "ranking", anyhow::anyhow!("database gone"));
+        assert_eq!(unavailable, Failure::Unavailable);
     }
 }

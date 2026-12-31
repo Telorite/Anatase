@@ -191,9 +191,19 @@ pub struct TopMessagesReportData {
     pub users: Vec<TopMessageUser>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopWordKind {
+    Phrase,
+    Mask,
+    Regex,
+    /// A single `*` mask field: every word counts, no query is repeated.
+    AllWords,
+}
+
 #[derive(Clone)]
 pub struct TopWordReportData {
     pub word: String,
+    pub kind: TopWordKind,
     pub users: Vec<TopWordUser>,
 }
 

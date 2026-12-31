@@ -8,6 +8,7 @@ pub mod service;
 mod stop_words;
 pub mod strings;
 pub mod types;
+pub mod word_pattern;
 
 #[cfg(feature = "turso-ops")]
 pub mod turso;

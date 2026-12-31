@@ -18,7 +18,7 @@ use super::{
         TELEGRAM_SERVICE_USER_ID, TopMessage, TopWordUserRow, UserActivityExtras,
         UserActivitySummary,
     },
-    turso_word::{Needle, visit_message_words},
+    turso_word::{Needle, message_fragments, visit_message_words},
     types::{ReportWindow, UserActivity},
 };
 
@@ -180,11 +180,45 @@ pub(crate) async fn top_word_source_oracle(
     top_word_users_current(conn, scope, word, limit, profile).await
 }
 
+/// Template scan over the same verified transaction and fragments. The
+/// shared dual-counter fast path is never used here: summing the
+/// per-word message counters would double-count one message matching
+/// several alternatives. The pattern sees every fragment of every
+/// eligible message, with no first-literal prefilter.
+pub(super) async fn top_word_users_template_current(
+    conn: &Connection,
+    scope_chat_id: i64,
+    query: &anatase_engine_api::WordQuery<'_>,
+    limit: i64,
+    profile: PgLexicalProfile,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<TopWordUserRow>> {
+    let limit = usize::try_from(limit).context("invalid ranking limit")?;
+    // Mask literals are lowered with the verified lexical profile, the
+    // same per-character lowering `message_fragments` applies to tokens.
+    let pattern =
+        super::word_pattern::WordPattern::compile_with_lower(query, &|text| profile.lower(text))?;
+    top_word_users_scan(conn, scope_chat_id, limit, &|text| {
+        let fragments = message_fragments(text, profile);
+        pattern.count_message(&fragments, deadline)
+    })
+    .await
+}
+
 async fn top_word_users_in_connection(
     conn: &Connection,
     scope_chat_id: i64,
     needle: Needle,
     limit: usize,
+) -> anyhow::Result<Vec<TopWordUserRow>> {
+    top_word_users_scan(conn, scope_chat_id, limit, &|text| needle.occurrences(text)).await
+}
+
+async fn top_word_users_scan(
+    conn: &Connection,
+    scope_chat_id: i64,
+    limit: usize,
+    count: &(dyn Fn(&str) -> anyhow::Result<i64> + Sync),
 ) -> anyhow::Result<Vec<TopWordUserRow>> {
     let mut rows=conn.query(r#"
             SELECT m.user_id,p.username,p.first_name,p.last_name,
@@ -202,7 +236,7 @@ async fn top_word_users_in_connection(
         if limit == 0 {
             break;
         }
-        let count = needle.occurrences(&row.get::<String>(8)?)?;
+        let count = count(&row.get::<String>(8)?)?;
         if count == 0 {
             continue;
         }
@@ -1199,6 +1233,30 @@ impl TursoRankings {
         let limit = usize::try_from(limit).context("invalid ranking limit")?;
         let (_db, conn) = self.open(&WORD_TABLES).await?;
         let best = top_word_users_in_connection(&conn, self.scope_chat_id, needle, limit).await?;
+        conn.execute("COMMIT", ()).await?;
+        Ok(best)
+    }
+    /// Template ranking over the same audited snapshot contract as
+    /// `top_word_users`. The caller supplies the compiled pattern and
+    /// the shared scan deadline; exceeding it aborts with no partial rows.
+    pub async fn top_word_users_template(
+        &self,
+        query: &anatase_engine_api::WordQuery<'_>,
+        limit: i64,
+        profile: &PinnedLexicalProfile,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Vec<TopWordUserRow>> {
+        let profile = self.checked_word_profile(profile)?;
+        let (_db, conn) = self.open(&WORD_TABLES).await?;
+        let best = top_word_users_template_current(
+            &conn,
+            self.scope_chat_id,
+            query,
+            limit,
+            profile,
+            deadline,
+        )
+        .await?;
         conn.execute("COMMIT", ()).await?;
         Ok(best)
     }
@@ -3009,7 +3067,7 @@ mod tests {
             for (index,(_,typed,rows,_)) in known.iter().enumerate(){
                 let chat=scopes[index];
                 for (i,(user,text)) in rows.iter().enumerate(){insert(chat,i as i32+1,Some(*user),(*text).into(),None,i==0,i==1).await?;}
-                let word=anatase_commands::parse_top_word_args(typed).context("valid known command query")?.word;
+                let parsed=anatase_commands::parse_top_word_args(typed).context("valid known command query")?;let word=parsed.query.phrase().context("known command query is a phrase")?.to_string();
                 let high=format!("{word} {word} {word} {word}");
                 for (i,user,channel) in [(100,Some(bot),None),(101,Some(TELEGRAM_SERVICE_USER_ID),None),(102,None,None),(103,Some(alice),Some(-10042))] {insert(chat,i,user,high.clone(),channel,false,false).await?;}
                 // Same author in foreign scope cannot enter this query.
@@ -3029,7 +3087,7 @@ mod tests {
             a(&[&["import"][..],&target].concat())?;
             ensure!(a(&[&["audit"][..],&target].concat())?.contains("audit ok=true"),"statistics word source audit failed");
             for (index,(label,typed,_,expected)) in known.iter().enumerate(){
-                let chat=scopes[index];let word=anatase_commands::parse_top_word_args(typed).context("valid command query")?.word;
+                let chat=scopes[index];let parsed=anatase_commands::parse_top_word_args(typed).context("valid command query")?;let word=parsed.query.phrase().context("command query is a phrase")?.to_string();
                 let read=TursoRankings::from_audited_snapshot(&shadow,chat,snapshot_id,capture_seq)?;
                 let lexical_pin=read.pin_lexical_profile(profile);
                 for limit in [0_i64,1,20] {
@@ -3045,7 +3103,7 @@ mod tests {
             let locale:(String,String)=sqlx::query_as("select datcollate,datctype from pg_database where datname=current_database()").fetch_one(&pool).await?;
             let mut mismatches=Vec::new();
             for (i,(label,_,typed)) in unicode.iter().enumerate(){
-                let chat=scopes[known.len()+i];let word=anatase_commands::parse_top_word_args(typed).context("valid Unicode command query")?.word;
+                let chat=scopes[known.len()+i];let parsed=anatase_commands::parse_top_word_args(typed).context("valid Unicode command query")?;let word=parsed.query.phrase().context("Unicode command query is a phrase")?.to_string();
                 let read=TursoRankings::from_audited_snapshot(&shadow,chat,snapshot_id,capture_seq)?;
                 let lexical_pin=read.pin_lexical_profile(profile);
                 let pg=repo::top_word_users(&pool,chat,&word,20).await?;

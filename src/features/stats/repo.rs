@@ -610,8 +610,19 @@ const STATS_COMMAND_PREFIX: &str = "'^[[:space:]]*/[a-z0-9_]+(@[a-z0-9_]+)?([[:s
 // behavior, and the archive itself is unchanged.
 const STATS_WORD_SEARCH_COMMAND: &str = "'^[[:space:]]*/topword(@[a-z0-9_]+)?([[:space:]]+|$)'";
 
+/// Shared word extraction for `/topword` phrases, template scans and the
+/// personal `/me` report: strip one leading command, split the remainder
+/// into URL-separated segments, then split each segment into tokens.
+/// Early author/first-word filters stay at each call site; this fragment
+/// is the single definition of fragment boundaries and token splitting.
+const STATS_WORD_SEGMENTS: &str = "regexp_split_to_table(\
+    regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''), {word_url})";
+const STATS_WORD_TOKEN_SPLIT: &str = "'[^[:alnum:]а-яё]+'";
+
 pub(super) fn stats_word_sql(sql: &str) -> String {
-    sql.replace("{word_url}", STATS_WORD_URL)
+    sql.replace("{word_segments}", STATS_WORD_SEGMENTS)
+        .replace("{word_token_split}", STATS_WORD_TOKEN_SPLIT)
+        .replace("{word_url}", STATS_WORD_URL)
         .replace("{command_prefix}", STATS_COMMAND_PREFIX)
         .replace("{word_search_command}", STATS_WORD_SEARCH_COMMAND)
 }
@@ -636,12 +647,9 @@ pub async fn top_word_users(
             select m.user_id, m.message_id, count(*)::bigint as occurrences
             from eligible_messages m
             cross join needle n
-            cross join lateral regexp_split_to_table(
-                regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''),
-                {word_url}
-            ) as segments(segment)
+            cross join lateral {word_segments} as segments(segment)
             cross join lateral (
-                select regexp_split_to_array(segment, '[^[:alnum:]а-яё]+') as tokens
+                select regexp_split_to_array(segment, {word_token_split}) as tokens
             ) as haystack
             cross join lateral generate_subscripts(haystack.tokens, 1) as positions(i)
             where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens
@@ -678,6 +686,253 @@ pub async fn top_word_users(
         .fetch_all(pool)
         .await
         .map_err(Into::into)
+}
+
+/// Template (`*` mask / `--re`) scan: the database only tokenizes with
+/// the shared lexical rules and streams fragments in bounded batches;
+/// the compiled pattern counts per message in Rust. No first-word LIKE
+/// filter applies here. Winner profiles are read in the same
+/// repeatable-read snapshot as the scan, so a ranking never mixes two
+/// archive states. Exceeding `deadline` aborts with
+/// `WordPattern`'s timed-out marker and publishes nothing.
+pub async fn top_word_users_template(
+    pool: &PgPool,
+    discussion_chat_id: i64,
+    pattern: &super::word_pattern::WordPattern,
+    limit: i64,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<TopWordUserRow>> {
+    use anyhow::Context as _;
+    if std::time::Instant::now() >= deadline {
+        return Err(anyhow::Error::new(super::word_pattern::TemplateTimedOut));
+    }
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    const BATCH_ROWS: i64 = 1000;
+    let mut tx = pool
+        .begin_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    let sql = r#"
+        select m.user_id, m.message_id, seg.ordinality, toks.tokens
+        from telegram_messages m
+        left join telegram_user_profiles p on p.telegram_user_id = m.user_id
+        cross join lateral (
+            select seg0.segment, seg0.ordinality
+            from {word_segments} with ordinality as seg0(segment, ordinality)
+        ) seg
+        cross join lateral (
+            select regexp_split_to_array(seg.segment, {word_token_split}) as tokens
+        ) as toks
+        where m.chat_id = $1 and {human_message_filter}
+          and lower(coalesce(m.text, '')) !~ {word_search_command}
+          and coalesce(m.text, '') <> ''
+          and m.message_id >= $3
+          and (m.message_id, seg.ordinality) > ($3, $4)
+        order by m.message_id, seg.ordinality
+        limit $5
+        "#;
+    let sql = with_human_message_filter(&stats_word_sql(sql), "$2");
+    #[derive(sqlx::FromRow)]
+    struct FragmentRow {
+        user_id: i64,
+        message_id: i32,
+        ordinality: i64,
+        tokens: Vec<String>,
+    }
+    let mut counts: std::collections::HashMap<i64, (i64, i64)> = std::collections::HashMap::new();
+    let mut current: Option<(i64, i32, Vec<Vec<String>>)> = None;
+    // Keyset order follows the unique (chat_id, message_id) index, so
+    // later batches resume instead of re-sorting the eligible archive.
+    let mut cursor = (i32::MIN, i64::MIN);
+    let mut rows_seen = 0usize;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow::Error::new(super::word_pattern::TemplateTimedOut));
+        }
+        apply_template_statement_timeout(&mut tx, deadline).await?;
+        let rows: Vec<FragmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(discussion_chat_id)
+            .bind(TELEGRAM_SERVICE_USER_ID)
+            .bind(cursor.0)
+            .bind(cursor.1)
+            .bind(BATCH_ROWS)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(template_sql_error)?;
+        let batch_done = rows.len() < BATCH_ROWS as usize;
+        for row in rows {
+            cursor = (row.message_id, row.ordinality);
+            rows_seen += 1;
+            if rows_seen.is_multiple_of(256) && std::time::Instant::now() >= deadline {
+                return Err(anyhow::Error::new(super::word_pattern::TemplateTimedOut));
+            }
+            let tokens: Vec<String> = row
+                .tokens
+                .into_iter()
+                .filter(|token| !token.is_empty())
+                .collect();
+            match current.as_mut() {
+                Some((user_id, message_id, fragments))
+                    if *user_id == row.user_id && *message_id == row.message_id =>
+                {
+                    if !tokens.is_empty() {
+                        fragments.push(tokens);
+                    }
+                }
+                _ => {
+                    if let Some((user_id, _, fragments)) = current.take() {
+                        add_template_counts(&mut counts, user_id, pattern, &fragments, deadline)?;
+                    }
+                    current = Some((row.user_id, row.message_id, vec![tokens]));
+                }
+            }
+        }
+        if batch_done {
+            break;
+        }
+    }
+    if let Some((user_id, _, fragments)) = current.take() {
+        add_template_counts(&mut counts, user_id, pattern, &fragments, deadline)?;
+    }
+    let mut ranked: Vec<(i64, i64, i64)> = counts
+        .into_iter()
+        .map(|(user_id, (occurrences, messages))| (user_id, occurrences, messages))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(usize::try_from(limit).context("invalid ranking limit")?);
+    if ranked.is_empty() {
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = ranked.iter().map(|(user_id, _, _)| *user_id).collect();
+    let profile_sql = r#"
+        select w.user_id, p.username,
+               coalesce(nullif(case when p.first_name = 'пользователь' then '' else p.first_name end, ''), raw_name.display_name, 'скрытый пользователь') as first_name,
+               p.last_name, coalesce(p.is_bot, false) as is_bot, coalesce(s.status, 'unknown') as status,
+               coalesce(s.is_admin, false) as is_admin, coalesce(s.is_present, false) as is_present
+        from unnest($2::bigint[]) with ordinality as w(user_id, ord)
+        left join telegram_user_profiles p on p.telegram_user_id = w.user_id
+        left join telegram_chat_member_snapshots s on s.chat_id = $1 and s.telegram_user_id = w.user_id
+        left join lateral (
+            select coalesce(nullif(tm.raw_json #>> '{from,first_name}', ''), nullif(tm.raw_json ->> 'from', '')) as display_name
+            from telegram_messages tm
+            where tm.chat_id = $1 and tm.user_id = w.user_id
+              and coalesce(nullif(tm.raw_json #>> '{from,first_name}', ''), nullif(tm.raw_json ->> 'from', '')) is not null
+            order by tm.created_at desc limit 1
+        ) raw_name on true
+        order by w.ord
+        "#;
+    #[derive(sqlx::FromRow)]
+    struct ProfileRow {
+        user_id: i64,
+        username: Option<String>,
+        first_name: Option<String>,
+        last_name: Option<String>,
+        is_bot: bool,
+        status: String,
+        is_admin: bool,
+        is_present: bool,
+    }
+    apply_template_statement_timeout(&mut tx, deadline).await?;
+    let profiles: Vec<ProfileRow> = sqlx::query_as(sqlx::AssertSqlSafe(profile_sql))
+        .bind(discussion_chat_id)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(template_sql_error)?;
+    tx.commit().await?;
+    let by_user: std::collections::HashMap<i64, ProfileRow> =
+        profiles.into_iter().map(|row| (row.user_id, row)).collect();
+    let mut out = Vec::with_capacity(ranked.len());
+    for (user_id, occurrences, messages) in ranked {
+        let profile = by_user
+            .get(&user_id)
+            .context("template winner profile missing in snapshot")?;
+        out.push(TopWordUserRow {
+            user_id,
+            username: profile.username.clone(),
+            first_name: profile.first_name.clone(),
+            last_name: profile.last_name.clone(),
+            is_bot: profile.is_bot,
+            status: profile.status.clone(),
+            is_admin: profile.is_admin,
+            is_present: profile.is_present,
+            occurrences,
+            messages,
+        });
+    }
+    Ok(out)
+}
+
+/// Milliseconds for `statement_timeout`, or `None` when the remaining
+/// budget is below one millisecond. PostgreSQL treats a timeout of `0`
+/// as "disabled", so a sub-millisecond remainder must abort as timed
+/// out instead of silently uncapping the next statement.
+fn statement_timeout_millis(remaining: std::time::Duration) -> Option<u128> {
+    match remaining.as_millis() {
+        0 => None,
+        millis => Some(millis),
+    }
+}
+
+/// Cap every statement in the template transaction at the remaining
+/// budget: the application-side timeout only drops the future, while
+/// this makes PostgreSQL itself stop a statement that would overrun
+/// the shared deadline (reported back as `57014`, see below).
+async fn apply_template_statement_timeout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or_else(|| anyhow::Error::new(super::word_pattern::TemplateTimedOut))?;
+    let millis = statement_timeout_millis(remaining)
+        .ok_or_else(|| anyhow::Error::new(super::word_pattern::TemplateTimedOut))?;
+    sqlx::query("select set_config('statement_timeout', $1, true)")
+        .bind(millis.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(template_sql_error)?;
+    Ok(())
+}
+
+/// `57014` is PostgreSQL `query_canceled` (here: our statement_timeout),
+/// which the engine reports as the retry-later template outcome.
+fn template_sql_error(error: sqlx::Error) -> anyhow::Error {
+    if error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .as_deref()
+        == Some("57014")
+    {
+        anyhow::Error::new(super::word_pattern::TemplateTimedOut)
+    } else {
+        error.into()
+    }
+}
+
+fn add_template_counts(
+    counts: &mut std::collections::HashMap<i64, (i64, i64)>,
+    user_id: i64,
+    pattern: &super::word_pattern::WordPattern,
+    fragments: &[Vec<String>],
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let occurrences = pattern.count_message(fragments, deadline)?;
+    if occurrences > 0 {
+        let entry = counts.entry(user_id).or_insert((0, 0));
+        entry.0 = entry
+            .0
+            .checked_add(occurrences)
+            .context("topword occurrence overflow")?;
+        entry.1 = entry
+            .1
+            .checked_add(1)
+            .context("topword occurrence overflow")?;
+    }
+    Ok(())
 }
 
 pub async fn top_message_users_in_window(
@@ -1186,10 +1441,8 @@ pub(crate) async fn user_top_words_with_order(
         select word, count(*)::bigint as usage_count
         from telegram_messages m
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
-        cross join lateral regexp_split_to_table(
-            regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''), {word_url}
-        ) as segments(segment)
-        cross join lateral regexp_split_to_table(segments.segment, '[^[:alnum:]а-яё]+') as word
+        cross join lateral {word_segments} as segments(segment)
+        cross join lateral regexp_split_to_table(segments.segment, {word_token_split}) as word
         where m.chat_id = $1 and m.user_id = $2 and {human_message_filter}
           and lower(coalesce(m.text, '')) !~ {word_search_command}
           and char_length(word) >= 3 and word !~ '^[0-9]+$'
@@ -1268,4 +1521,26 @@ fn period_start_sql(period: StatsPeriod) -> &'static str {
 
 pub(super) fn clean_target_arg(target: &str) -> &str {
     target.trim().trim_start_matches('@')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::statement_timeout_millis;
+    use std::time::Duration;
+
+    #[test]
+    fn sub_millisecond_remainder_never_becomes_zero_timeout() {
+        // `statement_timeout = 0` disables the limit in PostgreSQL.
+        assert_eq!(statement_timeout_millis(Duration::ZERO), None);
+        assert_eq!(statement_timeout_millis(Duration::from_micros(999)), None);
+        assert_eq!(statement_timeout_millis(Duration::from_millis(1)), Some(1));
+        assert_eq!(
+            statement_timeout_millis(Duration::from_micros(1500)),
+            Some(1)
+        );
+        assert_eq!(
+            statement_timeout_millis(Duration::from_secs(10)),
+            Some(10_000)
+        );
+    }
 }

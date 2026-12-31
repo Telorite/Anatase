@@ -1,4 +1,4 @@
-use anatase_engine_api::Cohorts;
+use anatase_engine_api::{Cohorts, WordQuery};
 use std::future::Future;
 use std::time::Instant;
 
@@ -183,7 +183,82 @@ pub async fn top_word_report_data(
     ))
 }
 
+pub async fn top_word_template_report_data(
+    pool: &PgPool,
+    chat_id: i64,
+    query: &WordQuery<'_>,
+    limit: i64,
+    deadline: std::time::Instant,
+) -> anyhow::Result<TopWordReportData> {
+    let pattern = compile_pg_pattern(pool, query).await?;
+    Ok(top_word_report_with_kind(
+        repo::top_word_users_template(pool, chat_id, &pattern, limit, deadline).await?,
+        pattern.display().to_string(),
+        pattern.kind(),
+    ))
+}
+
+/// Compile mask literals with PostgreSQL's own `lower()`, the same
+/// function the scan applies to archive text in SQL. Rust lowering
+/// disagrees with some collations (Greek final sigma, `İ`), which made
+/// such masks miss their tokens entirely.
+async fn compile_pg_pattern(
+    pool: &PgPool,
+    query: &WordQuery<'_>,
+) -> anyhow::Result<super::word_pattern::WordPattern> {
+    use std::collections::HashMap;
+    let literals = super::word_pattern::WordPattern::literal_parts(query);
+    let lowered = pg_lower_literals(pool, &literals).await?;
+    let by_literal: HashMap<&str, &str> = literals
+        .iter()
+        .zip(lowered.iter())
+        .map(|(source, lowered)| (source.as_str(), lowered.as_str()))
+        .collect();
+    Ok(super::word_pattern::WordPattern::compile_with_lower(
+        query,
+        &|text| {
+            by_literal
+                .get(text)
+                .map(|lowered| lowered.to_string())
+                .unwrap_or_else(|| text.to_lowercase())
+        },
+    )?)
+}
+
+async fn pg_lower_literals(pool: &PgPool, literals: &[String]) -> anyhow::Result<Vec<String>> {
+    use sqlx::Row as _;
+    if literals.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only the placeholder count is generated; every literal is bound.
+    let placeholders = (1..=literals.len())
+        .map(|index| format!("lower(${index})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("select {placeholders}");
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for literal in literals {
+        query = query.bind(literal);
+    }
+    let row = query.fetch_one(pool).await?;
+    Ok((0..literals.len())
+        .map(|index| row.try_get::<String, _>(index))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 pub(crate) fn top_word_report(rows: Vec<repo::TopWordUserRow>, word: &str) -> TopWordReportData {
+    top_word_report_with_kind(
+        rows,
+        word.to_string(),
+        crate::features::stats::types::TopWordKind::Phrase,
+    )
+}
+
+pub(crate) fn top_word_report_with_kind(
+    rows: Vec<repo::TopWordUserRow>,
+    word: String,
+    kind: crate::features::stats::types::TopWordKind,
+) -> TopWordReportData {
     let users = rows
         .into_iter()
         .map(|row| TopWordUser {
@@ -205,10 +280,7 @@ pub(crate) fn top_word_report(rows: Vec<repo::TopWordUserRow>, word: &str) -> To
             messages: row.messages,
         })
         .collect();
-    TopWordReportData {
-        word: word.to_string(),
-        users,
-    }
+    TopWordReportData { word, kind, users }
 }
 
 pub(crate) fn ranked_message_report(

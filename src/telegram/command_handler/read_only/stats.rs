@@ -24,6 +24,27 @@ fn request_from_command(command: Command) -> Request {
     }
 }
 
+const TOPWORD_USAGE: &str = "Укажи слово, фразу, маску со звёздочкой или шаблон после --re. Например: /topword привет, как дела; /topword кот*; /topword --re кот[ыа]?";
+const TOPWORD_TEMPLATE_INVALID: &str =
+    "Не получилось разобрать шаблон. Пример: /topword --re кот[ыа]?";
+const TOPWORD_TEMPLATE_TIMEOUT: &str = "Не успел посчитать весь архив. Попробуй позже";
+
+fn word_usage_text(hint: &anatase_commands::WordHint) -> String {
+    match hint {
+        anatase_commands::WordHint::Usage => TOPWORD_USAGE.to_string(),
+        anatase_commands::WordHint::RegexLike(suggestion) => {
+            // The suggestion echoes typed input into an HTML reply.
+            format!(
+                "Для шаблона попробуй /topword --re {}",
+                crate::telegram::render::escape_html(suggestion)
+            )
+        }
+        anatase_commands::WordHint::RegexStar => {
+            "Одиночная звёздочка уже значит все слова: попробуй /topword *".to_string()
+        }
+    }
+}
+
 fn needs_unavailable_self(request: &Request, actor: super::Actor) -> bool {
     matches!(request, Request::Me(args) if args.target.is_none()) && actor.sender_user_id.is_none()
 }
@@ -89,7 +110,6 @@ async fn dispatch_inner(
     let strings = StatsStrings::for_locale(&state.config.stats_locale);
     let render = output.render;
     const TOP_USAGE: &str = "Использование: /topmsg 2d, 3w или 2m. d — дни, w — недели, m — по 30 дней. Без аргумента — весь архив.";
-    const USAGE: &str = "Укажи слово или фразу до 64 знаков. Например: /topword привет, как дела";
     #[cfg(feature = "turso-ops")]
     if let Some(key) = native_key
         && matches!(&request, Request::Reactions(_))
@@ -148,7 +168,8 @@ async fn dispatch_inner(
             Ranking(crate::engine::RankingReport),
             Chat(i64, Box<crate::features::stats::types::ChatStatsReportData>),
             User(String),
-            WordUsage,
+            Hint(String),
+            TimedOut,
         }
         let report = match result {
             Ok(Report::Ranked(data @ crate::engine::RankingReport::Word(_))) => {
@@ -181,7 +202,11 @@ async fn dispatch_inner(
                 )
                 .await,
             ),
-            Ok(Report::WordUsage) => PreparedReport::WordUsage,
+            Ok(Report::WordUsage(hint)) => PreparedReport::Hint(word_usage_text(&hint)),
+            Err(anatase_engine_api::Failure::InvalidQuery) => {
+                PreparedReport::Hint(TOPWORD_TEMPLATE_INVALID.to_string())
+            }
+            Err(anatase_engine_api::Failure::TimedOut) => PreparedReport::TimedOut,
             _ => return Err(native_unavailable("native stats read unavailable")),
         };
         let attempt = stage
@@ -222,12 +247,22 @@ async fn dispatch_inner(
                 )
                 .await
             }
-            PreparedReport::WordUsage => {
+            PreparedReport::Hint(text) => {
                 crate::telegram::service_messages::send_html_reply(
                     bot,
                     msg.chat.id,
                     msg.id,
-                    USAGE,
+                    &text,
+                    audience,
+                )
+                .await
+            }
+            PreparedReport::TimedOut => {
+                crate::telegram::service_messages::send_html_reply(
+                    bot,
+                    msg.chat.id,
+                    msg.id,
+                    TOPWORD_TEMPLATE_TIMEOUT,
                     audience,
                 )
                 .await
@@ -249,6 +284,28 @@ async fn dispatch_inner(
         Err(anatase_engine_api::Failure::Unavailable) => Err(teloxide::RequestError::Io(
             std::io::Error::other("statistics unavailable").into(),
         )),
+        Err(anatase_engine_api::Failure::InvalidQuery) => {
+            crate::telegram::service_messages::send_html_reply(
+                bot,
+                msg.chat.id,
+                msg.id,
+                TOPWORD_TEMPLATE_INVALID,
+                audience,
+            )
+            .await
+            .map(|_| ())
+        }
+        Err(anatase_engine_api::Failure::TimedOut) => {
+            crate::telegram::service_messages::send_html_reply(
+                bot,
+                msg.chat.id,
+                msg.id,
+                TOPWORD_TEMPLATE_TIMEOUT,
+                audience,
+            )
+            .await
+            .map(|_| ())
+        }
         Ok(Report::Chat(data)) => {
             send_chat_stats(
                 bot,
@@ -280,21 +337,27 @@ async fn dispatch_inner(
             )
             .await
         }
-        Ok(usage @ (Report::WordUsage | Report::TopUsage)) => {
+        Ok(Report::WordUsage(hint)) => {
+            let text = word_usage_text(&hint);
             crate::telegram::service_messages::send_html_reply(
                 bot,
                 msg.chat.id,
                 msg.id,
-                if matches!(usage, Report::TopUsage) {
-                    TOP_USAGE
-                } else {
-                    USAGE
-                },
+                &text,
                 audience,
             )
             .await
             .map(|_| ())
         }
+        Ok(Report::TopUsage) => crate::telegram::service_messages::send_html_reply(
+            bot,
+            msg.chat.id,
+            msg.id,
+            TOP_USAGE,
+            audience,
+        )
+        .await
+        .map(|_| ()),
     }
 }
 
@@ -539,5 +602,31 @@ mod tests {
         assert_eq!(target, None);
         assert_eq!(fallback, Some(222));
         assert_eq!(render, StatsRender::Html);
+    }
+
+    #[test]
+    fn topword_hint_texts_distinguish_usage_regex_and_star() {
+        use anatase_commands::WordHint;
+        assert_eq!(
+            super::word_usage_text(&WordHint::RegexLike("[а-яё]+".to_string())),
+            "Для шаблона попробуй /topword --re [а-яё]+"
+        );
+        let escaped = super::word_usage_text(&WordHint::RegexLike("[<b>]+".to_string()));
+        assert!(escaped.contains("[&lt;b&gt;]+"), "{escaped}");
+        assert!(!escaped.contains("<b>"), "{escaped}");
+        let star = super::word_usage_text(&WordHint::RegexStar);
+        assert!(star.contains("/topword *"), "{star}");
+        let usage = super::word_usage_text(&WordHint::Usage);
+        assert!(usage.contains("/topword"), "{usage}");
+        assert!(usage.contains("--re"), "{usage}");
+        assert!(usage.contains("кот*"), "{usage}");
+        // The aborted-scan text is the specification's exact reply and is
+        // not the empty-result or usage text.
+        assert_eq!(
+            super::TOPWORD_TEMPLATE_TIMEOUT,
+            "Не успел посчитать весь архив. Попробуй позже"
+        );
+        assert!(super::TOPWORD_TEMPLATE_INVALID.contains("--re"));
+        assert_ne!(super::TOPWORD_TEMPLATE_TIMEOUT, usage);
     }
 }

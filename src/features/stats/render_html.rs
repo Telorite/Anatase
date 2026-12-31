@@ -284,11 +284,23 @@ pub fn bottom_messages(data: &TopMessagesReportData, strings: &StatsStrings) -> 
 }
 
 pub fn top_word(data: &TopWordReportData, strings: &StatsStrings) -> String {
-    let mut report = format!(
-        "<b>{} «{}»</b>",
-        strings.top_word_usage,
-        escape_html(&data.word)
-    );
+    let heading = match data.kind {
+        crate::features::stats::types::TopWordKind::Phrase => {
+            format!("{} «{}»", strings.top_word_usage, escape_html(&data.word))
+        }
+        crate::features::stats::types::TopWordKind::Mask => {
+            format!("{} «{}»", strings.top_word_mask, escape_html(&data.word))
+        }
+        crate::features::stats::types::TopWordKind::Regex => format!(
+            "{} «{}»",
+            strings.top_word_template,
+            escape_html(&data.word)
+        ),
+        crate::features::stats::types::TopWordKind::AllWords => {
+            strings.top_word_all_words.to_string()
+        }
+    };
+    let mut report = format!("<b>{heading}</b>");
     if data.users.is_empty() {
         report.push_str(&format!("\n{}", strings.no_data));
         return report;
@@ -738,6 +750,7 @@ mod tests {
     fn top_word_uses_unranked_lines_and_only_shows_distinct_counts() {
         let mut data = TopWordReportData {
             word: "<слово>".to_string(),
+            kind: crate::features::stats::types::TopWordKind::Phrase,
             users: vec![TopWordUser {
                 user: UserPresentation {
                     user_id: 7,
@@ -791,5 +804,58 @@ mod tests {
         let empty = top_word(&data, &strings);
         assert!(empty.contains(strings.no_data));
         assert!(!empty.contains(" · "));
+    }
+
+    #[test]
+    fn top_word_template_and_all_words_headings_escape_the_query() {
+        use crate::features::stats::types::TopWordKind;
+        let mut data = TopWordReportData {
+            word: "<кот>*".to_string(),
+            kind: TopWordKind::Mask,
+            users: vec![TopWordUser {
+                user: UserPresentation {
+                    user_id: 7,
+                    display_name: "А & Б".to_string(),
+                    is_bot: false,
+                    status: None,
+                    is_admin: false,
+                    is_present: None,
+                },
+                username: None,
+                occurrences: 3,
+                messages: 2,
+            }],
+        };
+        let strings = StatsStrings::russian();
+        let report = top_word(&data, &strings);
+        assert!(
+            report.contains("Кто писал по маске «&lt;кот&gt;*»"),
+            "{report}"
+        );
+        assert!(report.contains(" · 3 раза в 2 сообщениях"));
+        assert!(!report.contains("<кот>"));
+
+        data.kind = TopWordKind::Regex;
+        let report = top_word(&data, &strings);
+        assert!(report.contains("Кто писал по шаблону «&lt;кот&gt;*»"));
+
+        data.kind = TopWordKind::AllWords;
+        data.word = "*".to_string();
+        let report = top_word(&data, &strings);
+        assert!(
+            report.starts_with("<b>Кто написал больше слов</b>"),
+            "{report}"
+        );
+        assert!(!report.contains("«*»"));
+
+        data.kind = TopWordKind::Phrase;
+        data.word = "кот".to_string();
+        let report = top_word(&data, &strings);
+        assert!(report.starts_with("<b>Кто писал «кот»</b>"), "{report}");
+
+        data.kind = TopWordKind::Mask;
+        data.word = "<кот>*".to_string();
+        let report = top_word(&data, &StatsStrings::english());
+        assert!(report.contains("Who wrote by mask «&lt;кот&gt;*»"));
     }
 }

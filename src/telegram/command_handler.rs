@@ -1571,7 +1571,7 @@ async fn handle_forget_command(
     let engine = crate::engine::Invocation::bind(state, msg);
     let response = match anatase_commands::forget(&engine).await {
         Err(Failure::Denied) => return Ok(()),
-        Err(Failure::Unavailable) => {
+        Err(Failure::Unavailable | Failure::InvalidQuery | Failure::TimedOut) => {
             "Не удалось подтвердить удаление памяти. Повторите /forget позже."
         }
         Ok(response) => response,
@@ -2237,11 +2237,11 @@ mod tests {
     #[test]
     fn parses_topword_argument_and_render_flags() {
         let parsed = parse_top_word_args("амудятел -p").expect("valid word");
-        assert_eq!(parsed.word, "амудятел");
+        assert_eq!(parsed.query.phrase(), Some("амудятел"));
         assert_eq!(parsed.render, StatsRender::Html);
 
         let parsed = parse_top_word_args("SpaceBunny --rich").expect("valid word");
-        assert_eq!(parsed.word, "SpaceBunny");
+        assert_eq!(parsed.query.phrase(), Some("SpaceBunny"));
         assert_eq!(parsed.render, StatsRender::Rich);
     }
 
@@ -2249,14 +2249,25 @@ mod tests {
     fn parses_topword_phrases_and_rejects_bad_tokens() {
         assert!(parse_top_word_args("").is_none());
         assert_eq!(
-            parse_top_word_args(" ДВА  слова -r").unwrap().word,
+            parse_top_word_args(" ДВА  слова -r")
+                .unwrap()
+                .query
+                .phrase()
+                .unwrap(),
             "ДВА слова"
         );
         assert_eq!(
-            parse_top_word_args("ΟΣ İSTANBUL").unwrap().word,
+            parse_top_word_args("ΟΣ İSTANBUL")
+                .unwrap()
+                .query
+                .phrase()
+                .unwrap(),
             "ΟΣ İSTANBUL"
         );
-        assert_eq!(parse_top_word_args("слово!").unwrap().word, "слово");
+        assert_eq!(
+            parse_top_word_args("слово!").unwrap().query.phrase(),
+            Some("слово")
+        );
         assert!(parse_top_word_args("?!").is_none());
         assert!(parse_top_word_args(&"а".repeat(65)).is_none());
     }
@@ -2326,12 +2337,12 @@ mod tests {
         ] {
             assert!(
                 matches!(Command::parse(text, "bot"), Ok(Command::TopWord(a))
-                if a.word.as_deref() == Some("ЖИВАЯ вода") && a.output.render == StatsRender::Rich)
+                if a.query.as_ref().and_then(anatase_commands::WordQuery::phrase) == Some("ЖИВАЯ вода") && a.output.render == StatsRender::Rich)
             );
         }
         assert!(
             matches!(Command::parse(r#"/topword "живая вода"#, "bot"), Ok(Command::TopWord(a))
-            if a.word.is_none())
+            if a.query.is_none())
         );
     }
 

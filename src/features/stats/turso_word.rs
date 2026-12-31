@@ -88,6 +88,23 @@ pub(crate) fn visit_message_words(
     })
 }
 
+/// Fragments of one archived message for template counting: the same
+/// command stripping, URL spans and token rules as the exact needle,
+/// but boundaries are preserved instead of flattened. A `/topword`
+/// self-query yields no fragments at all.
+pub(super) fn message_fragments(source: &str, profile: PgLexicalProfile) -> Vec<Vec<String>> {
+    let source = profile.lower(source);
+    let mut fragments = Vec::new();
+    let _ = visit_lowered_spans(&source, profile, |span| {
+        let fragment: Vec<String> = words_in_span(span, profile).map(str::to_owned).collect();
+        if !fragment.is_empty() {
+            fragments.push(fragment);
+        }
+        Ok(())
+    });
+    fragments
+}
+
 fn visit_lowered_spans(
     source: &str,
     profile: PgLexicalProfile,
@@ -245,6 +262,368 @@ mod tests {
             Needle::from_command_word("", crate::features::lexical_profile::fixture_profile())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn message_fragments_keep_url_and_command_boundaries() {
+        let profile = crate::features::lexical_profile::fixture_profile();
+        let fragments = |text: &str| message_fragments(text, profile);
+        assert_eq!(
+            fragments("Кот, кот https://example.org/watch кот"),
+            vec![
+                vec!["кот".to_string(), "кот".to_string()],
+                vec!["кот".to_string()]
+            ]
+        );
+        assert!(fragments("/topword@FixtureBot кот кот").is_empty());
+        assert!(fragments("/topword --re кот").is_empty());
+        assert_eq!(
+            fragments("/watch@fixture_bot кот кот"),
+            vec![vec!["кот".to_string(), "кот".to_string()]]
+        );
+        assert_eq!(
+            fragments("Ёж https://example.org Ёж"),
+            vec![vec!["ёж".to_string()], vec!["ёж".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn template_scan_over_turso_rows_matches_spec_and_tracks_edits() -> anyhow::Result<()> {
+        use anatase_engine_api::WordQuery;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("word.db");
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        for ddl in [
+            "CREATE TABLE telegram_user_profiles(telegram_user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, last_name TEXT, is_bot INTEGER)",
+            "CREATE TABLE telegram_chat_member_snapshots(chat_id INTEGER, telegram_user_id INTEGER, status TEXT, is_admin INTEGER, is_present INTEGER)",
+            "CREATE TABLE telegram_messages(chat_id INTEGER, message_id INTEGER, user_id INTEGER, source_channel_id INTEGER, text TEXT, created_at TEXT, raw_json TEXT)",
+        ] {
+            conn.execute(ddl, ()).await?;
+        }
+        for (user, name) in [(1_i64, "Алиса"), (2, "Борис")] {
+            conn.execute(
+                "INSERT INTO telegram_user_profiles VALUES(?1,NULL,?2,NULL,0)",
+                (user, name),
+            )
+            .await?;
+        }
+        for (chat, mid, user, text) in [
+            (42_i64, 1_i64, 1_i64, "Кот, коты и котлета"),
+            (42, 2, 1, "КОТА"),
+            (42, 3, 2, "кот кот"),
+            (43, 1, 2, "кот кот кот"),
+            (44, 1, 1, "/topword@FixtureBot кот"),
+            (44, 2, 1, "/topword --re кот"),
+            (45, 1, 1, "кот https://example.org кот"),
+            (46, 1, 1, "ΟΣ Α"),
+            (46, 2, 1, "İSTANBUL map"),
+        ] {
+            conn.execute(
+                "INSERT INTO telegram_messages(chat_id,message_id,user_id,source_channel_id,text,created_at,raw_json) VALUES(?1,?2,?3,NULL,?4,'2026-03-10 00:00:00+00:00','{}')",
+                (chat, mid, user, text),
+            )
+            .await?;
+        }
+        let profile = crate::features::lexical_profile::fixture_profile();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let compact = |rows: Vec<crate::features::stats::repo::TopWordUserRow>| {
+            rows.into_iter()
+                .map(|r| (r.user_id, r.occurrences, r.messages))
+                .collect::<Vec<_>>()
+        };
+        macro_rules! scan {
+            ($query:expr) => {{
+                super::super::turso::top_word_users_template_current(
+                    &conn, 42, &$query, 20, profile, deadline,
+                )
+                .await?
+            }};
+        }
+        assert_eq!(
+            compact(scan!(WordQuery::Regex("кот[ыа]?"))),
+            [(1, 3, 2), (2, 2, 1)]
+        );
+        assert_eq!(
+            compact(scan!(WordQuery::Mask("кот*"))),
+            [(1, 4, 2), (2, 2, 1)]
+        );
+        assert_eq!(compact(scan!(WordQuery::Mask("*"))), [(1, 5, 2), (2, 2, 1)]);
+        // Other chats and archived self-queries stay out of the ranking.
+        assert!(
+            super::super::turso::top_word_users_template_current(
+                &conn,
+                44,
+                &WordQuery::Mask("*"),
+                20,
+                profile,
+                deadline,
+            )
+            .await?
+            .is_empty()
+        );
+        assert!(
+            super::super::turso::top_word_users_template_current(
+                &conn,
+                45,
+                &WordQuery::Regex("кот кот"),
+                20,
+                profile,
+                deadline,
+            )
+            .await?
+            .is_empty(),
+            "a phrase must not bridge a discarded URL"
+        );
+        // Mask literals are lowered with the lexical profile (Σ -> σ,
+        // İ -> i), matching the tokens of the same profile.
+        for query in [WordQuery::Mask("ΟΣ *"), WordQuery::Mask("İSTANBUL *")] {
+            assert_eq!(
+                compact(
+                    super::super::turso::top_word_users_template_current(
+                        &conn, 46, &query, 20, profile, deadline,
+                    )
+                    .await?
+                ),
+                [(1, 1, 1)],
+                "{query:?}"
+            );
+        }
+        // An edit subtracts the old text contribution; a delete removes it.
+        conn.execute(
+            "UPDATE telegram_messages SET text='Кот и пёс' WHERE chat_id=42 AND message_id=1",
+            (),
+        )
+        .await?;
+        assert_eq!(
+            compact(scan!(WordQuery::Regex("кот[ыа]?"))),
+            [(1, 2, 2), (2, 2, 1)]
+        );
+        conn.execute(
+            "DELETE FROM telegram_messages WHERE chat_id=42 AND message_id=2",
+            (),
+        )
+        .await?;
+        assert_eq!(
+            compact(scan!(WordQuery::Regex("кот[ыа]?"))),
+            [(2, 2, 1), (1, 1, 1)]
+        );
+        Ok(())
+    }
+
+    mod topword_history_fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/topword_history_fixture.rs"
+        ));
+    }
+
+    #[tokio::test]
+    async fn template_scan_exact_full_history_boundaries() -> anyhow::Result<()> {
+        use self::topword_history_fixture::{FRAGMENT_COUNTS, PAIR, SINGLE, history};
+        use super::super::turso::{top_word_users_current, top_word_users_template_current};
+        use anatase_engine_api::WordQuery;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.db");
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await?;
+        let mut conn = db.connect()?;
+        for ddl in [
+            "CREATE TABLE telegram_user_profiles(telegram_user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, last_name TEXT, is_bot INTEGER)",
+            "CREATE TABLE telegram_chat_member_snapshots(chat_id INTEGER, telegram_user_id INTEGER, status TEXT, is_admin INTEGER, is_present INTEGER)",
+            "CREATE TABLE telegram_messages(chat_id INTEGER, message_id INTEGER, user_id INTEGER, source_channel_id INTEGER, text TEXT, created_at TEXT, raw_json TEXT, PRIMARY KEY(chat_id,message_id))",
+        ] {
+            conn.execute(ddl, ()).await?;
+        }
+        let profile = crate::features::lexical_profile::fixture_profile();
+        let compact = |rows: Vec<crate::features::stats::repo::TopWordUserRow>| {
+            rows.into_iter()
+                .map(|r| (r.user_id, r.occurrences, r.messages))
+                .collect::<Vec<_>>()
+        };
+        let deadline = || Instant::now() + Duration::from_secs(30);
+        for fragments in FRAGMENT_COUNTS {
+            let chat = 50_000 + i64::from(fragments);
+            let tx = conn
+                .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+                .await?;
+            for (mid, user, text) in history(fragments) {
+                assert_eq!(tx.execute("INSERT INTO telegram_messages(chat_id,message_id,user_id,text,created_at,raw_json) VALUES(?1,?2,?3,?4,'2020-01-01 00:00:00+00:00','{}')", (chat, i64::from(mid), user, text)).await?, 1);
+            }
+            tx.commit().await?;
+            assert_eq!(
+                compact(top_word_users_current(&conn, chat, "кот кот", 20, profile).await?),
+                PAIR
+            );
+            assert_eq!(
+                compact(top_word_users_current(&conn, chat, "кот", 20, profile).await?),
+                SINGLE
+            );
+            for (pair, single, kind, ru, en) in [
+                (
+                    WordQuery::Mask("кот* кот*"),
+                    WordQuery::Mask("кот*"),
+                    crate::features::stats::types::TopWordKind::Mask,
+                    "Кто писал по маске",
+                    "Who wrote by mask",
+                ),
+                (
+                    WordQuery::Regex("кот кот"),
+                    WordQuery::Regex("кот"),
+                    crate::features::stats::types::TopWordKind::Regex,
+                    "Кто писал по шаблону",
+                    "Who wrote by pattern",
+                ),
+            ] {
+                let rows =
+                    top_word_users_template_current(&conn, chat, &pair, 20, profile, deadline())
+                        .await?;
+                assert_eq!(compact(rows.clone()), PAIR, "{fragments} {pair:?}");
+                if fragments == 1001 {
+                    // The native engine uses this real query-kind mapper and
+                    // report projection. Exercise them with actual DB rows,
+                    // not a fabricated report kind. This is data-only; no
+                    // owner, dispatcher or command reply path is exercised.
+                    use crate::features::stats::{
+                        render_html, render_rich, service, strings::StatsStrings,
+                        word_pattern::WordPattern,
+                    };
+                    let report = service::top_word_report_with_kind(
+                        rows,
+                        pair.display(),
+                        WordPattern::kind_of(&pair),
+                    );
+                    assert_eq!(report.kind, kind);
+                    for (strings, title) in
+                        [(StatsStrings::russian(), ru), (StatsStrings::english(), en)]
+                    {
+                        let expected = format!("{title} «{}»", pair.display());
+                        assert!(
+                            render_html::top_word(&report, &strings)
+                                .starts_with(&format!("<b>{expected}</b>"))
+                        );
+                        assert!(
+                            render_rich::top_word(&report, &strings)
+                                .starts_with(&format!("<h1>{expected}</h1>"))
+                        );
+                    }
+                }
+                assert_eq!(
+                    compact(
+                        top_word_users_template_current(&conn, chat, &pair, 1, profile, deadline())
+                            .await?
+                    ),
+                    PAIR[..1],
+                    "{fragments} {pair:?} late winner"
+                );
+                assert_eq!(
+                    compact(
+                        top_word_users_template_current(
+                            &conn,
+                            chat,
+                            &single,
+                            20,
+                            profile,
+                            deadline()
+                        )
+                        .await?
+                    ),
+                    SINGLE,
+                    "{fragments} {single:?}"
+                );
+            }
+            if fragments == 1001 {
+                assert_eq!(
+                    compact(
+                        top_word_users_template_current(
+                            &conn,
+                            chat,
+                            &WordQuery::Mask("*"),
+                            20,
+                            profile,
+                            deadline()
+                        )
+                        .await?
+                    ),
+                    [(9, 994, 994), (2, 6, 1), (3, 4, 3), (1, 2, 1)]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Synthetic sizing probe from the design's pre-enable measurement
+    /// requirement. Ignored because it inserts a generated archive;
+    /// run explicitly and read the printed timings, not just PASS/FAIL.
+    #[tokio::test]
+    #[ignore = "synthetic perf probe: inserts 20k generated messages"]
+    async fn template_scan_synthetic_perf_probe() -> anyhow::Result<()> {
+        use anatase_engine_api::WordQuery;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("perf.db");
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        for ddl in [
+            "CREATE TABLE telegram_user_profiles(telegram_user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, last_name TEXT, is_bot INTEGER)",
+            "CREATE TABLE telegram_chat_member_snapshots(chat_id INTEGER, telegram_user_id INTEGER, status TEXT, is_admin INTEGER, is_present INTEGER)",
+            "CREATE TABLE telegram_messages(chat_id INTEGER, message_id INTEGER, user_id INTEGER, source_channel_id INTEGER, text TEXT, created_at TEXT, raw_json TEXT)",
+        ] {
+            conn.execute(ddl, ()).await?;
+        }
+        conn.execute(
+            "INSERT INTO telegram_user_profiles VALUES(1,NULL,'Perf',NULL,0)",
+            (),
+        )
+        .await?;
+        conn.execute("BEGIN", ()).await?;
+        for i in 0..20_000_i64 {
+            let text = format!("слово{} кот вода{} редкое{}", i % 50, i % 7, i % 1000);
+            conn.execute(
+                "INSERT INTO telegram_messages(chat_id,message_id,user_id,source_channel_id,text,created_at,raw_json) VALUES(42,?1,1,NULL,?2,'2026-03-10 00:00:00+00:00','{}')",
+                (i + 1, text),
+            )
+            .await?;
+        }
+        conn.execute("COMMIT", ()).await?;
+        let profile = crate::features::lexical_profile::fixture_profile();
+        for (query, expected) in [
+            (WordQuery::Mask("*"), Some((80_000, 20_000))),
+            (WordQuery::Regex("кот[ыа]?"), Some((20_000, 20_000))),
+            (WordQuery::Regex("редкоеслово[а-яё]*"), None),
+        ] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let started = std::time::Instant::now();
+            let rows = super::super::turso::top_word_users_template_current(
+                &conn, 42, &query, 20, profile, deadline,
+            )
+            .await?;
+            let facts: Vec<_> = rows
+                .iter()
+                .map(|r| (r.user_id, r.occurrences, r.messages))
+                .collect();
+            let exact = expected
+                .map(|(occurrences, messages)| (1, occurrences, messages))
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(facts, exact, "{query:?}");
+            eprintln!(
+                "template_scan_synthetic {query:?} elapsed_ms={} occurrences={} messages={}",
+                started.elapsed().as_millis(),
+                rows.first().map_or(0, |r| r.occurrences),
+                rows.first().map_or(0, |r| r.messages),
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "synthetic 20k scan must stay inside the template budget"
+            );
+        }
         Ok(())
     }
 }

@@ -73,6 +73,19 @@ jobs:
       - name: Run tests
         run: python3 scripts/run_cargo_test_checked.py cargo test --workspace --all-targets --locked
 
+      - name: Require exact template parser and matcher regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in tests::word_class_ast_suggestions_keep_nonempty_semantics tests::word_template_limits_use_normalized_character_count; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:anatase_commands QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-commands --lib "$name" -- --exact
+          done
+          for name in class_ast_hints_preserve_nonempty_matches_and_do_not_search parser_and_direct_template_matcher_share_limits; do
+            QUALITY_EXPECTED_TARGET=tests/topword_parser_regressions.rs:topword_parser_regressions QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --workspace --locked --test topword_parser_regressions "$name" -- --exact
+          done
+
       - name: Verify RC1 to RC2 stored-message rollback compatibility
         run: cargo test --manifest-path testing/rc1-compat/Cargo.toml --locked
 
@@ -251,7 +264,9 @@ jobs:
         run: |
           psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
             -c 'CREATE DATABASE anatase_stats_probe'
-          python3 scripts/run_cargo_test_checked.py cargo test --locked --test stats_rankings_postgres -- --ignored --test-threads=1
+          name=pg_words_and_rolling_rankings_follow_archive_boundaries
+          QUALITY_EXPECTED_TARGET=tests/stats_rankings_postgres.rs:stats_rankings_postgres QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --test stats_rankings_postgres "$name" -- --ignored --exact --test-threads=1
 
       - name: Run URL evidence PostgreSQL integration test
         env:
@@ -662,6 +677,16 @@ jobs:
           ANATASE_SYNTHETIC_SEARCH_RUN_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_search_run" \
             ANATASE_EXPECTED_DATABASE_NAME=synthetic_search_run QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+
+      - name: Exercise exact full-history word counts on Turso
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in features::stats::turso_word::tests::template_scan_over_turso_rows_matches_spec_and_tracks_edits features::stats::turso_word::tests::template_scan_exact_full_history_boundaries; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
 
       - name: Run Clippy on the combined rules profile
         run: cargo clippy --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets -- -D warnings

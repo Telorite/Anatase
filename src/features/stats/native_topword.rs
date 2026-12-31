@@ -7,7 +7,10 @@ use super::{
         check_intent_key, command_digest, text_digest, validate_intent_state, verify_payload_facts,
     },
     repo::{TopMessage, TopWordUserRow},
-    turso::{ranked_message_users_current, ranked_period_window_at, top_word_users_current},
+    turso::{
+        ranked_message_users_current, ranked_period_window_at, top_word_users_current,
+        top_word_users_template_current,
+    },
     types::RankingLookback,
 };
 use crate::{
@@ -1112,6 +1115,25 @@ impl NativeTopWordStage {
             return Ok(result);
         }
         let result = top_word_users_current(&conn, chat, word, limit, self.profile).await?;
+        conn.execute("COMMIT", ()).await?;
+        Ok(result)
+    }
+    /// Template counterpart of `rows`: same transaction and projection
+    /// validation, but the shared dual-counter path is never consulted.
+    pub(crate) async fn rows_template(
+        &self,
+        chat: i64,
+        query: &anatase_engine_api::WordQuery<'_>,
+        limit: i64,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<TopWordUserRow>> {
+        ensure!(chat == self.chat, "native topword read scope mismatch");
+        let conn = self.connect().await?;
+        conn.execute("BEGIN", ()).await?;
+        self.validate_projection(&conn).await?;
+        let result =
+            top_word_users_template_current(&conn, chat, query, limit, self.profile, deadline)
+                .await?;
         conn.execute("COMMIT", ()).await?;
         Ok(result)
     }
