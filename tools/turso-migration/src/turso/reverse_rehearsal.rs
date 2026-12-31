@@ -190,7 +190,7 @@ fn expected_after(frozen: &Tables, before: &Tables, after: &Tables) -> Result<Ta
 
 #[allow(clippy::too_many_arguments)] // test-only exact input contract
 pub(super) async fn apply(
-    conn: &mut PgConnection,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     schemas: &[TableSchema],
     selected: &[TableSchema],
     frozen: &Tables,
@@ -202,6 +202,7 @@ pub(super) async fn apply(
     new_floors: &Floors,
     old_floors: &Floors,
 ) -> Result<()> {
+    let conn = &mut **tx;
     // A pure plan validates the already qualified fixture data before any
     // write. It supplies no source/target authority; the existing exclusive
     // transaction and exact frozen fallback checks below still gate apply.

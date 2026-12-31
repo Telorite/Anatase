@@ -115,11 +115,17 @@ async fn empty_local(url: &str, name: &str) -> Result<PgConnection> {
     Ok(pg)
 }
 
+#[derive(PartialEq, Eq)]
+struct Fingerprint {
+    payload: Vec<String>,
+    scope: Vec<String>,
+}
+
 async fn fingerprint(
     pg: &mut PgConnection,
     header: &anatase_turso_migration::SnapshotHeader,
     seq: &anatase_turso_migration::sequences::SequenceManifest,
-) -> Result<Vec<String>> {
+) -> Result<Fingerprint> {
     let mut all = Vec::new();
     for t in &header.tables {
         all.push(t.name.clone());
@@ -164,15 +170,16 @@ async fn fingerprint(
                 .await?,
         );
     }
-    all.extend(
-        sqlx::query_scalar::<_, String>(
-            "SELECT row_to_json(x)::text FROM mcp_private.instance_scope x",
-        )
-        .fetch_all(&mut *pg)
-        .await?,
-    );
+    let scope = sqlx::query_scalar::<_, String>(
+        "SELECT row_to_json(x)::text FROM mcp_private.instance_scope x",
+    )
+    .fetch_all(&mut *pg)
+    .await?;
     all.extend(sqlx::query_scalar::<_,String>("SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN('r','p','f') ORDER BY c.relname").fetch_all(&mut *pg).await?);
-    Ok(all)
+    Ok(Fingerprint {
+        payload: all,
+        scope,
+    })
 }
 
 #[tokio::test]
@@ -499,5 +506,49 @@ async fn actual_rules79_fallback_preflight_reconstructed_pg_cli() -> Result<()> 
         fingerprint(&mut fallback, &header, &seq).await? == changed,
         "fallback changed after refusal"
     );
+    // Restore the independently specified synthetic scope via the real
+    // provisioner. Provision timestamp can legitimately change, so compare
+    // ALL payload/allocator/catalogue facts independently and then repeat
+    // the exact historical match; the prior full-scope refusal check stays.
+    h.application(&h.provision, &fallback_url, FALLBACK, Some(&profile))?;
+    assert!(
+        fingerprint(&mut fallback, &header, &seq).await?.payload == baseline.payload,
+        "scope restoration changed fallback payload or allocator"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&h.cli_ok(&args)?.stdout)?,
+        expected
+    );
+    check_inputs()?;
+    // Private exact handoff to the subsequent mandatory cfg(test) writer
+    // rehearsal, never an authorization/lineage receipt. These are the
+    // independently observed original pins, not repins of changed files.
+    let handoff = PathBuf::from(std::env::var("ANATASE_TEST_FALLBACK_REVERSE_HANDOFF_DIR")?);
+    ensure!(
+        handoff.is_absolute()
+            && handoff.canonicalize()? == handoff
+            && fs::symlink_metadata(&handoff)?.file_type().is_dir()
+            && fs::metadata(&handoff)?.permissions().mode() & 0o077 == 0
+            && fs::read_dir(&handoff)?.next().is_none(),
+        "private empty synthetic CI handoff required"
+    );
+    for (from, original_pin) in files.iter().zip(&captured) {
+        let to = handoff.join(from.file_name().context("handoff artifact name")?);
+        fs::copy(from, &to)?;
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(&pin(&to)?, original_pin);
+    }
+    private_write(
+        &handoff.join("expected.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "format":"rules79-synthetic-ci-reverse-handoff-v1",
+            "approved_pins_sha256":approved,
+            "scope_pin":scope_pin,
+            "fallback_database":FALLBACK,
+            "fallback_database_oid":database_oid,
+            "fallback_system_identifier":system_identifier
+        }))?,
+    )?;
+    check_inputs()?;
     Ok(())
 }

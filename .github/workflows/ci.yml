@@ -880,6 +880,10 @@ jobs:
           POSTGRES_PASSWORD: tg_ai_bot_dev
         ports:
           - 5432:5432
+        # Dedicated local Unix socket for the historical fallback fixture.
+        # TCP port mapping can make inet_server_addr() a container IP.
+        volumes:
+          - /tmp/anaspreflight-ci-runner/socket:/var/run/postgresql
         options: >-
           --health-cmd "pg_isready -U tg_ai_bot_dev -d postgres"
           --health-interval 10s
@@ -952,16 +956,30 @@ jobs:
           # Same CLI/gate target, two new empty databases on this disposable PG service.
           # The full source catalogue and scope are built by the real application binaries.
           cargo build --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --bin migrate --bin provision_mcp_instance_scope
-          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
+          socket=/tmp/anaspreflight-ci-runner/socket
+          [[ -S "$socket/.s.PGSQL.5432" ]]
+          [[ "$(psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT inet_server_addr() IS NULL')" == t ]]
+          psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
             -c 'CREATE DATABASE synthetic_scope79_ci_source TEMPLATE template0' \
             -c 'CREATE DATABASE synthetic_scope79_ci_fallback TEMPLATE template0'
+          handoff="$(mktemp -d "$RUNNER_TEMP/anatase-native79-reverse-handoff.XXXXXX")"
           name=fallback_preflight::actual_rules79_fallback_preflight_reconstructed_pg_cli
-          ANATASE_TEST_FALLBACK_SOURCE_URL=postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/synthetic_scope79_ci_source \
-          ANATASE_TEST_FALLBACK_PG_URL=postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/synthetic_scope79_ci_fallback \
+          ANATASE_TEST_FALLBACK_REVERSE_HANDOFF_DIR="$handoff" \
+          ANATASE_TEST_FALLBACK_SOURCE_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_scope79_ci_source?host=$socket&sslmode=disable" \
+          ANATASE_TEST_FALLBACK_PG_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_scope79_ci_fallback?host=$socket&sslmode=disable" \
           ANATASE_TEST_FALLBACK_MIGRATE_BIN="$PWD/target/debug/migrate" \
           ANATASE_TEST_FALLBACK_PROVISION_BIN="$PWD/target/debug/provision_mcp_instance_scope" \
           QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
+
+          # Use the exact original independent pins handed off by the same
+          # actual test; no fresh/reconstructed pins, no second PG fixture.
+          name=turso::reverse_data::reverse_after_image::tests::actual_rules79_ci_handoff_reverse_apply_no_authority
+          handoff_sha="$(sha256sum "$handoff/expected.json" | cut -d ' ' -f1)"
+          ANATASE_SYNTHETIC_CI_REVERSE_DIR="$handoff" ANATASE_SYNTHETIC_CI_REVERSE_HANDOFF_SHA256="$handoff_sha" \
+          ANATASE_SYNTHETIC_CI_REVERSE_PG_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_scope79_ci_fallback?host=$socket&sslmode=disable" \
+          QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --target-dir "$RUNNER_TEMP/anatase-turso-migration" -p anatase-turso-migration-core --lib "$name" -- --ignored --exact --test-threads=1
 
       - name: Verify capture and replay on a fresh synthetic database
         working-directory: tools/turso-migration
