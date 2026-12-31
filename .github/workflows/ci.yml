@@ -596,6 +596,20 @@ jobs:
               python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
           done
 
+      - name: Exercise native comment delivery, history retries and reaction reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in \
+            features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_loopback_runtime \
+            features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_uncertain_sending_recovery_without_replay \
+            features::memory::service::native_history::tests::native_rag_history_worker_keeps_empty_profile_and_preserves_summary_retry \
+            features::stats::turso::tests::native_activity_sparse_reaction_sum_matches_old_and_falls_back \
+            features::stats::turso::tests::native_reaction_rank_pair_preserves_legacy_source; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+
       - name: Exercise scoped native history ranking and reopen
         shell: bash
         run: |
