@@ -280,6 +280,72 @@ class ReleaseInstall(unittest.TestCase):
                     self.assertEqual(values["bundle_prefix"], "anatase-native-candidate" if native else "nedobot-release")
                     self.assertEqual(values["oci_prefix"], "anatase-native-candidate-oci" if native else "anatase-oci")
 
+    def test_native_migration_tool_artifact_is_separate_and_abi_checked(self):
+        workflow = WORKFLOW.read_text()
+        guard = "if: ${{ inputs.native_candidate && !inputs.deploy }}"
+        build = workflow.split("      - name: Build native migration utility (artifact only)\n", 1)[1].split("      - name: Collect artifacts", 1)[0]
+        self.assertIn(guard, build)
+        self.assertIn("--locked --release --manifest-path tools/turso-migration/Cargo.toml", build)
+        upload = workflow.split("        with:\n          name: anatase-native-migration-", 1)[0].rsplit("      - uses: actions/upload-artifact@v4\n", 1)[1]
+        self.assertIn(guard, upload)
+        self.assertIn("path: migration-dist/", workflow)
+        self.assertNotIn("anatase-turso-migration", BINARIES)
+        step = workflow.split("      - name: Collect artifacts\n", 1)[1].split("      - uses: actions/upload-artifact@v4", 1)[0]
+        shell = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        # Test orchestration with synthetic files and deterministic tool stubs;
+        # GitHub's release job checks the real executable's ABI on Ubuntu.
+        for profile, tool, glibc, openssl, expected in (
+            ("postgres-default", False, "2.39", False, True),
+            ("native-candidate", True, "2.39", False, True),
+            ("native-candidate", False, "2.39", False, False),
+            ("native-candidate", True, "2.40", False, False),
+            ("native-candidate", True, "2.39", True, False),
+        ):
+            with self.subTest(profile=profile, tool=tool, glibc=glibc, openssl=openssl):
+                with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                    root = Path(tmp)
+                    release = root / "target/release"
+                    release.mkdir(parents=True)
+                    for binary in (*BINARIES, *(("anatase-turso-migration",) if tool else ())):
+                        path = release / binary
+                        path.write_text(f"synthetic executable {binary}\n")
+                        path.chmod(0o755)
+                    (root / "scripts").symlink_to(SCRIPT.parent, target_is_directory=True)
+                    (root / "Cargo.lock").write_text("app-lock\n")
+                    tool_lock = root / "tools/turso-migration/Cargo.lock"
+                    tool_lock.parent.mkdir(parents=True)
+                    tool_lock.write_text("tool-lock\n")
+                    commands = root / "mock-bin"
+                    commands.mkdir()
+                    stubs = {
+                        "git": "printf '%s\\n' " + "b" * 40,
+                        "rustc": "printf '%s\\n' 'rustc synthetic'",
+                        "objdump": 'if [[ "$2" == */anatase-turso-migration ]]; then printf "GLIBC_%s\\n" "$TOOL_GLIBC"; else echo GLIBC_2.39; fi',
+                        "readelf": 'if [[ "$2" == */anatase-turso-migration && "$TOOL_OPENSSL" == true ]]; then echo "NEEDED [libssl.so.3]"; fi',
+                    }
+                    for name, body in stubs.items():
+                        path = commands / name
+                        path.write_text("#!/usr/bin/env bash\n" + body + "\n")
+                        path.chmod(0o755)
+                    env = {"PATH": f"{commands}:{os.environ['PATH']}", "BUILD_PROFILE": profile,
+                           "TOOL_GLIBC": glibc, "TOOL_OPENSSL": str(openssl).lower()}
+                    result = subprocess.run(["bash", "-euo", "pipefail"], input=shell,
+                                            text=True, capture_output=True, env=env, cwd=root)
+                    if not expected:
+                        self.assertNotEqual(result.returncode, 0, result.stderr)
+                        self.assertFalse((root / "migration-dist/SHA256SUMS").exists())
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertFalse((root / "dist/anatase-turso-migration").exists())
+                    migration = root / "migration-dist"
+                    if profile == "postgres-default":
+                        self.assertFalse(migration.exists())
+                        continue
+                    self.assertEqual({p.name for p in migration.iterdir()},
+                                     {"anatase-turso-migration", "BUILD_INFO.txt", "SHA256SUMS"})
+                    subprocess.run(["sha256sum", "--strict", "-c", "SHA256SUMS"], cwd=migration, check=True)
+                    self.assertIn("migration_tool_cargo_lock_sha256=", (migration / "BUILD_INFO.txt").read_text())
+
     def test_release_workflow_shell_syntax_and_sequential_restart_rollback_gates(self):
         workflow = WORKFLOW.read_text()
         self.assertIn(

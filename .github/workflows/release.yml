@@ -122,13 +122,17 @@ jobs:
           else
             cargo build --locked --release
           fi
+      - name: Build native migration utility (artifact only)
+        if: ${{ inputs.native_candidate && !inputs.deploy }}
+        run: cargo build --locked --release --manifest-path tools/turso-migration/Cargo.toml --target-dir target --bin anatase-turso-migration
       - name: Collect artifacts
         env:
           BUILD_PROFILE: ${{ steps.source.outputs.profile }}
         run: |
           bash scripts/release_bundle.sh pack target/release dist
-          while IFS= read -r binary; do
-            max_glibc=$(objdump -T "dist/$binary" \
+          require_compatible_elf() {
+            local path=$1 binary=$2 max_glibc dependencies
+            max_glibc=$(objdump -T "$path" \
               | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 || true)
             if [ -z "$max_glibc" ]; then
               echo "could not determine glibc requirement for $binary; refusing" >&2
@@ -138,11 +142,14 @@ jobs:
               echo "$binary requires glibc $max_glibc, newer than production (2.39)" >&2
               exit 1
             fi
-            dependencies=$(readelf -d "dist/$binary")
+            dependencies=$(readelf -d "$path")
             if grep -Eq 'NEEDED.*\[lib(ssl|crypto)\.so' <<< "$dependencies"; then
               echo "unexpected OpenSSL dependency: $binary" >&2
               exit 1
             fi
+          }
+          while IFS= read -r binary; do
+            require_compatible_elf "dist/$binary" "$binary"
           done < <(bash dist/install_release_binaries.sh --list-binaries)
           rustc --version > dist/BUILD_INFO.txt
           git rev-parse HEAD >> dist/BUILD_INFO.txt
@@ -150,10 +157,27 @@ jobs:
           printf 'cargo_lock_sha256=%s\n' "$(sha256sum Cargo.lock | awk '{print $1}')" >> dist/BUILD_INFO.txt
           ( cd dist && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS )
           bash dist/release_bundle.sh verify dist
+          if [[ "$BUILD_PROFILE" = native-candidate ]]; then
+            # The migration utility is an offline operator artifact, never an
+            # installed runtime executable or part of the serving OCI image.
+            mkdir -- migration-dist
+            install -m 0755 -- target/release/anatase-turso-migration migration-dist/
+            require_compatible_elf migration-dist/anatase-turso-migration anatase-turso-migration
+            cp -- dist/BUILD_INFO.txt migration-dist/BUILD_INFO.txt
+            printf 'migration_tool_cargo_lock_sha256=%s\n' "$(sha256sum tools/turso-migration/Cargo.lock | awk '{print $1}')" >> migration-dist/BUILD_INFO.txt
+            ( cd migration-dist && sha256sum -- anatase-turso-migration BUILD_INFO.txt > SHA256SUMS && sha256sum --strict -c SHA256SUMS )
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.source.outputs.bundle_prefix }}-${{ steps.source.outputs.commit }}
           path: dist/
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.native_candidate && !inputs.deploy }}
+        with:
+          name: anatase-native-migration-${{ steps.source.outputs.commit }}
+          path: migration-dist/
+          if-no-files-found: error
           retention-days: 30
 
       - name: Build and verify OCI archive from the same release bundle
