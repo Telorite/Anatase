@@ -606,7 +606,9 @@ jobs:
             features::memory::service::native_history::tests::native_rag_history_worker_keeps_empty_profile_and_preserves_summary_retry \
             features::stats::turso::tests::native_activity_sparse_reaction_sum_matches_old_and_falls_back \
             features::stats::turso::tests::native_reaction_rank_pair_preserves_legacy_source \
-            telegram::command_handler::tests::bound_ask_route_precedes_native_stats_without_admitting_a_stage; do
+            telegram::command_handler::tests::bound_ask_route_precedes_native_stats_without_admitting_a_stage \
+            features::search_turso::projection::offline_projection_audit::tests::exact_offline_norm_diagnostic_matches_oracle_for_extreme_norm \
+            features::search_turso::projection::semantic_numeric_audit::finite_small_norm_cosine_must_not_escape_mathematical_range; do
             QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
               python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
           done

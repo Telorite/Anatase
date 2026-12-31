@@ -1,5 +1,5 @@
 name: release
-# Single release binary for every instance (default cargo features).
+# Default release binary for every instance; native feature builds are explicitly build-only.
 # Built on ubuntu-24.04 so glibc matches the production host (2.39);
 # developers on newer distros must not ship locally built binaries.
 
@@ -12,6 +12,10 @@ on:
         required: true
       package_oci:
         description: "Produce a rootless Podman OCI artifact without publishing or deploying"
+        type: boolean
+        default: false
+      native_candidate:
+        description: "Build the combined native feature candidate (artifact only; not a deployment)"
         type: boolean
         default: false
       deploy:
@@ -46,11 +50,25 @@ jobs:
         env:
           DEPLOY_REQUESTED: ${{ inputs.deploy }}
           PACKAGE_OCI_REQUESTED: ${{ inputs.package_oci }}
+          NATIVE_CANDIDATE_REQUESTED: ${{ inputs.native_candidate }}
           SOURCE_REF: ${{ inputs.ref }}
         run: |
           if [[ "$DEPLOY_REQUESTED" = true && "$PACKAGE_OCI_REQUESTED" = true ]]; then
             echo "OCI packaging is build-only and cannot accompany a deployment" >&2
             exit 1
+          fi
+          if [[ "$DEPLOY_REQUESTED" = true && "$NATIVE_CANDIDATE_REQUESTED" = true ]]; then
+            echo "Native feature candidates are build-only and cannot accompany a deployment" >&2
+            exit 1
+          fi
+          if [[ "$NATIVE_CANDIDATE_REQUESTED" = true ]]; then
+            echo "profile=native-candidate" >> "$GITHUB_OUTPUT"
+            echo "bundle_prefix=anatase-native-candidate" >> "$GITHUB_OUTPUT"
+            echo "oci_prefix=anatase-native-candidate-oci" >> "$GITHUB_OUTPUT"
+          else
+            echo "profile=postgres-default" >> "$GITHUB_OUTPUT"
+            echo "bundle_prefix=nedobot-release" >> "$GITHUB_OUTPUT"
+            echo "oci_prefix=anatase-oci" >> "$GITHUB_OUTPUT"
           fi
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           migration_version=$(find migrations -maxdepth 1 -type f -name '*.sql' -printf '%f\n' \
@@ -71,6 +89,7 @@ jobs:
       - name: Require successful required CI on exact SHA
         env:
           GH_TOKEN: ${{ github.token }}
+          NATIVE_CANDIDATE_REQUESTED: ${{ inputs.native_candidate }}
         run: |
           # The gate script must never come from the candidate tree
           # being gated (`inputs.ref` checkout above): fetch it from
@@ -83,17 +102,29 @@ jobs:
             -H "Accept: application/vnd.github.raw" \
             > "$RUNNER_TEMP/require_ci_checks.py"
           test -s "$RUNNER_TEMP/require_ci_checks.py"
-          python3 "$RUNNER_TEMP/require_ci_checks.py" "$(git rev-parse HEAD)" \
-            unit features postgres fuzz embedded-turso
+          required=(unit features postgres fuzz embedded-turso)
+          if [[ "$NATIVE_CANDIDATE_REQUESTED" = true ]]; then
+            required+=(rules-opt-in)
+          fi
+          python3 "$RUNNER_TEMP/require_ci_checks.py" "$(git rev-parse HEAD)" "${required[@]}"
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "."
           cache-on-failure: true
-      - name: Build release (default features = full single binary)
-        run: cargo build --locked --release
+      - name: Build selected release profile
+        env:
+          NATIVE_CANDIDATE_REQUESTED: ${{ inputs.native_candidate }}
+        run: |
+          if [[ "$NATIVE_CANDIDATE_REQUESTED" = true ]]; then
+            cargo build --locked --release --features turso-ops,search-turso,rules-djs,rules-turso
+          else
+            cargo build --locked --release
+          fi
       - name: Collect artifacts
+        env:
+          BUILD_PROFILE: ${{ steps.source.outputs.profile }}
         run: |
           bash scripts/release_bundle.sh pack target/release dist
           while IFS= read -r binary; do
@@ -115,12 +146,13 @@ jobs:
           done < <(bash dist/install_release_binaries.sh --list-binaries)
           rustc --version > dist/BUILD_INFO.txt
           git rev-parse HEAD >> dist/BUILD_INFO.txt
+          printf 'build_profile=%s\n' "$BUILD_PROFILE" >> dist/BUILD_INFO.txt
           printf 'cargo_lock_sha256=%s\n' "$(sha256sum Cargo.lock | awk '{print $1}')" >> dist/BUILD_INFO.txt
           ( cd dist && rm -f SHA256SUMS && sha256sum -- * > SHA256SUMS )
           bash dist/release_bundle.sh verify dist
       - uses: actions/upload-artifact@v4
         with:
-          name: nedobot-release-${{ steps.source.outputs.commit }}
+          name: ${{ steps.source.outputs.bundle_prefix }}-${{ steps.source.outputs.commit }}
           path: dist/
           retention-days: 30
 
@@ -135,12 +167,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.package_oci && !inputs.deploy }}
         with:
-          name: anatase-oci-${{ steps.source.outputs.commit }}
+          name: ${{ steps.source.outputs.oci_prefix }}-${{ steps.source.outputs.commit }}
           path: oci-dist/
           retention-days: 30
 
   deploy:
-    if: ${{ inputs.deploy }}
+    if: ${{ inputs.deploy && !inputs.native_candidate }}
     needs: build
     runs-on: ubuntu-24.04
     environment: production

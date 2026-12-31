@@ -369,8 +369,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_offline_norm_diagnostic_counts_known_scalar_underflow_without_masking()
-    -> anyhow::Result<()> {
+    async fn exact_offline_norm_diagnostic_matches_oracle_for_extreme_norm() -> anyhow::Result<()> {
         use super::super::offline_semantic_norm_audit::audit_selected_scope_norms;
         use crate::features::memory::embedding::pgvector_literal_for_dimensions;
         let temp = tempfile::tempdir()?;
@@ -402,13 +401,14 @@ mod tests {
         assert_eq!(result.norms.vectors_with_nonzero_square_rounded_zero, 1);
         assert_eq!(result.sampled_pairs, 6);
         assert_eq!(result.sampled_f32_norm_product_zero, 1);
-        // This is a diagnostic for the pinned scalar bug, not a passing
-        // numerical contract. The strict tiny-norm regression remains
-        // separately failing; don't clamp/normalize the observed values.
+        // The scalar risk counters above still identify this fixture, but
+        // the repaired engine must match the independent high-precision
+        // distance oracle for every sampled pair, on both input encodings.
         for distance in [&result.blob, &result.text] {
-            assert_eq!(distance.material_range_violation, 3);
-            assert_eq!(distance.delta_gt_epsilon, 3);
-            assert_eq!(distance.query_or_decode_error + distance.nonfinite, 1);
+            assert_eq!(distance.material_range_violation, 0, "{result:?}");
+            assert_eq!(distance.delta_gt_epsilon, 0, "{result:?}");
+            assert_eq!(distance.query_or_decode_error, 0, "{result:?}");
+            assert_eq!(distance.nonfinite, 0, "{result:?}");
         }
         assert_eq!(result.blob_text_finite_delta_gt_epsilon, 0);
         conn.execute("COMMIT", ()).await?;

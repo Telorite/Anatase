@@ -219,6 +219,67 @@ class ReleaseInstall(unittest.TestCase):
         self.assertEqual(environment_file.read_text(), expected)
         self.assertNotIn(b"synthetic-secret", result.stdout + result.stderr)
 
+    def test_oci_profile_preserves_default_and_separates_native_candidate(self):
+        package = SCRIPT.parents[1] / "deploy/anatase-podman/package.sh"
+        shell = package.read_text().split("stage=$(mktemp -d)", 1)[0]
+        shell += '\nprintf "%s %s\\n" "$profile" "$image_name"\n'
+        commit = "b" * 40
+        bundle = self.root / "profile-bundle"
+        bundle.mkdir()
+        for extra, expected in (
+            ("", "postgres-default anatase"),
+            ("build_profile=postgres-default\n", "postgres-default anatase"),
+            ("build_profile=native-candidate\n", "native-candidate anatase-native-candidate"),
+            ("build_profile=unknown\n", None),
+            ("build_profile=native-candidate\nbuild_profile=postgres-default\n", None),
+        ):
+            with self.subTest(extra=extra):
+                (bundle / "BUILD_INFO.txt").write_text(f"rustc synthetic\n{commit}\n{extra}")
+                result = subprocess.run(["bash", "-c", shell, str(package), str(bundle),
+                                         str(self.root / "unused-output"), commit],
+                                        text=True, capture_output=True, check=False)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+                self.assertFalse((self.root / "unused-output").exists())
+
+    def test_native_candidate_bundle_is_build_only_and_separately_named(self):
+        workflow = WORKFLOW.read_text()
+        self.assertIn("if: ${{ inputs.deploy && !inputs.native_candidate }}", workflow)
+        self.assertIn("required+=(rules-opt-in)", workflow)
+        step = workflow.split("        id: source\n", 1)[1].split("      - name: Require successful required CI", 1)[0]
+        shell = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        for native, package, deploy, expected in (
+            (False, False, False, "postgres-default"),
+            (True, False, False, "native-candidate"),
+            (True, True, False, "native-candidate"),
+            (True, False, True, None),
+            (True, True, True, None),
+            (False, True, True, None),
+        ):
+            with self.subTest(native=native, package=package, deploy=deploy):
+                output = self.root / "workflow-output"
+                output.write_text("")
+                env = {"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output),
+                       "DEPLOY_REQUESTED": str(deploy).lower(),
+                       "PACKAGE_OCI_REQUESTED": str(package).lower(),
+                       "NATIVE_CANDIDATE_REQUESTED": str(native).lower(),
+                       "SOURCE_REF": "HEAD"}
+                result = subprocess.run(["bash", "-euo", "pipefail"], input=shell,
+                                        text=True, capture_output=True, env=env,
+                                        cwd=SCRIPT.parents[1], check=False)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text(), "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                    self.assertEqual(values["profile"], expected)
+                    self.assertEqual(values["bundle_prefix"], "anatase-native-candidate" if native else "nedobot-release")
+                    self.assertEqual(values["oci_prefix"], "anatase-native-candidate-oci" if native else "anatase-oci")
+
     def test_release_workflow_shell_syntax_and_sequential_restart_rollback_gates(self):
         workflow = WORKFLOW.read_text()
         self.assertIn(

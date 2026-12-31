@@ -268,12 +268,10 @@ async fn ordered_case_query_keeps_distance_identity_and_semantic_filters() -> an
     Ok(())
 }
 
-/// Strict, separately selected numerical boundary regression. The pinned
-/// dependency's scalar f32 norm arithmetic can underflow on finite nonzero
-/// inputs; this test is expected to expose the bug, not to bless or clamp
-/// its output. Run explicitly and retain its failure until an upstream fix.
+/// Strict numerical boundary regression: finite nonzero f32 inputs must
+/// agree with the independent f64 oracle, including extreme norms where
+/// the prior pinned Turso arithmetic underflowed.
 #[tokio::test]
-#[ignore = "strict synthetic subnormal cosine audit; run separately"]
 async fn finite_small_norm_cosine_must_not_escape_mathematical_range() -> anyhow::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
     let conn = db.connect()?;
