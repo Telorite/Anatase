@@ -40,6 +40,9 @@ pub const NATIVE_EDITS_DDL: &str = "CREATE TABLE telegram_message_edits (
 )";
 
 mod derived;
+#[cfg(all(test, feature = "auto-comment"))]
+pub(crate) const NATIVE_FIRST_COMMENT_DERIVED_FIXTURE_DDL: [&str; 2] =
+    [derived::NATIVE_QR_JOBS_DDL, derived::NATIVE_GEMMA2_DDL];
 mod derived_workers;
 mod identity;
 mod membership;

@@ -24,6 +24,8 @@ pub(crate) mod linked_refresh_native;
     all(feature = "turso-origin-audit", unix)
 ))]
 pub(crate) mod profile_refresh_native;
+#[cfg(all(test, feature = "turso-ops", feature = "auto-comment"))]
+pub(crate) use archive_row::embedded::NATIVE_FIRST_COMMENT_DERIVED_FIXTURE_DDL;
 #[cfg(all(feature = "turso-origin-audit", unix))]
 pub(crate) use archive_row::embedded::enable_archive_fk;
 #[cfg(feature = "turso-ops")]

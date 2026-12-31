@@ -602,6 +602,7 @@ jobs:
           set -euo pipefail
           for name in \
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_loopback_runtime \
+            features::first_comment::pipeline::runtime_tests::native::native_derived_actual_first_comment_photo_ingress_and_worker_loopback \
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_uncertain_sending_recovery_without_replay \
             features::memory::service::native_history::tests::native_rag_history_worker_keeps_empty_profile_and_preserves_summary_retry \
             features::stats::turso::tests::native_activity_sparse_reaction_sum_matches_old_and_falls_back \
