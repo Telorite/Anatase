@@ -8,6 +8,7 @@ description = "Local-only PostgreSQL snapshot/change-log import tool for Anatase
 [dependencies]
 anatase-turso-migration-core = { path = "../../crates/turso-migration-core" }
 anyhow = "1"
+tempfile = "3"
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
@@ -16,7 +17,6 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "chrono"] }
-tempfile = "3"
 turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "aae9ee3b2ecade908fa1483468fdc887c91b8ca9", default-features = false }
 
 [workspace]

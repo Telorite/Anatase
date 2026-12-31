@@ -119,6 +119,17 @@ cargo run --offline -- export --table telegram_users --table telegram_messages -
 cargo run --offline -- import --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db --batch-size 100
 # Local fault injection hooks (also resume-tested): --fail-after-batches N
 
+# Optional historical scope sidecar: both names must be new files in the
+# same existing owner-private directory. The authorized snapshot role must
+# already have SELECT on mcp_private.instance_scope.
+cargo run --offline -- export-native-ordered-with-scope --table telegram_messages \
+    --out private/snapshot.jsonl --scope-out private/scope.json
+# Use the full intended table selection, not just this illustrative single table.
+# Success reports approval=required: independently review and pin the sidecar
+# before verify-historical-scope-rules79; it is not a live scope or owner grant.
+# If the second publication races and fails, the valid snapshot may remain;
+# only successful completion attests to both outputs. Existing files are never replaced.
+
 # Replay captured changes after the snapshot watermark; PG stays writer.
 cargo run --offline -- replay --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db --batch-size 100
 # Local fault injection hook: --fail-after-changes N

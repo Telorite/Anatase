@@ -199,6 +199,60 @@ async fn exact_rules79_readonly_origin_and_mismatched_catalogue() -> Result<()> 
     assert_eq!(scope.snapshot_id(), SNAPSHOT_ID);
     assert_eq!(scope.scope_pin(), &scope_pin);
     assert_eq!(scope.storage_pins_sha256(), approved);
+    let cli = |sha: &str, expected_chat: &str| -> Result<std::process::Output> {
+        Ok(
+            std::process::Command::new(env!("CARGO_BIN_EXE_anatase-turso-migration"))
+                .args([
+                    "verify-historical-scope-rules79",
+                    "--snapshot",
+                    fixture.snapshot.to_str().context("snapshot")?,
+                    "--native-manifest",
+                    fixture.manifest.to_str().context("manifest")?,
+                    "--manifest",
+                    fixture.sequences.to_str().context("sequences")?,
+                    "--floor-report",
+                    fixture.floors.to_str().context("floor report")?,
+                    "--target-path",
+                    fixture.target.to_str().context("target")?,
+                    "--pins",
+                    fixture.pins.to_str().context("pins")?,
+                    "--pins-sha256",
+                    &approved,
+                    "--target-quiesced",
+                    "true",
+                    "--scope-artifact",
+                    scope_path.to_str().context("scope path")?,
+                    "--scope-sha256",
+                    sha,
+                    "--scope-bytes",
+                    &scope_pin.bytes.to_string(),
+                    "--expected-instance",
+                    "synthetic-scope",
+                    "--expected-discussion-chat",
+                    expected_chat,
+                    "--expected-source-channel",
+                    "none",
+                ])
+                .output()?,
+        )
+    };
+    let output = cli(HISTORICAL_SCOPE_SHA, "-1004242")?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.starts_with("historical_scope_association_verified ")
+            && stdout.contains("current_authority=false")
+    );
+    for (sha, chat) in [
+        ("0".repeat(64), "-1004242"),
+        (HISTORICAL_SCOPE_SHA.into(), "-1004243"),
+    ] {
+        let output = cli(&sha, chat)?;
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout)
+            .contains("historical_scope_association_verified"));
+    }
+
     for (instance, chat, channel) in [
         ("other", -1004242, None),
         ("synthetic-scope", -1004243, None),

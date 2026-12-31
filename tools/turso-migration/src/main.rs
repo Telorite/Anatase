@@ -31,6 +31,10 @@ fn parse_args() -> Result<Args> {
         bail!("missing subcommand");
     }
     let command = argv[0].clone();
+    let strict_scope_command = matches!(
+        command.as_str(),
+        "export-native-ordered-with-scope" | "verify-historical-scope-rules79"
+    );
     let mut values = BTreeMap::new();
     let mut tables = Vec::new();
     let mut i = 1;
@@ -38,19 +42,32 @@ fn parse_args() -> Result<Args> {
         let arg = &argv[i];
         if arg == "--table" {
             i += 1;
-            let value = argv
-                .get(i)
-                .with_context(|| format!("missing value for {arg}"))?;
+            let value = argv.get(i).with_context(|| {
+                if strict_scope_command {
+                    "missing historical scope command option value".to_owned()
+                } else {
+                    format!("missing value for {arg}")
+                }
+            })?;
             if !tables.contains(value) {
                 tables.push(value.clone());
             }
         } else if let Some(key) = arg.strip_prefix("--") {
-            let value = argv
-                .get(i + 1)
-                .with_context(|| format!("missing value for {arg}"))?;
-            values.insert(key.to_string(), value.clone());
+            let value = argv.get(i + 1).with_context(|| {
+                if strict_scope_command {
+                    "missing historical scope command option value".to_owned()
+                } else {
+                    format!("missing value for {arg}")
+                }
+            })?;
+            if values.insert(key.to_string(), value.clone()).is_some() && strict_scope_command {
+                bail!("duplicate historical scope command option");
+            }
             i += 1;
         } else {
+            if strict_scope_command {
+                bail!("unexpected historical scope command argument");
+            }
             bail!("unexpected argument {arg:?}");
         }
         i += 1;
@@ -69,6 +86,8 @@ fn print_usage() {
          \x20 anatase-turso-migration install-capture --table T\n\
          \x20 anatase-turso-migration export --table T --out snapshot.jsonl\n\
          \x20 anatase-turso-migration export-native-ordered --table T --out snapshot.jsonl\n\
+         \x20 anatase-turso-migration export-native-ordered-with-scope --table T --out PRIVATE_DIR/snapshot.jsonl --scope-out PRIVATE_DIR/scope.json\n\
+         \x20 anatase-turso-migration verify-historical-scope-rules79 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true --scope-artifact scope.json --scope-sha256 INDEPENDENT_SHA --scope-bytes N --expected-instance ID --expected-discussion-chat ID --expected-source-channel none|ID\n\
          \x20 anatase-turso-migration import --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-batches N]\n\
          \x20 anatase-turso-migration replay --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-changes N]\n\
          \x20 anatase-turso-migration audit --snapshot snapshot.jsonl --turso-path local.db\n\
@@ -136,6 +155,93 @@ fn opt_usize(args: &Args, key: &str) -> Result<Option<usize>> {
     }
 }
 
+// Opt-in exports require fresh names in one owner-private directory. Stage
+// both outputs on its filesystem so hard-link publication is atomic and
+// no-clobber even if another local task races the preflight. Existing
+// export commands keep their previous path/replacement behavior.
+#[cfg(unix)]
+fn private_scope_output(path: &str) -> Result<std::path::PathBuf> {
+    use std::{fs, os::unix::fs::MetadataExt, path::Path};
+    let path = Path::new(path);
+    let name = path.file_name().context("missing scope output filename")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let meta = fs::symlink_metadata(&parent)?;
+    anyhow::ensure!(
+        meta.is_dir() && meta.mode() & 0o077 == 0,
+        "scope output parent must be an owner-private directory"
+    );
+    let target = parent.join(name);
+    match fs::symlink_metadata(&target) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target),
+        _ => bail!("scope output must be a new file"),
+    }
+}
+
+#[cfg(unix)]
+async fn export_with_scope(args: &Args) -> Result<()> {
+    use anatase_turso_migration::{
+        pg::export_snapshot_to_file_ordered_with_scope,
+        turso::post_floor::write_captured_source_scope,
+    };
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    anyhow::ensure!(
+        !args.tables.is_empty()
+            && args
+                .values
+                .keys()
+                .all(|k| matches!(k.as_str(), "out" | "scope-out" | "pg-url" | "schema")),
+        "scope export requires table, out and scope-out only (optional pg-url/schema)"
+    );
+    let out = private_scope_output(required(args, "out")?)?;
+    let scope_out = private_scope_output(required(args, "scope-out")?)?;
+    anyhow::ensure!(
+        out != scope_out && out.parent() == scope_out.parent(),
+        "scope export requires distinct new files in the same private directory"
+    );
+    let parent = out.parent().context("missing output parent")?;
+    let staged = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?;
+    anyhow::ensure!(
+        std::fs::metadata(parent)?.uid() == std::fs::metadata(staged.path())?.uid(),
+        "scope output parent must be owner-private"
+    );
+    let snapshot = staged.path().join("snapshot.jsonl");
+    let artifact = staged.path().join("scope.json");
+    let (header, rows, fact) = export_snapshot_to_file_ordered_with_scope(
+        &pg_url(args)?,
+        &schema(args),
+        &args.tables,
+        snapshot.to_str().context("non-UTF8 scope export path")?,
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("source snapshot with historical scope capture failed"))?;
+    write_captured_source_scope(&fact, &artifact)
+        .map_err(|_| anyhow::anyhow!("historical scope artifact preparation failed"))?;
+    // Publish snapshot first. If scope publication fails after this point,
+    // keep the valid snapshot; a nonzero result and absence of success
+    // marker mean no complete pair. Never delete a racing caller's file.
+    std::fs::hard_link(&snapshot, &out).context("publish new scoped source snapshot")?;
+    std::fs::hard_link(&artifact, &scope_out)
+        .context("publish new historical scope artifact (snapshot alone is not scope proof)")?;
+    println!(
+        "historical_scope_exported id={} watermark={} tables={} rows={} approval=required",
+        header.snapshot_id,
+        header.watermark_change_seq,
+        header.tables.len(),
+        rows
+    );
+    Ok(())
+}
+#[cfg(not(unix))]
+async fn export_with_scope(_args: &Args) -> Result<()> {
+    bail!("historical scope export requires Unix private file permissions")
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = parse_args()?;
@@ -157,6 +263,7 @@ async fn main() -> Result<()> {
         "audit-post-floor-composite-voice-v3"
         | "audit-post-floor-composite-voice-v3-ordered-reactions-v1"
         | "audit-post-floor-ordered-rules-v1"
+        | "verify-historical-scope-rules79"
         | "audit-offline-cursed-rag"
         | "audit-offline-cursed-rag-vectors"
         | "create-offline-stats-index-copy"
@@ -173,6 +280,17 @@ async fn main() -> Result<()> {
                 "pins-sha256",
                 "target-quiesced",
             ];
+            let scope_verify = args.command == "verify-historical-scope-rules79";
+            if scope_verify {
+                inputs.extend([
+                    "scope-artifact",
+                    "scope-sha256",
+                    "scope-bytes",
+                    "expected-instance",
+                    "expected-discussion-chat",
+                    "expected-source-channel",
+                ]);
+            }
             if index_copy || projection {
                 inputs.push("derived-target-path");
             }
@@ -206,7 +324,37 @@ async fn main() -> Result<()> {
                 approved_pins_sha256: required(&args, "pins-sha256")?,
                 target_quiesced: true,
             };
-            if index_copy {
+            if scope_verify {
+                use anatase_turso_migration::turso::post_floor::{
+                    verify_ordered_rules_read_only_origin, verify_rules79_historical_scope, FilePin,
+                };
+                let scope_pin = FilePin {
+                    sha256: required(&args, "scope-sha256")?.into(),
+                    bytes: required(&args, "scope-bytes")?
+                        .parse()
+                        .context("parse scope length")?,
+                };
+                let expected_discussion = required(&args, "expected-discussion-chat")?
+                    .parse()
+                    .context("parse expected discussion id")?;
+                let expected_channel = match required(&args, "expected-source-channel")? {
+                    "none" => None,
+                    value => Some(value.parse().context("parse expected source id")?),
+                };
+                let origin = verify_ordered_rules_read_only_origin(&audit_inputs)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("immutable Rules79 origin verification failed"))?;
+                let association = verify_rules79_historical_scope(
+                    &origin,
+                    Path::new(required(&args, "scope-artifact")?),
+                    &scope_pin,
+                    required(&args, "expected-instance")?,
+                    expected_discussion,
+                    expected_channel,
+                )
+                .map_err(|_| anyhow::anyhow!("historical scope association rejected"))?;
+                println!("historical_scope_association_verified snapshot={} storage_pins_sha256={} scope_sha256={} current_authority=false",association.snapshot_id(),association.storage_pins_sha256(),association.scope_pin().sha256);
+            } else if index_copy {
                 let report = create_offline_stats_index_copy(
                     &audit_inputs,
                     Path::new(required(&args, "derived-target-path")?),
@@ -263,6 +411,7 @@ async fn main() -> Result<()> {
             let installed = install_capture(&pg_url(&args)?, &schema(&args), &args.tables).await?;
             println!("capture_triggers_installed={installed}");
         }
+        "export-native-ordered-with-scope" => export_with_scope(&args).await?,
         "export" | "export-native-ordered" => {
             if args.tables.is_empty() {
                 bail!("export requires at least one --table");

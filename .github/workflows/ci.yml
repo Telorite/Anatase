@@ -957,6 +957,18 @@ jobs:
           psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_scope_capture TEMPLATE template0'
           python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --target-dir "$RUNNER_TEMP/anatase-turso-migration" -p anatase-turso-migration-core --lib "$QUALITY_EXPECTED_NAMES" -- --ignored --exact --test-threads=1
 
+      - name: Verify usable private historical scope export CLI
+        working-directory: .
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+          ANATASE_SYNTHETIC_SCOPE_CLI_PG_URL: postgres://tg_ai_bot_dev@127.0.0.1:5432/synthetic_scope_cli
+          QUALITY_EXPECTED_TARGET: tests/scope_cli.rs:scope_cli
+          QUALITY_EXPECTED_NAMES: source_scope_capture_cli_private_outputs_and_rejections
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_scope_cli TEMPLATE template0'
+          python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test scope_cli "$QUALITY_EXPECTED_NAMES" -- --ignored --exact --test-threads=1
+
       - name: Exercise A to C lexical and vector projections
         working-directory: .
         env:
