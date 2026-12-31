@@ -1,7 +1,7 @@
 //! Explicit selected-scope chat statistics read. No comments attribution,
 //! no provider calls, no writes. Existing PG predicates/DTOs are authoritative.
 use super::{
-    repo::{PeriodTopUserRow, TELEGRAM_SERVICE_USER_ID},
+    repo::{AggregateSnapshotSource, PeriodTopUserRow, TELEGRAM_SERVICE_USER_ID},
     service::{PERIOD_TOP_USERS_LIMIT, classify_period_reactions, cohort_since, period_top_user},
     turso::{boolean, checked, editorial_day, reaction_event_emoji_additions},
     types::{
@@ -119,6 +119,18 @@ pub(super) async fn report(
     chat: i64,
     period: StatsPeriod,
     window: ReportWindow,
+) -> Result<ChatStatsReportData> {
+    report_from(conn, chat, period, window, AggregateSnapshotSource::Legacy).await
+}
+
+/// Shared report fold over an explicitly chosen aggregate snapshot relation.
+/// No inference from catalogue/table existence and no ownership decision.
+pub(in crate::features::stats) async fn report_from(
+    conn: &Connection,
+    chat: i64,
+    period: StatsPeriod,
+    window: ReportWindow,
+    snapshot_source: AggregateSnapshotSource,
 ) -> Result<ChatStatsReportData> {
     ensure!(window.start_at <= window.end_at, "invalid period bounds");
     let zone = TimeContext::from_name("Europe/Moscow")?;
@@ -241,12 +253,10 @@ pub(super) async fn report(
         }
     }
     drop(rows);
-    let mut rows = conn
-        .query(
-            "SELECT event_at FROM telegram_message_reaction_counts WHERE chat_id=?",
-            (chat,),
-        )
-        .await?;
+    let sql = snapshot_source.query(
+        "SELECT rc.event_at FROM {aggregate_snapshot_table} rc WHERE {aggregate_snapshot_filter}rc.chat_id=?",
+    );
+    let mut rows = conn.query(&sql, (chat,)).await?;
     while let Some(row) = rows.next().await? {
         if in_window(&row.get::<String>(0)?, window)? {
             add(&mut summary.messages_with_reaction_count_update, 1)?;

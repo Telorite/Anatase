@@ -28,6 +28,30 @@ pub(super) fn with_human_message_filter(sql: &str, service_user_id_param: &str) 
         .replace("{service_user_id}", service_user_id_param)
 }
 
+/// The period metric counts latest aggregate snapshot timestamps, not
+/// actor-only current totals, journal events, or positive reaction counts.
+/// Both SQL backends use this closed source vocabulary. The existing legacy
+/// native reader keeps its compatibility relation; this does not select a
+/// storage epoch or qualify a connection for serving.
+#[derive(Clone, Copy)]
+pub(super) enum AggregateSnapshotSource {
+    Canonical,
+    #[cfg(feature = "turso-ops")]
+    Legacy,
+}
+
+impl AggregateSnapshotSource {
+    pub(super) fn query(self, sql: &str) -> String {
+        let (table, filter) = match self {
+            Self::Canonical => ("telegram_message_reaction_state", "rc.actor_kind = 0 and "),
+            #[cfg(feature = "turso-ops")]
+            Self::Legacy => ("telegram_message_reaction_counts", ""),
+        };
+        sql.replace("{aggregate_snapshot_table}", table)
+            .replace("{aggregate_snapshot_filter}", filter)
+    }
+}
+
 fn with_user_activity_aggregates(sql: &str) -> String {
     sql.replace(
         "{user_activity_message_aggregates}",
@@ -387,8 +411,8 @@ fn summary_sql(comments: bool) -> String {
             where r.chat_id = $1 and r.event_at >= b.start_at and r.event_at < b.end_at
         ),
         reaction_counts as (
-            select rc.* from telegram_message_reaction_state rc, bounds b
-            where rc.actor_kind = 0 and rc.chat_id = $1 and rc.event_at >= b.start_at and rc.event_at < b.end_at
+            select rc.* from {aggregate_snapshot_table} rc, bounds b
+            where {aggregate_snapshot_filter}rc.chat_id = $1 and rc.event_at >= b.start_at and rc.event_at < b.end_at
         ),
 
         member_events as (
@@ -426,6 +450,7 @@ fn summary_sql(comments: bool) -> String {
     let sql = sql
         .replace("{comment_ctes}", ctes)
         .replace("{comment_columns}", columns);
+    let sql = AggregateSnapshotSource::Canonical.query(&sql);
     with_user_activity_aggregates(&with_human_message_filter(&sql, "$2"))
 }
 

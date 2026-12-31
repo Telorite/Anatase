@@ -246,11 +246,39 @@ async fn dense_import_canonical_activity_sources() -> anyhow::Result<()> {
                 "INSERT INTO telegram_message_reaction_counts
             (chat_id,message_id,reactions,total_count,raw_json,event_at,updated_at)
             VALUES(?1,501,'[]',9,'{}',?2,?2)",
-                (CHAT, at)
+                (CHAT, "2026-01-01 23:59:59.999999+00:00")
             )
             .await?,
             1
         );
+        // Report snapshots count present aggregate state rows by event_at,
+        // independently of total_count, message archive and actor updates.
+        for (chat, mid, event_at) in [
+            (CHAT, 99901_i64, "2026-01-01 23:59:59.999999+00:00"),
+            (CHAT, 99902, "2026-01-02 00:00:01+00:00"),
+            (CHAT - 1, 99903, at),
+        ] {
+            assert_eq!(
+                tx.execute(
+                    state_sql,
+                    turso::params![chat, mid, 0_i64, 0_i64, event_at, "[]", 0_i64]
+                )
+                .await?,
+                1
+            );
+        }
+        for mid in [99904_i64, 99905] {
+            assert_eq!(
+                tx.execute(
+                    "INSERT INTO telegram_message_reaction_counts
+                (chat_id,message_id,reactions,total_count,raw_json,event_at,updated_at)
+                VALUES(?1,?2,'[]',0,'{}',?3,?3)",
+                    (CHAT, mid, "2026-01-02 00:00:01+00:00")
+                )
+                .await?,
+                1
+            );
+        }
         tx.commit().await?;
     }
     let db = Builder::new_local(path.to_str().context("fixture path")?)
@@ -363,6 +391,55 @@ async fn dense_import_canonical_activity_sources() -> anyhow::Result<()> {
             .activity,
         UserActivity::default()
     );
+    use super::super::{repo::AggregateSnapshotSource, turso_chat, types::StatsPeriod};
+    // Fixtures contain two original aggregates (one zero), current state
+    // only and compatibility-only records, stale timestamps, actors and a
+    // foreign chat. Canonical and legacy intentionally disagree.
+    for (chat, start, end, legacy_count, canonical_count) in [
+        (CHAT, "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", 1, 1),
+        (CHAT, "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z", 1, 1),
+        (
+            CHAT,
+            "2026-01-01T23:59:59.999999Z",
+            "2026-01-02T00:00:00Z",
+            1,
+            1,
+        ),
+        (CHAT, "2026-01-02T00:00:00Z", "2026-01-02T00:00:01Z", 0, 1),
+        (CHAT, "2026-01-02T00:00:01Z", "2026-01-02T00:00:02Z", 2, 1),
+        (CHAT, "2026-01-02T00:00:00Z", "2026-01-02T00:00:00Z", 0, 0),
+        (
+            CHAT - 1,
+            "2026-01-02T00:00:00Z",
+            "2026-01-02T00:00:01Z",
+            0,
+            1,
+        ),
+    ] {
+        let window = ReportWindow::new(timestamp(start)?, timestamp(end)?, 20_455);
+        let legacy = turso_chat::report(&conn, chat, StatsPeriod::Day, window).await?;
+        let canonical = turso_chat::report_from(
+            &conn,
+            chat,
+            StatsPeriod::Day,
+            window,
+            AggregateSnapshotSource::Canonical,
+        )
+        .await?;
+        assert_eq!(
+            legacy.summary.messages_with_reaction_count_update, legacy_count,
+            "legacy snapshot event contract {chat} {start}..{end}"
+        );
+        assert_eq!(
+            canonical.summary.messages_with_reaction_count_update, canonical_count,
+            "canonical snapshot event contract {chat} {start}..{end}"
+        );
+        assert_eq!(
+            legacy.summary.reaction_additions,
+            canonical.summary.reaction_additions
+        );
+        assert_eq!(legacy.summary.messages, canonical.summary.messages);
+    }
     conn.execute("COMMIT", ()).await?;
     drop(conn);
     drop(db);
