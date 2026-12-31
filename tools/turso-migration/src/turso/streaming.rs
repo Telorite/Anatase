@@ -293,6 +293,92 @@ impl PreparedSource {
             .collect()
     }
 
+    /// Reconcile a separately connected read-only fallback against this
+    /// already validated exact immutable source spool. Numeric tables stream
+    /// in numeric PK order. Mixed keys use exact typed membership and total
+    /// cardinality, not collation ordering or digest-only comparison.
+    pub(super) async fn verify_fallback_pg_rows_on(
+        &self,
+        conn: &mut sqlx::postgres::PgConnection,
+    ) -> Result<usize> {
+        use crate::pg::{
+            decode_snapshot_row, fallback_snapshot_select_by_key, snapshot_select_sql,
+            validate_actual_source_array_domain,
+        };
+        use futures_util::TryStreamExt;
+        let mut total = 0usize;
+        let mut expected = BufReader::new(self.spool.try_clone()?);
+        for (i, table) in self.header.tables.iter().enumerate() {
+            validate_actual_source_array_domain(conn, table).await?;
+            let relation = format!(
+                "{}.{}",
+                quote_identifier(&table.schema)?,
+                quote_identifier(&table.name)?
+            );
+            let actual: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT count(*)::bigint FROM {relation}"
+            )))
+            .fetch_one(&mut *conn)
+            .await?;
+            let count = self.ranges[i].count;
+            anyhow::ensure!(
+                usize::try_from(actual)? == count,
+                "fallback row count differs"
+            );
+            total = total
+                .checked_add(count)
+                .context("fallback row count overflow")?;
+            if count == 0 {
+                continue;
+            }
+            expected.seek(SeekFrom::Start(self.ranges[i].start))?;
+            if self.fast[i] {
+                let sql = snapshot_select_sql(table, SnapshotRowOrder::IntegerPkNumericV1)?;
+                let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(&mut *conn);
+                for _ in 0..count {
+                    let wanted = read_source_row(&mut expected, table)?;
+                    let row = rows
+                        .try_next()
+                        .await?
+                        .context("fallback numeric cursor exhausted")?;
+                    anyhow::ensure!(
+                        decode_snapshot_row(table, &row)? == wanted.values,
+                        "fallback numeric row mismatch"
+                    );
+                }
+                anyhow::ensure!(
+                    rows.try_next().await?.is_none(),
+                    "extra fallback numeric row"
+                );
+            } else {
+                let sql = fallback_snapshot_select_by_key(table)?;
+                for _ in 0..count {
+                    let wanted = read_source_row(&mut expected, table)?;
+                    let mut keys = serde_json::Map::new();
+                    for name in &table.primary_key {
+                        let value = match wanted.values.get(name) {
+                            Some(LogicalValue::Int(v)) => serde_json::json!(v),
+                            Some(LogicalValue::Text(v)) => serde_json::json!(v),
+                            _ => bail!("unsupported fallback key type"),
+                        };
+                        keys.insert(name.clone(), value);
+                    }
+                    // SQL LIMIT 2 keeps the independent cardinality check
+                    // bounded even if a damaged relation gave multiple rows.
+                    let found = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .bind(serde_json::Value::Object(keys))
+                        .fetch_all(&mut *conn)
+                        .await?;
+                    anyhow::ensure!(
+                        found.len() == 1 && decode_snapshot_row(table, &found[0])? == wanted.values,
+                        "fallback mixed row mismatch"
+                    );
+                }
+            }
+        }
+        Ok(total)
+    }
+
     fn cursor(&self, batch_size: usize) -> Result<BatchCursor> {
         let order = topological_order(&self.header.tables)?
             .iter()

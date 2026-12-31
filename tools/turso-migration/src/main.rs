@@ -36,6 +36,7 @@ fn parse_args() -> Result<Args> {
         "export-native-ordered-with-scope"
             | "verify-historical-scope-rules79"
             | "diagnose-reverse-rules79"
+            | "diagnose-fallback-pg-rules79"
     );
     let mut values = BTreeMap::new();
     let mut tables = Vec::new();
@@ -91,6 +92,7 @@ fn print_usage() {
          \x20 anatase-turso-migration export-native-ordered-with-scope --table T --out PRIVATE_DIR/snapshot.jsonl --scope-out PRIVATE_DIR/scope.json\n\
          \x20 anatase-turso-migration verify-historical-scope-rules79 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true --scope-artifact scope.json --scope-sha256 INDEPENDENT_SHA --scope-bytes N --expected-instance ID --expected-discussion-chat ID --expected-source-channel none|ID\n\
          \x20 anatase-turso-migration diagnose-reverse-rules79 [same flags as verify-historical-scope-rules79] --after-target-path PRIVATE_COPY --after-main-sha256 SHA --after-main-bytes N --after-wal-sha256 SHA_OR_ABSENT --after-wal-bytes N --after-quiesced true (streaming diagnostic only; 64 MiB per-row typed-data bound)\n\
+         \x20 anatase-turso-migration diagnose-fallback-pg-rules79 [same flags as verify-historical-scope-rules79] --fallback-pg-url LOCAL_URL --expected-fallback-system-identifier ID --expected-fallback-database DISTINCT_NAME --expected-fallback-database-oid OID --fallback-quiesced true (historical match only; no restore lineage or apply)\n\
          \x20 anatase-turso-migration import --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-batches N]\n\
          \x20 anatase-turso-migration replay --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-changes N]\n\
          \x20 anatase-turso-migration audit --snapshot snapshot.jsonl --turso-path local.db\n\
@@ -268,6 +270,7 @@ async fn main() -> Result<()> {
         | "audit-post-floor-ordered-rules-v1"
         | "verify-historical-scope-rules79"
         | "diagnose-reverse-rules79"
+        | "diagnose-fallback-pg-rules79"
         | "audit-offline-cursed-rag"
         | "audit-offline-cursed-rag-vectors"
         | "create-offline-stats-index-copy"
@@ -285,8 +288,10 @@ async fn main() -> Result<()> {
                 "target-quiesced",
             ];
             let reverse_diagnostic = args.command == "diagnose-reverse-rules79";
-            let scope_verify =
-                args.command == "verify-historical-scope-rules79" || reverse_diagnostic;
+            let fallback_diagnostic = args.command == "diagnose-fallback-pg-rules79";
+            let scope_verify = args.command == "verify-historical-scope-rules79"
+                || reverse_diagnostic
+                || fallback_diagnostic;
             if scope_verify {
                 inputs.extend([
                     "scope-artifact",
@@ -295,6 +300,15 @@ async fn main() -> Result<()> {
                     "expected-instance",
                     "expected-discussion-chat",
                     "expected-source-channel",
+                ]);
+            }
+            if fallback_diagnostic {
+                inputs.extend([
+                    "fallback-pg-url",
+                    "expected-fallback-system-identifier",
+                    "expected-fallback-database",
+                    "expected-fallback-database-oid",
+                    "fallback-quiesced",
                 ]);
             }
             if reverse_diagnostic {
@@ -357,6 +371,39 @@ async fn main() -> Result<()> {
                     "none" => None,
                     value => Some(value.parse().context("parse expected source id")?),
                 };
+                if fallback_diagnostic {
+                    use anatase_turso_migration::turso::post_floor::{
+                        diagnose_rules79_fallback_read_only, Rules79FallbackDiagnosticInputs,
+                    };
+                    let report =
+                        diagnose_rules79_fallback_read_only(&Rules79FallbackDiagnosticInputs {
+                            baseline: &audit_inputs,
+                            scope_artifact: Path::new(required(&args, "scope-artifact")?),
+                            scope_pin: &scope_pin,
+                            expected_instance: required(&args, "expected-instance")?,
+                            expected_discussion_chat: expected_discussion,
+                            expected_source_channel: expected_channel,
+                            fallback_pg_url: required(&args, "fallback-pg-url")?,
+                            expected_fallback_system_identifier: required(
+                                &args,
+                                "expected-fallback-system-identifier",
+                            )?,
+                            expected_fallback_database: required(
+                                &args,
+                                "expected-fallback-database",
+                            )?,
+                            expected_fallback_database_oid: required(
+                                &args,
+                                "expected-fallback-database-oid",
+                            )?
+                            .parse()
+                            .context("parse expected fallback database oid")?,
+                            fallback_quiesced: required(&args, "fallback-quiesced")? == "true",
+                        })
+                        .await?;
+                    println!("{}", serde_json::to_string(&report)?);
+                    return Ok(());
+                }
                 if reverse_diagnostic {
                     use anatase_turso_migration::turso::post_floor::{
                         diagnose_rules79_reverse_read_only, Rules79ReverseDiagnosticInputs,

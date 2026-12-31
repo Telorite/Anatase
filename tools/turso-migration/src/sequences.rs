@@ -91,10 +91,23 @@ async fn observe(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
+    let result = observe_on(&mut tx, schema, tables).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+/// Reuse the exact existing sequence observation in an already opened
+/// caller-owned RR READ ONLY fallback transaction. Sequences themselves
+/// are non-MVCC, so callers must compare observations before and after.
+pub(crate) async fn observe_on(
+    conn: &mut sqlx::postgres::PgConnection,
+    schema: &str,
+    tables: &[String],
+) -> Result<(String, i64, Vec<OwnedSequence>)> {
     let (database, database_oid): (String, i64) = sqlx::query_as(
         "SELECT current_database()::text, oid::bigint FROM pg_database WHERE datname=current_database()",
     )
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     // The automatic (serial/OWNED BY) and internal (identity) ownership
     // dependency is authoritative. A sequence may reside in another
@@ -123,7 +136,7 @@ async fn observe(
     )
     .bind(schema)
     .bind(tables.to_vec())
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await
     .context("discover source-owned sequence metadata")?;
     let mut sequences = Vec::with_capacity(catalog.len());
@@ -136,7 +149,7 @@ async fn observe(
             quote_identifier(&sequence_name)?
         );
         let (last_value, is_called): (i64, bool) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await
             .context("read owned sequence state (SELECT privilege required)")?;
         sequences.push(OwnedSequence {
@@ -160,7 +173,6 @@ async fn observe(
             is_called,
         });
     }
-    tx.commit().await?;
     Ok((database, database_oid, sequences))
 }
 

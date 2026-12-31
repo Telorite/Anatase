@@ -301,10 +301,10 @@ async fn compare_relation(
     t: &TableSchema,
     old: RowLimits,
     new: RowLimits,
-    a: usize,
-    b: usize,
+    expected_counts: (usize, usize),
     scratch_root: &Path,
 ) -> Result<ReverseTableDeltaCounts> {
+    let (a, b) = expected_counts;
     let counts = if t.has_integer_primary_key() {
         let sql = row_sql(t, true)?;
         let left = Cursor::new(before.query(&sql, ()).await?, t, old, true);
@@ -370,8 +370,7 @@ pub(super) async fn compare_exact(
             t,
             RowLimits::for_table(old, t),
             RowLimits::for_table(new, t),
-            a,
-            b,
+            (a, b),
             scratch_root,
         )
         .await?;
@@ -457,8 +456,7 @@ mod tests {
                 &table,
                 limits,
                 limits,
-                3,
-                3,
+                (3, 3),
                 private.path(),
             )
             .await?;
@@ -476,15 +474,14 @@ mod tests {
                     &table,
                     limits,
                     limits,
-                    3,
-                    4,
+                    (3, 4),
                     private.path()
                 )
                 .await
                 .is_err(),
                 "duplicate accepted"
             );
-            new.conn.execute_batch(&format!("DELETE FROM fixture WHERE body='duplicate'; INSERT INTO fixture VALUES(NULL,2,'invalid')")).await?;
+            new.conn.execute_batch("DELETE FROM fixture WHERE body='duplicate'; INSERT INTO fixture VALUES(NULL,2,'invalid')").await?;
             ensure!(
                 compare_relation(
                     &old.conn,
@@ -492,8 +489,7 @@ mod tests {
                     &table,
                     limits,
                     limits,
-                    3,
-                    4,
+                    (3, 4),
                     private.path()
                 )
                 .await

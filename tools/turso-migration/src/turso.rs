@@ -6,6 +6,7 @@
 //! namespace tables (`_turso_migration_*`) besides the mirrored tables.
 
 mod cascade;
+mod fallback_preflight;
 pub mod post_floor;
 mod reverse_data;
 mod runtime_domain;

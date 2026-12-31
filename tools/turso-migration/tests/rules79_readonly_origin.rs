@@ -529,3 +529,6 @@ async fn exact_rules79_readonly_origin_and_mismatched_catalogue() -> Result<()> 
     );
     Ok(())
 }
+
+#[path = "fixtures/fallback_preflight.rs"]
+mod fallback_preflight;

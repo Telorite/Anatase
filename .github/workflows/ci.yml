@@ -711,6 +711,21 @@ jobs:
             url="postgres://postgres@127.0.0.1:$PGPORT/$database"
             ENV_FILE=/dev/null DATABASE_URL="$url" ANATASE_EXPECTED_DATABASE_NAME="$database" \
               cargo run --locked --features turso-ops,search-turso,rules-djs,rules-turso --bin migrate
+            # Reuse the already migrated idle source schema before any
+            # reverse fixture seed. Separate synthetic clone keeps every
+            # fence mutation/rollback control out of the reverse database;
+            # no second migrations, scope provisioner or source fixture.
+            if [[ "$variant" == original ]]; then
+              psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+                -c 'CREATE DATABASE synthetic_source_fence79 TEMPLATE synthetic_catalogue79'
+              fence_name=pg::rules79_source_fence::tests::rules79_physical_source_fence_blocks_data_writes_preserves_rr_export
+              ANATASE_SYNTHETIC_SOURCE_FENCE_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_source_fence79" \
+                QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+                QUALITY_EXPECTED_NAMES="$fence_name" \
+                  python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$fence_name" -- --ignored --exact
+              psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+                -c 'DROP DATABASE synthetic_source_fence79'
+            fi
             psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d "$database" -v ON_ERROR_STOP=1 \
               -c "CREATE SCHEMA reverse79_fixture; CREATE TABLE reverse79_fixture.provenance(marker text primary key); INSERT INTO reverse79_fixture.provenance VALUES('synthetic-native79-rules-fixture-dec30')"
             QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
@@ -919,6 +934,8 @@ jobs:
 
       - name: Qualify dense native79 import and resume on pinned synthetic data
         working-directory: .
+        env:
+          PGPASSWORD: tg_ai_bot_dev
         shell: bash
         run: |
           set -euo pipefail
@@ -929,6 +946,20 @@ jobs:
           fixture="$(realpath "$root/fixture")"
           pins_sha="$(sha256sum "$fixture/pins.json" | cut -d ' ' -f1)"
           ANATASE_TEST_RULES79_DENSE_DIR="$fixture" ANATASE_TEST_RULES79_DENSE_PINS_SHA256="$pins_sha" \
+          QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
+
+          # Same CLI/gate target, two new empty databases on this disposable PG service.
+          # The full source catalogue and scope are built by the real application binaries.
+          cargo build --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --bin migrate --bin provision_mcp_instance_scope
+          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE synthetic_scope79_ci_source TEMPLATE template0' \
+            -c 'CREATE DATABASE synthetic_scope79_ci_fallback TEMPLATE template0'
+          name=fallback_preflight::actual_rules79_fallback_preflight_reconstructed_pg_cli
+          ANATASE_TEST_FALLBACK_SOURCE_URL=postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/synthetic_scope79_ci_source \
+          ANATASE_TEST_FALLBACK_PG_URL=postgres://tg_ai_bot_dev:tg_ai_bot_dev@127.0.0.1:5432/synthetic_scope79_ci_fallback \
+          ANATASE_TEST_FALLBACK_MIGRATE_BIN="$PWD/target/debug/migrate" \
+          ANATASE_TEST_FALLBACK_PROVISION_BIN="$PWD/target/debug/provision_mcp_instance_scope" \
           QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
 

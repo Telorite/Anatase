@@ -34,6 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 
+pub(crate) mod rules79_source_fence;
+
 pub async fn connect_pg(url: &str) -> Result<PgConnection> {
     let mut conn = PgConnection::connect(url)
         .await
@@ -784,7 +786,7 @@ pub fn row_from_json_object(
 /// No source data is returned by this preflight. Existing generic replay
 /// does not carry dimensions in its change log; these actual relations
 /// remain direct-final only until a lossless array replay contract exists.
-async fn validate_actual_source_array_domain(
+pub(crate) async fn validate_actual_source_array_domain(
     conn: &mut PgConnection,
     table: &TableSchema,
 ) -> Result<()> {
@@ -828,7 +830,7 @@ async fn validate_actual_source_array_domain(
     Ok(())
 }
 
-fn snapshot_select_sql(table: &TableSchema, order: SnapshotRowOrder) -> Result<String> {
+fn snapshot_projection(table: &TableSchema) -> Result<String> {
     let mut cols = Vec::with_capacity(table.columns.len());
     for col in &table.columns {
         let q = quote_identifier(&col.name)?;
@@ -841,6 +843,10 @@ fn snapshot_select_sql(table: &TableSchema, order: SnapshotRowOrder) -> Result<S
         };
         cols.push(format!("{expr} AS {q}"));
     }
+    Ok(cols.join(", "))
+}
+
+pub(crate) fn snapshot_select_sql(table: &TableSchema, order: SnapshotRowOrder) -> Result<String> {
     let numeric = order == SnapshotRowOrder::IntegerPkNumericV1 && table.has_integer_primary_key();
     let order = table
         .primary_key
@@ -860,10 +866,49 @@ fn snapshot_select_sql(table: &TableSchema, order: SnapshotRowOrder) -> Result<S
         .join(", ");
     Ok(format!(
         "SELECT {} FROM {}.{} ORDER BY {order}",
-        cols.join(", "),
+        snapshot_projection(table)?,
         quote_identifier(&table.schema)?,
         quote_identifier(&table.name)?
     ))
+}
+
+/// Same exact projection, with typed lookup for a known non-null primary
+/// key. A mixed text/timestamp tuple may sort differently after a restore
+/// with different collation; exact key membership avoids assuming that order.
+pub(crate) fn fallback_snapshot_select_by_key(table: &TableSchema) -> Result<String> {
+    let rel = format!(
+        "{}.{}",
+        quote_identifier(&table.schema)?,
+        quote_identifier(&table.name)?
+    );
+    let pk = table
+        .primary_key
+        .iter()
+        .map(|name| quote_identifier(name))
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(!pk.is_empty(), "fallback primary key required");
+    let inner = pk
+        .iter()
+        .map(|q| format!("k.{q}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!("SELECT {} FROM {rel} WHERE ({})=(SELECT {inner} FROM jsonb_populate_record(NULL::{rel},$1::jsonb) AS k) LIMIT 2",snapshot_projection(table)?,pk.join(", ")))
+}
+
+/// Shared typed decode of the snapshot's exact SQL projection. Private to
+/// migration crate; never an operator-facing raw-data reader.
+pub(crate) fn decode_snapshot_row(
+    table: &TableSchema,
+    row: &sqlx::postgres::PgRow,
+) -> Result<BTreeMap<String, LogicalValue>> {
+    table
+        .columns
+        .iter()
+        .map(|col| {
+            let text = row.try_get::<Option<String>, _>(col.name.as_str())?;
+            Ok((col.name.clone(), logical_from_snapshot_text(col, text)?))
+        })
+        .collect()
 }
 
 /// Export one consistent snapshot into memory for existing API users.
@@ -1043,7 +1088,9 @@ pub async fn export_snapshot_to_file_ordered_with_scope(
     ))
 }
 
-async fn read_instance_scope(conn: &mut PgConnection) -> Result<(String, i64, Option<i64>)> {
+pub(crate) async fn read_instance_scope(
+    conn: &mut PgConnection,
+) -> Result<(String, i64, Option<i64>)> {
     // Do not filter by scope_key: a malformed catalogue containing extra
     // keys must not be interpreted as a valid singleton.
     let rows = sqlx::query_as::<_, (bool, String, i64, Option<i64>)>(
@@ -1251,14 +1298,7 @@ async fn export_snapshot_rows(
                 .await
                 .with_context(|| format!("export snapshot table {}", table.name))?
             {
-                let mut values = BTreeMap::new();
-                for col in &table.columns {
-                    let raw: Option<String> =
-                        row.try_get(col.name.as_str()).with_context(|| {
-                            format!("read exported column {}.{}", table.name, col.name)
-                        })?;
-                    values.insert(col.name.clone(), logical_from_snapshot_text(col, raw)?);
-                }
+                let values = decode_snapshot_row(table, &row)?;
                 digest.update(serde_json::to_vec(&values)?);
                 digest.update(b"\0");
                 sink(
@@ -1410,14 +1450,7 @@ pub(crate) async fn recovery_read_rows_on(
         .fetch_all(conn)
         .await?
     {
-        let values = table
-            .columns
-            .iter()
-            .map(|col| {
-                let text = row.try_get::<Option<String>, _>(col.name.as_str())?;
-                Ok((col.name.clone(), logical_from_snapshot_text(col, text)?))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let values = decode_snapshot_row(table, &row)?;
         anyhow::ensure!(
             found.insert(table.pk_json(&values)?, values).is_none(),
             "duplicate PG key"

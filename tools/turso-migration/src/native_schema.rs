@@ -900,13 +900,14 @@ fn validate_ordered_reaction_source_schema(source_tables: &[TableSchema]) -> Res
 // Closed 79-table catalogue from independently exported, actual synthetic PG16
 // migrations. Compare every table's source columns, types, key order, unique
 // constraints and FK topology; a count or presence of tables cannot admit it.
-fn validate_ordered_rules_policy(
-    source_tables: &[TableSchema],
-    objects: &[SchemaObject],
-) -> Result<()> {
-    let expected: Vec<TableSchema> = serde_json::from_str(include_str!(
+pub(crate) fn authored_ordered_rules_source_catalogue() -> Result<Vec<TableSchema>> {
+    Ok(serde_json::from_str(include_str!(
         "../real-schema/unified-ordered-rules-v1-source-contract.json"
-    ))?;
+    ))?)
+}
+
+pub(crate) fn validate_ordered_rules_source_catalogue(source_tables: &[TableSchema]) -> Result<()> {
+    let expected = authored_ordered_rules_source_catalogue()?;
     let expected_map: BTreeMap<_, _> = expected.iter().map(|t| (t.name.as_str(), t)).collect();
     let actual_map: BTreeMap<_, _> = source_tables.iter().map(|t| (t.name.as_str(), t)).collect();
     if expected.len() != 79
@@ -919,6 +920,14 @@ fn validate_ordered_rules_policy(
         );
     }
     validate_ordered_reaction_source_schema(source_tables)?;
+    Ok(())
+}
+
+fn validate_ordered_rules_policy(
+    source_tables: &[TableSchema],
+    objects: &[SchemaObject],
+) -> Result<()> {
+    validate_ordered_rules_source_catalogue(source_tables)?;
     let manual: Vec<_> = source_tables
         .iter()
         .filter(|t| {
@@ -934,7 +943,7 @@ fn validate_ordered_rules_policy(
         .cloned()
         .collect();
     validate_manual_moderation_policy(&manual, objects)?;
-    let names = actual_map.keys().copied().collect();
+    let names = source_tables.iter().map(|t| t.name.as_str()).collect();
     require_authored_domain_objects(
         objects,
         &names,

@@ -1847,6 +1847,83 @@ fn derived_pins(target: &Path) -> Result<(FilePin, Option<FilePin>)> {
     ))
 }
 
+pub use super::fallback_preflight::Rules79FallbackDiagnostic;
+
+/// Externally asserted distinct local fallback database identity and
+/// quiescence, in addition to the preexisting exact historical origin and
+/// independently pinned scope association. These facts do not prove restore
+/// ancestry or grant reverse execution/current owner authority.
+pub struct Rules79FallbackDiagnosticInputs<'a> {
+    pub baseline: &'a PostFloorAuditInputs<'a>,
+    pub scope_artifact: &'a Path,
+    pub scope_pin: &'a FilePin,
+    pub expected_instance: &'a str,
+    pub expected_discussion_chat: i64,
+    pub expected_source_channel: Option<i64>,
+    pub fallback_pg_url: &'a str,
+    pub expected_fallback_system_identifier: &'a str,
+    pub expected_fallback_database: &'a str,
+    pub expected_fallback_database_oid: i64,
+    pub fallback_quiesced: bool,
+}
+
+/// Aggregate-only historical data diagnostic. Input files remain read-only,
+/// and the separately addressed fallback is inspected in one read-only
+/// transaction. No credential, row data, physical identifier or scope value
+/// is returned, and no operator write capability is constructed.
+pub async fn diagnose_rules79_fallback_read_only(
+    input: &Rules79FallbackDiagnosticInputs<'_>,
+) -> Result<Rules79FallbackDiagnostic> {
+    diagnose_rules79_fallback_inner(input).await
+        .map_err(|_|anyhow::anyhow!("Rules79 fallback historical match rejected (identity, scope, schema, rows, allocator or quiescence)"))
+}
+
+async fn diagnose_rules79_fallback_inner(
+    input: &Rules79FallbackDiagnosticInputs<'_>,
+) -> Result<Rules79FallbackDiagnostic> {
+    ensure!(
+        input.fallback_quiesced,
+        "externally quiesced fallback required"
+    );
+    let i = input.baseline;
+    let origin = verify_ordered_rules_read_only_origin(i).await?;
+    let pins = origin.artifact_pins();
+    let check = || -> Result<()> {
+        validate_components_for_epoch(i, pins, PostFloorEpoch::Rules79)?;
+        verify_rules79_historical_scope(
+            &origin,
+            input.scope_artifact,
+            input.scope_pin,
+            input.expected_instance,
+            input.expected_discussion_chat,
+            input.expected_source_channel,
+        )?;
+        Ok(())
+    };
+    check()?;
+    let result = async {
+        let prepared =
+            streaming::PreparedSource::prepare(utf8(i.snapshot)?, origin.native_manifest()).await?;
+        super::fallback_preflight::verify_fallback_pg(
+            &origin,
+            &prepared,
+            &super::fallback_preflight::ExpectedFallback {
+                url: input.fallback_pg_url,
+                system_identifier: input.expected_fallback_system_identifier,
+                database: input.expected_fallback_database,
+                database_oid: input.expected_fallback_database_oid,
+                instance: input.expected_instance,
+                discussion: input.expected_discussion_chat,
+                channel: input.expected_source_channel,
+            },
+        )
+        .await
+    }
+    .await;
+    check()?;
+    result
+}
+
 pub use super::reverse_data::reverse_after_image::{
     ReverseTableDeltaCounts, Rules79ReverseDiagnostic,
 };
