@@ -24,7 +24,7 @@ const DENSE_PINS: [(&str, &str, u64); 2] = [
     ),
 ];
 
-fn copy_dense_fixture() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+pub(in crate::features) fn copy_dense_fixture() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
     let source = PathBuf::from(std::env::var("ANATASE_TEST_NATIVE79_DENSE_RUNTIME_DIR")?);
     let temp = tempfile::tempdir()?;
     for (name, expected, size) in DENSE_PINS {
@@ -39,6 +39,17 @@ fn copy_dense_fixture() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
         fs::write(temp.path().join(name), bytes)?;
     }
     Ok((temp, source))
+}
+
+/// Shared test-only check for the original pinned imported fixture.
+pub(in crate::features) fn verify_dense_fixture_unchanged(source: &Path) -> anyhow::Result<()> {
+    for (name, expected, _) in DENSE_PINS {
+        ensure!(
+            digest(&fs::read(source.join(name))?) == expected,
+            "original fixture changed"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -182,13 +193,7 @@ async fn dense_import_stats_ordinary_readers() -> anyhow::Result<()> {
     conn.execute("COMMIT", ()).await?;
     drop(conn);
     drop(db);
-    for (name, expected, _) in DENSE_PINS {
-        ensure!(
-            digest(&fs::read(source.join(name))?) == expected,
-            "original fixture changed"
-        );
-    }
-    Ok(())
+    verify_dense_fixture_unchanged(&source)
 }
 
 #[tokio::test]
@@ -443,13 +448,7 @@ async fn dense_import_canonical_activity_sources() -> anyhow::Result<()> {
     conn.execute("COMMIT", ()).await?;
     drop(conn);
     drop(db);
-    for (name, expected, _) in DENSE_PINS {
-        ensure!(
-            digest(&fs::read(source.join(name))?) == expected,
-            "original fixture changed"
-        );
-    }
-    Ok(())
+    verify_dense_fixture_unchanged(&source)
 }
 
 #[tokio::test]
@@ -608,11 +607,5 @@ async fn dense_import_canonical_rank_ties_after_reopen() -> anyhow::Result<()> {
         }
         conn.execute("COMMIT", ()).await?;
     }
-    for (name, expected, _) in DENSE_PINS {
-        ensure!(
-            digest(&fs::read(source.join(name))?) == expected,
-            "original fixture changed"
-        );
-    }
-    Ok(())
+    verify_dense_fixture_unchanged(&source)
 }

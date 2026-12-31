@@ -2013,7 +2013,7 @@ impl RawNameFold {
 
 #[cfg(all(test, feature = "search-turso"))]
 #[path = "turso_dense_fixture.rs"]
-mod dense_fixture;
+pub(in crate::features) mod dense_fixture;
 
 #[cfg(test)]
 mod tests {

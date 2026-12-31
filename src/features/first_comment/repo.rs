@@ -1244,44 +1244,100 @@ async fn pg_load_recent_bot_comments(
         .collect())
 }
 
-pub async fn load_chat_link_targets(
-    pool: &PgPool,
-    chat_id: i64,
-    message_ids: &[i32],
-) -> anyhow::Result<Vec<ChatLinkTarget>> {
-    let rows = sqlx::query_as::<_, (i32, String, Option<String>)>(
-        r#"
+// Only the two closed backend parameter forms vary. Keep identical
+// projection, PostgreSQL's trim(space) semantics, left join and visibility
+// predicates. Input IDs are always bound, and row order is unspecified.
+const CHAT_LINK_TARGETS_SQL: &str = r#"
         select m.message_id,
                coalesce(nullif(trim(p.first_name), ''), nullif(trim(p.username), ''), 'Участник') as author_name,
                nullif(trim(p.username), '') as author_username
         from telegram_messages m
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
-        where m.chat_id = $1 and m.message_id = any($2)
+        where m.chat_id = {chat} and m.message_id {ids}
           and m.deleted_by_bot_at is null and m.spam_marked_at is null
-        "#,
-    )
-    .bind(chat_id)
-    .bind(message_ids)
-    .fetch_all(pool)
-    .await?;
+        "#;
+
+enum ChatLinkTargetDialect {
+    Postgres,
+    #[cfg(feature = "turso-ops")]
+    Turso,
+}
+
+fn chat_link_targets_sql(dialect: ChatLinkTargetDialect) -> String {
+    let (chat, ids) = match dialect {
+        ChatLinkTargetDialect::Postgres => ("$1", "= any($2)"),
+        #[cfg(feature = "turso-ops")]
+        ChatLinkTargetDialect::Turso => ("?1", "in (select value from json_each(?2))"),
+    };
+    CHAT_LINK_TARGETS_SQL
+        .replace("{chat}", chat)
+        .replace("{ids}", ids)
+}
+
+fn chat_link_target(
+    chat_id: i64,
+    message_id: i32,
+    author_name: String,
+    author_username: Option<String>,
+) -> Option<ChatLinkTarget> {
+    crate::features::chat_search::message_url(chat_id, message_id).map(|message_url| {
+        ChatLinkTarget {
+            message_id,
+            author_name,
+            author_username,
+            message_url,
+        }
+    })
+}
+
+pub async fn load_chat_link_targets(
+    pool: &PgPool,
+    chat_id: i64,
+    message_ids: &[i32],
+) -> anyhow::Result<Vec<ChatLinkTarget>> {
+    let sql = chat_link_targets_sql(ChatLinkTargetDialect::Postgres);
+    let rows = sqlx::query_as::<_, (i32, String, Option<String>)>(sqlx::AssertSqlSafe(sql))
+        .bind(chat_id)
+        .bind(message_ids)
+        .fetch_all(pool)
+        .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(message_id, author_name, author_username)| {
-            crate::features::chat_search::message_url(chat_id, message_id).map(|message_url| {
-                ChatLinkTarget {
-                    message_id,
-                    author_name,
-                    author_username,
-                    message_url,
-                }
-            })
+        .filter_map(|(message_id, name, username)| {
+            chat_link_target(chat_id, message_id, name, username)
         })
         .collect())
+}
+
+/// Private data read on the caller's already scope- and schema-qualified
+/// snapshot transaction. It cannot open storage, choose a backend, qualify
+/// a scope or activate the staged no-context comment pipeline.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not wired until the Native79 context owner is qualified.
+async fn load_native_chat_link_targets_on(
+    tx: &turso::transaction::Transaction<'_>,
+    chat_id: i64,
+    message_ids: &[i32],
+) -> anyhow::Result<Vec<ChatLinkTarget>> {
+    let sql = chat_link_targets_sql(ChatLinkTargetDialect::Turso);
+    let ids = serde_json::to_string(message_ids)?;
+    let mut rows = tx.query(&sql, (chat_id, ids.as_str())).await?;
+    let mut targets = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let id = i32::try_from(row.get::<i64>(0)?)?;
+        if let Some(target) = chat_link_target(chat_id, id, row.get(1)?, row.get(2)?) {
+            targets.push(target);
+        }
+    }
+    Ok(targets)
 }
 
 fn normalize_comment_text(text: &str) -> String {
     normalize_ai_markers(&strip_links_safe(text))
 }
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+mod chat_link_tests;
 
 #[cfg(test)]
 mod tests {

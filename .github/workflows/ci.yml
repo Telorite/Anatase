@@ -626,7 +626,7 @@ jobs:
           run_case() {
             local database=$1 key=$2 name=$3
             case "$database" in
-              archive_mock_fixture|ask_memory_fixture|ask_gateway_fixture|ask_notes_fixture|ask_audit_fixture|poll_contract) ;;
+              archive_mock_fixture|ask_memory_fixture|ask_gateway_fixture|ask_notes_fixture|ask_audit_fixture|poll_contract|synthetic_comment_links) ;;
               *) return 2 ;;
             esac
             "${admin[@]}" -c "DROP DATABASE IF EXISTS $database WITH (FORCE)"
@@ -663,6 +663,7 @@ jobs:
           run_case ask_notes_fixture TEST_ASK_NOTES_DATABASE_URL features::ask::notes::embedded::tests::postgres_notes_write_and_page_oracle
           run_case ask_audit_fixture TEST_ASK_AUDIT_DATABASE_URL features::ask::repo::embedded::tests::postgres_ask_audit_lifecycle_oracle
           run_case poll_contract TEST_DATABASE_URL features::first_comment::pipeline::runtime_tests::postgres_actual_first_comment_loopback_runtime
+          run_case synthetic_comment_links ANATASE_TEST_COMMENT_LINK_PG_URL features::first_comment::repo::chat_link_tests::native79_chat_link_targets_postgres_differential
           for suffix in postgres_actual_gemini_video_groq_fallback postgres_actual_voice_full_transcript_document_fence postgres_actual_voice_loopback_runtime; do
             run_case poll_contract TEST_DATABASE_URL "features::voice::pipeline::runtime_tests::$suffix"
           done
@@ -679,7 +680,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for name in features::stats::turso::dense_fixture::dense_import_stats_ordinary_readers features::stats::turso::dense_fixture::dense_import_canonical_activity_sources features::stats::turso::dense_fixture::dense_import_canonical_rank_ties_after_reopen; do
+          for name in features::stats::turso::dense_fixture::dense_import_stats_ordinary_readers features::stats::turso::dense_fixture::dense_import_canonical_activity_sources features::stats::turso::dense_fixture::dense_import_canonical_rank_ties_after_reopen features::first_comment::repo::chat_link_tests::dense_native79_chat_link_targets; do
             QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
               python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
           done
