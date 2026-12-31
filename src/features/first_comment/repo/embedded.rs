@@ -26,6 +26,8 @@ pub struct TursoCommentQueue {
     routes: BTreeSet<(i64, i64)>,
     scope: String,
     floors: CommentIdentityFloors,
+    #[cfg(test)]
+    research: Option<ResearchIdentityFloors>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
@@ -67,6 +69,8 @@ impl TursoCommentQueue {
             routes,
             scope,
             floors,
+            #[cfg(test)]
+            research: None,
             clock: Arc::new(clock),
         };
         let conn = repo.connect().await?;
@@ -146,6 +150,11 @@ impl TursoCommentQueue {
                 expected_indexes.contains(name.as_str()),
                 "unexpected native comment index"
             );
+        }
+        drop(rows);
+        #[cfg(test)]
+        if let Some(floors) = self.research {
+            research::validate_layout(c, floors).await?;
         }
         Ok(())
     }
@@ -811,3 +820,8 @@ impl CommentDeliveryRepository for TursoCommentQueue {
         Ok(output)
     }
 }
+
+#[cfg(test)]
+mod research;
+#[cfg(test)]
+pub(crate) use research::{ResearchIdentityFloors, research_schema};

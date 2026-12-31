@@ -158,7 +158,64 @@ enum PreparationMode {
     StagedNoContext,
 }
 
-async fn process_next_comment_with_repo<R: CommentDeliveryRepository>(
+// Private pipeline seam: only explicitly selected synthetic native research
+// storage may receive these staged side effects; no public queue API change.
+trait PipelineCommentRepository: CommentDeliveryRepository {
+    #[cfg(all(test, feature = "turso-ops"))]
+    fn record_staged_search(
+        &self,
+        job: &PostCommentJob,
+        context: &SearchContext,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+    #[cfg(all(test, feature = "turso-ops"))]
+    fn record_staged_evidence_disabled(
+        &self,
+        job: &PostCommentJob,
+        ids: &[i32],
+        reason: Option<&str>,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+}
+impl PipelineCommentRepository for sqlx::PgPool {
+    #[cfg(all(test, feature = "turso-ops"))]
+    async fn record_staged_search(
+        &self,
+        _: &PostCommentJob,
+        _: &SearchContext,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("native staged research cannot select PostgreSQL")
+    }
+    #[cfg(all(test, feature = "turso-ops"))]
+    async fn record_staged_evidence_disabled(
+        &self,
+        _: &PostCommentJob,
+        _: &[i32],
+        _: Option<&str>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("native staged evidence cannot select PostgreSQL")
+    }
+}
+#[cfg(all(test, feature = "turso-ops"))]
+impl PipelineCommentRepository
+    for crate::features::first_comment::repo::embedded::TursoCommentQueue
+{
+    async fn record_staged_search(
+        &self,
+        job: &PostCommentJob,
+        context: &SearchContext,
+    ) -> anyhow::Result<()> {
+        self.record_staged_search(job, context).await
+    }
+    async fn record_staged_evidence_disabled(
+        &self,
+        job: &PostCommentJob,
+        ids: &[i32],
+        reason: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.record_staged_evidence_disabled(job, ids, reason).await
+    }
+}
+
+async fn process_next_comment_with_repo<R: PipelineCommentRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
     repo: &R,
@@ -216,7 +273,7 @@ pub async fn process_claimed_post_comment_job(
     .await
 }
 
-async fn process_claimed_comment_with_repo<R: CommentDeliveryRepository>(
+async fn process_claimed_comment_with_repo<R: PipelineCommentRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
     repo: &R,
@@ -295,7 +352,7 @@ struct CommentPreparation {
     chat_targets: Vec<crate::features::first_comment::render::ChatLinkTarget>,
 }
 
-async fn process_post_comment_job<R: CommentDeliveryRepository>(
+async fn process_post_comment_job<R: PipelineCommentRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
     repo: &R,
@@ -314,7 +371,7 @@ async fn process_post_comment_job<R: CommentDeliveryRepository>(
             collect_staged_comment_context(bot, state, repo, job).await?
         }
     };
-    prepare_comment_from_context(bot, state, job, input, mode, render_config).await
+    prepare_comment_from_context(bot, state, repo, job, input, mode, render_config).await
 }
 
 async fn download_comment_image(
@@ -461,7 +518,7 @@ async fn collect_postgres_comment_context<R: CommentDeliveryRepository>(
 }
 
 #[cfg(all(test, feature = "turso-ops"))]
-async fn collect_staged_comment_context<R: CommentDeliveryRepository>(
+async fn collect_staged_comment_context<R: PipelineCommentRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
     repo: &R,
@@ -500,21 +557,26 @@ async fn collect_staged_comment_context<R: CommentDeliveryRepository>(
                     format!("{err:#}"),
                 )
             })?;
+    let search_context = run_search(config, &job.cleaned_post_text, &[]).await;
+    if let Err(err) = repo.record_staged_search(job, &search_context).await {
+        tracing::warn!(%err, "failed to save search run");
+    }
     Ok(CommentPreparation {
         image_base64,
         chat_member_count,
         memory_notes: Vec::new(),
         recent_comments,
-        search_context: SearchContext::skipped("disabled", 0),
+        search_context,
         chat_candidates: Vec::new(),
         expanded_chat_contexts: Vec::new(),
         chat_targets: Vec::new(),
     })
 }
 
-async fn prepare_comment_from_context(
+async fn prepare_comment_from_context<R: PipelineCommentRepository>(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
     state: &AppState,
+    _repo: &R,
     job: &PostCommentJob,
     input: CommentPreparation,
     mode: PreparationMode,
@@ -671,7 +733,18 @@ async fn prepare_comment_from_context(
             }
         }
         #[cfg(all(test, feature = "turso-ops"))]
-        PreparationMode::StagedNoContext => {}
+        PreparationMode::StagedNoContext => {
+            if let Err(err) = _repo
+                .record_staged_evidence_disabled(
+                    job,
+                    &draft.used_chat_message_ids,
+                    evidence_rejection_reason,
+                )
+                .await
+            {
+                tracing::warn!(%err, "failed to save chat evidence outcome");
+            }
+        }
     }
     let used_search_result_id = draft.used_search_result_id.map(|id| id as i32);
     let prompt_for_log = prompt.compact_for_log();

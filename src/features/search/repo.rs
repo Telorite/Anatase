@@ -5,17 +5,17 @@ use crate::features::search::types::SearchContext;
 // Storage projection shared by the existing PostgreSQL path and a future
 // qualified native transaction. This is data only: it carries no job owner,
 // connection, receipt or authority. Keep JSON null distinct from SQL NULL.
-struct SearchRunRecord<'a> {
-    status: &'static str,
-    skipped_reason: Option<&'a str>,
-    latency_ms: i64,
-    queries: serde_json::Value,
-    results: serde_json::Value,
-    plan: serde_json::Value,
+pub(crate) struct SearchRunRecord<'a> {
+    pub(crate) status: &'static str,
+    pub(crate) skipped_reason: Option<&'a str>,
+    pub(crate) latency_ms: i64,
+    pub(crate) queries: serde_json::Value,
+    pub(crate) results: serde_json::Value,
+    pub(crate) plan: serde_json::Value,
 }
 
 impl<'a> SearchRunRecord<'a> {
-    fn from_context(context: &'a SearchContext) -> anyhow::Result<Self> {
+    pub(crate) fn from_context(context: &'a SearchContext) -> anyhow::Result<Self> {
         Ok(Self {
             status: if context.is_skipped() {
                 "skipped"

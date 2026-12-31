@@ -277,7 +277,7 @@ fn photo_messages() -> Vec<Message> {
 
 /// Same worker/Telegram/model fixture for both stores, after all existing
 /// text-delivery and restart assertions have already completed.
-async fn exercise_photo_runtime<R: CommentDeliveryRepository>(
+async fn exercise_photo_runtime<R: PipelineCommentRepository>(
     local: &Loopback,
     state: &AppState,
     repo: &R,
@@ -351,7 +351,7 @@ struct Outcomes {
     invalid_model: i64,
     archived_message: i32,
 }
-async fn exercise_runtime<R: CommentDeliveryRepository>(
+async fn exercise_runtime<R: PipelineCommentRepository>(
     local: &Loopback,
     state: &AppState,
     repo: &R,
@@ -595,6 +595,7 @@ async fn run_postgres_actual_first_comment_loopback_runtime() {
             .unwrap();
     }
     exercise_photo_runtime(&local, &restarted, &reopened, PreparationMode::Postgres).await;
+    native::verify_native_research_worker_and_pg(Some(&reopened)).await;
 }
 
 #[path = "runtime_tests/native.rs"]
