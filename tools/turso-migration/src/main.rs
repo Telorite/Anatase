@@ -33,7 +33,9 @@ fn parse_args() -> Result<Args> {
     let command = argv[0].clone();
     let strict_scope_command = matches!(
         command.as_str(),
-        "export-native-ordered-with-scope" | "verify-historical-scope-rules79"
+        "export-native-ordered-with-scope"
+            | "verify-historical-scope-rules79"
+            | "diagnose-reverse-rules79"
     );
     let mut values = BTreeMap::new();
     let mut tables = Vec::new();
@@ -88,6 +90,7 @@ fn print_usage() {
          \x20 anatase-turso-migration export-native-ordered --table T --out snapshot.jsonl\n\
          \x20 anatase-turso-migration export-native-ordered-with-scope --table T --out PRIVATE_DIR/snapshot.jsonl --scope-out PRIVATE_DIR/scope.json\n\
          \x20 anatase-turso-migration verify-historical-scope-rules79 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true --scope-artifact scope.json --scope-sha256 INDEPENDENT_SHA --scope-bytes N --expected-instance ID --expected-discussion-chat ID --expected-source-channel none|ID\n\
+         \x20 anatase-turso-migration diagnose-reverse-rules79 [same flags as verify-historical-scope-rules79] --after-target-path PRIVATE_COPY --after-main-sha256 SHA --after-main-bytes N --after-wal-sha256 SHA_OR_ABSENT --after-wal-bytes N --after-quiesced true (streaming diagnostic only; 64 MiB per-row typed-data bound)\n\
          \x20 anatase-turso-migration import --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-batches N]\n\
          \x20 anatase-turso-migration replay --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-changes N]\n\
          \x20 anatase-turso-migration audit --snapshot snapshot.jsonl --turso-path local.db\n\
@@ -264,6 +267,7 @@ async fn main() -> Result<()> {
         | "audit-post-floor-composite-voice-v3-ordered-reactions-v1"
         | "audit-post-floor-ordered-rules-v1"
         | "verify-historical-scope-rules79"
+        | "diagnose-reverse-rules79"
         | "audit-offline-cursed-rag"
         | "audit-offline-cursed-rag-vectors"
         | "create-offline-stats-index-copy"
@@ -280,7 +284,9 @@ async fn main() -> Result<()> {
                 "pins-sha256",
                 "target-quiesced",
             ];
-            let scope_verify = args.command == "verify-historical-scope-rules79";
+            let reverse_diagnostic = args.command == "diagnose-reverse-rules79";
+            let scope_verify =
+                args.command == "verify-historical-scope-rules79" || reverse_diagnostic;
             if scope_verify {
                 inputs.extend([
                     "scope-artifact",
@@ -289,6 +295,16 @@ async fn main() -> Result<()> {
                     "expected-instance",
                     "expected-discussion-chat",
                     "expected-source-channel",
+                ]);
+            }
+            if reverse_diagnostic {
+                inputs.extend([
+                    "after-target-path",
+                    "after-main-sha256",
+                    "after-main-bytes",
+                    "after-wal-sha256",
+                    "after-wal-bytes",
+                    "after-quiesced",
                 ]);
             }
             if index_copy || projection {
@@ -341,6 +357,44 @@ async fn main() -> Result<()> {
                     "none" => None,
                     value => Some(value.parse().context("parse expected source id")?),
                 };
+                if reverse_diagnostic {
+                    use anatase_turso_migration::turso::post_floor::{
+                        diagnose_rules79_reverse_read_only, Rules79ReverseDiagnosticInputs,
+                    };
+                    let after_main = FilePin {
+                        sha256: required(&args, "after-main-sha256")?.into(),
+                        bytes: required(&args, "after-main-bytes")?
+                            .parse()
+                            .context("parse after main length")?,
+                    };
+                    let after_wal = match (
+                        required(&args, "after-wal-sha256")?,
+                        required(&args, "after-wal-bytes")?,
+                    ) {
+                        ("absent", "0") => None,
+                        ("absent", _) => bail!("invalid absent after WAL pin"),
+                        (sha, bytes) => Some(FilePin {
+                            sha256: sha.into(),
+                            bytes: bytes.parse().context("parse after WAL length")?,
+                        }),
+                    };
+                    let report =
+                        diagnose_rules79_reverse_read_only(&Rules79ReverseDiagnosticInputs {
+                            baseline: &audit_inputs,
+                            scope_artifact: Path::new(required(&args, "scope-artifact")?),
+                            scope_pin: &scope_pin,
+                            expected_instance: required(&args, "expected-instance")?,
+                            expected_discussion_chat: expected_discussion,
+                            expected_source_channel: expected_channel,
+                            after_target: Path::new(required(&args, "after-target-path")?),
+                            after_main: &after_main,
+                            after_wal: after_wal.as_ref(),
+                            after_quiesced: required(&args, "after-quiesced")? == "true",
+                        })
+                        .await?;
+                    println!("{}", serde_json::to_string(&report)?);
+                    return Ok(());
+                }
                 let origin = verify_ordered_rules_read_only_origin(&audit_inputs)
                     .await
                     .map_err(|_| anyhow::anyhow!("immutable Rules79 origin verification failed"))?;
@@ -353,7 +407,12 @@ async fn main() -> Result<()> {
                     expected_channel,
                 )
                 .map_err(|_| anyhow::anyhow!("historical scope association rejected"))?;
-                println!("historical_scope_association_verified snapshot={} storage_pins_sha256={} scope_sha256={} current_authority=false",association.snapshot_id(),association.storage_pins_sha256(),association.scope_pin().sha256);
+                println!(
+                    "historical_scope_association_verified snapshot={} storage_pins_sha256={} scope_sha256={} current_authority=false",
+                    association.snapshot_id(),
+                    association.storage_pins_sha256(),
+                    association.scope_pin().sha256
+                );
             } else if index_copy {
                 let report = create_offline_stats_index_copy(
                     &audit_inputs,

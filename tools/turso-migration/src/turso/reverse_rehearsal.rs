@@ -6,11 +6,11 @@ use anyhow::ensure;
 use serde_json::{json, Value as Json};
 use sqlx::{postgres::PgConnection, Connection as _};
 
-type Row = BTreeMap<String, LogicalValue>;
-type Rows = BTreeMap<String, Row>;
-type Tables = BTreeMap<String, Rows>;
-type Floors = BTreeMap<String, i64>;
-type PgFloors = BTreeMap<String, (i64, bool)>;
+use super::reverse_data::{
+    native_floors, read_native_with_budget,
+    reverse_plan::{plan_allocator_restarts, plan_rows, RowDelta},
+    row_json, Floors, PgFloors, Row, Rows, Tables,
+};
 
 const SNAPSHOT: &str = "48e8286b6808af24561ef3074a716f4d94d4ea7c001671481581b93cffa25c1b";
 const RECEIPT: &str = "0f4374df58f8ee14ed28639341bc8d47c639e22f95a37a4d02abe8b35c7b161b";
@@ -46,14 +46,14 @@ fn qualified(schema: &str, name: &str) -> Result<String> {
     ))
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub(super) fn digest(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     Ok(crate::model::hex_encode(&Sha256::digest(std::fs::read(
         path,
     )?)))
 }
 
-fn snapshot_rows(snapshot: &SnapshotData) -> Result<Tables> {
+pub(super) fn snapshot_rows(snapshot: &SnapshotData) -> Result<Tables> {
     snapshot
         .header
         .tables
@@ -72,7 +72,7 @@ fn snapshot_rows(snapshot: &SnapshotData) -> Result<Tables> {
         .collect()
 }
 
-async fn read_pg(conn: &mut PgConnection, tables: &[TableSchema]) -> Result<Tables> {
+pub(super) async fn read_pg(conn: &mut PgConnection, tables: &[TableSchema]) -> Result<Tables> {
     let mut out = Tables::new();
     for t in tables {
         out.insert(t.name.clone(), pg::recovery_read_rows_on(conn, t).await?);
@@ -80,87 +80,14 @@ async fn read_pg(conn: &mut PgConnection, tables: &[TableSchema]) -> Result<Tabl
     Ok(out)
 }
 
-async fn read_native(conn: &Connection, tables: &[TableSchema]) -> Result<Tables> {
-    let mut out = Tables::new();
-    for t in tables {
-        let cols = t
-            .columns
-            .iter()
-            .map(|c| quote_identifier(&c.name))
-            .collect::<Result<Vec<_>>>()?
-            .join(", ");
-        let mut query = conn
-            .query(
-                &format!("SELECT {cols} FROM {}", quote_identifier(&t.name)?),
-                (),
-            )
-            .await?;
-        let mut found = Rows::new();
-        while let Some(row) = query.next().await? {
-            let mut values = Row::new();
-            for (i, c) in t.columns.iter().enumerate() {
-                let v = logical_from_turso(c, &row.get_value(i)?)?;
-                let v = match &v {
-                    LogicalValue::Text(s) if c.is_json() || c.is_array() => {
-                        let value = serde_json::from_str::<Json>(s)?;
-                        if c.is_json() && value.is_null() {
-                            // A physical SQLite TEXT "null" is a JSON value;
-                            // SQL NULL arrived as LogicalValue::Null above.
-                            LogicalValue::Text("null".into())
-                        } else {
-                            pg::logical_from_json_value(c, &value)?
-                        }
-                    }
-                    LogicalValue::Text(s) if c.is_timestamp_like() || c.is_float() => {
-                        pg::logical_from_json_value(c, &json!(s))?
-                    }
-                    _ => v,
-                };
-                if c.is_timestamp_like() {
-                    if let LogicalValue::Text(s) = &v {
-                        ensure!(
-                            c.data_type == "timestamp with time zone",
-                            "unqualified reverse timestamp type"
-                        );
-                        let instant = chrono::DateTime::parse_from_rfc3339(&s.replace(' ', "T"))
-                            .context("invalid canonical reverse timestamp")?;
-                        ensure!(
-                            instant.timestamp_subsec_nanos() % 1_000 == 0,
-                            "unrepresentable source timestamp precision in {}.{}",
-                            t.name,
-                            c.name
-                        );
-                    }
-                }
-                values.insert(c.name.clone(), v);
-            }
-            ensure!(
-                found.insert(t.pk_json(&values)?, values).is_none(),
-                "duplicate native key"
-            );
-        }
-        out.insert(t.name.clone(), found);
-    }
-    Ok(out)
+pub(super) async fn read_native(conn: &Connection, tables: &[TableSchema]) -> Result<Tables> {
+    read_native_with_budget(conn, tables, None).await
 }
 
-async fn native_floors(conn: &Connection) -> Result<Floors> {
-    let mut out = Floors::new();
-    let mut rows = conn
-        .query("SELECT name,seq FROM sqlite_sequence", ())
-        .await?;
-    while let Some(row) = rows.next().await? {
-        let name = row.get::<String>(0)?;
-        let floor = row.get::<i64>(1)?;
-        ensure!(
-            floor >= 0 && out.insert(name, floor).is_none(),
-            "invalid native floor"
-        );
-    }
-    Ok(out)
-}
-
-async fn pg_floors(conn: &mut PgConnection, sequences: &[OwnedSequence]) -> Result<PgFloors> {
+pub(super) async fn pg_floors(
+    conn: &mut PgConnection,
+    sequences: &[OwnedSequence],
+) -> Result<PgFloors> {
     let mut out = PgFloors::new();
     for s in sequences {
         let owned: Option<String> = sqlx::query_scalar("SELECT pg_get_serial_sequence($1,$2)")
@@ -184,45 +111,6 @@ async fn pg_floors(conn: &mut PgConnection, sequences: &[OwnedSequence]) -> Resu
         );
     }
     Ok(out)
-}
-
-fn row_json(t: &TableSchema, row: &Row) -> Result<Json> {
-    let mut obj = serde_json::Map::new();
-    for c in &t.columns {
-        ensure!(
-            matches!(
-                c.udt_name.as_str(),
-                "_int4"
-                    | "_text"
-                    | "halfvec"
-                    | "vector"
-                    | "int8"
-                    | "bool"
-                    | "bpchar"
-                    | "float8"
-                    | "int4"
-                    | "jsonb"
-                    | "int2"
-                    | "text"
-                    | "timestamptz"
-                    | "uuid"
-            ),
-            "unsupported source type"
-        );
-        let v = match row.get(&c.name).context("missing typed value")? {
-            // A missing JSONB key represents SQL NULL, while an explicit
-            // JSON null must remain present for the typed extraction below.
-            LogicalValue::Null if c.udt_name == "jsonb" => continue,
-            LogicalValue::Null => Json::Null,
-            LogicalValue::Int(v) => json!(v),
-            LogicalValue::Bool(v) => json!(v),
-            LogicalValue::Text(s) if c.is_json() || c.is_array() => serde_json::from_str(s)?,
-            LogicalValue::Text(s) => json!(s),
-            LogicalValue::BytesHex(_) => bail!("blob recovery not qualified"),
-        };
-        obj.insert(c.name.clone(), v);
-    }
-    Ok(Json::Object(obj))
 }
 
 async fn write_row(
@@ -297,38 +185,11 @@ async fn write_row(
 }
 
 fn expected_after(frozen: &Tables, before: &Tables, after: &Tables) -> Result<Tables> {
-    let mut expected = frozen.clone();
-    ensure!(before.keys().eq(after.keys()), "partial checkpoints");
-    for (name, old) in before {
-        let post = &after[name];
-        let target = expected.get_mut(name).context("no source table")?;
-        ensure!(
-            target == old,
-            "partial or mismatched pre-checkpoint in {name}"
-        );
-        for (key, row) in old {
-            ensure!(
-                target.get(key) == Some(row),
-                "old checkpoint mismatch in {name}"
-            );
-            ensure!(
-                post.contains_key(key),
-                "delete recovery not qualified in {name}"
-            );
-        }
-        for (key, row) in post {
-            if old.contains_key(key) || !target.contains_key(key) {
-                target.insert(key.clone(), row.clone());
-            } else {
-                bail!("new key collides outside checkpoint in {name}");
-            }
-        }
-    }
-    Ok(expected)
+    plan_rows(frozen, before, after)?.expected_without_deletes(frozen)
 }
 
 #[allow(clippy::too_many_arguments)] // test-only exact input contract
-async fn apply(
+pub(super) async fn apply(
     conn: &mut PgConnection,
     schemas: &[TableSchema],
     selected: &[TableSchema],
@@ -341,6 +202,18 @@ async fn apply(
     new_floors: &Floors,
     old_floors: &Floors,
 ) -> Result<()> {
+    // A pure plan validates the already qualified fixture data before any
+    // write. It supplies no source/target authority; the existing exclusive
+    // transaction and exact frozen fallback checks below still gate apply.
+    let rows = plan_rows(frozen, before, after)?;
+    rows.validate(selected)?;
+    ensure!(
+        &rows.expected_without_deletes(frozen)? == expected,
+        "reverse expected rows differ from plan"
+    );
+    let order = topological_order(selected)?;
+    let (restarts, expected_seq) =
+        plan_allocator_restarts(seq, frozen_seq, new_floors, old_floors)?;
     // All checks/readback are within the bounded transaction, with exclusive
     // table locks. Only synthetic isolated fallback is admitted.
     for t in schemas {
@@ -359,39 +232,24 @@ async fn apply(
         &pg_floors(conn, seq).await? == frozen_seq,
         "fallback sequence drift"
     );
-    for name in topological_order(selected)? {
+    for name in order {
         let t = selected
             .iter()
             .find(|t| t.name == name)
             .context("missing table")?;
-        for (key, row) in &after[&name] {
-            let old = before[&name].get(key);
-            if old != Some(row) {
-                write_row(conn, t, old, row).await?;
+        for delta in &rows.by_table[name.as_str()] {
+            match delta {
+                RowDelta::Insert { after, .. } => write_row(conn, t, None, after).await?,
+                RowDelta::Update { before, after, .. } => {
+                    write_row(conn, t, Some(before), after).await?
+                }
+                RowDelta::Delete { .. } => bail!("delete recovery not qualified in {name}"),
             }
         }
     }
-    let mut expected_seq = frozen_seq.clone();
-    ensure!(
-        old_floors.keys().eq(new_floors.keys()),
-        "native floor set drift"
-    );
-    for (name, new) in new_floors {
-        let old = old_floors[name];
-        ensure!(*new >= old, "native floor regression");
-        if *new == old {
-            continue;
-        }
-        let s = seq
-            .iter()
-            .find(|s| s.table_name == *name)
-            .context("changed unsupported allocator")?;
-        ensure!(
-            s.increment == 1 && s.cache == 1 && !s.cycle && frozen_seq[name] == (old, true),
-            "native/PG floor mismatch"
-        );
-        let next = new.checked_add(1).context("floor overflow")?;
-        ensure!(next <= s.maximum && next >= s.minimum, "floor range");
+    for restart in restarts {
+        let s = restart.sequence;
+        let next = restart.next;
         // RESTART is transactional, unlike setval.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER SEQUENCE {} RESTART WITH {next}",
@@ -399,7 +257,6 @@ async fn apply(
         )))
         .execute(&mut *conn)
         .await?;
-        expected_seq.insert(name.clone(), (next, false));
     }
     let actual = read_pg(conn, schemas).await?;
     if &actual != expected {

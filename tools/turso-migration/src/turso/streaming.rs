@@ -973,6 +973,40 @@ impl VerifiedInitialLedger {
     }
 }
 
+/// Data-only census for an untrusted after-image. Unlike
+/// VerifiedInitialLedger this type is not an immutable origin receipt or a
+/// serving capability. A matching census cannot authenticate an after-image.
+#[derive(PartialEq, Eq)]
+pub(super) struct UnqualifiedRules79LedgerFacts(InitialLedgerCensus);
+
+pub(super) async fn read_unqualified_rules79_ledger_facts(
+    conn: &Connection,
+    h: &SnapshotHeader,
+    expected_batches: usize,
+) -> Result<UnqualifiedRules79LedgerFacts> {
+    if h.tables.len() != 79 || expected_batches > 100_000 {
+        bail!("after-image ledger bound or profile mismatch");
+    }
+    let facts = InitialLedgerCensus::read(conn, h, expected_batches).await?;
+    // Existing reader accepts only eight metadata rows and the exact batch
+    // count. Also bound retained text bytes for this disposable test capture.
+    let bytes = facts
+        .metadata
+        .iter()
+        .map(|(k, v)| k.len().checked_add(v.len()))
+        .chain(facts.entries.iter().map(|(id, _, name, _, checksum)| {
+            id.len()
+                .checked_add(name.len())
+                .and_then(|n| n.checked_add(checksum.len()))
+        }))
+        .try_fold(0usize, |n, size| n.checked_add(size?))
+        .context("after-image ledger size overflow")?;
+    if bytes > 64 * 1024 * 1024 {
+        bail!("after-image ledger byte limit");
+    }
+    Ok(UnqualifiedRules79LedgerFacts(facts))
+}
+
 /// Shared ledger and exact row reconciliation. Call only after a distinct
 /// exact schema proof; no schema admission or mutable operation lives here.
 pub(super) async fn verify_direct_final_payload(

@@ -766,6 +766,23 @@ async fn verify_post_floor_schema_with_actual(
         .await
 }
 
+/// Schema-only comparison for the private read-only after-image reader.
+/// No origin/write/current-owner claim is created by this helper.
+pub(super) async fn verify_rules79_after_image_schema_on(
+    conn: &Connection,
+    manifest: &NativeSchemaManifest,
+) -> Result<()> {
+    require_target_fk(conn).await?;
+    verify_post_floor_schema_for_epoch(
+        conn,
+        manifest,
+        OfflineOverlay::None,
+        None,
+        PostFloorEpoch::Rules79,
+    )
+    .await
+}
+
 async fn verify_post_floor_schema_for_epoch(
     conn: &Connection,
     manifest: &NativeSchemaManifest,
@@ -1828,6 +1845,105 @@ fn derived_pins(target: &Path) -> Result<(FilePin, Option<FilePin>)> {
         file_pin(target)?,
         exists(&wal)?.then(|| file_pin(&wal)).transpose()?,
     ))
+}
+
+pub use super::reverse_data::reverse_after_image::{
+    ReverseTableDeltaCounts, Rules79ReverseDiagnostic,
+};
+
+/// Independently supplied private after-image pin facts. These identify
+/// only bytes, not a trusted post-cutover checkpoint or current scope.
+pub struct Rules79ReverseDiagnosticInputs<'a> {
+    pub baseline: &'a PostFloorAuditInputs<'a>,
+    pub scope_artifact: &'a Path,
+    pub scope_pin: &'a FilePin,
+    pub expected_instance: &'a str,
+    pub expected_discussion_chat: i64,
+    pub expected_source_channel: Option<i64>,
+    pub after_target: &'a Path,
+    pub after_main: &'a FilePin,
+    pub after_wal: Option<&'a FilePin>,
+    pub after_quiesced: bool,
+}
+
+/// Diagnostic only. Existing immutable historical origin verification is
+/// mandatory; current after-image authority and rollback execution are not
+/// inferred from these bytes. Input artifacts are never opened for writing;
+/// mixed-key comparisons use disposable owner-private scratch storage.
+/// Output is bounded aggregate counts, no table rows, keys or values.
+pub async fn diagnose_rules79_reverse_read_only(
+    input: &Rules79ReverseDiagnosticInputs<'_>,
+) -> Result<Rules79ReverseDiagnostic> {
+    diagnose_rules79_reverse_inner(input).await
+        .map_err(|_| anyhow::anyhow!("streaming Rules79 reverse diagnostic rejected (identity, schema, data, allocator or resource bound)"))
+}
+
+async fn diagnose_rules79_reverse_inner(
+    input: &Rules79ReverseDiagnosticInputs<'_>,
+) -> Result<Rules79ReverseDiagnostic> {
+    ensure!(
+        input.after_quiesced
+            && valid_sha(&input.after_main.sha256)
+            && input.after_wal.is_none_or(|p| valid_sha(&p.sha256)),
+        "after-image quiescence and valid independent pins required"
+    );
+    let i = input.baseline;
+    let origin = verify_ordered_rules_read_only_origin(i).await?;
+    let pins = origin.artifact_pins();
+    let check = || -> Result<()> {
+        validate_components_for_epoch(i, pins, PostFloorEpoch::Rules79)?;
+        verify_rules79_historical_scope(
+            &origin,
+            input.scope_artifact,
+            input.scope_pin,
+            input.expected_instance,
+            input.expected_discussion_chat,
+            input.expected_source_channel,
+        )?;
+        let before_wal = sidecar(i.target, "-wal");
+        let after_wal = sidecar(input.after_target, "-wal");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut seen = BTreeSet::new();
+            for path in [
+                i.snapshot,
+                i.native_manifest,
+                i.sequences,
+                i.floor_report,
+                i.pins,
+                i.target,
+                input.scope_artifact,
+                input.after_target,
+            ]
+            .into_iter()
+            .chain(pins.wal.as_ref().map(|_| before_wal.as_path()))
+            .chain(input.after_wal.map(|_| after_wal.as_path()))
+            {
+                let m = private_regular(path)?;
+                ensure!(
+                    seen.insert((m.dev(), m.ino())),
+                    "aliased reverse diagnostic artifacts"
+                );
+            }
+        }
+        ensure!(
+            derived_pins(input.after_target)?
+                == (input.after_main.clone(), input.after_wal.cloned()),
+            "after-image pin mismatch"
+        );
+        Ok(())
+    };
+    check()?;
+    let result = super::reverse_data::reverse_after_image::summarize_scoped_reverse_data(
+        i.target,
+        input.after_target,
+        &origin,
+    )
+    .await;
+    // Recheck even if readback/plan failed; do not emit any counts on error.
+    check()?;
+    result
 }
 
 /// First re-audit the independently pinned untouched baseline. Create only

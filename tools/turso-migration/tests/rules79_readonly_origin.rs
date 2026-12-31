@@ -199,42 +199,44 @@ async fn exact_rules79_readonly_origin_and_mismatched_catalogue() -> Result<()> 
     assert_eq!(scope.snapshot_id(), SNAPSHOT_ID);
     assert_eq!(scope.scope_pin(), &scope_pin);
     assert_eq!(scope.storage_pins_sha256(), approved);
+    let command =
+        |subcommand: &str, sha: &str, expected_chat: &str| -> Result<std::process::Command> {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_anatase-turso-migration"));
+            cmd.args([
+                subcommand,
+                "--snapshot",
+                fixture.snapshot.to_str().context("snapshot")?,
+                "--native-manifest",
+                fixture.manifest.to_str().context("manifest")?,
+                "--manifest",
+                fixture.sequences.to_str().context("sequences")?,
+                "--floor-report",
+                fixture.floors.to_str().context("floor report")?,
+                "--target-path",
+                fixture.target.to_str().context("target")?,
+                "--pins",
+                fixture.pins.to_str().context("pins")?,
+                "--pins-sha256",
+                &approved,
+                "--target-quiesced",
+                "true",
+                "--scope-artifact",
+                scope_path.to_str().context("scope path")?,
+                "--scope-sha256",
+                sha,
+                "--scope-bytes",
+                &scope_pin.bytes.to_string(),
+                "--expected-instance",
+                "synthetic-scope",
+                "--expected-discussion-chat",
+                expected_chat,
+                "--expected-source-channel",
+                "none",
+            ]);
+            Ok(cmd)
+        };
     let cli = |sha: &str, expected_chat: &str| -> Result<std::process::Output> {
-        Ok(
-            std::process::Command::new(env!("CARGO_BIN_EXE_anatase-turso-migration"))
-                .args([
-                    "verify-historical-scope-rules79",
-                    "--snapshot",
-                    fixture.snapshot.to_str().context("snapshot")?,
-                    "--native-manifest",
-                    fixture.manifest.to_str().context("manifest")?,
-                    "--manifest",
-                    fixture.sequences.to_str().context("sequences")?,
-                    "--floor-report",
-                    fixture.floors.to_str().context("floor report")?,
-                    "--target-path",
-                    fixture.target.to_str().context("target")?,
-                    "--pins",
-                    fixture.pins.to_str().context("pins")?,
-                    "--pins-sha256",
-                    &approved,
-                    "--target-quiesced",
-                    "true",
-                    "--scope-artifact",
-                    scope_path.to_str().context("scope path")?,
-                    "--scope-sha256",
-                    sha,
-                    "--scope-bytes",
-                    &scope_pin.bytes.to_string(),
-                    "--expected-instance",
-                    "synthetic-scope",
-                    "--expected-discussion-chat",
-                    expected_chat,
-                    "--expected-source-channel",
-                    "none",
-                ])
-                .output()?,
-        )
+        Ok(command("verify-historical-scope-rules79", sha, expected_chat)?.output()?)
     };
     let output = cli(HISTORICAL_SCOPE_SHA, "-1004242")?;
     assert!(output.status.success());
@@ -252,6 +254,122 @@ async fn exact_rules79_readonly_origin_and_mismatched_catalogue() -> Result<()> 
         assert!(!String::from_utf8_lossy(&output.stdout)
             .contains("historical_scope_association_verified"));
     }
+
+    // Mandatory CI: exercise the actual streaming diagnostic CLI on a
+    // separate disposable after-image of this exact dense synthetic fixture.
+    // The existing sidecar is TEST-AUTHORED historical binding only. This
+    // neither creates live scope/lineage evidence nor permits fallback apply.
+    let after_dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let after_path = after_dir.path().canonicalize()?.join("after.db");
+    let after_wal = after_dir.path().canonicalize()?.join("after.db-wal");
+    for (from, to) in [(&fixture.target, &after_path), (&fixture.wal, &after_wal)] {
+        fs::copy(from, to)?;
+        fs::set_permissions(to, fs::Permissions::from_mode(0o600))?;
+    }
+    {
+        let db = turso::Builder::new_local(after_path.to_str().context("synthetic after path")?)
+            .experimental_multiprocess_wal(false)
+            .build()
+            .await?;
+        let mut conn = db.connect()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;").await?;
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await?;
+        // Numeric composite tuple update, mixed composite-key update/insert/
+        // delete, and the SQL NULL vs JSON null distinction. Each expected
+        // change is independently authored rather than inferred from planner.
+        for sql in [
+            "UPDATE rule_flood_events SET occurred_at=456 WHERE bot_id=11 AND chat_id=-22 AND message_id=42 AND occurred_at=123",
+            "UPDATE rule_scope_state SET value_json='null' WHERE bot_id=11 AND chat_id=-22 AND rule_id='r' AND state_key='k' AND value_json IS NULL",
+            "INSERT INTO rule_reaction_events(bot_id,chat_id,event_id) VALUES(11,-22,'synthetic-ci-é')",
+            "DELETE FROM rule_message_likes WHERE bot_id=11 AND chat_id=-22 AND message_id=42 AND user_id='u'",
+        ] {
+            assert_eq!(tx.execute(sql,()).await?,1);
+        }
+        tx.commit().await?;
+    }
+    fs::set_permissions(&after_path, fs::Permissions::from_mode(0o600))?;
+    if after_wal.exists() {
+        fs::set_permissions(&after_wal, fs::Permissions::from_mode(0o600))?;
+    }
+    let pair = || -> Result<(FilePin, Option<FilePin>)> {
+        assert!(!after_dir.path().join("after.db-shm").exists());
+        assert!(!after_dir.path().join("after.db-journal").exists());
+        // No privately spooled mixed-key data may remain after the CLI.
+        assert_eq!(
+            fs::read_dir(after_dir.path())?.count(),
+            1 + usize::from(after_wal.exists())
+        );
+        Ok((
+            pin(&after_path)?,
+            after_wal.exists().then(|| pin(&after_wal)).transpose()?,
+        ))
+    };
+    let after_pins = pair()?;
+    let diagnostic = |main_hash: &str| -> Result<std::process::Output> {
+        Ok(
+            command("diagnose-reverse-rules79", HISTORICAL_SCOPE_SHA, "-1004242")?
+                .args([
+                    "--after-target-path",
+                    after_path.to_str().context("after path")?,
+                    "--after-main-sha256",
+                    main_hash,
+                    "--after-main-bytes",
+                    &after_pins.0.bytes.to_string(),
+                    "--after-wal-sha256",
+                    after_pins
+                        .1
+                        .as_ref()
+                        .map_or("absent", |p| p.sha256.as_str()),
+                    "--after-wal-bytes",
+                    &after_pins.1.as_ref().map_or(0, |p| p.bytes).to_string(),
+                    "--after-quiesced",
+                    "true",
+                ])
+                .output()?,
+        )
+    };
+    let report = diagnostic(&after_pins.0.sha256)?;
+    assert!(
+        report.status.success(),
+        "streaming diagnostic failed: {}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout)?;
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "format":"rules79-streamed-reverse-diagnostic-v2",
+            "tables":79,"before_rows":270,"after_rows":270,
+            "deltas":[
+                {"table":"rule_flood_events","inserts":0,"updates":1,"deletes":0},
+                {"table":"rule_message_likes","inserts":0,"updates":0,"deletes":1},
+                {"table":"rule_reaction_events","inserts":1,"updates":0,"deletes":0},
+                {"table":"rule_scope_state","inserts":0,"updates":1,"deletes":0}
+            ],
+            "serial_allocators":35,"serial_floors_changed":0,
+            "observation_allocator_changed":false,
+            "current_authority":false,"operator_apply_supported":false
+        })
+    );
+    assert_eq!(pair()?, after_pins);
+    let refused = diagnostic(&"0".repeat(64))?;
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr)
+        .contains("streaming Rules79 reverse diagnostic rejected"));
+    assert_eq!(pair()?, after_pins);
+    assert_eq!(pin(&scope_path)?, scope_pin);
+    assert_eq!(
+        fixture
+            .paths()
+            .iter()
+            .map(|p| pin(p))
+            .collect::<Result<Vec<_>>>()?,
+        before
+    );
 
     for (instance, chat, channel) in [
         ("other", -1004242, None),
