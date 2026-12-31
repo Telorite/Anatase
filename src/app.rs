@@ -1,10 +1,11 @@
 //! Composition root: builds and runs the whole application.
 //!
-//! Extracted from the binary `src/main.rs` without behavior changes:
-//! startup order, worker registration order/gates, dispatcher wiring and
-//! the single `WorkerSupervisor` lifecycle (ctrlc via teloxide handler,
-//! bounded drain) are preserved exactly. The binary crate now contains
-//! only `#[tokio::main]` forwarding here.
+//! Extracted from the binary `src/main.rs`: startup order, worker
+//! registration, dispatcher wiring and bounded `WorkerSupervisor` drain.
+//! Process stop signals are observed alongside dispatch so setup can be
+//! cancelled before polling, while a running dispatcher drains normally.
+
+mod shutdown;
 
 use std::sync::Arc;
 
@@ -1126,45 +1127,15 @@ pub async fn run() -> anyhow::Result<()> {
         None,
     )
     .await?;
-    let mut dispatcher = builder.enable_ctrlc_handler().build();
-
-    // teloxide's ctrlc handler covers SIGINT only; systemd stops
-    // services with SIGTERM, which would otherwise kill the process
-    // without draining workers or finishing in-flight updates.
-    // Route SIGTERM into the same dispatcher shutdown path.
-    #[cfg(unix)]
-    {
-        let shutdown_token = dispatcher.shutdown_token();
-        tokio::spawn(async move {
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(mut terminate) => {
-                    // Loop like teloxide's own ctrlc handler: a signal
-                    // arriving before dispatch starts (Idle) is logged
-                    // and listening continues, so a later SIGTERM once
-                    // dispatching still shuts down cleanly.
-                    while terminate.recv().await.is_some() {
-                        tracing::info!("SIGTERM received, shutting down the dispatcher...");
-                        match shutdown_token.shutdown() {
-                            Ok(done) => {
-                                done.await;
-                                break;
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    "SIGTERM received before dispatching started; will keep listening"
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "could not install SIGTERM handler");
-                }
-            }
-        });
-    }
-
-    workers.supervise_until(dispatcher.dispatch()).await?;
+    let mut dispatcher = builder.build();
+    let shutdown_token = dispatcher.shutdown_token();
+    workers
+        .supervise_until(shutdown::dispatch_until_stop(
+            dispatcher.dispatch(),
+            shutdown_token,
+            shutdown::process_stop(),
+        ))
+        .await?;
 
     Ok(())
 }

@@ -79,6 +79,16 @@ jobs:
       - name: Run tests
         run: python3 scripts/run_cargo_test_checked.py cargo test --workspace --all-targets --locked
 
+      - name: Require exact process stop regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in stop_during_dispatch_setup_never_begins_polling stop_during_webhook_setup_never_begins_polling already_requested_stop_does_not_poll_dispatch stop_after_polling_drains_the_accepted_handler live_process_signals_stop_pending_dispatch_setup; do
+            test_name="app::shutdown::tests::$name"
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$test_name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --lib "$test_name" -- --exact
+          done
+
       - name: Require exact template parser and matcher regressions
         shell: bash
         run: |
