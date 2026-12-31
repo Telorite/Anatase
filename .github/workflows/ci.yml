@@ -945,6 +945,18 @@ jobs:
           psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE review22_synthetic'
           python3 ../../scripts/run_cargo_test_checked.py cargo test --offline --locked --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test review_replay -- --ignored --test-threads=1
 
+      - name: Verify source scope in the same captured PostgreSQL snapshot
+        working-directory: .
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+          ANATASE_SYNTHETIC_SCOPE_PG_URL: postgres://tg_ai_bot_dev@127.0.0.1:5432/synthetic_scope_capture
+          QUALITY_EXPECTED_TARGET: ../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core
+          QUALITY_EXPECTED_NAMES: pg::source_scope_capture_tests::captured_source_scope_exact_snapshot_and_rejection
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_scope_capture TEMPLATE template0'
+          python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --target-dir "$RUNNER_TEMP/anatase-turso-migration" -p anatase-turso-migration-core --lib "$QUALITY_EXPECTED_NAMES" -- --ignored --exact --test-threads=1
+
       - name: Exercise A to C lexical and vector projections
         working-directory: .
         env:
