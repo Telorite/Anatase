@@ -1176,10 +1176,34 @@ models=["fixture"]
         }
         let before = bag_native(&db).await;
         let repo = selected(&db, clock.clone()).await;
-        let notes = repo
-            .relevant_notes(CHANNEL, MODEL, &query, 1.0, 0.0, 10)
-            .await
-            .unwrap();
+        let notes = load_relevant_history_with(
+            true,
+            || async { Ok(query.clone()) },
+            |embedding| {
+                let repo = &repo;
+                async move {
+                    repo.relevant_notes(CHANNEL, MODEL, &embedding, 1.0, 0.0, 10)
+                        .await
+                        .map(Some)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let strict_invalid = load_relevant_history_with(
+            true,
+            || async { Ok(vec![1.0]) },
+            |embedding| {
+                let repo = &repo;
+                async move {
+                    repo.relevant_notes(CHANNEL, MODEL, &embedding, 1.0, 0.0, 10)
+                        .await
+                        .map(Some)
+                }
+            },
+        )
+        .await;
+        assert!(strict_invalid.is_err());
         assert_eq!(
             notes
                 .iter()
