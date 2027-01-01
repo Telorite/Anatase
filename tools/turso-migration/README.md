@@ -141,6 +141,21 @@ cargo run --offline -- audit --snapshot /tmp/snapshot.jsonl --turso-path /tmp/an
 cargo run --offline -- audit-live --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db
 ```
 
+## Avatar Claim V2 storage preparation
+
+The current 79-table catalogue has a distinct Avatar Claim V2 schema.
+Do not pass it off as the historical Rules V1 catalogue.
+
+- Initialize a new owner-private local pair with `init-unified-ordered-rules-avatar-claim-v2-schema`.
+- Use `--domain unified-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2` for both streamed native schema capture and streamed import.
+- After independently captured sequence evidence, run `seed-unified-ordered-rules-avatar-claim-v2-id-floors-streamed` on the quiesced local target (35 serial floors and the named observation allocator).
+- Pin the snapshot, manifest, sequence sidecar, seed output, main and WAL using format `anatase-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2-post-floor-pins-v1`; use `audit-post-floor-ordered-rules-avatar-claim-v2` for the immutable storage audit.
+
+All these commands remain storage-only. Their receipts report
+`writable_target_supported=false`; the historical V1 scope, fallback and
+reverse diagnostics are not V2 authority. A successful V2 audit does not
+qualify a current owner, serving startup, production cutover, or rollback.
+
 ## Local integration proof
 
 ```sh

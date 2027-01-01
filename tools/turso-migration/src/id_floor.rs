@@ -612,6 +612,27 @@ pub async fn seed_unified_ordered_rules_v1_id_floors_streamed(
     .await
 }
 
+/// Explicit Avatar Claim V2 storage-only seeder. The V2 source catalogue is
+/// checked by the selected import domain; the 36 allocator identities have
+/// not changed. This does not select or authorize a runtime backend.
+pub async fn seed_unified_ordered_rules_avatar_claim_v2_id_floors_streamed(
+    snapshot_path: &str,
+    manifest: &SequenceManifest,
+    native_manifest: &NativeSchemaManifest,
+    target_path: &str,
+    target_quiesced: bool,
+) -> Result<CoreIdentityFloor> {
+    seed_explicit_observation_allocator(
+        snapshot_path,
+        manifest,
+        native_manifest,
+        target_path,
+        target_quiesced,
+        crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2,
+    )
+    .await
+}
+
 async fn seed_explicit_observation_allocator(
     snapshot_path: &str,
     manifest: &SequenceManifest,
@@ -636,8 +657,11 @@ async fn seed_explicit_observation_allocator(
             | crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3
             | crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
     );
-    let rules =
-        domain == crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1;
+    let rules = matches!(
+        domain,
+        crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+            | crate::turso::NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
+    );
     let expected: BTreeSet<(String, String)> = if rules {
         crate::native_schema::ordered_rules_sequence_columns()?
     } else if unified {
@@ -818,7 +842,7 @@ pub(crate) async fn verify_composite_voice_v3_post_floor(
 }
 
 /// Separate 79-table storage-only floor verification. Never used by a runtime owner.
-pub(crate) async fn verify_ordered_rules_v1_post_floor(
+pub(crate) async fn verify_ordered_rules79_post_floor(
     conn: &Connection,
     header: &SnapshotHeader,
     manifest: &SequenceManifest,

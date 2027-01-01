@@ -38,6 +38,18 @@ fn parse_args() -> Result<Args> {
             | "diagnose-reverse-rules79"
             | "diagnose-fallback-pg-rules79"
     );
+    let strict_v2_storage = matches!(
+        command.as_str(),
+        "init-unified-ordered-rules-avatar-claim-v2-schema"
+            | "seed-unified-ordered-rules-avatar-claim-v2-id-floors-streamed"
+            | "audit-post-floor-ordered-rules-avatar-claim-v2"
+    ) || (matches!(
+        command.as_str(),
+        "capture-native-schema-streamed" | "import-native-streamed"
+    ) && argv.windows(2).any(|pair| {
+        pair[0] == "--domain"
+            && pair[1] == "unified-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2"
+    }));
     let mut values = BTreeMap::new();
     let mut tables = Vec::new();
     let mut i = 1;
@@ -63,8 +75,13 @@ fn parse_args() -> Result<Args> {
                     format!("missing value for {arg}")
                 }
             })?;
-            if values.insert(key.to_string(), value.clone()).is_some() && strict_scope_command {
-                bail!("duplicate historical scope command option");
+            if values.insert(key.to_string(), value.clone()).is_some() {
+                if strict_v2_storage {
+                    bail!("duplicate Avatar Claim V2 storage command option");
+                }
+                if strict_scope_command {
+                    bail!("duplicate historical scope command option");
+                }
             }
             i += 1;
         } else {
@@ -104,17 +121,20 @@ fn print_usage() {
          anatase-turso-migration seed-core-observation-id-floor-streamed --snapshot FINAL --manifest sequences.json --native-manifest schema.json --target-path local-copy.db --target-quiesced true\n\
          anatase-turso-migration seed-wal-id-floors-streamed --snapshot FINAL --manifest sequences.json --native-manifest schema.json --target-path local.db --target-quiesced true\n\
          anatase-turso-migration seed-unified-composite-voice-v3-ordered-reactions-v1-id-floors-streamed --snapshot FINAL --manifest sequences.json --native-manifest schema.json --target-path local.db --target-quiesced true\n\
+         anatase-turso-migration seed-unified-ordered-rules-avatar-claim-v2-id-floors-streamed --snapshot FINAL --manifest sequences.json --native-manifest schema.json --target-path local-copy.db --target-quiesced true\n\
          anatase-turso-migration seed-wal-id-floors --snapshot FINAL --manifest sequences.json --target-path local.db --target-quiesced true\n\
          anatase-turso-migration init-unified-composite-voice-v3-schema --workspace PRIVATE_EMPTY_DIR\n\
+         anatase-turso-migration init-unified-ordered-rules-avatar-claim-v2-schema --workspace PRIVATE_EMPTY_DIR\n\
          anatase-turso-migration audit-post-floor-composite-voice-v3 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration audit-post-floor-composite-voice-v3-ordered-reactions-v1 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
+         anatase-turso-migration audit-post-floor-ordered-rules-avatar-claim-v2 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration audit-offline-cursed-rag --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration audit-offline-cursed-rag-vectors --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration create-offline-stats-index-copy --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path BASELINE_DISPOSABLE_COPY --derived-target-path NEW_DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration audit-offline-stats-projection-copy --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path BASELINE_DISPOSABLE_COPY --derived-target-path NEW_DISPOSABLE_COPY --derived-main-sha256 SHA --derived-wal-sha256 SHA_OR_ABSENT --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true\n\
          anatase-turso-migration capture-native-schema --snapshot SNAPSHOT --reference-path EMPTY_DB --out schema.json\n\
-         anatase-turso-migration capture-native-schema-streamed --snapshot SNAPSHOT --reference-path EMPTY_DB --out schema.json\n\
-         anatase-turso-migration import-native-streamed --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true [--batch-size N] [--domain voice-v1|reaction-v1|membership-v1|manual-moderation-v1|archive-combined-v1|archive-derived-storage-v1|spam-label-v1|audit-action-storage-v1|combined-decision-storage-v1|combined-decision-avatar-review-storage-v1|archive-combined-url-v1|archive-ask-dispatch-v1|ask-storage-v1|voice-v2-legacy-upgrade|archive-combined-qr-gemma2-v1|core-identity-storage-v1|moderation-reports-storage-v1|avatar-storage-v1|research-storage-v1|unified-data-v1|gemma2-generation-v2|unified-data-gemma2-v2|ask-delivery-v2|report-delivery-v2|unified-composite-v2|unified-composite-voice-v3|unified-composite-voice-v3-ordered-reactions-v1|unified-composite-voice-v3-ordered-reactions-rules-v1]\n\
+         anatase-turso-migration capture-native-schema-streamed --snapshot SNAPSHOT --reference-path EMPTY_DB --out schema.json [--domain unified-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2]\n\
+         anatase-turso-migration import-native-streamed --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true [--batch-size N] [--domain voice-v1|reaction-v1|membership-v1|manual-moderation-v1|archive-combined-v1|archive-derived-storage-v1|spam-label-v1|audit-action-storage-v1|combined-decision-storage-v1|combined-decision-avatar-review-storage-v1|archive-combined-url-v1|archive-ask-dispatch-v1|ask-storage-v1|voice-v2-legacy-upgrade|archive-combined-qr-gemma2-v1|core-identity-storage-v1|moderation-reports-storage-v1|avatar-storage-v1|research-storage-v1|unified-data-v1|gemma2-generation-v2|unified-data-gemma2-v2|ask-delivery-v2|report-delivery-v2|unified-composite-v2|unified-composite-voice-v3|unified-composite-voice-v3-ordered-reactions-v1|unified-composite-voice-v3-ordered-reactions-rules-v1|unified-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2]\n\
          anatase-turso-migration import-native --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true [--batch-size N]\n\
          anatase-turso-migration replay-native --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true [--batch-size N]\n\
          anatase-turso-migration replay-native-cascade-rehearsal --snapshot SNAPSHOT --native-manifest schema.json --turso-path target.db --target-quiesced true\n\
@@ -265,9 +285,22 @@ async fn main() -> Result<()> {
                 .await?;
             println!("{}", serde_json::to_string(&receipt)?);
         }
+        "init-unified-ordered-rules-avatar-claim-v2-schema" => {
+            if !args.tables.is_empty()
+                || args.values.len() != 1
+                || !args.values.contains_key("workspace")
+            {
+                bail!("initializer accepts only --workspace, no SQL or source connection");
+            }
+            let receipt = anatase_turso_migration::native_schema::initialize_ordered_rules_avatar_claim_v2_pair(
+                std::path::Path::new(required(&args,"workspace")?)
+            ).await?;
+            println!("{}", serde_json::to_string(&receipt)?);
+        }
         "audit-post-floor-composite-voice-v3"
         | "audit-post-floor-composite-voice-v3-ordered-reactions-v1"
         | "audit-post-floor-ordered-rules-v1"
+        | "audit-post-floor-ordered-rules-avatar-claim-v2"
         | "verify-historical-scope-rules79"
         | "diagnose-reverse-rules79"
         | "diagnose-fallback-pg-rules79"
@@ -340,8 +373,8 @@ async fn main() -> Result<()> {
                 audit_offline_cursed_rag, audit_offline_cursed_rag_vectors,
                 audit_offline_stats_projection_copy, audit_post_floor_composite_voice_v3,
                 audit_post_floor_composite_voice_v3_ordered_reactions_v1,
-                audit_post_floor_ordered_rules_v1, create_offline_stats_index_copy,
-                PostFloorAuditInputs,
+                audit_post_floor_ordered_rules_avatar_claim_v2, audit_post_floor_ordered_rules_v1,
+                create_offline_stats_index_copy, PostFloorAuditInputs,
             };
             use std::path::Path;
             let audit_inputs = PostFloorAuditInputs {
@@ -489,6 +522,9 @@ async fn main() -> Result<()> {
             } else if args.command == "audit-post-floor-ordered-rules-v1" {
                 let report = audit_post_floor_ordered_rules_v1(&audit_inputs).await?;
                 println!("{}", serde_json::to_string(&report)?);
+            } else if args.command == "audit-post-floor-ordered-rules-avatar-claim-v2" {
+                let report = audit_post_floor_ordered_rules_avatar_claim_v2(&audit_inputs).await?;
+                println!("{}", serde_json::to_string(&report)?);
             } else {
                 let report = audit_post_floor_composite_voice_v3(&audit_inputs).await?;
                 println!("{}", serde_json::to_string(&report)?);
@@ -633,6 +669,9 @@ async fn main() -> Result<()> {
                 Some("unified-composite-voice-v3-ordered-reactions-rules-v1") => {
                     Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1)
                 }
+                Some("unified-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2") => Some(
+                    NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2,
+                ),
                 Some(other) => bail!("unsupported native capture domain {other}"),
             };
             let manifest = capture_native_schema_manifest_streamed_with_policy(
@@ -701,6 +740,9 @@ async fn main() -> Result<()> {
                 Some("unified-composite-voice-v3-ordered-reactions-rules-v1") => {
                     Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1)
                 }
+                Some("unified-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2") => Some(
+                    NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2,
+                ),
                 Some("ask-storage-v1") => Some(NativeImportDomain::AskStorageV1),
                 Some("voice-v2-legacy-upgrade") => Some(NativeImportDomain::VoiceV2LegacyUpgrade),
                 Some("archive-combined-qr-gemma2-v1") => {
@@ -898,6 +940,23 @@ async fn main() -> Result<()> {
             let report = anatase_turso_migration::id_floor::seed_unified_ordered_rules_v1_id_floors_streamed(required(&args, "snapshot")?, &manifest, &native, required(&args, "target-path")?, true).await?;
             println!(
                 "ordered_rules_v1_id_floors={} writable_target_supported=false",
+                serde_json::to_string(&report)?
+            );
+        }
+        "seed-unified-ordered-rules-avatar-claim-v2-id-floors-streamed" => {
+            if required(&args, "target-quiesced")? != "true"
+                || !args.tables.is_empty()
+                || args.values.len() != 5
+            {
+                bail!("Avatar Claim V2 floor rehearsal requires exact snapshot, manifest, native-manifest, target-path and target-quiesced true");
+            }
+            let manifest = read_sequence_manifest(required(&args, "manifest")?)?;
+            let native = read_native_schema_manifest(required(&args, "native-manifest")?)?;
+            let report = anatase_turso_migration::id_floor::seed_unified_ordered_rules_avatar_claim_v2_id_floors_streamed(
+                required(&args, "snapshot")?, &manifest, &native, required(&args, "target-path")?, true
+            ).await?;
+            println!(
+                "ordered_rules_avatar_claim_v2_id_floors={} writable_target_supported=false",
                 serde_json::to_string(&report)?
             );
         }

@@ -6,7 +6,7 @@
 use crate::model::{
     quote_identifier, sha256_hex, SnapshotData, SnapshotHeader, TableSchema, TargetKind,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -1379,11 +1379,56 @@ pub struct NativeEmptyPairReceipt {
 pub async fn initialize_composite_voice_v3_pair(
     workspace: &std::path::Path,
 ) -> Result<NativeEmptyPairReceipt> {
+    let cat: UnifiedCatalog =
+        serde_json::from_str(include_str!("../real-schema/unified-source-contract.json"))?;
+    let mut expected: BTreeSet<_> = cat.tables.iter().map(|t| t.name.as_str()).collect();
+    expected.extend(["telegram_gemma2_claim_clock", "ask_gateway_delivery"]);
+    if expected.len() != 66 {
+        bail!("reviewed composite v3 table inventory drift");
+    }
+    initialize_reviewed_empty_pair(
+        workspace,
+        COMPOSITE_VOICE_V3_DDL,
+        COMPOSITE_VOICE_V3_DDL_SHA256,
+        expected,
+        93,
+    )
+    .await
+}
+
+/// Explicit separate V2 authored empty schema. No supplied SQL, no existing
+/// paths, no runtime admission. Same private file and full-catalogue checks
+/// as the existing Legacy66 initializer.
+pub async fn initialize_ordered_rules_avatar_claim_v2_pair(
+    workspace: &std::path::Path,
+) -> Result<NativeEmptyPairReceipt> {
+    const DDL: &str =
+        include_str!("../real-schema/unified_ordered_rules_avatar_claim_v2_native.sql");
+    const SHA256: &str = "39a8d9a5e7a76f75296acd64903fdb122ea320a5cb76c2a35d476540094f3141";
+    let tables = authored_ordered_rules_avatar_claim_v2_source_catalogue()?;
+    let expected = tables
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        expected.len() == 79,
+        "reviewed Avatar Claim V2 table inventory drift"
+    );
+    initialize_reviewed_empty_pair(workspace, DDL, SHA256, expected, 100).await
+}
+
+async fn initialize_reviewed_empty_pair(
+    workspace: &std::path::Path,
+    ddl: &str,
+    approved_ddl_sha256: &str,
+    expected: BTreeSet<&str>,
+    expected_named_indexes: usize,
+) -> Result<NativeEmptyPairReceipt> {
     use sha2::{Digest, Sha256};
     use std::{fs, io::ErrorKind};
-    let raw_hash = crate::model::hex_encode(&Sha256::digest(COMPOSITE_VOICE_V3_DDL.as_bytes()));
-    if raw_hash != COMPOSITE_VOICE_V3_DDL_SHA256 {
-        bail!("reviewed composite v3 DDL digest drift");
+    let raw_hash = crate::model::hex_encode(&Sha256::digest(ddl.as_bytes()));
+    if raw_hash != approved_ddl_sha256 {
+        bail!("reviewed empty-pair DDL digest drift");
     }
     let metadata = fs::symlink_metadata(workspace)?;
     if !metadata.file_type().is_dir() {
@@ -1420,13 +1465,6 @@ pub async fn initialize_composite_voice_v3_pair(
         }
         opts.open(path)?.sync_all()?;
     }
-    let cat: UnifiedCatalog =
-        serde_json::from_str(include_str!("../real-schema/unified-source-contract.json"))?;
-    let mut expected: BTreeSet<_> = cat.tables.iter().map(|t| t.name.as_str()).collect();
-    expected.extend(["telegram_gemma2_claim_clock", "ask_gateway_delivery"]);
-    if expected.len() != 66 {
-        bail!("reviewed composite v3 table inventory drift");
-    }
     for path in &paths {
         // Same pinned Builder + execute_batch as the direct-final fixture.
         let db =
@@ -1435,7 +1473,7 @@ pub async fn initialize_composite_voice_v3_pair(
                 .build()
                 .await?;
         let conn = db.connect()?;
-        conn.execute_batch(COMPOSITE_VOICE_V3_DDL).await?;
+        conn.execute_batch(ddl).await?;
     }
     // Reopen persisted files sequentially after dropping creation handles.
     let mut pair = Vec::new();
@@ -1471,7 +1509,7 @@ pub async fn initialize_composite_voice_v3_pair(
         {
             bail!("unexpected native schema object inventory");
         }
-        require_authored_domain_objects(&objects, &expected, COMPOSITE_VOICE_V3_DDL)?;
+        require_authored_domain_objects(&objects, &expected, ddl)?;
         for name in expected
             .iter()
             .copied()
@@ -1496,8 +1534,8 @@ pub async fn initialize_composite_voice_v3_pair(
         .iter()
         .filter(|o| o.kind == "index" && o.sql.is_some())
         .count();
-    if named_indexes != 93 {
-        bail!("reviewed composite v3 named index inventory drift");
+    if named_indexes != expected_named_indexes {
+        bail!("reviewed empty-pair named index inventory drift");
     }
     Ok(NativeEmptyPairReceipt {
         authored_ddl_sha256: raw_hash,

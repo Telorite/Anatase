@@ -552,3 +552,6 @@ async fn actual_rules79_fallback_preflight_reconstructed_pg_cli() -> Result<()> 
     check_inputs()?;
     Ok(())
 }
+
+#[path = "avatar_v2_operator.rs"]
+mod avatar_v2_operator;

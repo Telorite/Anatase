@@ -88,6 +88,8 @@ pub const ORDERED_REACTIONS_POST_FLOOR_PINS_FORMAT: &str =
     "anatase-composite-voice-v3-ordered-reactions-v1-post-floor-pins-v1";
 pub const ORDERED_RULES_POST_FLOOR_PINS_FORMAT: &str =
     "anatase-composite-voice-v3-ordered-reactions-rules-v1-post-floor-pins-v1";
+pub const ORDERED_RULES_AVATAR_CLAIM_V2_POST_FLOOR_PINS_FORMAT: &str =
+    "anatase-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2-post-floor-pins-v1";
 
 /// Explicit immutable storage-audit contract; never infer the epoch from
 /// files or database contents.
@@ -96,6 +98,7 @@ enum PostFloorEpoch {
     Legacy66,
     Ordered67,
     Rules79,
+    Rules79AvatarClaimV2,
 }
 
 impl PostFloorEpoch {
@@ -104,6 +107,7 @@ impl PostFloorEpoch {
             Self::Legacy66 => POST_FLOOR_PINS_FORMAT,
             Self::Ordered67 => ORDERED_REACTIONS_POST_FLOOR_PINS_FORMAT,
             Self::Rules79 => ORDERED_RULES_POST_FLOOR_PINS_FORMAT,
+            Self::Rules79AvatarClaimV2 => ORDERED_RULES_AVATAR_CLAIM_V2_POST_FLOOR_PINS_FORMAT,
         }
     }
 
@@ -113,6 +117,9 @@ impl PostFloorEpoch {
             Self::Legacy66 => NativeImportPolicy::UnifiedCompositeVoiceV3,
             Self::Ordered67 => NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1,
             Self::Rules79 => NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
+            Self::Rules79AvatarClaimV2 => {
+                NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
+            }
         }
     }
 
@@ -122,6 +129,9 @@ impl PostFloorEpoch {
             Self::Legacy66 => NativeImportDomain::UnifiedCompositeVoiceV3,
             Self::Ordered67 => NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1,
             Self::Rules79 => NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
+            Self::Rules79AvatarClaimV2 => {
+                NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
+            }
         }
     }
 
@@ -134,6 +144,9 @@ impl PostFloorEpoch {
             Self::Rules79 => {
                 "anatase-composite-voice-v3-ordered-reactions-rules-v1-post-floor-storage-audit-v1"
             }
+            Self::Rules79AvatarClaimV2 => {
+                "anatase-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2-post-floor-storage-audit-v1"
+            }
         }
     }
 
@@ -141,14 +154,14 @@ impl PostFloorEpoch {
         match self {
             Self::Legacy66 => 66,
             Self::Ordered67 => 67,
-            Self::Rules79 => 79,
+            Self::Rules79 | Self::Rules79AvatarClaimV2 => 79,
         }
     }
 
     fn serial_count(self) -> usize {
         match self {
             Self::Legacy66 | Self::Ordered67 => 32,
-            Self::Rules79 => 35,
+            Self::Rules79 | Self::Rules79AvatarClaimV2 => 35,
         }
     }
 
@@ -157,6 +170,7 @@ impl PostFloorEpoch {
             Self::Legacy66 => "unified_composite_voice_v3_id_floors=",
             Self::Ordered67 => "ordered_reaction_v1_id_floors=",
             Self::Rules79 => "ordered_rules_v1_id_floors=",
+            Self::Rules79AvatarClaimV2 => "ordered_rules_avatar_claim_v2_id_floors=",
         }
     }
 }
@@ -1120,6 +1134,20 @@ pub async fn audit_post_floor_ordered_rules_v1(
         .into_storage_audit())
 }
 
+/// Explicit aggregate-only audit for an Avatar Claim V2 fresh import. This
+/// is deliberately a separate pin/report format, not a conversion to the
+/// historical Rules79 origin type used by the older rollback diagnostics.
+pub async fn audit_post_floor_ordered_rules_avatar_claim_v2(
+    i: &PostFloorAuditInputs<'_>,
+) -> Result<PostFloorAudit> {
+    let epoch = PostFloorEpoch::Rules79AvatarClaimV2;
+    let (reconciled, pins, _, _) =
+        reconcile_exact_post_floor(i, false, false, None, LegacyAuditSelection::None, epoch)
+            .await?;
+    validate_reconciled_evidence(&reconciled, &pins, epoch)?;
+    Ok(reconciled.storage)
+}
+
 /// Separate aggregate-only diagnostic. Current model and status counts are
 /// evidence, never runtime admission: the exact original import carries no
 /// native revision activation or provider/worker proof.
@@ -1364,8 +1392,11 @@ async fn verify_target_detail_for_epoch(
     let batches = streaming::verify_direct_final_payload(&conn, &source)
         .await
         .map_err(|_| anyhow::anyhow!("post-floor row or ledger reconciliation rejected"))?;
-    let allocator_result = if epoch == PostFloorEpoch::Rules79 {
-        crate::id_floor::verify_ordered_rules_v1_post_floor(
+    let allocator_result = if matches!(
+        epoch,
+        PostFloorEpoch::Rules79 | PostFloorEpoch::Rules79AvatarClaimV2
+    ) {
+        crate::id_floor::verify_ordered_rules79_post_floor(
             &conn,
             &source.header,
             &sequences,
