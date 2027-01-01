@@ -878,33 +878,87 @@ pub fn classify_qr_url(
     domain::classify_qr_url(target, chat_id, affiliated_channels)
 }
 
+/// QR username resolution uses one snapshot of all distinct normalized
+/// aliases, preserving target order and the fail-closed unresolved fallback.
+/// Source selection remains independent of the existing classification rules.
+async fn classify_qr_urls_from_source(
+    source: &RelationReadSource<'_>,
+    targets: &[String],
+    chat_id: i64,
+    affiliated_channels: &HashSet<i64>,
+) -> anyhow::Result<Vec<QrUrlRelation>> {
+    enum Target<'a> {
+        Username(Option<String>),
+        Other(&'a str),
+    }
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|target| match parse_telegram_link(target) {
+            Some(TelegramLink::Message {
+                peer: TelegramPeer::Username(username),
+                ..
+            }) => Target::Username(normalize_username(&username)),
+            _ => Target::Other(target.as_str()),
+        })
+        .collect();
+    let names = targets
+        .iter()
+        .filter_map(|target| match target {
+            Target::Username(Some(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let resolutions = source.resolve_aliases(&names).await?;
+    Ok(targets
+        .into_iter()
+        .map(|target| match target {
+            Target::Other(target) => classify_qr_url(target, chat_id, affiliated_channels),
+            Target::Username(name) => match name.as_ref().and_then(|name| resolutions.get(name)) {
+                Some(TelegramUsernameResolution::Unique(peer))
+                    if matches!(peer.peer_type.as_str(), "channel" | "group" | "supergroup") =>
+                {
+                    if peer.peer_id == chat_id || affiliated_channels.contains(&peer.peer_id) {
+                        QrUrlRelation::Affiliated
+                    } else {
+                        QrUrlRelation::External
+                    }
+                }
+                _ => QrUrlRelation::Unresolved,
+            },
+        })
+        .collect())
+}
+
+pub(crate) async fn classify_qr_urls_with_aliases(
+    pool: &PgPool,
+    targets: &[String],
+    chat_id: i64,
+    affiliated_channels: &HashSet<i64>,
+) -> anyhow::Result<Vec<QrUrlRelation>> {
+    classify_qr_urls_from_source(
+        &RelationReadSource::Pg(pool),
+        targets,
+        chat_id,
+        affiliated_channels,
+    )
+    .await
+}
+
 pub async fn classify_qr_url_with_aliases(
     pool: &PgPool,
     target: &str,
     chat_id: i64,
     affiliated_channels: &HashSet<i64>,
 ) -> anyhow::Result<QrUrlRelation> {
-    if let Some(TelegramLink::Message {
-        peer: TelegramPeer::Username(username),
-        ..
-    }) = parse_telegram_link(target)
-    {
-        return Ok(match resolve_telegram_username(pool, &username).await? {
-            TelegramUsernameResolution::Unique(peer)
-                if matches!(peer.peer_type.as_str(), "channel" | "group" | "supergroup")
-                    && (peer.peer_id == chat_id || affiliated_channels.contains(&peer.peer_id)) =>
-            {
-                QrUrlRelation::Affiliated
-            }
-            TelegramUsernameResolution::Unique(peer)
-                if matches!(peer.peer_type.as_str(), "channel" | "group" | "supergroup") =>
-            {
-                QrUrlRelation::External
-            }
-            _ => QrUrlRelation::Unresolved,
-        });
-    }
-    Ok(classify_qr_url(target, chat_id, affiliated_channels))
+    let result =
+        classify_qr_urls_with_aliases(pool, &[target.to_owned()], chat_id, affiliated_channels)
+            .await?;
+    result
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("QR classification result missing"))
 }
 
 fn unix_now() -> u64 {
@@ -920,6 +974,139 @@ pub fn relation(link: &TelegramLink, context: &RelationContext<'_>) -> LinkRelat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "turso-ops")]
+    async fn qr_batch_classifier_fixture(pool: Option<&PgPool>) {
+        use crate::db::{
+            telegram::{
+                NATIVE_CHAT_USERS_DDL, NATIVE_MESSAGES_DDL, NATIVE_USERNAME_ALIASES_DDL,
+                linked_refresh_native::{LINK_DDL, LINK_INDEX},
+            },
+            turso_time::canonical_timestamp,
+            url_evidence::embedded::NATIVE_URL_EVIDENCE_DDL,
+        };
+        use crate::features::decision_audit::repo::embedded::NATIVE_SPAM_LABEL_EVENTS_DDL;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = turso::Builder::new_local(tmp.path().join("qr-batch.db").to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for ddl in [
+            NATIVE_MESSAGES_DDL,
+            NATIVE_URL_EVIDENCE_DDL,
+            NATIVE_CHAT_USERS_DDL,
+            NATIVE_USERNAME_ALIASES_DDL,
+            LINK_DDL,
+            LINK_INDEX,
+            NATIVE_SPAM_LABEL_EVENTS_DDL,
+        ] {
+            conn.execute(ddl, ()).await.unwrap();
+        }
+        let now = Utc::now();
+        let stale = now - chrono::TimeDelta::hours(25);
+        // A t.me/c/<id> link maps to Telegram's marked -1000000000000-id.
+        let chat = -1_000_000_004_242_i64;
+        let linked = -1_000_000_005_555_i64;
+        let affiliated = HashSet::from([chat, linked]);
+        for (name, id, kind, at, active) in [
+            ("affiliatedchannel", linked, "channel", now, true),
+            ("outsidechannel", -1006666, "supergroup", now, true),
+            ("sharedalias", linked, "channel", now, true),
+            ("sharedalias", -1006666, "group", now, true),
+            ("stalechannel", linked, "channel", stale, true),
+            ("inactivechannel", linked, "channel", now, false),
+            ("fixturebot", 7004, "bot", now, true),
+        ] {
+            conn.execute("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES(?1,?2,?3,'configured_chat_refresh',?4,?5)",(name,id,kind,canonical_timestamp(at),i64::from(active))).await.unwrap();
+            if let Some(pool) = pool {
+                sqlx::query("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES($1,$2,$3,'configured_chat_refresh',$4,$5)").bind(name).bind(id).bind(kind).bind(at).bind(active).execute(pool).await.unwrap();
+            }
+        }
+        let targets = [
+            "https://t.me/AffiliatedChannel/1",
+            "https://t.me/OutsideChannel/2",
+            "https://t.me/affiliatedchannel/3",
+            "https://t.me/SharedAlias/4",
+            "https://t.me/StaleChannel/5",
+            "https://t.me/InactiveChannel/6",
+            "https://t.me/fixturebot/7",
+            "https://t.me/unknownchannel/8",
+            "https://t.me/c/4242/9",
+            "https://t.me/c/9999/10",
+            "https://example.org/qr",
+            "https://t.me/affiliatedchannel/1",
+        ]
+        .map(str::to_owned);
+        use QrUrlRelation::{Affiliated, External, Unresolved};
+        let expected = vec![
+            Affiliated, External, Affiliated, Unresolved, Unresolved, Unresolved, Unresolved,
+            Unresolved, Affiliated, External, External, Affiliated,
+        ];
+        let source = RelationReadSource::native(&conn, now).await.unwrap();
+        assert_eq!(
+            classify_qr_urls_from_source(&source, &targets, chat, &affiliated)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert!(
+            classify_qr_urls_from_source(&source, &[], chat, &affiliated)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        if let Some(pool) = pool {
+            let pg = classify_qr_urls_with_aliases(pool, &targets, chat, &affiliated)
+                .await
+                .unwrap();
+            assert_eq!(pg, expected);
+            for (target, relation) in targets.iter().zip(&expected) {
+                assert_eq!(
+                    classify_qr_url_with_aliases(pool, target, chat, &affiliated)
+                        .await
+                        .unwrap(),
+                    *relation
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "turso-ops")]
+    #[tokio::test]
+    async fn qr_batch_classification_native_exact_order_and_freshness() {
+        qr_batch_classifier_fixture(None).await;
+    }
+
+    #[cfg(feature = "turso-ops")]
+    #[tokio::test]
+    #[ignore = "requires fresh local disposable PostgreSQL archive_mock_fixture"]
+    async fn qr_batch_classification_actual_pg_native_differential() {
+        let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+        let url: url::Url = dsn.parse().unwrap();
+        assert!(matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]")
+        ));
+        assert_eq!(url.path(), "/archive_mock_fixture");
+        let pool = PgPool::connect(&dsn).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SHOW server_version_num")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            "160014"
+        );
+        crate::db::migrate(&pool).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_username_aliases")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        qr_batch_classifier_fixture(Some(&pool)).await;
+    }
 
     #[test]
     fn usernames_are_candidate_only_and_require_authoritative_current_profile() {

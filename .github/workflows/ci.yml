@@ -617,6 +617,7 @@ jobs:
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_research_storage_worker \
             features::sticker_embeddings::native::tests::native_sticker_runs_shared_periodic_worker \
             db::telegram::linked_refresh_native::linked_refresh_shared_native_worker_scope_and_responses \
+            features::url_relations::tests::qr_batch_classification_native_exact_order_and_freshness \
             features::sticker_embeddings::native::tests::native_sticker_processed_then_idle_and_bounded_shutdown \
             features::spammer_avatar_embeddings::native::tests::native_avatar_queue_scope_reclaim_and_shared_processor \
             features::spammer_avatar_embeddings::native::tests::native_avatar_selected_worker_backfills_processes_and_drains \
@@ -668,6 +669,7 @@ jobs:
           done
           run_case archive_mock_fixture TEST_DATABASE_URL features::sticker_embeddings::native::tests::native_sticker_worker_actual_pg_lifecycle_differential
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::linked_refresh_native::linked_refresh_shared_worker_actual_pg_native_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::url_relations::tests::qr_batch_classification_actual_pg_native_differential
           run_case archive_mock_fixture TEST_DATABASE_URL features::spammer_avatar_embeddings::native::tests::native_avatar_queue_actual_pg_lifecycle_differential
           run_case archive_mock_fixture TEST_DATABASE_URL features::spammer_avatar_embeddings::native::tests::avatar_enqueue_revocation_actual_pg_native_interleavings
           run_case archive_mock_fixture TEST_DATABASE_URL db::inbox::embedded::tests::postgres_inbox_same_lifecycle

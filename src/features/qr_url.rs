@@ -586,21 +586,21 @@ async fn process_job(
         crate::features::url_relations::load_affiliated_peer_ids(pool, &state.config, job.chat_id)
             .await
             .map_err(|_| "affiliated_channels_lookup_failed")?;
-    let mut classified_urls = Vec::with_capacity(urls.len());
-    for target in urls {
-        // Persist the same fresh unique-ownership decision used elsewhere for
-        // Telegram username links. The pure classifier would silently turn
-        // every `t.me/<name>/...` link into Unresolved.
-        let relation = crate::features::url_relations::classify_qr_url_with_aliases(
-            pool,
-            &target,
-            job.chat_id,
-            &affiliated,
-        )
-        .await
-        .map_err(|_| "alias_resolution_failed")?;
-        classified_urls.push(QrUrlEvidence { relation, target });
-    }
+    // Resolve each distinct Telegram username once in one source snapshot.
+    // The classification algorithm and URL order are shared with native reads.
+    let relations = crate::features::url_relations::classify_qr_urls_with_aliases(
+        pool,
+        &urls,
+        job.chat_id,
+        &affiliated,
+    )
+    .await
+    .map_err(|_| "alias_resolution_failed")?;
+    let classified_urls = urls
+        .into_iter()
+        .zip(relations)
+        .map(|(target, relation)| QrUrlEvidence { relation, target })
+        .collect::<Vec<_>>();
     let materialized = replace_qr_evidence_for_job(
         pool,
         &state.config.community.instance.id,
