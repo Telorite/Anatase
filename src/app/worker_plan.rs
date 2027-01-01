@@ -285,17 +285,18 @@ mod tests {
             cfg.rag_enabled = enabled;
             cfg.chat_retrieval_embeddings_enabled = enabled;
             let mut workers = WorkerSupervisor::new();
-            let (_state, _queue) = super::super::register_workers(
+            let (state, _queue) = super::super::prepare_postgres_workers(
                 &mut workers,
                 &bot,
                 AppState::new(pool.clone(), cfg),
                 #[cfg(feature = "ask")]
                 None,
-                #[cfg(feature = "spam-sync")]
-                None,
             )
             .await
             .unwrap();
+            assert!(state.health_archive.is_some());
+            assert_eq!(workers.registered_count(WorkerId::HealthArchive), 1);
+            assert_eq!(workers.registered_count(WorkerId::PollInbox), 1);
             assert_eq!(workers.registered_count(WorkerId::ProfileRefresh), 2);
             assert_eq!(
                 workers.registered_count(WorkerId::AskMemoryExpiry),
@@ -329,6 +330,71 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(8), workers.shutdown_and_drain())
                 .await
                 .expect("ordinary workers must drain");
+        }
+        // Exercise the real complete PG preparation seam, not a copy of
+        // its error handler. Both failures occur after the early linked
+        // worker was registered; the second occurs after poll registration.
+        #[cfg(all(feature = "spam-sync", feature = "moderation"))]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let blocked_parent = tmp.path().join("not-a-directory");
+            std::fs::write(&blocked_parent, b"synthetic fixture").unwrap();
+            for storage_failure in [true, false] {
+                let mut cfg = disabled_config();
+                cfg.community.moderation.enabled = true;
+                // Empty original fixture and empty route set: no external
+                // Telegram or provider request is needed to reach either fault.
+                cfg.community.first_comment.routes.clear();
+                let expected = if storage_failure {
+                    cfg.community.spam_reputation.enabled = true;
+                    cfg.community.spam_reputation.sqlite_path = Some(
+                        blocked_parent
+                            .join("reputation.db")
+                            .to_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                    "create spam reputation directory"
+                } else {
+                    cfg.community.spam_reputation.enabled = false;
+                    cfg.community.moderation.decision.enabled = true;
+                    cfg.community
+                        .moderation
+                        .decision
+                        .external_processing_allowed = false;
+                    "decision requires explicit external_processing_allowed"
+                };
+                let mut workers = WorkerSupervisor::new();
+                // Observe cooperative shutdown instead of merely letting
+                // JoinSet drop/abort the task. This also witnesses that the
+                // supervisor is drained before the original error returns.
+                let (tx, mut rx) = tokio::sync::oneshot::channel();
+                workers.spawn(WorkerId::Unknown, move |mut shutdown| async move {
+                    if !*shutdown.borrow() {
+                        shutdown.changed().await.unwrap();
+                    }
+                    tx.send(*shutdown.borrow()).unwrap();
+                });
+                let result = super::super::prepare_postgres_workers(
+                    &mut workers,
+                    &bot,
+                    AppState::new(pool.clone(), cfg),
+                    #[cfg(feature = "ask")]
+                    None,
+                )
+                .await;
+                let err = result.err().expect("startup fixture must fail");
+                assert!(err.to_string().contains(expected), "{err:#}");
+                assert!(
+                    rx.try_recv().unwrap(),
+                    "worker must observe shutdown before return"
+                );
+                assert_eq!(workers.registered_count(WorkerId::LinkedChatRefresh), 0);
+                assert_eq!(workers.registered_count(WorkerId::PollInbox), 0);
+                assert_eq!(workers.registered_count(WorkerId::Unknown), 0);
+                #[cfg(feature = "search-turso")]
+                assert!(workers.selected_drained_cleanly());
+            }
         }
         pool.close().await;
     }

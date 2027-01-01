@@ -962,6 +962,104 @@ pub fn validate_ops_backend() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Prepare the ordinary PostgreSQL workers and startup services. The same
+/// supervisor owns all registrations, including the early linked-chat lane.
+/// A later setup failure must drain earlier workers before returning, not
+/// leave them to JoinSet's abort-on-drop. No backend selection occurs here.
+async fn prepare_postgres_workers(
+    workers: &mut WorkerSupervisor,
+    bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+    state: AppState,
+    #[cfg(feature = "ask")] bot_identity: Option<state::TelegramBotIdentity>,
+) -> anyhow::Result<(
+    AppState,
+    crate::features::user_profiles::enrichment::ProfileRefreshQueue,
+)> {
+    let prepared = async {
+        require_postgres_worker_registration(&state)?;
+        let pool = state.require_postgres_pool()?.clone();
+        let config = Arc::clone(&state.config);
+        #[cfg(feature = "moderation")]
+        if config.community.moderation.enabled {
+            if let Err(err) =
+                features::url_relations::refresh_configured_linked_chats(bot.inner(), &pool, &config)
+                    .await
+            {
+                tracing::warn!(%err, "failed to refresh configured Telegram linked chats at startup");
+            }
+            features::url_relations::spawn_linked_chat_refresh_worker(
+                workers,
+                bot.inner().clone(),
+                pool.clone(),
+                (*config).clone(),
+            );
+        }
+        if let Err(err) = refresh_known_member_snapshots(bot, &pool, &config).await {
+            tracing::warn!(%err, "failed to refresh member snapshots");
+        }
+        #[cfg(feature = "spam-sync")]
+        let spam_reputation_store = if config.community.spam_reputation.enabled {
+            let path = config
+                .community
+                .spam_reputation
+                .sqlite_path
+                .as_deref()
+                .expect("enabled spam reputation config was validated");
+            let store = SpamReputationStore::connect_with_permissions(
+                path,
+                config.community.spam_reputation.sqlite_file_permissions,
+            )
+            .await?;
+            let chat_ids = features::spam_reputation::reputation_chat_ids(&config);
+            match store
+                .synchronize_instance(&pool, &config.community.instance.id, &chat_ids)
+                .await
+            {
+                Ok(summary) => tracing::info!(
+                    spammer_count = summary.spammer_count,
+                    source_decision_count = summary.source_decision_count,
+                    "synchronized shared spam reputation at startup"
+                ),
+                Err(err) => {
+                    tracing::warn!(%err, "initial shared spam reputation sync failed; background worker will retry")
+                }
+            }
+            Some(store)
+        } else {
+            None
+        };
+
+        crate::db::polls::spawn(
+            workers,
+            state.require_postgres_pool()?.clone(),
+            state.config.clone(),
+        );
+        let (mut state, profile_refresh_queue) = register_workers(
+            workers,
+            bot,
+            state,
+            #[cfg(feature = "ask")]
+            bot_identity,
+            #[cfg(feature = "spam-sync")]
+            spam_reputation_store,
+        )
+        .await?;
+
+        state.health_archive = Some(telegram::archive::HealthArchive::spawn(
+            workers,
+            state.require_postgres_pool()?.clone(),
+            Arc::clone(&state.config),
+        ));
+
+        Ok::<_, anyhow::Error>((state, profile_refresh_queue))
+    }
+    .await;
+    if prepared.is_err() {
+        workers.shutdown_and_drain().await;
+    }
+    prepared
+}
+
 pub async fn run() -> anyhow::Result<()> {
     load_environment()?;
 
@@ -1052,56 +1150,6 @@ pub async fn run() -> anyhow::Result<()> {
     let health = Arc::new(features::health::HealthRegistry::new());
     features::health::HealthRegistry::install_global(Arc::clone(&health));
     let mut workers = WorkerSupervisor::new();
-    #[cfg(feature = "moderation")]
-    if config.community.moderation.enabled {
-        if let Err(err) =
-            features::url_relations::refresh_configured_linked_chats(bot.inner(), &pool, &config)
-                .await
-        {
-            tracing::warn!(%err, "failed to refresh configured Telegram linked chats at startup");
-        }
-        features::url_relations::spawn_linked_chat_refresh_worker(
-            &mut workers,
-            bot.inner().clone(),
-            pool.clone(),
-            config.clone(),
-        );
-    }
-    if let Err(err) = refresh_known_member_snapshots(&bot, &pool, &config).await {
-        tracing::warn!(%err, "failed to refresh member snapshots");
-    }
-    #[cfg(feature = "spam-sync")]
-    let spam_reputation_store = if config.community.spam_reputation.enabled {
-        let path = config
-            .community
-            .spam_reputation
-            .sqlite_path
-            .as_deref()
-            .expect("enabled spam reputation config was validated");
-        let store = SpamReputationStore::connect_with_permissions(
-            path,
-            config.community.spam_reputation.sqlite_file_permissions,
-        )
-        .await?;
-        let chat_ids = features::spam_reputation::reputation_chat_ids(&config);
-        match store
-            .synchronize_instance(&pool, &config.community.instance.id, &chat_ids)
-            .await
-        {
-            Ok(summary) => tracing::info!(
-                spammer_count = summary.spammer_count,
-                source_decision_count = summary.source_decision_count,
-                "synchronized shared spam reputation at startup"
-            ),
-            Err(err) => {
-                tracing::warn!(%err, "initial shared spam reputation sync failed; background worker will retry")
-            }
-        }
-        Some(store)
-    } else {
-        None
-    };
-
     let mut state = AppState::new(pool, config).with_health(health);
     state.command_usernames = me
         .username_opt()
@@ -1111,27 +1159,14 @@ pub async fn run() -> anyhow::Result<()> {
         .map(str::to_owned)
         .collect();
     state.archive_bot_id = Some(verified_id);
-    crate::db::polls::spawn(
-        &mut workers,
-        state.require_postgres_pool()?.clone(),
-        state.config.clone(),
-    );
-    let (mut state, profile_refresh_queue) = register_workers(
+    let (state, profile_refresh_queue) = prepare_postgres_workers(
         &mut workers,
         &bot,
         state,
         #[cfg(feature = "ask")]
         bot_identity,
-        #[cfg(feature = "spam-sync")]
-        spam_reputation_store,
     )
     .await?;
-
-    state.health_archive = Some(telegram::archive::HealthArchive::spawn(
-        &mut workers,
-        state.require_postgres_pool()?.clone(),
-        Arc::clone(&state.config),
-    ));
 
     let (builder, _replayed) = prepare_dispatcher(
         &mut workers,
