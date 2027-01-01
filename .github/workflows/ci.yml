@@ -619,6 +619,7 @@ jobs:
             db::telegram::linked_refresh_native::linked_refresh_shared_native_worker_scope_and_responses \
             features::sticker_embeddings::native::tests::native_sticker_processed_then_idle_and_bounded_shutdown \
             features::spammer_avatar_embeddings::native::tests::native_avatar_queue_scope_reclaim_and_shared_processor \
+            features::spammer_avatar_embeddings::native::tests::native_avatar_selected_worker_backfills_processes_and_drains \
             features::memory::service::tests::history_query_preparation_preserves_backend_outcomes \
             features::sticker_embeddings::tests::sticker_worker_honors_error_idle_and_shutdown \
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_uncertain_sending_recovery_without_replay \

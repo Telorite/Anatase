@@ -13,25 +13,20 @@ use turso::{Connection, Database, transaction::TransactionBehavior};
 const AUDIT_DDL: &str = include_str!("../decision_audit/repo/embedded/audit_job_native.sql");
 const AVATAR_DDL: &str = include_str!("../labels/avatar_native_claim_v2_draft.sql");
 
-pub(super) struct NativeAvatarQueue {
+pub(crate) struct NativeAvatarQueue {
     db: Database,
     chat: i64,
 }
 
 impl NativeAvatarQueue {
     #[allow(dead_code)]
-    pub(super) async fn from_database(
+    pub(crate) async fn from_database(
         db: Database,
         config: &Config,
         chat: i64,
     ) -> anyhow::Result<Self> {
-        ensure!(
-            config.avatar_embeddings_enabled
-                && config.community.moderation.enabled
-                && config.chat_allows(chat, |scope| scope.ingest && scope.moderation),
-            "native avatar queue outside configured scope"
-        );
         let repo = Self { db, chat };
+        repo.require_config(config)?;
         let conn = repo.connect().await?;
         Self::require_layout(&conn).await?;
         let mut fk = conn
@@ -71,6 +66,16 @@ impl NativeAvatarQueue {
         repo.require_audit_time(&conn).await?;
         Ok(repo)
     }
+    pub(super) fn require_config(&self, config: &Config) -> anyhow::Result<()> {
+        ensure!(
+            config.avatar_embeddings_enabled
+                && config.community.moderation.enabled
+                && config.chat_allows(self.chat, |scope| scope.ingest && scope.moderation),
+            "native avatar queue outside configured scope"
+        );
+        Ok(())
+    }
+
     async fn connect(&self) -> anyhow::Result<Connection> {
         let conn = self.db.connect()?;
         conn.busy_timeout(Duration::from_secs(5))?;
@@ -257,6 +262,140 @@ fn timestamp_after(now: DateTime<Utc>, seconds: i64) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_avatar_selected_worker_backfills_processes_and_drains() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct FixtureProvider(Arc<AtomicUsize>);
+        impl AvatarProvider for FixtureProvider {
+            fn embed<'a>(
+                &'a self,
+                _: &'a Config,
+                file_id: String,
+            ) -> impl std::future::Future<
+                Output = Result<Vec<f32>, AvatarEmbeddingFailureKind>,
+            > + Send
+            + 'a {
+                assert_eq!(file_id, "worker-file");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(vec![0.125; 512]))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let db = turso::Builder::new_local(tmp.path().join("avatar-worker.db").to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for ddl in [
+            NATIVE_CHAT_USERS_DDL,
+            AVATAR_DDL,
+            NATIVE_USER_PROFILES_DDL,
+            AUDIT_DDL,
+        ] {
+            conn.execute(ddl, ()).await.unwrap();
+        }
+        let mut cfg = crate::config::test_config();
+        cfg.avatar_embeddings_enabled = true;
+        cfg.community.moderation.enabled = true;
+        cfg.rag_embedding_model = "avatar-worker-fixture".into();
+        let chat = -1004242i64;
+        let main = cfg.community.chats.get_mut("main").unwrap();
+        main.id = chat;
+        main.ingest = true;
+        main.moderation = true;
+        cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+        let stamp = canonical_pg_timestamp(Utc::now()).unwrap();
+        for (c, user, spam, file, unique) in [
+            (chat, 7001i64, 1i64, "worker-file", "worker-unique"),
+            (chat, 7002, 0, "normal-file", "normal-unique"),
+            (chat - 1, 7003, 1, "foreign-file", "foreign-unique"),
+        ] {
+            conn.execute("INSERT INTO telegram_chat_users(chat_id,telegram_user_id,message_count,reply_count,link_count,media_count,reply_to_channel_post_count,reply_to_bot_count,is_admin,via_chat_folder_invite_link,created_at,updated_at,is_spammer,spam_score,spam_message_count,spam_types,spam_profile_labels) VALUES(?1,?2,0,0,0,0,0,0,0,0,?3,?3,?4,0,0,'[]','[]')",(c,user,stamp.as_str(),spam)).await.unwrap();
+            conn.execute("INSERT INTO telegram_user_profiles(telegram_user_id,is_bot,last_seen_at,updated_at,profile_photo_file_id,profile_photo_file_unique_id,personal_channel_has_adult_links,profile_refresh_failure_count) VALUES(?1,0,?2,?2,?3,?4,0,0)",(user,stamp.as_str(),file,unique)).await.unwrap();
+        }
+        let mismatch = NativeAvatarQueue::from_database(db.clone(), &cfg, chat)
+            .await
+            .unwrap();
+        let mut wrong = cfg.clone();
+        wrong.community.chats.get_mut("main").unwrap().id = chat - 1;
+        wrong.chat_registry = crate::community::ChatRegistry::new(&wrong.community).unwrap();
+        let mut rejected = WorkerSupervisor::new();
+        assert!(
+            spawn_selected_worker(
+                &mut rejected,
+                Bot::new("123456:synthetic"),
+                mismatch,
+                Arc::new(wrong)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            rejected.registered_count(WorkerId::SpammerAvatarEmbedding),
+            0
+        );
+        {
+            let mut rows = conn
+                .query("SELECT count(*) FROM spammer_avatar_embeddings", ())
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+                0
+            );
+        }
+        let repo = NativeAvatarQueue::from_database(db.clone(), &cfg, chat)
+            .await
+            .unwrap();
+        let cfg = Arc::new(cfg);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut workers = WorkerSupervisor::new();
+        spawn_worker_with(
+            &mut workers,
+            FixtureProvider(calls.clone()),
+            repo.into(),
+            cfg.clone(),
+        );
+        assert_eq!(
+            workers.registered_count(WorkerId::SpammerAvatarEmbedding),
+            1
+        );
+        tokio::time::timeout(Duration::from_secs(5),async {
+            loop {
+                let mut rows = conn.query("SELECT status FROM spammer_avatar_embeddings WHERE chat_id=? AND telegram_user_id=7001", (chat,)).await.unwrap();
+                if let Some(row) = rows.next().await.unwrap()
+                    && row.get::<String>(0).unwrap() == "ready"
+                {
+                    break;
+                }
+                drop(rows);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("native avatar worker must backfill and process persisted scope");
+        tokio::time::timeout(Duration::from_secs(5), workers.shutdown_and_drain())
+            .await
+            .expect("avatar worker must drain");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let mut rows=conn.query("SELECT chat_id,telegram_user_id,status,attempts,embedding_model,claim_token,avatar_file_id,dataset_avatar_file_id FROM spammer_avatar_embeddings",()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(
+            (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()),
+            (chat, 7001)
+        );
+        assert_eq!(row.get::<String>(2).unwrap(), "ready");
+        assert_eq!(row.get::<i64>(3).unwrap(), 1);
+        assert_eq!(row.get::<String>(4).unwrap(), cfg.rag_embedding_model);
+        assert!(row.get::<Option<String>>(5).unwrap().is_none());
+        assert!(row.get::<Option<String>>(6).unwrap().is_none());
+        assert_eq!(row.get::<String>(7).unwrap(), "worker-file");
+        assert!(
+            rows.next().await.unwrap().is_none(),
+            "normal and foreign rows must remain absent"
+        );
+    }
 
     #[tokio::test]
     async fn native_avatar_queue_scope_reclaim_and_shared_processor() {

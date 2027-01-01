@@ -181,7 +181,7 @@ pub async fn enqueue_existing_spammer_avatars(pool: &PgPool) -> anyhow::Result<u
 // native repository is available to an independently bound scoped owner;
 // registration remains PostgreSQL until that owner exists.
 #[cfg(feature = "turso-ops")]
-mod native;
+pub(crate) mod native;
 
 #[derive(Clone, Copy)]
 enum AvatarStore<'a> {
@@ -231,21 +231,27 @@ async fn process_next_avatar_embedding_from_store(
     store: AvatarStore<'_>,
     config: &Config,
 ) -> anyhow::Result<bool> {
-    process_next_avatar_embedding_with(store, config, |file_id| async move {
-        let image_base64 =
-            download_avatar_base64(bot, &file_id)
-                .await
-                .map_err(|error| match error {
-                    AvatarDownloadFailure::TooLarge => AvatarEmbeddingFailureKind::AvatarTooLarge,
-                    AvatarDownloadFailure::Failed => {
-                        AvatarEmbeddingFailureKind::AvatarDownloadFailed
-                    }
-                })?;
-        embed_profile_image(config, &image_base64)
-            .await
-            .map_err(|_| AvatarEmbeddingFailureKind::EmbeddingFailed)
+    process_next_avatar_embedding_with(store, config, |file_id| {
+        fetch_avatar_embedding(bot, config, file_id)
     })
     .await
+}
+
+async fn fetch_avatar_embedding(
+    bot: &Bot,
+    config: &Config,
+    file_id: String,
+) -> Result<Vec<f32>, AvatarEmbeddingFailureKind> {
+    let image_base64 =
+        download_avatar_base64(bot, &file_id)
+            .await
+            .map_err(|error| match error {
+                AvatarDownloadFailure::TooLarge => AvatarEmbeddingFailureKind::AvatarTooLarge,
+                AvatarDownloadFailure::Failed => AvatarEmbeddingFailureKind::AvatarDownloadFailed,
+            })?;
+    embed_profile_image(config, &image_base64)
+        .await
+        .map_err(|_| AvatarEmbeddingFailureKind::EmbeddingFailed)
 }
 
 async fn process_next_avatar_embedding_with<F, Fut>(
@@ -466,12 +472,26 @@ use crate::features::jobs::worker::{
     PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
 };
 
-enum AvatarWorkerStore {
+/// Own the already selected repository for the entire worker lifetime.
+/// This does not select or admit a native runtime at startup.
+pub(crate) enum AvatarWorkerStore {
     Postgres(PgPool),
     #[cfg(feature = "turso-ops")]
-    #[allow(dead_code)] // No current qualified native owner registration.
     Native(native::NativeAvatarQueue),
 }
+impl From<PgPool> for AvatarWorkerStore {
+    fn from(pool: PgPool) -> Self {
+        Self::Postgres(pool)
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+impl From<native::NativeAvatarQueue> for AvatarWorkerStore {
+    fn from(repo: native::NativeAvatarQueue) -> Self {
+        Self::Native(repo)
+    }
+}
+
 impl AvatarWorkerStore {
     fn borrowed(&self) -> AvatarStore<'_> {
         match self {
@@ -489,18 +509,57 @@ impl AvatarWorkerStore {
     }
 }
 
+trait AvatarProvider: Send + Sync + 'static {
+    fn embed<'a>(
+        &'a self,
+        config: &'a Config,
+        file_id: String,
+    ) -> impl std::future::Future<Output = Result<Vec<f32>, AvatarEmbeddingFailureKind>> + Send + 'a;
+}
+
+impl AvatarProvider for Bot {
+    fn embed<'a>(
+        &'a self,
+        config: &'a Config,
+        file_id: String,
+    ) -> impl std::future::Future<Output = Result<Vec<f32>, AvatarEmbeddingFailureKind>> + Send + 'a
+    {
+        fetch_avatar_embedding(self, config, file_id)
+    }
+}
+
+#[allow(dead_code)] // Not selected during ordinary startup until native owner qualification.
+pub(crate) fn spawn_selected_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    store: impl Into<AvatarWorkerStore>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    let store = store.into();
+    if !config.avatar_embeddings_enabled {
+        return Ok(());
+    }
+    match &store {
+        AvatarWorkerStore::Postgres(_) => {}
+        #[cfg(feature = "turso-ops")]
+        AvatarWorkerStore::Native(repo) => repo.require_config(&config)?,
+    }
+    spawn_worker_with(supervisor, bot, store, config);
+    Ok(())
+}
+
 pub fn spawn_worker(
     supervisor: &mut WorkerSupervisor,
     bot: teloxide::prelude::Bot,
     pool: sqlx::PgPool,
     config: std::sync::Arc<crate::config::Config>,
 ) {
-    spawn_worker_with_store(supervisor, bot, AvatarWorkerStore::Postgres(pool), config);
+    spawn_worker_with(supervisor, bot, pool.into(), config);
 }
 
-fn spawn_worker_with_store(
+fn spawn_worker_with(
     supervisor: &mut WorkerSupervisor,
-    bot: Bot,
+    provider: impl AvatarProvider,
     store: AvatarWorkerStore,
     config: std::sync::Arc<Config>,
 ) {
@@ -526,8 +585,10 @@ fn spawn_worker_with_store(
                 ),
                 shutdown,
                 || async {
-                    match process_next_avatar_embedding_from_store(&bot, store.borrowed(), &config)
-                        .await
+                    match process_next_avatar_embedding_with(store.borrowed(), &config, |file_id| {
+                        provider.embed(&config, file_id)
+                    })
+                    .await
                     {
                         Ok(true) => PollOutcome::Processed,
                         Ok(false) => PollOutcome::Idle,
