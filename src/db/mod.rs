@@ -37,6 +37,8 @@ pub mod polls;
     )
 ))]
 pub(crate) mod private_owner_lock;
+#[cfg(any(feature = "moderation", feature = "manual-moderation"))]
+pub(crate) mod restriction_guard;
 pub mod telegram;
 #[cfg(feature = "turso-ops")]
 pub(crate) mod turso_native;

@@ -1,6 +1,7 @@
-//! Staged native Decision storage. PostgreSQL repo/service/actions remain the
-//! default and authority. No provider, Telegram, scoring action, or captcha
-//! worker attaches here. Generation claims require a separately verified
+//! Native Decision storage. PostgreSQL remains the selected production
+//! backend. The explicit shared shadow worker may use this store only with
+//! a verified source and exact shadow config; no action executor here.
+//! Generation claims require a separately verified
 //! same-file source closure; the three-table imported artifact alone is
 //! storage-only. Missing source evidence never becomes a positive Decision.
 use super::*;
@@ -123,6 +124,22 @@ impl TursoDecisionRepository {
             path.is_file(),
             "native Decision file must be imported/verified offline"
         );
+        let db = turso::Builder::new_local(path.to_str().context("non-UTF8 Decision path")?)
+            .experimental_multiprocess_wal(false)
+            .build()
+            .await?;
+        Self::from_database_with_clock(db, config, job_floor, source_floors, clock).await
+    }
+
+    /// The caller supplies its existing, separately qualified database.
+    /// This binds storage and configuration, not process admission.
+    pub(in crate::features::decision_audit) async fn from_database_with_clock(
+        db: turso::Database,
+        config: &Config,
+        job_floor: i64,
+        source_floors: Option<DecisionSourceFloors>,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> Result<Self> {
         let d = &config.community.moderation.decision;
         let chats: BTreeSet<i64> = config
             .community
@@ -144,10 +161,6 @@ impl TursoDecisionRepository {
             })
             .map(|chat| chat.id)
             .collect();
-        let db = turso::Builder::new_local(path.to_str().context("non-UTF8 Decision path")?)
-            .experimental_multiprocess_wal(false)
-            .build()
-            .await?;
         let repo = Self {
             db,
             gate: Mutex::new(()),
@@ -179,6 +192,38 @@ impl TursoDecisionRepository {
             source::validate_rows(&c).await?;
         }
         Ok(repo)
+    }
+
+    /// The native assessment worker has no action executor. Refuse a
+    /// score-captcha profile and storage-only or mismatched bindings before
+    /// client construction, registration, claim, or provider traffic.
+    pub(in crate::features::decision_audit) fn require_shadow_worker_config(
+        &self,
+        config: &Config,
+    ) -> Result<()> {
+        let d = &config.community.moderation.decision;
+        let chats: BTreeSet<_> = config
+            .community
+            .chats
+            .values()
+            .filter(|chat| enabled_for_chat(config, chat.id))
+            .map(|chat| chat.id)
+            .collect();
+        ensure!(
+            self.source_floors.is_some()
+                && self.enabled
+                && config.community.moderation.enabled
+                && d.enabled
+                && d.external_processing_allowed
+                && d.mode == crate::config_file::DecisionMode::Shadow
+                && self.instance_id == config.community.instance.id
+                && self.model == d.model
+                && !chats.is_empty()
+                && self.chats == chats
+                && self.configuration_hash == configuration_hash(config),
+            "native Decision shadow worker requires exact enabled source/config without action mode"
+        );
+        Ok(())
     }
 
     fn connect(&self) -> Result<Connection> {

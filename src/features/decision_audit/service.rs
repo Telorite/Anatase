@@ -1,5 +1,5 @@
 use super::{
-    client::{DecisionClient, Failure, POLICY_VERSION, QUESTIONS},
+    client::{DecisionAssessment, DecisionClient, Failure, POLICY_VERSION, QUESTIONS},
     repeated_offer,
     repo::{self, DecisionJob},
 };
@@ -535,6 +535,99 @@ pub fn configuration_hash(config: &Config) -> String {
         .expect("validated serializable decision configuration"))
 }
 
+// Only the assessment lifecycle is shared. The existing PG action
+// executor remains unchanged and native shadow must never execute it.
+#[derive(Clone, Copy)]
+enum AssessmentStore<'a> {
+    Postgres(&'a PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(&'a repo::embedded::TursoDecisionRepository),
+}
+
+impl AssessmentStore<'_> {
+    async fn claim(self, config: &Config) -> anyhow::Result<Option<DecisionJob>> {
+        match self {
+            Self::Postgres(pool) => repo::claim(pool, config).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(native) => native.claim().await,
+        }
+    }
+
+    async fn complete(
+        self,
+        job: &DecisionJob,
+        assessment: &DecisionAssessment,
+        latency: u64,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Postgres(pool) => repo::complete(pool, job, assessment, latency).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(native) => native.complete(job, assessment, latency).await,
+        }
+    }
+
+    async fn fail(self, job: &DecisionJob, error: Failure) -> anyhow::Result<bool> {
+        match self {
+            Self::Postgres(pool) => repo::fail(pool, job, error).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(native) => native.fail(job, error).await,
+        }
+    }
+
+    fn accepts_job(self, job: &DecisionJob) -> bool {
+        #[cfg(not(feature = "turso-ops"))]
+        let _ = job;
+        match self {
+            Self::Postgres(_) => true,
+            // Imported or malformed jobs must not create orphaned action
+            // handoff or trigger vendor traffic under a shadow-only worker.
+            #[cfg(feature = "turso-ops")]
+            Self::Native(_) => {
+                job.input_json
+                    .get("score_captcha")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false)
+            }
+        }
+    }
+}
+
+// One narrow transport boundary allows the real worker and durable stores to
+// be tested with a deterministic local assessor without any provider call.
+pub(super) trait DecisionAssessor: Send + Sync {
+    fn assess<'a>(
+        &'a self,
+        input: &'a serde_json::Value,
+        avatar: Option<&'a str>,
+    ) -> impl std::future::Future<Output = Result<(DecisionAssessment, u64), Failure>> + Send + 'a;
+}
+
+impl DecisionAssessor for DecisionClient {
+    async fn assess(
+        &self,
+        input: &serde_json::Value,
+        avatar: Option<&str>,
+    ) -> Result<(DecisionAssessment, u64), Failure> {
+        DecisionClient::assess(self, input, avatar).await
+    }
+}
+
+pub(super) enum DecisionWorkerStore {
+    Postgres(PgPool),
+    #[cfg(feature = "turso-ops")]
+    NativeShadow(std::sync::Arc<repo::embedded::TursoDecisionRepository>),
+}
+
+impl DecisionWorkerStore {
+    fn assessment(&self) -> AssessmentStore<'_> {
+        match self {
+            Self::Postgres(pool) => AssessmentStore::Postgres(pool),
+            #[cfg(feature = "turso-ops")]
+            Self::NativeShadow(native) => AssessmentStore::Native(native),
+        }
+    }
+}
+
 pub fn spawn_worker(
     supervisor: &mut WorkerSupervisor,
     bot: Bot,
@@ -545,17 +638,65 @@ pub fn spawn_worker(
         return Ok(());
     }
     let client = DecisionClient::new(&config.community.moderation.decision)?;
+    spawn_decision_worker(
+        supervisor,
+        bot,
+        DecisionWorkerStore::Postgres(pool),
+        config,
+        client,
+    )
+}
+
+// Explicit shadow-only worker for a separately qualified instance database.
+// The application does not yet select a native owner, and ScoreCaptcha
+// still requires a fully qualified action executor.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered by app::run until native runtime qualification.
+pub(crate) fn spawn_native_shadow_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    native: std::sync::Arc<repo::embedded::TursoDecisionRepository>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    native.require_shadow_worker_config(&config)?;
+    let client = DecisionClient::new(&config.community.moderation.decision)?;
+    spawn_decision_worker(
+        supervisor,
+        bot,
+        DecisionWorkerStore::NativeShadow(native),
+        config,
+        client,
+    )
+}
+
+pub(super) fn spawn_decision_worker<C: DecisionAssessor + 'static>(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    backend: DecisionWorkerStore,
+    config: std::sync::Arc<Config>,
+    client: C,
+) -> anyhow::Result<()> {
+    #[cfg(feature = "turso-ops")]
+    if let DecisionWorkerStore::NativeShadow(native) = &backend {
+        native.require_shadow_worker_config(&config)?;
+    }
     supervisor.spawn(WorkerId::DecisionAudit, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::DecisionAudit, EXTERNAL_ANALYSIS_POLL),
             shutdown,
             || async {
-                let action_failed = match super::actions::process_next(&bot, &pool, &config).await {
-                    Ok(true) => return PollOutcome::Processed,
-                    Ok(false) => false,
-                    Err(_) => true,
+                let action_failed = match &backend {
+                    DecisionWorkerStore::Postgres(pool) => {
+                        match super::actions::process_next(&bot, pool, &config).await {
+                            Ok(true) => return PollOutcome::Processed,
+                            Ok(false) => false,
+                            Err(_) => true,
+                        }
+                    }
+                    #[cfg(feature = "turso-ops")]
+                    DecisionWorkerStore::NativeShadow(_) => false,
                 };
-                match process_next(&bot, &pool, &config, &client).await {
+                match process_next_assessment(&bot, backend.assessment(), &config, &client).await {
                     Ok(true) => PollOutcome::Processed,
                     Ok(false) if action_failed => PollOutcome::Failed("action_operation_failed"),
                     Ok(false) => PollOutcome::Idle,
@@ -574,9 +715,22 @@ pub async fn process_next(
     config: &Config,
     client: &DecisionClient,
 ) -> anyhow::Result<bool> {
-    let Some(job) = repo::claim(pool, config).await? else {
+    process_next_assessment(bot, AssessmentStore::Postgres(pool), config, client).await
+}
+
+async fn process_next_assessment<C: DecisionAssessor>(
+    bot: &Bot,
+    store: AssessmentStore<'_>,
+    config: &Config,
+    client: &C,
+) -> anyhow::Result<bool> {
+    let Some(job) = store.claim(config).await? else {
         return Ok(false);
     };
+    if !store.accepts_job(&job) {
+        store.fail(&job, Failure::Configuration).await?;
+        return Ok(true);
+    }
     let avatar = if job.avatar_file_id.is_some() {
         match tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -597,16 +751,16 @@ pub async fn process_next(
         None
     };
     if job.avatar_file_id.is_some() && avatar.is_none() {
-        repo::fail(pool, &job, Failure::ImageUnavailable).await?;
+        store.fail(&job, Failure::ImageUnavailable).await?;
         return Ok(true);
     }
     match client.assess(&job.input_json, avatar.as_deref()).await {
         Ok((assessment, latency)) => {
-            let current = repo::complete(pool, &job, &assessment, latency).await?;
+            let current = store.complete(&job, &assessment, latency).await?;
             tracing::info!(job_id=job.id,current,latency_ms=latency,verdict=?assessment.verdict(),"decision shadow completed");
         }
         Err(error) => {
-            repo::fail(pool, &job, error).await?;
+            store.fail(&job, error).await?;
             tracing::warn!(
                 job_id = job.id,
                 error_kind = error.kind(),

@@ -1187,3 +1187,319 @@ async fn actual_imported_decision_revocation_shared_transaction() {
         .unwrap();
     assert_eq!(r.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
 }
+
+#[derive(Clone)]
+struct FixtureShadowAssessor {
+    calls: Arc<SyncMutex<Vec<String>>>,
+    fail_retry: bool,
+}
+
+impl crate::features::decision_audit::service::DecisionAssessor for FixtureShadowAssessor {
+    async fn assess(
+        &self,
+        input: &Value,
+        avatar: Option<&str>,
+    ) -> Result<(DecisionAssessment, u64), Failure> {
+        assert!(
+            avatar.is_none(),
+            "this fixture has no external image traffic"
+        );
+        let text = input["author_message"].as_str().unwrap().to_owned();
+        self.calls.lock().unwrap().push(text.clone());
+        if self.fail_retry && text == "retry fixture" {
+            Err(Failure::Timeout)
+        } else {
+            Ok((assessment(), 7))
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+struct ShadowJobFacts {
+    message_id: i32,
+    status: String,
+    attempts: i32,
+    fence: i64,
+    error_kind: Option<String>,
+    action_status: String,
+    action_attempts: i32,
+    action_fence: i64,
+    assessment_json: Option<Value>,
+    api_latency_ms: Option<i64>,
+}
+
+async fn shadow_pg_facts(pg: &PgPool, instance: &str) -> Vec<ShadowJobFacts> {
+    sqlx::query_as("SELECT message_id,status,attempts,fence,error_kind,action_status,action_attempts,action_fence,assessment_json,api_latency_ms FROM moderation_decision_jobs WHERE instance_id=$1 ORDER BY message_id")
+        .bind(instance).fetch_all(pg).await.unwrap()
+}
+
+async fn shadow_native_facts(native: &TursoDecisionRepository, id: i64) -> ShadowJobFacts {
+    let n = native.inspect(id).await.unwrap().unwrap();
+    ShadowJobFacts {
+        message_id: n.job.message_id,
+        status: n.job.status.as_str().into(),
+        attempts: n.job.attempts,
+        fence: n.job.fence,
+        error_kind: n.error_kind,
+        action_status: n.action_status.as_str().into(),
+        action_attempts: n.action_attempts,
+        action_fence: n.action_fence,
+        assessment_json: n.assessment_json,
+        api_latency_ms: n.api_latency_ms,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG16 archive_mock_fixture"]
+async fn native_decision_shadow_worker_actual_pg_differential() {
+    use crate::features::{
+        decision_audit::service::{DecisionWorkerStore, spawn_decision_worker},
+        jobs::worker::{WorkerId, WorkerSupervisor},
+    };
+    let url = std::env::var("TEST_DATABASE_URL").unwrap();
+    let parsed = url::Url::parse(&url).unwrap();
+    assert!(matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(parsed.path(), "/archive_mock_fixture");
+    let pg = PgPool::connect(&url).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SHOW server_version_num")
+            .fetch_one(&pg)
+            .await
+            .unwrap(),
+        "160014"
+    );
+    crate::db::migrate(&pg).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM moderation_decision_jobs")
+            .fetch_one(&pg)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let chat = CHAT;
+    let mut c = config("shadow-worker-fixture", chat, 100);
+    c.community.moderation.decision.mode = crate::config_file::DecisionMode::Shadow;
+    c.community.moderation.decision.avatar_enabled = true;
+    let dir = tempfile::tempdir().unwrap();
+    c.static_files_dir = dir.path().to_str().unwrap().to_owned();
+    // Deterministically disable avatar storage without touching permissions
+    // or issuing a Telegram request. The actual downloader fails at mkdir.
+    std::fs::write(dir.path().join("avatars"), b"fixture file").unwrap();
+    let c = Arc::new(c);
+    let at: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    let timestamp = at - Duration::seconds(30);
+    sqlx::query("INSERT INTO telegram_chat_users(chat_id,telegram_user_id,first_seen_at,message_count) VALUES($1,$2,$3,4)")
+        .bind(chat).bind(USER).bind(timestamp).execute(&pg).await.unwrap();
+    let db = create_native(&dir.path().join("decision.db"), true).await;
+    let conn = db.connect().unwrap();
+    archive_user(&conn, chat, USER, &canonical_timestamp(timestamp)).await;
+    sqlx::query("INSERT INTO telegram_user_profiles(telegram_user_id,is_bot,last_seen_at,updated_at,profile_photo_file_id,profile_photo_file_unique_id) VALUES($1,false,$2,$2,'fixture-avatar','fixture-unique')")
+        .bind(USER).bind(timestamp).execute(&pg).await.unwrap();
+    conn.execute("INSERT INTO telegram_user_profiles(telegram_user_id,is_bot,last_seen_at,updated_at,profile_photo_file_id,profile_photo_file_unique_id,personal_channel_has_adult_links,profile_refresh_failure_count) VALUES(?1,0,?2,?2,'fixture-avatar','fixture-unique',0,0)",turso::params![USER,canonical_timestamp(timestamp)]).await.unwrap();
+    for (id, text) in [
+        (1, "good fixture"),
+        (2, "retry fixture"),
+        (3, "malformed action fixture"),
+        (4, "avatar unavailable fixture"),
+    ] {
+        sqlx::query("INSERT INTO telegram_messages(chat_id,user_id,message_id,text,raw_json,created_at) VALUES($1,$2,$3,$4,'{}'::jsonb,$5)")
+            .bind(chat).bind(USER).bind(id).bind(text).bind(timestamp).execute(&pg).await.unwrap();
+        archive_message(
+            &conn,
+            chat,
+            USER,
+            id,
+            Some(text),
+            "{}",
+            &canonical_timestamp(timestamp),
+        )
+        .await;
+    }
+    drop(conn);
+    let clock = Arc::new(SyncMutex::new(at));
+    let now_clock = clock.clone();
+    let native = Arc::new(
+        TursoDecisionRepository::from_database_with_clock(
+            db.clone(),
+            &c,
+            0,
+            Some(DecisionSourceFloors {
+                messages: 4,
+                label_events: 0,
+            }),
+            move || *now_clock.lock().unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    let bot = teloxide::Bot::new("123456:fixture")
+        .set_api_url(url::Url::parse("http://127.0.0.1:1/").unwrap());
+
+    // Verify refusal before worker registration/claim, not after a provider failure.
+    let storage_only = Arc::new(
+        TursoDecisionRepository::from_database_with_clock(db.clone(), &c, 0, None, now)
+            .await
+            .unwrap(),
+    );
+    let refused_calls = Arc::new(SyncMutex::new(Vec::new()));
+    let mut wrong_mode = (*c).clone();
+    wrong_mode.community.moderation.decision.mode = crate::config_file::DecisionMode::ScoreCaptcha;
+    let mut wrong_instance = (*c).clone();
+    wrong_instance.community.instance.id = "different-instance".into();
+    for (store, config) in [
+        (storage_only, c.clone()),
+        (native.clone(), Arc::new(wrong_mode)),
+        (native.clone(), Arc::new(wrong_instance)),
+    ] {
+        let mut supervisor = WorkerSupervisor::new();
+        assert!(
+            spawn_decision_worker(
+                &mut supervisor,
+                bot.clone(),
+                DecisionWorkerStore::NativeShadow(store),
+                config,
+                FixtureShadowAssessor {
+                    calls: refused_calls.clone(),
+                    fail_retry: false
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(supervisor.registered_count(WorkerId::DecisionAudit), 0);
+    }
+    assert!(refused_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        count_budget(&native.connect().unwrap(), &c.community.instance.id).await,
+        0
+    );
+
+    for (id, text) in [
+        (1, "good fixture"),
+        (2, "retry fixture"),
+        (3, "malformed action fixture"),
+        (4, "avatar unavailable fixture"),
+    ] {
+        let mut j = job(&c, id, text);
+        j.input_json["author_message"] = json!(text);
+        j.input_json["score_captcha"] = json!(id == 3);
+        if id == 4 {
+            j.avatar_file_id = Some("fixture-avatar".into());
+            j.avatar_unique_id = Some("fixture-unique".into());
+        }
+        assert!(matches!(
+            native.enqueue(&j).await.unwrap(),
+            EnqueueResult::Queued
+        ));
+        if id != 3 {
+            assert!(matches!(
+                super::super::enqueue(&pg, &c, &j).await.unwrap(),
+                EnqueueResult::Queued
+            ));
+        }
+    }
+    for phase in 0..2 {
+        let calls_pg = Arc::new(SyncMutex::new(Vec::new()));
+        let calls_native = Arc::new(SyncMutex::new(Vec::new()));
+        let mut pg_supervisor = WorkerSupervisor::new();
+        let mut native_supervisor = WorkerSupervisor::new();
+        spawn_decision_worker(
+            &mut pg_supervisor,
+            bot.clone(),
+            DecisionWorkerStore::Postgres(pg.clone()),
+            c.clone(),
+            FixtureShadowAssessor {
+                calls: calls_pg.clone(),
+                fail_retry: phase == 0,
+            },
+        )
+        .unwrap();
+        spawn_decision_worker(
+            &mut native_supervisor,
+            bot.clone(),
+            DecisionWorkerStore::NativeShadow(native.clone()),
+            c.clone(),
+            FixtureShadowAssessor {
+                calls: calls_native.clone(),
+                fail_retry: phase == 0,
+            },
+        )
+        .unwrap();
+        let expected_retry = if phase == 0 {
+            "retry_wait"
+        } else {
+            "succeeded"
+        };
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let p = shadow_pg_facts(&pg, &c.community.instance.id).await;
+                let n1 = shadow_native_facts(&native, 1).await;
+                let n2 = shadow_native_facts(&native, 2).await;
+                let bad = shadow_native_facts(&native, 3).await;
+                let image = shadow_native_facts(&native, 4).await;
+                if p.len() == 3
+                    && p[2].status == "retry_wait"
+                    && p[2].attempts == phase + 1
+                    && image.status == "retry_wait"
+                    && image.attempts == phase + 1
+                    && p[0].status == "succeeded"
+                    && p[1].status == expected_retry
+                    && n1.status == "succeeded"
+                    && n2.status == expected_retry
+                    && bad.status == "failed"
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        pg_supervisor.shutdown_and_drain().await;
+        native_supervisor.shutdown_and_drain().await;
+        observed.expect("both real assessment worker loops completed");
+        let p = shadow_pg_facts(&pg, &c.community.instance.id).await;
+        let n = vec![
+            shadow_native_facts(&native, 1).await,
+            shadow_native_facts(&native, 2).await,
+            shadow_native_facts(&native, 4).await,
+        ];
+        assert_eq!(p, n);
+        assert_eq!(n[0].api_latency_ms, Some(7));
+        assert_eq!(n[0].attempts, 1);
+        assert_eq!(n[1].attempts, phase + 1);
+        assert_eq!(
+            n[1].error_kind.as_deref(),
+            if phase == 0 { Some("timeout") } else { None }
+        );
+        assert_eq!(n[2].attempts, phase + 1);
+        assert_eq!(n[2].error_kind.as_deref(), Some("image_unavailable"));
+        assert!(n[2].assessment_json.is_none());
+        for j in &n {
+            assert_eq!(j.action_status, "not_requested");
+            assert_eq!((j.action_attempts, j.action_fence), (0, 0));
+        }
+        let bad = shadow_native_facts(&native, 3).await;
+        assert_eq!(bad.error_kind.as_deref(), Some("configuration"));
+        assert_eq!(bad.action_status, "not_requested");
+        assert!(bad.assessment_json.is_none());
+        let expected_calls = if phase == 0 {
+            vec!["good fixture", "retry fixture"]
+        } else {
+            vec!["retry fixture"]
+        };
+        assert_eq!(*calls_pg.lock().unwrap(), expected_calls);
+        assert_eq!(*calls_native.lock().unwrap(), expected_calls);
+        if phase == 0 {
+            // Make the scheduled retry due in each independent source; the
+            // next fresh supervisor must not rerun completed/invalid jobs.
+            sqlx::query("UPDATE moderation_decision_jobs SET next_attempt_at=now() WHERE instance_id=$1 AND message_id IN (2,4)").bind(&c.community.instance.id).execute(&pg).await.unwrap();
+            *clock.lock().unwrap() = at + Duration::seconds(16);
+        }
+    }
+}
