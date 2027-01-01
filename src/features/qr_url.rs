@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    future::Future,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -8,7 +9,7 @@ use teloxide::{adaptors::DefaultParseMode, prelude::*, types::Message};
 
 use crate::{
     db::url_evidence::{
-        MAX_QR_URLS_PER_MESSAGE, QrScanJob, QrUrlEvidence, UrlShadowRefreshJob,
+        MAX_QR_URLS_PER_MESSAGE, QrScanJob, QrUrlEvidence, QrUrlRelation, UrlShadowRefreshJob,
         claim_next_qr_scan_job, claim_next_url_shadow_refresh_job, finish_qr_scan_job,
         finish_url_shadow_refresh_job, replace_qr_evidence_for_job,
     },
@@ -522,18 +523,111 @@ pub fn spawn_worker(
     Ok(())
 }
 
-async fn process_next_job(bot: &Bot, state: &AppState) -> Result<bool, &'static str> {
-    let pool = state
-        .require_postgres_pool()
-        .map_err(|_| "qr_backend_unqualified")?;
-    let job = claim_next_qr_scan_job(pool)
+// Storage methods retain their existing transaction and lease checks.
+// The common worker lifecycle is not itself a storage authority.
+trait QrScanStore: Sync {
+    fn claim(&self) -> impl Future<Output = Result<Option<QrScanJob>, &'static str>> + Send;
+    fn classify<'a>(
+        &'a self,
+        chat_id: i64,
+        urls: &'a [String],
+    ) -> impl Future<Output = Result<Vec<QrUrlRelation>, &'static str>> + Send + 'a;
+    fn complete<'a>(
+        &'a self,
+        job: &'a QrScanJob,
+        urls: &'a [QrUrlEvidence],
+    ) -> impl Future<Output = Result<Option<usize>, &'static str>> + Send + 'a;
+    fn fail<'a>(
+        &'a self,
+        job: &'a QrScanJob,
+        reason: &'static str,
+    ) -> impl Future<Output = Result<(), &'static str>> + Send + 'a;
+}
+
+struct PgQrScanStore<'a> {
+    pool: &'a sqlx::PgPool,
+    config: &'a crate::config::Config,
+}
+
+impl QrScanStore for PgQrScanStore<'_> {
+    async fn claim(&self) -> Result<Option<QrScanJob>, &'static str> {
+        claim_next_qr_scan_job(self.pool)
+            .await
+            .map_err(|_| "claim_failed")
+    }
+
+    async fn classify(
+        &self,
+        chat_id: i64,
+        urls: &[String],
+    ) -> Result<Vec<QrUrlRelation>, &'static str> {
+        let affiliated = crate::features::url_relations::load_affiliated_peer_ids(
+            self.pool,
+            self.config,
+            chat_id,
+        )
         .await
-        .map_err(|_| "claim_failed")?;
-    let Some(job) = job else {
+        .map_err(|_| "affiliated_channels_lookup_failed")?;
+        crate::features::url_relations::classify_qr_urls_with_aliases(
+            self.pool,
+            urls,
+            chat_id,
+            &affiliated,
+        )
+        .await
+        .map_err(|_| "alias_resolution_failed")
+    }
+
+    async fn complete(
+        &self,
+        job: &QrScanJob,
+        urls: &[QrUrlEvidence],
+    ) -> Result<Option<usize>, &'static str> {
+        replace_qr_evidence_for_job(self.pool, &self.config.community.instance.id, job, urls)
+            .await
+            .map_err(|_| "evidence_write_failed")
+    }
+
+    async fn fail(&self, job: &QrScanJob, reason: &'static str) -> Result<(), &'static str> {
+        finish_qr_scan_job(self.pool, job, None, Some(reason))
+            .await
+            .map_err(|_| "finish_failed")
+    }
+}
+
+async fn process_next_job(bot: &Bot, state: &AppState) -> Result<bool, &'static str> {
+    let store = PgQrScanStore {
+        pool: state
+            .require_postgres_pool()
+            .map_err(|_| "qr_backend_unqualified")?,
+        config: &state.config,
+    };
+    process_next_job_with(&store, QR_SCAN_TIMEOUT, |file_id| async move {
+        download_and_decode_payloads(bot, &file_id).await
+    })
+    .await
+}
+
+async fn process_next_job_with<S, D, F>(
+    store: &S,
+    timeout: Duration,
+    decode: D,
+) -> Result<bool, &'static str>
+where
+    S: QrScanStore,
+    D: FnOnce(String) -> F,
+    F: Future<Output = Result<Vec<Vec<u8>>, QrDownloadError>>,
+{
+    let Some(job) = store.claim().await? else {
         return Ok(false);
     };
-
-    let processing = tokio::time::timeout(QR_SCAN_TIMEOUT, process_job(bot, state, &job)).await;
+    let processing = tokio::time::timeout(timeout, async {
+        let payloads = decode(job.file_id.clone())
+            .await
+            .map_err(QrDownloadError::worker_reason)?;
+        materialize_payloads(store, &job, &payloads).await
+    })
+    .await;
     match processing {
         Ok(Ok(Some(reference_count))) => {
             tracing::debug!(
@@ -549,9 +643,7 @@ async fn process_next_job(bot: &Bot, state: &AppState) -> Result<bool, &'static 
             );
         }
         Ok(Err(error_kind)) => {
-            finish_qr_scan_job(pool, &job, None, Some(error_kind))
-                .await
-                .map_err(|_| "finish_failed")?;
+            store.fail(&job, error_kind).await?;
             tracing::warn!(
                 job_id = job.id,
                 error_kind,
@@ -559,57 +651,47 @@ async fn process_next_job(bot: &Bot, state: &AppState) -> Result<bool, &'static 
             );
         }
         Err(_) => {
-            finish_qr_scan_job(pool, &job, None, Some("processing_timeout"))
-                .await
-                .map_err(|_| "finish_failed")?;
+            store.fail(&job, "processing_timeout").await?;
             tracing::warn!(job_id = job.id, "QR message evidence scan timed out");
         }
     }
     Ok(true)
 }
 
-async fn process_job(
-    bot: &Bot,
-    state: &AppState,
+async fn materialize_payloads(
+    store: &impl QrScanStore,
     job: &QrScanJob,
+    payloads: &[Vec<u8>],
 ) -> Result<Option<usize>, &'static str> {
-    let pool = state
-        .require_postgres_pool()
-        .map_err(|_| "qr_backend_unqualified")?;
-    let payloads = download_and_decode_payloads(bot, &job.file_id)
-        .await
-        .map_err(QrDownloadError::worker_reason)?;
-
-    let urls = qr_urls_from_payloads(&payloads);
-
-    let affiliated =
-        crate::features::url_relations::load_affiliated_peer_ids(pool, &state.config, job.chat_id)
-            .await
-            .map_err(|_| "affiliated_channels_lookup_failed")?;
-    // Resolve each distinct Telegram username once in one source snapshot.
-    // The classification algorithm and URL order are shared with native reads.
-    let relations = crate::features::url_relations::classify_qr_urls_with_aliases(
-        pool,
-        &urls,
-        job.chat_id,
-        &affiliated,
-    )
-    .await
-    .map_err(|_| "alias_resolution_failed")?;
+    let urls = qr_urls_from_payloads(payloads);
+    let relations = store.classify(job.chat_id, &urls).await?;
+    if relations.len() != urls.len() {
+        return Err("alias_resolution_failed");
+    }
     let classified_urls = urls
         .into_iter()
         .zip(relations)
         .map(|(target, relation)| QrUrlEvidence { relation, target })
         .collect::<Vec<_>>();
-    let materialized = replace_qr_evidence_for_job(
-        pool,
-        &state.config.community.instance.id,
-        job,
-        &classified_urls,
-    )
-    .await
-    .map_err(|_| "evidence_write_failed")?;
-    Ok(materialized)
+    store.complete(job, &classified_urls).await
+}
+
+#[cfg(test)]
+async fn process_job(
+    bot: &Bot,
+    state: &AppState,
+    job: &QrScanJob,
+) -> Result<Option<usize>, &'static str> {
+    let store = PgQrScanStore {
+        pool: state
+            .require_postgres_pool()
+            .map_err(|_| "qr_backend_unqualified")?,
+        config: &state.config,
+    };
+    let payloads = download_and_decode_payloads(bot, &job.file_id)
+        .await
+        .map_err(QrDownloadError::worker_reason)?;
+    materialize_payloads(&store, job, &payloads).await
 }
 
 async fn run_bounded_qr_decode(bytes: Vec<u8>) -> Result<Vec<Vec<u8>>, &'static str> {
@@ -733,6 +815,194 @@ mod tests {
         contains_link_like_text, format_qr_payload_report, is_stored_media_snapshot_current,
         qr_urls_from_payloads, run_bounded_qr_decode_with,
     };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ScanEvent {
+        Claim,
+        Classify(i64, Vec<String>),
+        Complete(i64, Vec<(String, super::QrUrlRelation)>),
+        Fail(i64, &'static str),
+    }
+
+    struct ScanFixture {
+        events: std::sync::Mutex<Vec<ScanEvent>>,
+        claim: Result<Option<super::QrScanJob>, &'static str>,
+        classify: Result<Vec<super::QrUrlRelation>, &'static str>,
+        complete: Result<Option<usize>, &'static str>,
+        fail: Result<(), &'static str>,
+    }
+
+    impl ScanFixture {
+        fn new() -> Self {
+            Self {
+                events: Default::default(),
+                claim: Ok(Some(super::QrScanJob {
+                    id: 21,
+                    chat_id: -1001,
+                    message_id: 3,
+                    file_id: "fixture".into(),
+                    file_unique_id: "unique".into(),
+                    attempts: 2,
+                    lease_generation: 4,
+                })),
+                classify: Ok(vec![super::QrUrlRelation::External]),
+                complete: Ok(Some(1)),
+                fail: Ok(()),
+            }
+        }
+
+        fn record(&self, event: ScanEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn events(&self) -> Vec<ScanEvent> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    impl super::QrScanStore for ScanFixture {
+        async fn claim(&self) -> Result<Option<super::QrScanJob>, &'static str> {
+            self.record(ScanEvent::Claim);
+            self.claim.clone()
+        }
+
+        async fn classify(
+            &self,
+            chat_id: i64,
+            urls: &[String],
+        ) -> Result<Vec<super::QrUrlRelation>, &'static str> {
+            self.record(ScanEvent::Classify(chat_id, urls.to_vec()));
+            self.classify.clone()
+        }
+
+        async fn complete(
+            &self,
+            job: &super::QrScanJob,
+            urls: &[super::QrUrlEvidence],
+        ) -> Result<Option<usize>, &'static str> {
+            assert_eq!(job.lease_generation, 4);
+            self.record(ScanEvent::Complete(
+                job.id,
+                urls.iter()
+                    .map(|u| (u.target.clone(), u.relation))
+                    .collect(),
+            ));
+            self.complete
+        }
+
+        async fn fail(
+            &self,
+            job: &super::QrScanJob,
+            reason: &'static str,
+        ) -> Result<(), &'static str> {
+            assert_eq!(job.lease_generation, 4);
+            self.record(ScanEvent::Fail(job.id, reason));
+            self.fail
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn qr_common_lifecycle_preserves_terminal_and_failure_contract() {
+        use super::{QrDownloadError, QrUrlRelation, process_next_job_with};
+        const URL: &str = "https://example.org/a";
+        let decode = |file_id: String| async move {
+            assert_eq!(file_id, "fixture");
+            Ok(vec![URL.as_bytes().to_vec()])
+        };
+        let deadline = Duration::from_secs(3);
+        for completion in [Ok(Some(1)), Ok(None), Err("evidence_write_failed")] {
+            let mut store = ScanFixture::new();
+            store.complete = completion;
+            assert_eq!(
+                process_next_job_with(&store, deadline, decode).await,
+                Ok(true)
+            );
+            let mut expected = vec![
+                ScanEvent::Claim,
+                ScanEvent::Classify(-1001, vec![URL.to_owned()]),
+                ScanEvent::Complete(21, vec![(URL.to_owned(), QrUrlRelation::External)]),
+            ];
+            if let Err(reason) = completion {
+                expected.push(ScanEvent::Fail(21, reason));
+            }
+            assert_eq!(store.events(), expected);
+        }
+        for relations in [
+            Ok(vec![]),
+            Ok(vec![QrUrlRelation::External, QrUrlRelation::Unresolved]),
+            Err("affiliated_channels_lookup_failed"),
+            Err("alias_resolution_failed"),
+        ] {
+            let mut store = ScanFixture::new();
+            let reason = relations
+                .as_ref()
+                .err()
+                .copied()
+                .unwrap_or("alias_resolution_failed");
+            store.classify = relations;
+            assert_eq!(
+                process_next_job_with(&store, deadline, decode).await,
+                Ok(true)
+            );
+            assert_eq!(
+                store.events(),
+                vec![
+                    ScanEvent::Claim,
+                    ScanEvent::Classify(-1001, vec![URL.to_owned()]),
+                    ScanEvent::Fail(21, reason),
+                ]
+            );
+        }
+        for error in [
+            QrDownloadError::TelegramApi,
+            QrDownloadError::Download,
+            QrDownloadError::FileTooLarge,
+            QrDownloadError::DecoderJoin,
+            QrDownloadError::Decode,
+        ] {
+            let store = ScanFixture::new();
+            assert_eq!(
+                process_next_job_with(&store, deadline, |_| async { Err(error) }).await,
+                Ok(true)
+            );
+            assert_eq!(
+                store.events(),
+                vec![ScanEvent::Claim, ScanEvent::Fail(21, error.worker_reason())]
+            );
+        }
+        let store = ScanFixture::new();
+        assert_eq!(
+            process_next_job_with(&store, deadline, |_| std::future::pending()).await,
+            Ok(true)
+        );
+        assert_eq!(
+            store.events(),
+            vec![ScanEvent::Claim, ScanEvent::Fail(21, "processing_timeout")]
+        );
+        let mut store = ScanFixture::new();
+        store.fail = Err("finish_failed");
+        assert_eq!(
+            process_next_job_with(&store, deadline, |_| std::future::pending()).await,
+            Err("finish_failed")
+        );
+        assert_eq!(
+            store.events(),
+            vec![ScanEvent::Claim, ScanEvent::Fail(21, "processing_timeout")]
+        );
+        for claim in [Ok(None), Err("claim_failed")] {
+            let mut store = ScanFixture::new();
+            let expected = claim.as_ref().map(|_| false).map_err(|e| *e);
+            store.claim = claim;
+            assert_eq!(
+                process_next_job_with(&store, deadline, |_| async {
+                    panic!("no decode without a job")
+                })
+                .await,
+                expected
+            );
+            assert_eq!(store.events(), vec![ScanEvent::Claim]);
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires a disposable migrated PostgreSQL database"]

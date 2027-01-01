@@ -618,6 +618,7 @@ jobs:
             features::sticker_embeddings::native::tests::native_sticker_runs_shared_periodic_worker \
             app::worker_plan::tests::disabled_optional_lanes_do_not_require_worker_stores \
             app::worker_plan::tests::ordinary_plan_stable_order_and_feature_gates \
+            features::qr_url::tests::qr_common_lifecycle_preserves_terminal_and_failure_contract \
             db::telegram::linked_refresh_native::linked_refresh_shared_native_worker_scope_and_responses \
             features::url_relations::tests::qr_batch_classification_native_exact_order_and_freshness \
             features::sticker_embeddings::native::tests::native_sticker_processed_then_idle_and_bounded_shutdown \
