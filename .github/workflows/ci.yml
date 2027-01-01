@@ -210,6 +210,11 @@ jobs:
       - name: Check Ask with public MCP without auto-comment
         run: cargo check --locked --no-default-features --features ask,public-mcp
 
+      - name: Check Ask without public MCP transports
+        run: |
+          cargo check --locked --no-default-features --features ask --lib
+          cargo check --locked --no-default-features --features ask,turso-ops --lib
+
       - name: Check moderation without manual command feature
         run: cargo check --locked --no-default-features --features moderation --lib
 
@@ -701,6 +706,7 @@ jobs:
           done
           run_case ask_memory_fixture TEST_ASK_MEMORY_DATABASE_URL features::ask::conversation_memory::embedded::tests::postgres_turso_memory_differential
           run_case ask_memory_fixture TEST_ASK_MEMORY_DATABASE_URL features::ask::conversation_memory::embedded::tests::postgres_turso_owner_expiry_exact_utc_boundary
+          run_case ask_memory_fixture TEST_ASK_MEMORY_DATABASE_URL features::ask::conversation_memory::embedded::tests::postgres_turso_owner_expiry_dst_boundary
           run_case ask_gateway_fixture TEST_ASK_GATEWAY_DATABASE_URL features::ask::gateway::embedded::tests::postgres_gateway_fencing_oracle
           run_case ask_notes_fixture TEST_ASK_NOTES_DATABASE_URL features::ask::notes::embedded::tests::postgres_notes_write_and_page_oracle
           run_case ask_audit_fixture TEST_ASK_AUDIT_DATABASE_URL features::ask::repo::embedded::tests::postgres_ask_audit_lifecycle_oracle

@@ -240,6 +240,7 @@ pub async fn build_chat_mcp_server(config: RmcpStdioConfig) -> anyhow::Result<Ch
 
 /// Staging sidecar: same verified read model, but requires the intended database
 /// and a genuine restricted login on every connection. It has no provider tools.
+#[cfg(feature = "public-mcp")]
 pub(crate) async fn build_staging_sidecar(
     database_url: String,
     manifest_path: String,

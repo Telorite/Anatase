@@ -258,10 +258,9 @@ async fn require_timestamps(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-// The caller owns an isolated per-instance fixture and its immediate
-// transaction. This is not a scoped conversation API, or full-owner admission.
-// PostgreSQL's seven-day interval matches this UTC clock only in UTC sessions.
-#[cfg(test)]
+// The caller supplies the already selected per-instance database and
+// holds its immediate transaction. This is retention only; not a scoped
+// conversation API or native runtime admission.
 async fn purge_owner_expired_in_transaction(
     conn: &turso::transaction::Transaction<'_>,
     value: DateTime<Utc>,
@@ -283,6 +282,67 @@ async fn purge_owner_expired_in_transaction(
         )
         .await?;
     Ok(turns.saturating_add(epochs))
+}
+
+/// Retention service for the already selected per-instance native database.
+/// This is intentionally separate from conversation-scoped access. Creating
+/// it validates schema and timestamps without reading conversation content
+/// or deleting records; the startup owner must still qualify the database.
+#[allow(dead_code)] // Not registered by ordinary startup yet.
+pub(crate) struct NativeMemoryRetention {
+    db: turso::Database,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+}
+
+#[allow(dead_code)] // Explicit bound database only; never opens an arbitrary path.
+impl NativeMemoryRetention {
+    pub(crate) async fn from_database(
+        db: turso::Database,
+        clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let retention = Self {
+            db,
+            clock: Arc::new(clock),
+        };
+        let mut conn = retention.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        require_layout(&tx).await?;
+        require_timestamps(&tx).await?;
+        tx.rollback().await?;
+        Ok(retention)
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let conn = self.db.connect()?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    pub(crate) async fn purge(&self) -> Result<u64> {
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        // Obtain the clock only after owning the write transaction.
+        let deleted = purge_owner_expired_in_transaction(&tx, (self.clock)()).await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+}
+
+/// Same hourly schedule, health identity and graceful drain as PG. The
+/// caller must bind the full native runtime independently before registration.
+#[allow(dead_code)]
+pub(crate) fn spawn_native_memory_expiry_worker(
+    supervisor: &mut crate::features::jobs::worker::WorkerSupervisor,
+    retention: Arc<NativeMemoryRetention>,
+) {
+    super::spawn_memory_expiry_worker_with(supervisor, move || {
+        let retention = retention.clone();
+        async move { retention.purge().await }
+    });
 }
 
 async fn epoch(conn: &Connection, s: &ConversationScope) -> Result<i64> {
@@ -464,30 +524,24 @@ mod tests {
         seed_expiry(&conn, now).await?;
         let before = expiry_bags(&conn).await?;
         let expected = (before.0[2..].to_vec(), before.1[1..].to_vec());
+        let retention =
+            Arc::new(NativeMemoryRetention::from_database(owner.clone(), move || now).await?);
+        assert_eq!(expiry_bags(&conn).await?, before, "binding must not purge");
         let mut supervisor = crate::features::jobs::worker::WorkerSupervisor::new();
-        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
-        super::super::spawn_memory_expiry_worker_with(&mut supervisor, move || {
-            let owner = owner.clone();
-            let seen_tx = seen_tx.clone();
-            async move {
-                let mut conn = owner.connect()?;
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .await?;
-                let deleted = purge_owner_expired_in_transaction(&tx, now).await?;
-                tx.commit().await?;
-                seen_tx.send(deleted).context("fixture receiver closed")?;
-                Ok(deleted)
+        spawn_native_memory_expiry_worker(&mut supervisor, retention.clone());
+        let result = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if expiry_bags(&conn).await? == expected {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        });
-        let result = tokio::time::timeout(Duration::from_secs(15), seen_rx.recv()).await;
+        })
+        .await;
         supervisor.shutdown_and_drain().await;
-        assert_eq!(result?, Some(3));
+        result??;
         assert_eq!(expiry_bags(&conn).await?, expected);
-        assert!(
-            seen_rx.recv().await.is_none(),
-            "expiry worker retained after drain"
-        );
+        assert_eq!(retention.purge().await?, 0, "repeat is idempotent");
         Ok(())
     }
 
@@ -657,6 +711,10 @@ mod tests {
         pg.rollback().await?;
         tx.rollback().await?;
         assert_eq!(expiry_bags(&conn).await?, before);
+        let retention = NativeMemoryRetention::from_database(owner, move || now).await?;
+        assert_eq!(retention.purge().await?, 3);
+        assert_eq!(expiry_bags(&conn).await?, expected);
+        assert_eq!(retention.purge().await?, 0);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM ask_conversation_memory")
                 .fetch_one(&pool)
@@ -669,6 +727,92 @@ mod tests {
                 .await?,
             0
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh disposable loopback PostgreSQL ask_memory_fixture"]
+    async fn postgres_turso_owner_expiry_dst_boundary() -> Result<()> {
+        let dsn = std::env::var("TEST_ASK_MEMORY_DATABASE_URL")
+            .context("missing isolated fixture DSN")?;
+        let parsed = url::Url::parse(&dsn)?;
+        ensure!(
+            parsed.host_str() == Some("127.0.0.1") && parsed.path() == "/ask_memory_fixture",
+            "not an isolated memory fixture"
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&dsn)
+            .await?;
+        ensure!(
+            sqlx::query_scalar::<_, String>("SELECT current_database()")
+                .fetch_one(&pool)
+                .await?
+                == "ask_memory_fixture",
+            "wrong fixture database"
+        );
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261108120000_ask_conversation_memory.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        // Cross a real DST discontinuity using the same fixed-clock PG
+        // deletion kernel as production. The old calendar-day predicate
+        // must not be silently accepted by this oracle.
+        let now = DateTime::parse_from_rfc3339("2026-03-30T12:00:00.123456Z")?.with_timezone(&Utc);
+        let mut pg = pool.begin().await?;
+        sqlx::query("SET LOCAL TIME ZONE 'Europe/Berlin'")
+            .execute(&mut *pg)
+            .await?;
+        let old_cutoff =
+            sqlx::query_scalar::<_, DateTime<Utc>>("SELECT $1::timestamptz - interval '7 days'")
+                .bind(now)
+                .fetch_one(&mut *pg)
+                .await?;
+        assert_eq!(
+            old_cutoff - expiry_cutoff(now)?,
+            chrono::TimeDelta::hours(1)
+        );
+        let temp = tempfile::tempdir()?;
+        let owner = db(&temp.path().join("expiry-dst.db")).await?;
+        let conn = owner.connect()?;
+        seed_expiry(&conn, now).await?;
+        let before = expiry_bags(&conn).await?;
+        for (i, s) in expiry_scopes().iter().enumerate() {
+            let (expires, updated) = expiry_times(now, i)?;
+            sqlx::query("INSERT INTO ask_conversation_memory(instance_id,profile_key,chat_id,thread_root_message_id,participant_user_id,command_message_id,reply_to_message_id,user_text,assistant_text,source_message_ids,source_urls,created_at,expires_at) VALUES($1,$2,$3,$4,$5,11,42,'fixture request','fixture answer','[11,13]'::jsonb,'[]'::jsonb,$6,$7)")
+                .bind(&s.instance_id).bind(&s.profile_key).bind(s.chat_id).bind(s.thread_root_message_id).bind(s.participant_user_id).bind(now-Days::new(1)).bind(expires).execute(&mut *pg).await?;
+            sqlx::query("INSERT INTO ask_conversation_memory_epochs(instance_id,profile_key,chat_id,thread_root_message_id,participant_user_id,epoch,updated_at) VALUES($1,$2,$3,$4,$5,7,$6)")
+                .bind(&s.instance_id).bind(&s.profile_key).bind(s.chat_id).bind(s.thread_root_message_id).bind(s.participant_user_id).bind(updated).execute(&mut *pg).await?;
+        }
+        let retention = NativeMemoryRetention::from_database(owner, move || now).await?;
+        assert_eq!(
+            super::super::purge_expired_at_in_transaction(&mut pg, now).await?,
+            3
+        );
+        assert_eq!(retention.purge().await?, 3);
+        assert_eq!(
+            expiry_bags(&conn).await?,
+            (before.0[2..].to_vec(), before.1[1..].to_vec())
+        );
+        let turns = sqlx::query_scalar::<_, String>(
+            "SELECT instance_id FROM ask_conversation_memory ORDER BY instance_id",
+        )
+        .fetch_all(&mut *pg)
+        .await?;
+        let epochs = sqlx::query_scalar::<_, String>(
+            "SELECT instance_id FROM ask_conversation_memory_epochs ORDER BY instance_id",
+        )
+        .fetch_all(&mut *pg)
+        .await?;
+        assert_eq!(turns, ["fixture-instance-2"]);
+        assert_eq!(epochs, ["fixture-instance-1", "fixture-instance-2"]);
+        assert_eq!(
+            super::super::purge_expired_at_in_transaction(&mut pg, now).await?,
+            0
+        );
+        assert_eq!(retention.purge().await?, 0);
+        pg.rollback().await?;
         Ok(())
     }
 

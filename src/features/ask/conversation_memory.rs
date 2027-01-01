@@ -296,16 +296,28 @@ pub async fn purge_expired(pool: &PgPool) -> anyhow::Result<u64> {
 async fn purge_expired_in_transaction(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> anyhow::Result<u64> {
-    let expired_turns =
-        sqlx::query("delete from ask_conversation_memory where expires_at <= now()")
-            .execute(&mut **transaction)
-            .await?
-            .rows_affected();
+    let now = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("select now()")
+        .fetch_one(&mut **transaction)
+        .await?;
+    purge_expired_at_in_transaction(transaction, now).await
+}
+
+async fn purge_expired_at_in_transaction(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<u64> {
+    let expired_turns = sqlx::query("delete from ask_conversation_memory where expires_at <= $1")
+        .bind(now)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
     // Agent runs have a much shorter hard deadline; a week-old epoch cannot
     // belong to a live request and can be discarded to bound tombstone growth.
+    // Use elapsed hours, not timezone-dependent calendar days, to match the UTC native cutoff.
     let expired_epochs = sqlx::query(
-        "delete from ask_conversation_memory_epochs where updated_at < now() - interval '7 days'",
+        "delete from ask_conversation_memory_epochs where updated_at < $1::timestamptz - interval '168 hours'",
     )
+    .bind(now)
     .execute(&mut **transaction)
     .await?
     .rows_affected();
