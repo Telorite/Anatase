@@ -475,14 +475,14 @@ pub async fn process_next_embedding_batch(pool: &PgPool, config: &Config) -> any
 #[derive(Clone, Copy)]
 enum EmbeddingStore<'a> {
     Postgres(&'a PgPool),
-    #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+    #[cfg(feature = "turso-ops")]
     Native(&'a crate::db::telegram::TursoArchiveRepository),
 }
 impl EmbeddingStore<'_> {
     async fn claim(self, batch: usize) -> anyhow::Result<Vec<EmbeddingJob>> {
         match self {
             Self::Postgres(pool) => claim_embedding_jobs(pool, batch).await,
-            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.claim_gemma2_jobs(batch).await,
         }
     }
@@ -494,14 +494,14 @@ impl EmbeddingStore<'_> {
     ) -> anyhow::Result<CasResult> {
         match self {
             Self::Postgres(pool) => mark_embedding_ready(pool, job, embedding, model).await,
-            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.mark_gemma2_ready(job, embedding, model).await,
         }
     }
     async fn failed(self, job: &EmbeddingJob, error_kind: &str) -> anyhow::Result<CasResult> {
         match self {
             Self::Postgres(pool) => mark_embedding_failed(pool, job, error_kind).await,
-            #[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.mark_gemma2_failed(job, error_kind).await,
         }
     }
@@ -867,17 +867,13 @@ pub(crate) async fn process_next_selected_embedding_batch(
     process_next_embedding_batch(state.require_postgres_pool()?, &state.config).await
 }
 
-/// Existing public PG worker entry retained unchanged. A staged combined
-/// owner is selected separately by the crate-private dispatcher seam.
-pub fn spawn_embedding_worker(
-    supervisor: &mut WorkerSupervisor,
-    pool: sqlx::PgPool,
-    config: std::sync::Arc<crate::config::Config>,
-) {
-    if !config.chat_retrieval_embeddings_enabled {
-        return;
-    }
-    let poll = config.chat_retrieval_embedding_poll_sec;
+/// The one common scheduling/drain loop for the PG document worker and
+/// qualified native document components. Repository selection stays outside.
+fn spawn_document_poll<F, Fut>(supervisor: &mut WorkerSupervisor, poll: u64, mut next: F)
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<bool>> + Send + 'static,
+{
     supervisor.spawn(
         WorkerId::ChatRetrievalEmbedding,
         move |shutdown| async move {
@@ -887,17 +883,66 @@ pub fn spawn_embedding_worker(
                     WorkerPollPolicy::new(poll, poll),
                 ),
                 shutdown,
-                || async {
-                    match process_next_embedding_batch(&pool, &config).await {
-                        Ok(true) => PollOutcome::Processed,
-                        Ok(false) => PollOutcome::Idle,
-                        Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                move || {
+                    let work = next();
+                    async move {
+                        match work.await {
+                            Ok(true) => PollOutcome::Processed,
+                            Ok(false) => PollOutcome::Idle,
+                            Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                        }
                     }
                 },
             )
             .await;
         },
     );
+}
+
+pub fn spawn_embedding_worker(
+    supervisor: &mut WorkerSupervisor,
+    pool: sqlx::PgPool,
+    config: std::sync::Arc<Config>,
+) {
+    if !config.chat_retrieval_embeddings_enabled {
+        return;
+    }
+    let poll = config.chat_retrieval_embedding_poll_sec;
+    spawn_document_poll(supervisor, poll, move || {
+        let pool = pool.clone();
+        let config = config.clone();
+        async move { process_next_embedding_batch(&pool, &config).await }
+    });
+}
+
+/// Bind only an already selected independent archive component to its local
+/// document encoder. Does not select a runtime backend or a current owner.
+/// The provider URL remains explicit credential-free loopback, and every
+/// claim uses the existing exact schema and source-generation checks.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered by app until native owner qualification.
+pub(crate) fn spawn_native_document_worker(
+    supervisor: &mut WorkerSupervisor,
+    repo: std::sync::Arc<crate::db::telegram::TursoArchiveRepository>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    let chat_id = config.discussion_chat_id;
+    repo.require_ordinary_gemma2_scope(chat_id)?;
+    let profile = std::sync::Arc::new(native_stage::NativeEmbeddingProfile::new_ordinary(
+        &config, chat_id,
+    )?);
+    let poll = config.chat_retrieval_embedding_poll_sec;
+    spawn_document_poll(supervisor, poll, move || {
+        let repo = repo.clone();
+        let profile = profile.clone();
+        let config = config.clone();
+        async move {
+            repo.require_ordinary_gemma2_scope(chat_id)?;
+            let client = profile.client(&config, chat_id)?;
+            process_embedding_batch(EmbeddingStore::Native(&repo), &config, Some(client)).await
+        }
+    });
+    Ok(())
 }
 
 pub(crate) fn spawn_selected_embedding_worker(
@@ -929,33 +974,17 @@ pub(crate) fn spawn_selected_embedding_worker(
             &state.config,
         )?;
         let poll = state.config.chat_retrieval_embedding_poll_sec;
-        supervisor.spawn(
-            WorkerId::ChatRetrievalEmbedding,
-            move |shutdown| async move {
-                run_poll_worker(
-                    WorkerSpec::new(
-                        WorkerId::ChatRetrievalEmbedding,
-                        WorkerPollPolicy::new(poll, poll),
-                    ),
-                    shutdown,
-                    || async {
-                        match process_next_selected_embedding_batch(&state).await {
-                            Ok(true) => PollOutcome::Processed,
-                            Ok(false) => PollOutcome::Idle,
-                            Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                        }
-                    },
-                )
-                .await;
-            },
-        );
+        spawn_document_poll(supervisor, poll, move || {
+            let state = state.clone();
+            async move { process_next_selected_embedding_batch(&state).await }
+        });
         Ok(())
     }
     #[cfg(not(all(test, feature = "turso-ops", feature = "search-turso")))]
     anyhow::bail!("native embedding worker not qualified")
 }
 
-#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+#[cfg(feature = "turso-ops")]
 #[path = "chat_retrieval/native_stage.rs"]
 pub(crate) mod native_stage;
 

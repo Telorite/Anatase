@@ -632,6 +632,7 @@ jobs:
             features::stats::turso::tests::native_topword_batched_metadata_matches_reference_and_validates_losers \
             db::telegram::linked_refresh_native::linked_refresh_shared_native_worker_scope_and_responses \
             db::telegram::archive_row::embedded::tests::native_profile_freshness_scoped_matrix \
+            db::telegram::archive_row::embedded::tests::gemma_worker_lifecycle::ordinary_native_document_worker_uses_common_loop \
             features::user_profiles::service::tests::ordinary_profile_fetch_requires_matching_private_identity \
             features::jobs::worker::tests::terminal_signal_prevents_all_periodic_workers_starting \
             features::user_profiles::enrichment::tests::terminal_profile_queue_closes_intake_before_draining \
@@ -685,6 +686,7 @@ jobs:
             derived_worker_lifecycle::staged_native_shadow_atomic_observation_owner_pg_differential \
             derived_worker_lifecycle::staged_native_shadow_mutable_observation_owner_pg_differential \
             gemma_worker_lifecycle::native_gemma2_generation_worker_actual_pg_lifecycle_differential \
+            gemma_worker_lifecycle::ordinary_document_worker_actual_pg_native_differential \
             gemma_worker_lifecycle::native_gemma2_qr_shadow_one_owner_actual_pg_differential; do
             run_case archive_mock_fixture TEST_DATABASE_URL "$prefix::$suffix"
           done

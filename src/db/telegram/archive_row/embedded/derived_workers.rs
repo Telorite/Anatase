@@ -843,6 +843,22 @@ impl TursoArchiveRepository {
         Ok(())
     }
 
+    /// Ordinary document component may accept only the already supplied
+    /// independent archive repository, never a selected revision/owner.
+    /// Existing layout and generation checks remain mandatory on every claim.
+    pub(crate) fn require_ordinary_gemma2_scope(&self, chat_id: i64) -> anyhow::Result<()> {
+        ensure!(
+            self.chat_id == chat_id && self.personal_words.is_none(),
+            "native document repository scope or owner mismatch"
+        );
+        #[cfg(feature = "search-turso")]
+        ensure!(
+            self.search_revision.is_none(),
+            "selected revision requires its original document worker gate"
+        );
+        self.require_gemma2_worker()
+    }
+
     pub(crate) async fn claim_gemma2_jobs(
         &self,
         batch_size: usize,

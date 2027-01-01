@@ -1,5 +1,6 @@
-//! Explicit test-only Cursed Gemma2 document worker profile. No real model
-//! connection or native process bootstrap is selected by this admission.
+//! Strict loopback document-worker transport configuration. The selected
+//! native stage retains its separate qualification; this module does not
+//! authorize application startup, an archive owner, or a provider endpoint.
 use crate::{
     config::Config,
     features::memory::embedding::{
@@ -17,33 +18,54 @@ struct Pin {
     poll: u64,
 }
 
-/// The exact provider wire is reused, but the staged client cannot follow
-/// redirects or environment proxy settings. No credentials in this profile.
+#[derive(Clone, Copy)]
+enum Mode {
+    Ordinary,
+    #[cfg(all(test, feature = "search-turso"))]
+    Selected {
+        cursed_rag: bool,
+    },
+}
+
+/// Shared exact wire, no redirect, environment proxy or credentials.
 pub(crate) struct NativeEmbeddingProfile {
     chat_id: i64,
-    cursed_rag: bool,
+    mode: Mode,
     pin: Pin,
     client: reqwest::Client,
 }
 impl NativeEmbeddingProfile {
-    fn pin(config: &Config, chat_id: i64, cursed_rag: bool) -> anyhow::Result<Pin> {
+    fn pin(config: &Config, chat_id: i64, mode: Mode) -> anyhow::Result<Pin> {
         ensure!(
             config.chat_retrieval_embeddings_enabled
                 && config.managed_chat_ids().count() == 1
                 && config.chat_allows(chat_id, |c| c.ingest),
             "native Gemma2 worker needs exactly one configured ingest scope"
         );
-        ensure!(
-            config.chat_retrieval_shadow_enabled == cursed_rag
-                && config.chat_retrieval_evidence_enabled == cursed_rag
-                && config.rag_enabled == cursed_rag
-                && !config.avatar_embeddings_enabled
-                && (!cursed_rag
-                    || (!config.community.first_comment.enabled
-                        && !config.ask_enabled
-                        && !config.community.ask.enabled)),
-            "native Gemma2 document stage does not qualify shadow/evidence/RAG/avatar models"
-        );
+        match mode {
+            Mode::Ordinary => {
+                // Other configured feature lanes are not admitted by this
+                // local component. The archive is bound separately below.
+                ensure!(
+                    config.discussion_chat_id == chat_id,
+                    "native document worker discussion scope mismatch"
+                );
+            }
+            #[cfg(all(test, feature = "search-turso"))]
+            Mode::Selected { cursed_rag } => {
+                ensure!(
+                    config.chat_retrieval_shadow_enabled == cursed_rag
+                        && config.chat_retrieval_evidence_enabled == cursed_rag
+                        && config.rag_enabled == cursed_rag
+                        && !config.avatar_embeddings_enabled
+                        && (!cursed_rag
+                            || (!config.community.first_comment.enabled
+                                && !config.ask_enabled
+                                && !config.community.ask.enabled)),
+                    "native Gemma2 document stage does not qualify shadow/evidence/RAG/avatar models"
+                );
+            }
+        }
         ensure!(
             config.chat_retrieval_embedding_model == EMBEDDINGGEMMA2_MODEL_ID
                 && config.chat_retrieval_embedding_document_prefix
@@ -75,15 +97,25 @@ impl NativeEmbeddingProfile {
             poll: config.chat_retrieval_embedding_poll_sec,
         })
     }
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) fn new(config: &Config, chat_id: i64) -> anyhow::Result<Self> {
         Self::new_selected(config, chat_id, false)
     }
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) fn new_selected(
         config: &Config,
         chat_id: i64,
         cursed_rag: bool,
     ) -> anyhow::Result<Self> {
-        let pin = Self::pin(config, chat_id, cursed_rag)?;
+        Self::new_mode(config, chat_id, Mode::Selected { cursed_rag })
+    }
+
+    pub(super) fn new_ordinary(config: &Config, chat_id: i64) -> anyhow::Result<Self> {
+        Self::new_mode(config, chat_id, Mode::Ordinary)
+    }
+
+    fn new_mode(config: &Config, chat_id: i64, mode: Mode) -> anyhow::Result<Self> {
+        let pin = Self::pin(config, chat_id, mode)?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -91,14 +123,14 @@ impl NativeEmbeddingProfile {
             .build()?;
         Ok(Self {
             chat_id,
-            cursed_rag,
+            mode,
             pin,
             client,
         })
     }
     pub(crate) fn client(&self, config: &Config, chat_id: i64) -> anyhow::Result<&reqwest::Client> {
         ensure!(
-            chat_id == self.chat_id && Self::pin(config, chat_id, self.cursed_rag)? == self.pin,
+            chat_id == self.chat_id && Self::pin(config, chat_id, self.mode)? == self.pin,
             "native Gemma2 owner/profile changed"
         );
         Ok(&self.client)

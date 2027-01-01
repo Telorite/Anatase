@@ -142,6 +142,167 @@ async fn compare_in_chat(
     (native_clock, native)
 }
 
+async fn exercise_common_document_workers(pool: Option<&PgPool>) {
+    use crate::features::{
+        chat_retrieval::{spawn_embedding_worker, spawn_native_document_worker},
+        jobs::worker::{WorkerId, WorkerSupervisor},
+        memory::embedding::{EMBEDDINGGEMMA2_MODEL_ID, EMBEDDINGGEMMA2_RAG_DOCUMENT_PREFIX},
+    };
+    use axum::{Json as AxumJson, Router, routing::post};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("common-document-worker.db");
+    prepare_v2(&path).await;
+    let repo = Arc::new(open_v2(&path).await);
+    let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let observed = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/embed",
+        post(move |AxumJson(body): AxumJson<Json>| {
+            let observed = observed.clone();
+            async move {
+                assert_eq!(body["truncate"], true);
+                let inputs: Vec<String> = serde_json::from_value(body["inputs"].clone()).unwrap();
+                let n = inputs.len();
+                observed.lock().unwrap().push(inputs);
+                AxumJson(json!(vec![vec![0.125_f32; 512]; n]))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = fixture_config();
+    cfg.new_user_audit_enabled = false;
+    cfg.discussion_chat_id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().ingest = true;
+    cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+    cfg.chat_retrieval_embeddings_enabled = true;
+    cfg.chat_retrieval_embedding_batch_size = 1;
+    cfg.chat_retrieval_embedding_poll_sec = 1;
+    cfg.chat_retrieval_embedding_timeout_sec = 3;
+    cfg.chat_retrieval_embedding_url = format!("http://{addr}");
+    let mut native_workers = WorkerSupervisor::new();
+    for invalid in 0..5 {
+        let mut bad = cfg.clone();
+        match invalid {
+            0 => bad.chat_retrieval_embeddings_enabled = false,
+            1 => bad.discussion_chat_id = CHAT - 1,
+            2 => bad.chat_retrieval_embedding_model = "different-model".into(),
+            3 => bad.chat_retrieval_embedding_document_prefix = "other-prefix".into(),
+            _ => bad.chat_retrieval_embedding_url = "http://192.0.2.1:1234".into(),
+        }
+        assert!(
+            spawn_native_document_worker(&mut native_workers, repo.clone(), Arc::new(bad)).is_err()
+        );
+        assert_eq!(
+            native_workers.registered_count(WorkerId::ChatRetrievalEmbedding),
+            0
+        );
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    let msg = fixture(801, None, Some("synthetic document worker"));
+    if let Some(pg) = pool {
+        sqlx::query("UPDATE telegram_gemma2_claim_clock SET generation=$1 WHERE singleton=1")
+            .bind(FLOOR)
+            .execute(pg)
+            .await
+            .unwrap();
+        both(pg, &repo, &msg, &cfg).await;
+    } else {
+        repo.persist_incoming(&msg, &cfg, None).await.unwrap();
+    }
+    let cfg = Arc::new(cfg);
+    spawn_native_document_worker(&mut native_workers, repo.clone(), cfg.clone()).unwrap();
+    assert_eq!(
+        native_workers.registered_count(WorkerId::ChatRetrievalEmbedding),
+        1
+    );
+    let mut pg_workers = WorkerSupervisor::new();
+    if let Some(pg) = pool {
+        spawn_embedding_worker(&mut pg_workers, pg.clone(), cfg.clone());
+        assert_eq!(
+            pg_workers.registered_count(WorkerId::ChatRetrievalEmbedding),
+            1
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let conn = repo.connect().unwrap();
+            let mut rows = conn.query("SELECT status FROM telegram_message_embeddings_gemma2 WHERE chat_id=? AND message_id=801", (CHAT,)).await.unwrap();
+            let state = rows.next().await.unwrap().unwrap().get::<String>(0).unwrap();
+            let pg_ready = if let Some(pg) = pool {
+                sqlx::query_scalar::<_, String>("SELECT status FROM telegram_message_embeddings_gemma2 WHERE chat_id=$1 AND message_id=801").bind(CHAT).fetch_one(pg).await.unwrap() == "ready"
+            } else { true };
+            if state == "ready" && pg_ready { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("both ordinary workers must finalize the synthetic document");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        native_workers.shutdown_and_drain().await;
+        pg_workers.shutdown_and_drain().await;
+    })
+    .await
+    .expect("document workers must drain promptly");
+    let conn = repo.connect().unwrap();
+    let mut rows = conn.query("SELECT status,attempts,claim_generation,embedding,embedding_model FROM telegram_message_embeddings_gemma2 WHERE chat_id=? AND message_id=801", (CHAT,)).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "ready");
+    assert_eq!(row.get::<i64>(1).unwrap(), 1);
+    assert_eq!(row.get::<i64>(2).unwrap(), FLOOR + 1);
+    let embedding: Vec<f32> = serde_json::from_str(&row.get::<String>(3).unwrap()).unwrap();
+    assert_eq!(embedding, vec![0.125_f32; 512]);
+    assert_eq!(row.get::<String>(4).unwrap(), EMBEDDINGGEMMA2_MODEL_ID);
+    drop(rows);
+    if let Some(pg) = pool {
+        assert_eq!(compare(pg, &repo).await.0, FLOOR + 1);
+    }
+    let expected = vec![format!(
+        "{EMBEDDINGGEMMA2_RAG_DOCUMENT_PREFIX}synthetic document worker"
+    )];
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![expected; if pool.is_some() { 2 } else { 1 }]
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn ordinary_native_document_worker_uses_common_loop() {
+    exercise_common_document_workers(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+async fn ordinary_document_worker_actual_pg_native_differential() {
+    let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = dsn.parse().unwrap();
+    assert_eq!(url.scheme(), "postgres");
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    assert!(url.query().is_none() && url.fragment().is_none() && url.port().is_some());
+    let pool = PgPool::connect(&dsn).await.unwrap();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version / 10000, 16);
+    let empty: bool =
+        sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(empty, "fixture must be empty");
+    crate::db::migrate(&pool).await.unwrap();
+    exercise_common_document_workers(Some(&pool)).await;
+    pool.close().await;
+}
+
 /// Authored local queue shape only: not an imported receipt, revision
 /// activation, runtime startup, provider or real-corpus qualification.
 #[tokio::test]
