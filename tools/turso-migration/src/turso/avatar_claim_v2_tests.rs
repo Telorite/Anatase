@@ -10,6 +10,7 @@ use crate::{
     },
     pg::row_from_json_object,
 };
+use anyhow::ensure;
 use serde_json::{json, Value as Json};
 use sqlx::{Connection as _, PgConnection};
 
@@ -470,5 +471,328 @@ async fn avatar_claim_v2_actual_pg_additive_catalogue() -> Result<()> {
         crate::pg::discover_schema(&mut pg, "public", &names).await?,
         old
     );
+    Ok(())
+}
+
+/// Separate exact disposable V2 database. This test exercises the existing
+/// bounded data-only insert/update writer against a fully typed after-image,
+/// and exactly one independently authored leaf deletion. It creates no V2
+/// origin/authority type and never admits an operator or production target.
+#[tokio::test]
+#[ignore = "requires dedicated local PG16 avatar_schema_v2_reverse_fixture provisioned at exact RulesV1"]
+async fn avatar_claim_v2_actual_pg_reverse_roundtrip() -> Result<()> {
+    use super::reverse_data::{native_floors, reverse_plan::plan_rows, Floors, Row};
+    use super::reverse_rehearsal::{apply, pg_floors, read_native, read_pg};
+    const DB: &str = "avatar_schema_v2_reverse_fixture";
+    const NEW_TOKEN: &str = "6a24fcdb-01fd-43a8-88c3-123456789abc";
+    const AFTER: &str = "2026-01-01 00:12:00+00:00";
+    let dsn = std::env::var("ANATASE_TEST_AVATAR_V2_REVERSE_PG")?;
+    let opts: sqlx::postgres::PgConnectOptions = dsn.parse()?;
+    ensure!(
+        opts.get_host() == "127.0.0.1" && opts.get_database() == Some(DB),
+        "dedicated local V2 fixture only"
+    );
+    let mut pg = PgConnection::connect_with(&opts).await?;
+    let identity: (String, bool, String)=sqlx::query_as("SELECT current_database()::text,COALESCE(inet_server_addr()='127.0.0.1'::inet,false),current_setting('server_version_num')").fetch_one(&mut pg).await?;
+    assert_eq!(identity, (DB.into(), true, "160014".into()));
+    sqlx::query("SET TIME ZONE 'UTC'").execute(&mut pg).await?;
+    let old = authored_ordered_rules_source_catalogue()?;
+    let names = old.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        crate::pg::discover_schema(&mut pg, "public", &names).await?,
+        old
+    );
+    for query in [
+        "SELECT count(*) FROM telegram_chat_users",
+        "SELECT count(*) FROM spammer_avatar_embeddings",
+        "SELECT count(*) FROM admin_events",
+        "SELECT count(*) FROM ask_runs",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(query)
+                .fetch_one(&mut pg)
+                .await?,
+            0,
+            "fixture must be fresh"
+        );
+    }
+    let mut setup = pg.begin().await?;
+    sqlx::raw_sql(PG_MIGRATION).execute(&mut *setup).await?;
+    sqlx::raw_sql("INSERT INTO public.telegram_chat_users(chat_id,telegram_user_id,is_spammer,created_at,updated_at) VALUES(-1004242,7001,true,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00'); INSERT INTO public.ask_runs(id,chat_id,command_message_id,requester_user_id,question,status,created_at) VALUES(10,-1004242,100,7001,'synthetic explicit ID','succeeded','2026-01-01 00:00:00+00');").execute(&mut *setup).await?;
+    sqlx::query("INSERT INTO public.spammer_avatar_embeddings(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,status,attempts,processing_started_at,lease_expires_at,claim_token,next_attempt_at,confirmed_at,created_at,updated_at) VALUES(-1004242,7001,'synthetic-claimed','fixture-file','processing',1,'2026-01-01 00:00:00+00','2026-01-01 00:10:00+00',$1::text::uuid,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00'),(-1004242,7001,'synthetic-pending','fixture-file','pending',0,NULL,NULL,NULL,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00')").bind(TOKEN).execute(&mut *setup).await?;
+    setup.commit().await?;
+    let schemas = authored_ordered_rules_avatar_claim_v2_source_catalogue()?;
+    assert_eq!(
+        crate::pg::discover_schema(&mut pg, "public", &names).await?,
+        schemas
+    );
+    assert_eq!(schemas.len(), 79);
+    let frozen = read_pg(&mut pg, &schemas).await?;
+    let (_, _, seq) = crate::sequences::observe_on(&mut pg, "public", &names).await?;
+    assert_eq!(seq.len(), 36);
+    let frozen_seq = pg_floors(&mut pg, &seq).await?;
+    assert_eq!(frozen_seq["admin_events"], (1, false));
+    assert_eq!(frozen_seq["ask_runs"], (1, false));
+    let native_db = turso::Builder::new_local(":memory:").build().await?;
+    let native = native_db.connect()?;
+    native.execute("PRAGMA foreign_keys=ON", ()).await?;
+    native.execute_batch(V2).await?;
+    let find = |name: &str| {
+        schemas
+            .iter()
+            .find(|t| t.name == name)
+            .context("fixture catalogue relation")
+    };
+    for name in crate::model::topological_order(&schemas)? {
+        let t = find(&name)?;
+        for row in frozen[&name].values() {
+            insert_row_strict(&native, t, row).await?;
+        }
+    }
+    // Independently model the source allocator reservation in this in-memory
+    // test; actual complete import/sequence provenance is a separate gate.
+    let installed = native_floors(&native).await?;
+    let mut expected_old = Floors::new();
+    for s in seq.iter().filter(|s| s.column_name == "id") {
+        let old = installed.get(&s.table_name).copied().unwrap_or(0);
+        let floor = old.max(s.last_value);
+        assert!(floor > 0);
+        if installed.contains_key(&s.table_name) {
+            assert_eq!(
+                native
+                    .execute(
+                        "UPDATE sqlite_sequence SET seq=?1 WHERE name=?2",
+                        (floor, s.table_name.as_str())
+                    )
+                    .await?,
+                1
+            );
+        } else {
+            assert_eq!(
+                native
+                    .execute(
+                        "INSERT INTO sqlite_sequence(name,seq) VALUES(?1,?2)",
+                        (s.table_name.as_str(), floor)
+                    )
+                    .await?,
+                1
+            );
+        }
+        expected_old.insert(s.table_name.clone(), floor);
+    }
+    let before_floors = native_floors(&native).await?;
+    assert_eq!(before_floors, expected_old);
+    assert_eq!(before_floors.len(), 35);
+    assert_eq!(before_floors["admin_events"], 1);
+    assert_eq!(before_floors["ask_runs"], 10);
+    let before = read_native(&native, &schemas).await?;
+    ensure!(before == frozen, "V2 fixture initial typed rows differ");
+    let avatar = find("spammer_avatar_embeddings")?;
+    let key_for = |name: &str| {
+        Row::from([
+            ("chat_id".into(), LogicalValue::Int(-1004242)),
+            ("telegram_user_id".into(), LogicalValue::Int(7001)),
+            (
+                "avatar_file_unique_id".into(),
+                LogicalValue::Text(name.into()),
+            ),
+        ])
+    };
+    let claimed_key = avatar.pk_json(&key_for("synthetic-claimed"))?;
+    let pending_key = avatar.pk_json(&key_for("synthetic-pending"))?;
+    let pending = before[&avatar.name][&pending_key].clone();
+    let mut expected = before.clone();
+    let changed = expected
+        .get_mut(&avatar.name)
+        .context("avatar model")?
+        .get_mut(&claimed_key)
+        .context("claimed model")?;
+    for (field, value) in [
+        ("status", LogicalValue::Text("retry_wait".into())),
+        ("claim_token", LogicalValue::Null),
+        ("processing_started_at", LogicalValue::Null),
+        ("lease_expires_at", LogicalValue::Null),
+        ("error_kind", LogicalValue::Text("fixture_retry".into())),
+        ("updated_at", LogicalValue::Text(AFTER.into())),
+    ] {
+        changed.insert(field.into(), value);
+    }
+    let new_avatar = row(
+        avatar,
+        avatar_value("synthetic-new", "processing", Some(NEW_TOKEN)),
+    )?
+    .values;
+    let new_key = avatar.pk_json(&new_avatar)?;
+    assert!(expected
+        .get_mut(&avatar.name)
+        .unwrap()
+        .insert(new_key, new_avatar.clone())
+        .is_none());
+    assert_eq!(
+        expected.get_mut(&avatar.name).unwrap().remove(&pending_key),
+        Some(pending.clone())
+    );
+    let admin = find("admin_events")?;
+    let admin_row = Row::from([
+        ("id".into(), LogicalValue::Int(2)),
+        ("telegram_user_id".into(), LogicalValue::Null),
+        ("telegram_chat_id".into(), LogicalValue::Null),
+        (
+            "event_type".into(),
+            LogicalValue::Text("synthetic-v2-first".into()),
+        ),
+        ("payload".into(), LogicalValue::Text("null".into())),
+        ("created_at".into(), LogicalValue::Text(AFTER.into())),
+    ]);
+    assert!(expected
+        .get_mut(&admin.name)
+        .unwrap()
+        .insert(admin.pk_json(&admin_row)?, admin_row)
+        .is_none());
+    let ask = find("ask_runs")?;
+    assert_eq!(frozen[&ask.name].len(), 1);
+    let mut new_ask = frozen[&ask.name].values().next().unwrap().clone();
+    for (field, value) in [
+        ("id", LogicalValue::Int(11)),
+        ("command_message_id", LogicalValue::Int(101)),
+        (
+            "question",
+            LogicalValue::Text("synthetic after explicit ID".into()),
+        ),
+        ("created_at", LogicalValue::Text(AFTER.into())),
+    ] {
+        new_ask.insert(field.into(), value);
+    }
+    assert!(expected
+        .get_mut(&ask.name)
+        .unwrap()
+        .insert(ask.pk_json(&new_ask)?, new_ask)
+        .is_none());
+    assert_eq!(native.execute("UPDATE spammer_avatar_embeddings SET status='retry_wait',claim_token=NULL,processing_started_at=NULL,lease_expires_at=NULL,error_kind='fixture_retry',updated_at=?1 WHERE chat_id=-1004242 AND telegram_user_id=7001 AND avatar_file_unique_id='synthetic-claimed'",(AFTER,)).await?,1);
+    insert_row_strict(&native, avatar, &new_avatar).await?;
+    assert_eq!(native.execute("DELETE FROM spammer_avatar_embeddings WHERE chat_id=-1004242 AND telegram_user_id=7001 AND avatar_file_unique_id='synthetic-pending'",()).await?,1);
+    assert_eq!(native.execute("INSERT INTO admin_events(event_type,payload,created_at) VALUES('synthetic-v2-first','null',?1)",(AFTER,)).await?,1);
+    assert_eq!(native.execute("INSERT INTO ask_runs(chat_id,command_message_id,requester_user_id,question,status,created_at) VALUES(-1004242,101,7001,'synthetic after explicit ID','succeeded',?1)",(AFTER,)).await?,1);
+    let after = read_native(&native, &schemas).await?;
+    ensure!(
+        after == expected,
+        "V2 after-image exact independent model differs"
+    );
+    assert!(native
+        .query("PRAGMA foreign_key_check", ())
+        .await?
+        .next()
+        .await?
+        .is_none());
+    let after_floors = native_floors(&native).await?;
+    let mut expected_floors = before_floors.clone();
+    expected_floors.insert("admin_events".into(), 2);
+    expected_floors.insert("ask_runs".into(), 11);
+    assert_eq!(after_floors, expected_floors);
+    let plan = plan_rows(&frozen, &before, &after)?;
+    plan.validate(&schemas)?;
+    // Do not change the generic test-only no-delete rule. The one independent
+    // explicitly authored V2 leaf deletion is verified and applied separately.
+    assert!(plan.expected_without_deletes(&frozen).is_err());
+    assert!(schemas
+        .iter()
+        .all(|t| t.foreign_keys.iter().all(|fk| fk.ref_table != avatar.name)));
+    let mut intermediate = after.clone();
+    assert!(intermediate
+        .get_mut(&avatar.name)
+        .unwrap()
+        .insert(pending_key, pending)
+        .is_none());
+    let mut expected_pg_seq = frozen_seq.clone();
+    expected_pg_seq.insert("admin_events".into(), (3, false));
+    expected_pg_seq.insert("ask_runs".into(), (12, false));
+    let mut expected_seq_metadata = seq.clone();
+    for s in &mut expected_seq_metadata {
+        let (value, called) = expected_pg_seq[&s.table_name];
+        s.last_value = value;
+        s.is_called = called;
+    }
+    for commit in [false, true] {
+        let mut tx = pg.begin().await?;
+        apply(
+            &mut tx,
+            &schemas,
+            &schemas,
+            &frozen,
+            &before,
+            &intermediate,
+            &intermediate,
+            &seq,
+            &frozen_seq,
+            &after_floors,
+            &before_floors,
+        )
+        .await?;
+        assert_eq!(sqlx::query("DELETE FROM public.spammer_avatar_embeddings WHERE chat_id=-1004242 AND telegram_user_id=7001 AND avatar_file_unique_id='synthetic-pending' AND status='pending' AND claim_token IS NULL").execute(&mut *tx).await?.rows_affected(),1);
+        ensure!(
+            read_pg(&mut tx, &schemas).await? == expected,
+            "V2 exact typed recovery mismatch"
+        );
+        assert_eq!(pg_floors(&mut tx, &seq).await?, expected_pg_seq);
+        assert_eq!(
+            crate::sequences::observe_on(&mut tx, "public", &names)
+                .await?
+                .2,
+            expected_seq_metadata
+        );
+        let validated:i64=sqlx::query_scalar("SELECT count(*) FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname='public' AND c.contype='f' AND c.convalidated").fetch_one(&mut *tx).await?;
+        assert_eq!(
+            validated,
+            schemas
+                .iter()
+                .map(|t| t.foreign_keys.len() as i64)
+                .sum::<i64>()
+        );
+        if commit {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+            ensure!(
+                read_pg(&mut pg, &schemas).await? == frozen,
+                "V2 transaction rollback changed fixture data"
+            );
+            assert_eq!(pg_floors(&mut pg, &seq).await?, frozen_seq);
+        }
+    }
+    pg.close().await?;
+    let mut reopened = PgConnection::connect_with(&opts).await?;
+    sqlx::query("SET TIME ZONE 'UTC'")
+        .execute(&mut reopened)
+        .await?;
+    ensure!(
+        read_pg(&mut reopened, &schemas).await? == expected,
+        "V2 committed data differs after reopen"
+    );
+    assert_eq!(pg_floors(&mut reopened, &seq).await?, expected_pg_seq);
+    let mut repeat = reopened.begin().await?;
+    let err = apply(
+        &mut repeat,
+        &schemas,
+        &schemas,
+        &frozen,
+        &before,
+        &intermediate,
+        &intermediate,
+        &seq,
+        &frozen_seq,
+        &after_floors,
+        &before_floors,
+    )
+    .await
+    .err()
+    .context("repeated V2 fixture application accepted")?;
+    assert!(err.to_string().contains("fallback is not exactly frozen"));
+    repeat.rollback().await?;
+    ensure!(
+        read_pg(&mut reopened, &schemas).await? == expected,
+        "repeat refusal changed V2 committed data"
+    );
+    assert_eq!(pg_floors(&mut reopened, &seq).await?, expected_pg_seq);
+    eprintln!("V2 synthetic reverse: {} tables, {} payload rows after, {} source allocators, exact UUID and JSON null roundtrip, transactional rollback, commit/reopen and repeat refusal; no authority",schemas.len(),after.values().map(BTreeMap::len).sum::<usize>(),seq.len());
     Ok(())
 }

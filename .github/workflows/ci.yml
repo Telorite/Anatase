@@ -775,6 +775,18 @@ jobs:
             python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
           psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c 'DROP DATABASE avatar_schema_v2_fixture'
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE avatar_schema_v2_reverse_fixture TEMPLATE template0'
+          reverse_url="postgres://postgres@127.0.0.1:$PGPORT/avatar_schema_v2_reverse_fixture"
+          ENV_FILE=/dev/null DATABASE_URL="$reverse_url" ANATASE_EXPECTED_DATABASE_NAME=avatar_schema_v2_reverse_fixture \
+            "$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate"
+          name=turso::avatar_claim_v2_tests::avatar_claim_v2_actual_pg_reverse_roundtrip
+          ANATASE_TEST_AVATAR_V2_REVERSE_PG="$reverse_url" \
+            QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+            QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE avatar_schema_v2_reverse_fixture'
 
       - name: Run both exact native79 reverse reconciliations on separate disposable databases
         env:
