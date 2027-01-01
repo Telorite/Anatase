@@ -80,6 +80,7 @@ impl PreparedSource {
             crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1 => {
                 NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
             }
+            crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2 => NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2,
         });
         Self::prepare_domain(input, manifest, domain).await
     }
@@ -130,6 +131,7 @@ impl PreparedSource {
             Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1) => Some(
                 crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
             ),
+            Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2) => Some(crate::native_schema::NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2),
             _ => None,
         };
         if manifest.evidence.import_policy != required_policy {
@@ -226,6 +228,7 @@ impl PreparedSource {
                     | NativeImportDomain::UnifiedCompositeVoiceV3
                     | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
                     | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
             )
         ) {
             validate_ask_delivery_owners(&header, &ranges, &mut reader).await?;
@@ -1180,9 +1183,10 @@ pub async fn import_native_streamed_snapshot_domain(
                     | NativeImportDomain::UnifiedCompositeVoiceV3
                     | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
                     | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
             )
         ) && table.name == "manual_moderation_actions"
-            || (domain == Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1)
+            || (matches!(domain, Some(NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1 | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2))
                 && table.name == "rule_rewards")
         {
             let pointer = if table.name == "rule_rewards" {

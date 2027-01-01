@@ -7,7 +7,7 @@ use crate::{
     db::{
         telegram::{NATIVE_CHAT_USERS_DDL, NATIVE_MESSAGES_DDL},
         turso_native::require_native_identity,
-        turso_time::canonical_timestamp,
+        turso_time::{canonical_timestamp, parse_canonical_timestamp},
     },
     features::decision_audit::repo::embedded::{
         NATIVE_SPAM_LABEL_EVENTS_DDL, require_definition,
@@ -18,6 +18,22 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use turso::transaction::Transaction as NativeTx;
 const AVATAR_DDL: &str = include_str!("avatar_native_draft.sql");
+const AVATAR_CLAIM_V2_DDL: &str = include_str!("avatar_native_claim_v2_draft.sql");
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // Private storage seam; no current V2 authority or startup selector.
+pub(crate) enum AvatarLabelLayout {
+    HistoricalV1,
+    ClaimTokenV2,
+}
+impl AvatarLabelLayout {
+    fn ddl(self) -> &'static str {
+        match self {
+            Self::HistoricalV1 => AVATAR_DDL,
+            Self::ClaimTokenV2 => AVATAR_CLAIM_V2_DDL,
+        }
+    }
+}
 const CONTENT_ROWS: &str = "json_type(raw_json,'$.new_chat_members') IS NULL AND json_type(raw_json,'$.left_chat_member') IS NULL";
 
 pub(crate) struct ScopedWriter<'a> {
@@ -29,7 +45,12 @@ pub(crate) struct ScopedWriter<'a> {
     pub(crate) now: DateTime<Utc>,
 }
 impl ScopedWriter<'_> {
-    async fn require(&self, tx: &NativeTx<'_>, avatar_required: bool) -> Result<()> {
+    async fn require(
+        &self,
+        tx: &NativeTx<'_>,
+        avatar_required: bool,
+        avatar_layout: AvatarLabelLayout,
+    ) -> Result<()> {
         ensure!(
             self.config.community.moderation.enabled
                 && self
@@ -61,7 +82,13 @@ impl ScopedWriter<'_> {
         .await?;
         require_definition(tx, "table", "telegram_chat_users", NATIVE_CHAT_USERS_DDL).await?;
         if avatar_required {
-            require_definition(tx, "table", "spammer_avatar_embeddings", AVATAR_DDL).await?;
+            require_definition(
+                tx,
+                "table",
+                "spammer_avatar_embeddings",
+                avatar_layout.ddl(),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -87,8 +114,19 @@ impl ScopedWriter<'_> {
         label: &SpamLabel,
         avatar_enabled: bool,
     ) -> Result<i64> {
+        self.spam_with_avatar_layout(tx, label, avatar_enabled, AvatarLabelLayout::HistoricalV1)
+            .await
+    }
+
+    pub(crate) async fn spam_with_avatar_layout(
+        &self,
+        tx: &NativeTx<'_>,
+        label: &SpamLabel,
+        avatar_enabled: bool,
+        avatar_layout: AvatarLabelLayout,
+    ) -> Result<i64> {
         let with_avatar = avatar_enabled && !matches!(&label.source, LabelSource::System);
-        self.require(tx, with_avatar).await?;
+        self.require(tx, with_avatar, avatar_layout).await?;
         let id = self.journal(tx, "spam", label).await?;
         let t = canonical_timestamp(self.now);
         tx.execute("UPDATE telegram_chat_users SET is_spammer=1,spam_score=max(spam_score,100),spam_last_marked_at=?3,spam_reason=?4,spam_type=?5,updated_at=?3 WHERE chat_id=?1 AND telegram_user_id=?2",turso::params![self.chat,self.user,t.as_str(),label.reason.as_str(),label.subtype.as_str()]).await?;
@@ -133,9 +171,17 @@ impl ScopedWriter<'_> {
             tx.execute("UPDATE telegram_chat_users SET spam_message_count=?3,spam_types=?4 WHERE chat_id=?1 AND telegram_user_id=?2",turso::params![self.chat,self.user,count,serde_json::to_string(&types)?]).await?;
         }
         if with_avatar {
+            let mut rows = tx.query("SELECT created_at FROM new_user_audit_jobs WHERE chat_id=? AND telegram_user_id=?", (self.chat,self.user)).await?;
+            while let Some(row) = rows.next().await? {
+                ensure!(
+                    parse_canonical_timestamp(&row.get::<String>(0)?).is_some(),
+                    "noncanonical avatar audit timestamp"
+                );
+            }
+            drop(rows);
             // No embedding/provider call. This is the exact durable queue
             // projection of the PG confirmed-avatar enqueue, same transaction.
-            tx.execute("INSERT INTO spammer_avatar_embeddings(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,next_attempt_at,confirmed_at,created_at,updated_at) SELECT cu.chat_id,cu.telegram_user_id,coalesce(p.profile_photo_file_unique_id,a.avatar_file_unique_id,p.profile_photo_file_id,a.avatar_file_id),coalesce(p.profile_photo_file_id,a.avatar_file_id),?3,?3,?3,?3 FROM telegram_chat_users cu LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=cu.telegram_user_id LEFT JOIN new_user_audit_jobs a ON a.id=(SELECT id FROM new_user_audit_jobs WHERE chat_id=cu.chat_id AND telegram_user_id=cu.telegram_user_id ORDER BY created_at DESC LIMIT 1) WHERE cu.chat_id=?1 AND cu.telegram_user_id=?2 AND cu.is_spammer=1 AND coalesce(p.profile_photo_file_id,a.avatar_file_id) IS NOT NULL ON CONFLICT(chat_id,telegram_user_id,avatar_file_unique_id) DO NOTHING",turso::params![self.chat,self.user,t]).await?;
+            tx.execute("INSERT INTO spammer_avatar_embeddings(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,next_attempt_at,confirmed_at,created_at,updated_at) SELECT cu.chat_id,cu.telegram_user_id,CASE WHEN p.profile_photo_file_id IS NOT NULL THEN coalesce(p.profile_photo_file_unique_id,p.profile_photo_file_id) ELSE coalesce(a.avatar_file_unique_id,a.avatar_file_id) END,coalesce(p.profile_photo_file_id,a.avatar_file_id),?3,?3,?3,?3 FROM telegram_chat_users cu LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=cu.telegram_user_id LEFT JOIN new_user_audit_jobs a ON a.id=(SELECT id FROM new_user_audit_jobs WHERE chat_id=cu.chat_id AND telegram_user_id=cu.telegram_user_id ORDER BY created_at DESC LIMIT 1) WHERE cu.chat_id=?1 AND cu.telegram_user_id=?2 AND cu.is_spammer=1 AND coalesce(p.profile_photo_file_id,a.avatar_file_id) IS NOT NULL ON CONFLICT(chat_id,telegram_user_id,avatar_file_unique_id) DO NOTHING",turso::params![self.chat,self.user,t]).await?;
         }
         Ok(id)
     }
@@ -146,9 +192,27 @@ impl ScopedWriter<'_> {
         evidence: &Value,
         operator: Option<i64>,
     ) -> Result<i64> {
+        self.normal_with_avatar_layout(
+            tx,
+            reason,
+            evidence,
+            operator,
+            AvatarLabelLayout::HistoricalV1,
+        )
+        .await
+    }
+
+    pub(crate) async fn normal_with_avatar_layout(
+        &self,
+        tx: &NativeTx<'_>,
+        reason: &str,
+        evidence: &Value,
+        operator: Option<i64>,
+        avatar_layout: AvatarLabelLayout,
+    ) -> Result<i64> {
         // PG unconditionally removes avatar corpus entries even with current
         // feature disabled. Absent exact avatar table means refuse before journal.
-        self.require(tx, true).await?;
+        self.require(tx, true, avatar_layout).await?;
         let spec = SpamLabel {
             subtype: "confirmed_normal".into(),
             source: LabelSource::OwnerReview,
@@ -400,6 +464,14 @@ async fn actual_combined32_scoped_label_avatar_postgres_differential() {
         operator_id: Some(901),
     };
     for expected in [10_i64, 11] {
+        if expected == 11 {
+            // Deliberately adversarial mix: audit has its own unique ID,
+            // while profile has only a file ID. Never combine these.
+            sqlx::query("UPDATE telegram_user_profiles SET profile_photo_file_unique_id=NULL WHERE telegram_user_id=$1").bind(user).execute(&mut *pg_tx).await.unwrap();
+            tx.execute("UPDATE telegram_user_profiles SET profile_photo_file_unique_id=NULL WHERE telegram_user_id=?",(user,)).await.unwrap();
+            sqlx::query("UPDATE new_user_audit_jobs SET avatar_file_unique_id='unrelated-audit-unique',avatar_file_id='unrelated-audit-file' WHERE chat_id=$1 AND telegram_user_id=$2").bind(chat).bind(user).execute(&mut *pg_tx).await.unwrap();
+            tx.execute("UPDATE new_user_audit_jobs SET avatar_file_unique_id='unrelated-audit-unique',avatar_file_id='unrelated-audit-file' WHERE chat_id=? AND telegram_user_id=?",(chat,user)).await.unwrap();
+        }
         record_spam_in_transaction(&mut pg_tx, chat, user, &label, true)
             .await
             .unwrap();
@@ -408,6 +480,14 @@ async fn actual_combined32_scoped_label_avatar_postgres_differential() {
         let mut r=tx.query("SELECT count(*) FROM spammer_avatar_embeddings WHERE chat_id=? AND telegram_user_id=? AND avatar_file_unique_id='synthetic-current-avatar-unique'",(chat,user)).await.unwrap();
         assert_eq!(r.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
         drop(r);
+        if expected == 11 {
+            let mut r = tx.query("SELECT avatar_file_id FROM spammer_avatar_embeddings WHERE chat_id=? AND telegram_user_id=? AND avatar_file_unique_id='synthetic-current-avatar-file'",(chat,user)).await.unwrap();
+            assert_eq!(
+                r.next().await.unwrap().unwrap().get::<String>(0).unwrap(),
+                "synthetic-current-avatar-file"
+            );
+            assert!(r.next().await.unwrap().is_none());
+        }
     }
     let evidence = serde_json::json!(["synthetic normal review"]);
     record_not_spam_in_transaction(

@@ -436,6 +436,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0 # Explicit immutable pre-V2 fixture migrator.
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -616,6 +617,7 @@ jobs:
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_research_storage_worker \
             features::sticker_embeddings::native::tests::native_sticker_runs_shared_periodic_worker \
             features::sticker_embeddings::native::tests::native_sticker_processed_then_idle_and_bounded_shutdown \
+            features::spammer_avatar_embeddings::native::tests::native_avatar_queue_scope_reclaim_and_shared_processor \
             features::memory::service::tests::history_query_preparation_preserves_backend_outcomes \
             features::sticker_embeddings::tests::sticker_worker_honors_error_idle_and_shutdown \
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_uncertain_sending_recovery_without_replay \
@@ -663,6 +665,8 @@ jobs:
             run_case archive_mock_fixture TEST_DATABASE_URL "$prefix::$suffix"
           done
           run_case archive_mock_fixture TEST_DATABASE_URL features::sticker_embeddings::native::tests::native_sticker_worker_actual_pg_lifecycle_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::spammer_avatar_embeddings::native::tests::native_avatar_queue_actual_pg_lifecycle_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::spammer_avatar_embeddings::native::tests::avatar_enqueue_revocation_actual_pg_native_interleavings
           run_case archive_mock_fixture TEST_DATABASE_URL db::inbox::embedded::tests::postgres_inbox_same_lifecycle
           for suffix in \
             archive_row_pg_turso_differential \
@@ -701,6 +705,33 @@ jobs:
               python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
           done
 
+      - name: Build pre-avatar-UUID migrator for historical synthetic fixtures
+        run: bash scripts/build_historical_avatar_v1_migrator.sh "$RUNNER_TEMP/anatase-avatar-v1-migrator"
+
+      - name: Qualify exact avatar claim V2 schema and historical PG upgrade
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          name=turso::avatar_claim_v2_tests::avatar_claim_v2_schema_import_and_reverse_storage
+          QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+            QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --exact
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE avatar_schema_v2_fixture TEMPLATE template0'
+          url="postgres://postgres@127.0.0.1:$PGPORT/avatar_schema_v2_fixture"
+          ENV_FILE=/dev/null DATABASE_URL="$url" ANATASE_EXPECTED_DATABASE_NAME=avatar_schema_v2_fixture \
+            "$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate"
+          name=turso::avatar_claim_v2_tests::avatar_claim_v2_actual_pg_additive_catalogue
+          ANATASE_TEST_AVATAR_V2_PG="$url" \
+            QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+            QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE avatar_schema_v2_fixture'
+
       - name: Run both exact native79 reverse reconciliations on separate disposable databases
         env:
           PGPORT: ${{ job.services.postgres.ports[5432] }}
@@ -726,7 +757,7 @@ jobs:
               -c "CREATE DATABASE $database"
             url="postgres://postgres@127.0.0.1:$PGPORT/$database"
             ENV_FILE=/dev/null DATABASE_URL="$url" ANATASE_EXPECTED_DATABASE_NAME="$database" \
-              cargo run --locked --features turso-ops,search-turso,rules-djs,rules-turso --bin migrate
+              "$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate"
             # Reuse the already migrated idle source schema before any
             # reverse fixture seed. Separate synthetic clone keeps every
             # fence mutation/rollback control out of the reverse database;
@@ -914,6 +945,8 @@ jobs:
         working-directory: testing/turso
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Explicit immutable pre-V2 fixture migrator.
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
@@ -975,7 +1008,7 @@ jobs:
 
           # Same CLI/gate target, two new empty databases on this disposable PG service.
           # The full source catalogue and scope are built by the real application binaries.
-          cargo build --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --bin migrate --bin provision_mcp_instance_scope
+          bash scripts/build_historical_avatar_v1_migrator.sh "$RUNNER_TEMP/anatase-avatar-v1-migrator"
           socket=/tmp/anaspreflight-ci-runner/socket
           [[ -S "$socket/.s.PGSQL.5432" ]]
           [[ "$(psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT inet_server_addr() IS NULL')" == t ]]
@@ -987,8 +1020,8 @@ jobs:
           ANATASE_TEST_FALLBACK_REVERSE_HANDOFF_DIR="$handoff" \
           ANATASE_TEST_FALLBACK_SOURCE_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_scope79_ci_source?host=$socket&sslmode=disable" \
           ANATASE_TEST_FALLBACK_PG_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_scope79_ci_fallback?host=$socket&sslmode=disable" \
-          ANATASE_TEST_FALLBACK_MIGRATE_BIN="$PWD/target/debug/migrate" \
-          ANATASE_TEST_FALLBACK_PROVISION_BIN="$PWD/target/debug/provision_mcp_instance_scope" \
+          ANATASE_TEST_FALLBACK_MIGRATE_BIN="$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate" \
+          ANATASE_TEST_FALLBACK_PROVISION_BIN="$RUNNER_TEMP/anatase-avatar-v1-migrator/provision_mcp_instance_scope" \
           QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
 

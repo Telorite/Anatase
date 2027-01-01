@@ -5,6 +5,8 @@
 //! writes only to the local Turso shadow database and only migration-owned
 //! namespace tables (`_turso_migration_*`) besides the mirrored tables.
 
+#[cfg(test)]
+mod avatar_claim_v2_tests;
 mod cascade;
 mod fallback_preflight;
 pub mod post_floor;

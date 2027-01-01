@@ -56,6 +56,8 @@ pub enum NativeImportPolicy {
     UnifiedCompositeVoiceV3OrderedReactionsV1,
     /// Exact 79-table offline rules storage domain. Direct-final only.
     UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
+    /// Storage-only new claim token epoch, distinct from historical RulesV1.
+    UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -906,8 +908,10 @@ pub(crate) fn authored_ordered_rules_source_catalogue() -> Result<Vec<TableSchem
     ))?)
 }
 
-pub(crate) fn validate_ordered_rules_source_catalogue(source_tables: &[TableSchema]) -> Result<()> {
-    let expected = authored_ordered_rules_source_catalogue()?;
+fn validate_exact_ordered_rules_catalogue(
+    source_tables: &[TableSchema],
+    expected: Vec<TableSchema>,
+) -> Result<()> {
     let expected_map: BTreeMap<_, _> = expected.iter().map(|t| (t.name.as_str(), t)).collect();
     let actual_map: BTreeMap<_, _> = source_tables.iter().map(|t| (t.name.as_str(), t)).collect();
     if expected.len() != 79
@@ -923,11 +927,51 @@ pub(crate) fn validate_ordered_rules_source_catalogue(source_tables: &[TableSche
     Ok(())
 }
 
+pub(crate) fn validate_ordered_rules_source_catalogue(source_tables: &[TableSchema]) -> Result<()> {
+    validate_exact_ordered_rules_catalogue(
+        source_tables,
+        authored_ordered_rules_source_catalogue()?,
+    )
+}
+
+/// Independent schema delta from immutable historical V1. This describes exactly
+/// the additive canonical PostgreSQL migration; a discovered real PG catalogue
+/// must match the new contract, not be coerced into old V1 provenance.
+pub(crate) fn authored_ordered_rules_avatar_claim_v2_source_catalogue() -> Result<Vec<TableSchema>>
+{
+    let mut expected = authored_ordered_rules_source_catalogue()?;
+    let table = expected
+        .iter_mut()
+        .find(|t| t.name == "spammer_avatar_embeddings")
+        .context("historical avatar source is missing")?;
+    if table.column("claim_token").is_some() {
+        bail!("historical avatar schema unexpectedly changed");
+    }
+    table.columns.push(crate::model::ColumnSchema {
+        name: "claim_token".into(),
+        data_type: "uuid".into(),
+        udt_name: "uuid".into(),
+        nullable: true,
+        target: TargetKind::Text,
+    });
+    Ok(expected)
+}
+
 fn validate_ordered_rules_policy(
     source_tables: &[TableSchema],
     objects: &[SchemaObject],
+    avatar_claim_v2: bool,
 ) -> Result<()> {
-    validate_ordered_rules_source_catalogue(source_tables)?;
+    let ddl = if avatar_claim_v2 {
+        validate_exact_ordered_rules_catalogue(
+            source_tables,
+            authored_ordered_rules_avatar_claim_v2_source_catalogue()?,
+        )?;
+        include_str!("../real-schema/unified_ordered_rules_avatar_claim_v2_native.sql")
+    } else {
+        validate_ordered_rules_source_catalogue(source_tables)?;
+        include_str!("../real-schema/unified_ordered_rules_v1_native.sql")
+    };
     let manual: Vec<_> = source_tables
         .iter()
         .filter(|t| {
@@ -944,11 +988,7 @@ fn validate_ordered_rules_policy(
         .collect();
     validate_manual_moderation_policy(&manual, objects)?;
     let names = source_tables.iter().map(|t| t.name.as_str()).collect();
-    require_authored_domain_objects(
-        objects,
-        &names,
-        include_str!("../real-schema/unified_ordered_rules_v1_native.sql"),
-    )
+    require_authored_domain_objects(objects, &names, ddl)
 }
 
 pub(crate) fn ordered_rules_sequence_columns() -> Result<BTreeSet<(String, String)>> {
@@ -969,8 +1009,16 @@ fn validate_import_policy(
     source_tables: &[TableSchema],
     objects: &[SchemaObject],
 ) -> Result<()> {
-    let rules_policy =
-        policy == Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1);
+    let avatar_claim_v2 = policy
+        == Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2);
+    let has_avatar_claim = source_tables
+        .iter()
+        .any(|t| t.name == "spammer_avatar_embeddings" && t.column("claim_token").is_some());
+    if has_avatar_claim != avatar_claim_v2 {
+        bail!("avatar claim schema requires explicit matching versioned import policy");
+    }
+    let rules_policy = avatar_claim_v2
+        || policy == Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1);
     let ordered_policy = policy
         == Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1)
         || rules_policy;
@@ -1007,6 +1055,7 @@ fn validate_import_policy(
                     | NativeImportPolicy::UnifiedCompositeVoiceV3
                     | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1
                     | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
             )
         )
     {
@@ -1024,6 +1073,7 @@ fn validate_import_policy(
                     | NativeImportPolicy::UnifiedCompositeVoiceV3
                     | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1
                     | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
             )
         )
     {
@@ -1047,6 +1097,7 @@ fn validate_import_policy(
                     | NativeImportPolicy::UnifiedCompositeVoiceV3
                     | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsV1
                     | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+                    | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
             )
         )
     {
@@ -1115,7 +1166,10 @@ fn validate_import_policy(
             validate_unified_data_policy(source_tables, objects, true, true, true, true)
         }
         Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1) => {
-            validate_ordered_rules_policy(source_tables, objects)
+            validate_ordered_rules_policy(source_tables, objects, false)
+        }
+        Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2) => {
+            validate_ordered_rules_policy(source_tables, objects, true)
         }
     }
 }
@@ -1176,8 +1230,7 @@ pub(crate) async fn validate_objects(
             table,
             ddl,
             (policy.is_some() && table.name == "manual_moderation_actions")
-                || (policy
-                    == Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1)
+                || (matches!(policy, Some(NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1 | NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2))
                     && table.name == "rule_rewards"),
         )
         .await?;
@@ -1612,7 +1665,7 @@ mod policy_tests {
         unique[rewards].uniques.clear();
         cases.push(unique);
         for changed in cases {
-            let err = validate_ordered_rules_policy(&changed, &objects).unwrap_err();
+            let err = validate_ordered_rules_policy(&changed, &objects, false).unwrap_err();
             assert!(err.to_string().contains("source catalogue differs"));
         }
         assert!(validate_import_policy(None, &source, &objects).is_err());
@@ -1624,7 +1677,7 @@ mod policy_tests {
         .is_err());
         let mut missing_index = objects.clone();
         missing_index.retain(|o| o.name != "rule_active");
-        assert!(validate_ordered_rules_policy(&source, &missing_index).is_err());
+        assert!(validate_ordered_rules_policy(&source, &missing_index, false).is_err());
         Ok(())
     }
 

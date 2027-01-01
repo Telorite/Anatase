@@ -37,6 +37,7 @@ pub enum NativeImportDomain {
     UnifiedCompositeVoiceV3,
     UnifiedCompositeVoiceV3OrderedReactionsV1,
     UnifiedCompositeVoiceV3OrderedReactionsRulesV1,
+    UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2,
 }
 
 impl NativeImportDomain {
@@ -132,6 +133,7 @@ impl NativeImportDomain {
             | Self::UnifiedCompositeVoiceV3
             | Self::UnifiedCompositeVoiceV3OrderedReactionsV1
             | Self::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+            | Self::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
                 if manifest.evidence.import_policy
                     == Some(match self {
                         Self::UnifiedCompositeVoiceV3 => {
@@ -143,6 +145,7 @@ impl NativeImportDomain {
                         Self::UnifiedCompositeVoiceV3OrderedReactionsRulesV1 => {
                             NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
                         }
+                        Self::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2 => NativeImportPolicy::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2,
                         _ => NativeImportPolicy::UnifiedCompositeV2,
                     }) =>
             {
@@ -229,6 +232,20 @@ impl NativeImportDomain {
                 }
                 validate_unified_row(row, table)
             }
+            Self::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2 => {
+                if row.table == "spammer_avatar_embeddings" {
+                    validate_avatar_storage_row(row, table)?;
+                    match row.values.get("claim_token") {
+                        Some(LogicalValue::Null) => Ok(()),
+                        Some(LogicalValue::Text(token)) if text(row, "status")? == "processing" => {
+                            validate_claim_uuid(token).context("invalid avatar claim token")
+                        }
+                        _ => bail!("invalid avatar claim token or status"),
+                    }
+                } else {
+                    Self::UnifiedCompositeVoiceV3OrderedReactionsRulesV1.validate_row(row, table)
+                }
+            }
             Self::UnifiedCompositeVoiceV3OrderedReactionsRulesV1 => {
                 // Storage-only: keep existing per-domain checks. The new rules
                 // rows are shape-checked by the exact source contract, typed
@@ -311,6 +328,7 @@ impl Gemma2GenerationEvidence {
                     | NativeImportDomain::UnifiedCompositeVoiceV3
                     | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsV1
                     | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesV1
+                    | NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
             )
         )
         .then(Self::default)
