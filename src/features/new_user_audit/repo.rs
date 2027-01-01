@@ -9,6 +9,9 @@ use crate::features::jobs::policy::{
 };
 use teloxide_antispam::scoring::ScoreComponents;
 
+#[cfg(feature = "turso-ops")]
+pub(crate) mod native;
+
 /// Версия правил записи unified score. Меняется при изменении scoring/materializer,
 /// чтобы выбранные сохранённые assessments можно было безопасно переиграть.
 pub const CURRENT_MATERIALIZATION_VERSION: &str = "unified-audit-materialization-v9";
