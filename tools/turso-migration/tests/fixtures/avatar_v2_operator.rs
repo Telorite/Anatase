@@ -4,6 +4,7 @@ use super::*;
 use anatase_turso_migration::turso::post_floor::ORDERED_RULES_AVATAR_CLAIM_V2_POST_FLOOR_PINS_FORMAT;
 
 const V2_DATABASE: &str = "synthetic_avatar_v2_storage_ci";
+const V2_FALLBACK: &str = "synthetic_avatar_v2_fallback_ci";
 const V2_DOMAIN: &str = "unified-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2";
 const V2_INIT: &str = "init-unified-ordered-rules-avatar-claim-v2-schema";
 const V2_SEED: &str = "seed-unified-ordered-rules-avatar-claim-v2-id-floors-streamed";
@@ -31,7 +32,13 @@ fn pair_pins(
 #[ignore = "requires dedicated empty local synthetic PG with historical V1 migrate binary"]
 async fn actual_avatar_v2_storage_cli() -> Result<()> {
     let url = std::env::var("ANATASE_TEST_AVATAR_V2_CLI_URL")?;
+    let fallback_url = std::env::var("ANATASE_TEST_AVATAR_V2_CLI_FALLBACK_URL")?;
+    ensure!(
+        url != fallback_url,
+        "distinct synthetic V2 endpoints required"
+    );
     let mut pg = empty_local(&url, V2_DATABASE).await?;
+    let mut fallback = empty_local(&fallback_url, V2_FALLBACK).await?;
     ensure!(
         sqlx::query_scalar::<_, String>("SHOW server_version_num")
             .fetch_one(&mut pg)
@@ -55,10 +62,25 @@ async fn actual_avatar_v2_storage_cli() -> Result<()> {
         provision: PathBuf::from(std::env::var("ANATASE_TEST_FALLBACK_PROVISION_BIN")?)
             .canonicalize()?,
     };
-    h.application(&h.migrate, &url, V2_DATABASE, None)?;
-    // The exact actual additive migration, committed only to this dedicated
-    // synthetic source. No source used by the legacy tests is changed.
+    let profile = work.join("synthetic-profile.toml");
+    let config = fs::read_to_string(h.root.join("config/llm_profiles.toml.example"))?
+        .replace("id = \"nedonews\"", "id = \"synthetic-fallback-ci\"")
+        .replace(
+            "display_name = \"НедоNews\"",
+            "display_name = \"Synthetic CI\"",
+        )
+        .replace("-1001932061163", "-1004242")
+        .replace("-1001575496091", "-1004243")
+        .replace("5939287960", "12345");
+    private_write(&profile, &config)?;
+    for (db, name) in [(&url, V2_DATABASE), (&fallback_url, V2_FALLBACK)] {
+        h.application(&h.migrate, db, name, None)?;
+        h.application(&h.provision, db, name, Some(&profile))?;
+    }
+    // Both independently reconstructed disposable endpoints get the exact
+    // real additive V2 migration. No historical V1 database is changed.
     sqlx::raw_sql(V2_MIGRATION).execute(&mut pg).await?;
+    sqlx::raw_sql(V2_MIGRATION).execute(&mut fallback).await?;
     let contract: Vec<anatase_turso_migration::TableSchema> =
         serde_json::from_slice(&fs::read(h.root.join(
             "tools/turso-migration/real-schema/unified-ordered-rules-v1-source-contract.json",
@@ -69,19 +91,25 @@ async fn actual_avatar_v2_storage_cli() -> Result<()> {
         capture.extend(["--table", &table.name]);
     }
     h.cli_ok(&capture)?;
-    sqlx::raw_sql(SEED).execute(&mut pg).await?;
-    sqlx::query("INSERT INTO telegram_chat_users(chat_id,telegram_user_id,is_spammer) VALUES(-1004242,7001,true)")
-        .execute(&mut pg).await?;
-    sqlx::query("INSERT INTO spammer_avatar_embeddings(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,status,attempts,processing_started_at,lease_expires_at,claim_token) VALUES(-1004242,7001,'synthetic-claimed','fixture-file','processing',1,'2026-01-01 00:00:00+00','2026-01-01 00:10:00+00',$1::text::uuid),(-1004242,7001,'synthetic-pending','fixture-file','pending',0,NULL,NULL,NULL)")
-        .bind(AVATAR_TOKEN).execute(&mut pg).await?;
+    for db in [&mut pg, &mut fallback] {
+        sqlx::raw_sql(SEED).execute(&mut *db).await?;
+        sqlx::query("INSERT INTO telegram_chat_users(chat_id,telegram_user_id,is_spammer,created_at,updated_at) VALUES(-1004242,7001,true,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00')")
+            .execute(&mut *db).await?;
+        sqlx::query("INSERT INTO spammer_avatar_embeddings(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,status,attempts,processing_started_at,lease_expires_at,claim_token,next_attempt_at,confirmed_at,created_at,updated_at) VALUES(-1004242,7001,'synthetic-claimed','fixture-file','processing',1,'2026-01-01 00:00:00+00','2026-01-01 00:10:00+00',$1::text::uuid,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00'),(-1004242,7001,'synthetic-pending','fixture-file','pending',0,NULL,NULL,NULL,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00')")
+            .bind(AVATAR_TOKEN).execute(&mut *db).await?;
+    }
     let snapshot = work.join("snapshot.jsonl");
     let snapshot_s = snapshot.to_str().context("snapshot path")?;
+    let scope = work.join("scope.json");
+    let scope_s = scope.to_str().context("scope path")?;
     let mut export = vec![
-        "export-native-ordered",
+        "export-native-ordered-with-scope",
         "--pg-url",
         &url,
         "--out",
         snapshot_s,
+        "--scope-out",
+        scope_s,
     ];
     for table in &contract {
         export.extend(["--table", &table.name]);
@@ -282,6 +310,189 @@ async fn actual_avatar_v2_storage_cli() -> Result<()> {
     drop(rows);
     drop(conn);
     drop(db);
+    assert_eq!(pair_pins(&target)?, pair_after);
+
+    // Independent same-RR scope, explicitly selected distinct physical
+    // fallback, and new after-image writes only on the private synthetic copy.
+    let scope_pin = pin(&scope)?;
+    let scope_bytes = scope_pin.bytes.to_string();
+    let mut common = audit.to_vec();
+    common[0] = "diagnose-fallback-pg-rules79-avatar-claim-v2";
+    common[12] = pins_s;
+    common[14] = &approved;
+    common.extend([
+        "--scope-artifact",
+        scope_s,
+        "--scope-sha256",
+        &scope_pin.sha256,
+        "--scope-bytes",
+        &scope_bytes,
+        "--expected-instance",
+        INSTANCE,
+        "--expected-discussion-chat",
+        "-1004242",
+        "--expected-source-channel",
+        "-1004243",
+    ]);
+    let sequence = anatase_turso_migration::sequences::read_sequence_manifest(seq_s)?;
+    let fallback_before = fingerprint(&mut fallback, &header, &sequence).await?;
+    let (oid,sys):(i64,String)=sqlx::query_as("SELECT oid::bigint,(pg_control_system()).system_identifier::text FROM pg_database WHERE datname=current_database()").fetch_one(&mut fallback).await?;
+    let oid = oid.to_string();
+    let mut fallback_args = common.clone();
+    fallback_args.extend([
+        "--fallback-pg-url",
+        &fallback_url,
+        "--expected-fallback-system-identifier",
+        &sys,
+        "--expected-fallback-database",
+        V2_FALLBACK,
+        "--expected-fallback-database-oid",
+        &oid,
+        "--fallback-quiesced",
+        "true",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&h.cli_ok(&fallback_args)?.stdout)?;
+    assert_eq!(
+        report["format"],
+        "rules79-avatar-claim-v2-fallback-historical-match-v1"
+    );
+    assert_eq!(report["tables"], 79);
+    assert_eq!(report["allocators"], 36);
+    assert_eq!(report["historical_baseline_matches"], true);
+    assert_eq!(report["restore_lineage_verified"], false);
+    assert_eq!(report["current_authority"], false);
+    assert_eq!(report["operator_apply_supported"], false);
+    fallback_args[0] = "diagnose-fallback-pg-rules79";
+    assert!(!h.cli(&fallback_args)?.status.success());
+    assert!(
+        fingerprint(&mut fallback, &header, &sequence).await? == fallback_before,
+        "fallback diagnostic changed data"
+    );
+
+    let after_dir = work.join("after");
+    fs::create_dir(&after_dir)?;
+    fs::set_permissions(&after_dir, fs::Permissions::from_mode(0o700))?;
+    let after = after_dir.join("after.db");
+    let after_wal = after.with_extension("db-wal");
+    fs::copy(&target, &after)?;
+    fs::set_permissions(&after, fs::Permissions::from_mode(0o600))?;
+    if wal.exists() {
+        fs::copy(&wal, &after_wal)?;
+        fs::set_permissions(&after_wal, fs::Permissions::from_mode(0o600))?;
+    }
+    assert_eq!(pair_pins(&after)?, pair_after);
+    let after_s = after.to_str().context("after path")?;
+    let adb = turso::Builder::new_local(after_s)
+        .experimental_multiprocess_wal(false)
+        .build()
+        .await?;
+    let mut ac = adb.connect()?;
+    ac.execute_batch("PRAGMA foreign_keys=ON;").await?;
+    let tx = ac
+        .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+        .await?;
+    assert_eq!(tx.execute("UPDATE spammer_avatar_embeddings SET status='retry_wait',claim_token=NULL,processing_started_at=NULL,lease_expires_at=NULL,error_kind='fixture_retry',updated_at='2026-01-01 00:12:00+00:00' WHERE avatar_file_unique_id='synthetic-claimed'",()).await?,1);
+    assert_eq!(
+        tx.execute(
+            "DELETE FROM spammer_avatar_embeddings WHERE avatar_file_unique_id='synthetic-pending'",
+            ()
+        )
+        .await?,
+        1
+    );
+    assert_eq!(tx.execute("INSERT INTO spammer_avatar_embeddings(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,status,attempts,next_attempt_at,processing_started_at,lease_expires_at,claim_token,confirmed_at,created_at,updated_at) VALUES(-1004242,7001,'synthetic-new','fixture-file','processing',1,'2026-01-01 00:12:00+00:00','2026-01-01 00:12:00+00:00','2026-01-01 00:22:00+00:00','6a24fcdb-01fd-43a8-88c3-123456789abc','2026-01-01 00:12:00+00:00','2026-01-01 00:12:00+00:00','2026-01-01 00:12:00+00:00')",()).await?,1);
+    let archive = header
+        .tables
+        .iter()
+        .find(|t| t.name == "telegram_messages")
+        .context("archive schema")?;
+    let columns = archive
+        .columns
+        .iter()
+        .map(|c| quote_identifier(&c.name))
+        .collect::<Result<Vec<_>>>()?;
+    let values = archive
+        .columns
+        .iter()
+        .map(|c| match c.name.as_str() {
+            "id" | "message_id" => Ok("4".into()),
+            "text" => Ok("'synthetic-v2 reverse insert'".into()),
+            "raw_json" => Ok(r#"'{"synthetic":true}'"#.into()),
+            name => quote_identifier(name),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        tx.execute(
+            &format!(
+                "INSERT INTO telegram_messages({}) SELECT {} FROM telegram_messages WHERE id=3",
+                columns.join(","),
+                values.join(",")
+            ),
+            ()
+        )
+        .await?,
+        1
+    );
+    tx.commit().await?;
+    drop(ac);
+    drop(adb);
+    if after_wal.exists() {
+        fs::set_permissions(&after_wal, fs::Permissions::from_mode(0o600))?;
+    }
+    let after_pins = pair_pins(&after)?;
+    let after_main_bytes = after_pins.0.bytes.to_string();
+    let (after_wal_sha, after_wal_bytes) = after_pins
+        .1
+        .as_ref()
+        .map(|p| (p.sha256.as_str(), p.bytes.to_string()))
+        .unwrap_or(("absent", "0".into()));
+    let mut reverse_args = common;
+    reverse_args[0] = "diagnose-reverse-rules79-avatar-claim-v2";
+    reverse_args.extend([
+        "--after-target-path",
+        after_s,
+        "--after-main-sha256",
+        &after_pins.0.sha256,
+        "--after-main-bytes",
+        &after_main_bytes,
+        "--after-wal-sha256",
+        after_wal_sha,
+        "--after-wal-bytes",
+        &after_wal_bytes,
+        "--after-quiesced",
+        "true",
+    ]);
+    let report: serde_json::Value = serde_json::from_slice(&h.cli_ok(&reverse_args)?.stdout)?;
+    assert_eq!(
+        report["format"],
+        "rules79-avatar-claim-v2-streamed-reverse-diagnostic-v1"
+    );
+    assert_eq!(report["tables"], 79);
+    assert_eq!(report["serial_allocators"], 35);
+    assert_eq!(report["serial_floors_changed"], 1);
+    assert_eq!(report["observation_allocator_changed"], false);
+    assert_eq!(report["current_authority"], false);
+    assert_eq!(report["operator_apply_supported"], false);
+    assert_eq!(
+        report["after_rows"].as_u64().unwrap(),
+        report["before_rows"].as_u64().unwrap() + 1
+    );
+    let delta = report["deltas"].as_array().context("delta counts")?;
+    let avatar = delta
+        .iter()
+        .find(|x| x["table"] == "spammer_avatar_embeddings")
+        .context("avatar delta")?;
+    assert_eq!(avatar["inserts"], 1);
+    assert_eq!(avatar["updates"], 1);
+    assert_eq!(avatar["deletes"], 1);
+    let archive = delta
+        .iter()
+        .find(|x| x["table"] == "telegram_messages")
+        .context("archive delta")?;
+    assert_eq!(archive["inserts"], 1);
+    reverse_args[0] = "diagnose-reverse-rules79";
+    assert!(!h.cli(&reverse_args)?.status.success());
+    assert_eq!(pair_pins(&after)?, after_pins);
     assert_eq!(pair_pins(&target)?, pair_after);
     Ok(())
 }

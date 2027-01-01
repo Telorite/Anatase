@@ -37,6 +37,8 @@ fn parse_args() -> Result<Args> {
             | "verify-historical-scope-rules79"
             | "diagnose-reverse-rules79"
             | "diagnose-fallback-pg-rules79"
+            | "diagnose-reverse-rules79-avatar-claim-v2"
+            | "diagnose-fallback-pg-rules79-avatar-claim-v2"
     );
     let strict_v2_storage = matches!(
         command.as_str(),
@@ -110,6 +112,8 @@ fn print_usage() {
          \x20 anatase-turso-migration verify-historical-scope-rules79 --snapshot FINAL --native-manifest schema.json --manifest sequences.json --floor-report SEED_STDOUT --target-path DISPOSABLE_COPY --pins pins.json --pins-sha256 APPROVED_SHA --target-quiesced true --scope-artifact scope.json --scope-sha256 INDEPENDENT_SHA --scope-bytes N --expected-instance ID --expected-discussion-chat ID --expected-source-channel none|ID\n\
          \x20 anatase-turso-migration diagnose-reverse-rules79 [same flags as verify-historical-scope-rules79] --after-target-path PRIVATE_COPY --after-main-sha256 SHA --after-main-bytes N --after-wal-sha256 SHA_OR_ABSENT --after-wal-bytes N --after-quiesced true (streaming diagnostic only; 64 MiB per-row typed-data bound)\n\
          \x20 anatase-turso-migration diagnose-fallback-pg-rules79 [same flags as verify-historical-scope-rules79] --fallback-pg-url LOCAL_URL --expected-fallback-system-identifier ID --expected-fallback-database DISTINCT_NAME --expected-fallback-database-oid OID --fallback-quiesced true (historical match only; no restore lineage or apply)\n\
+         \x20 anatase-turso-migration diagnose-reverse-rules79-avatar-claim-v2 [same flags as diagnose-reverse-rules79, with explicit V2 storage pins] (read-only)\n\
+         \x20 anatase-turso-migration diagnose-fallback-pg-rules79-avatar-claim-v2 [same flags as diagnose-fallback-pg-rules79, with explicit V2 storage pins] (read-only)\n\
          \x20 anatase-turso-migration import --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-batches N]\n\
          \x20 anatase-turso-migration replay --snapshot snapshot.jsonl --turso-path local.db [--batch-size N] [--fail-after-changes N]\n\
          \x20 anatase-turso-migration audit --snapshot snapshot.jsonl --turso-path local.db\n\
@@ -304,6 +308,8 @@ async fn main() -> Result<()> {
         | "verify-historical-scope-rules79"
         | "diagnose-reverse-rules79"
         | "diagnose-fallback-pg-rules79"
+        | "diagnose-reverse-rules79-avatar-claim-v2"
+        | "diagnose-fallback-pg-rules79-avatar-claim-v2"
         | "audit-offline-cursed-rag"
         | "audit-offline-cursed-rag-vectors"
         | "create-offline-stats-index-copy"
@@ -320,8 +326,19 @@ async fn main() -> Result<()> {
                 "pins-sha256",
                 "target-quiesced",
             ];
-            let reverse_diagnostic = args.command == "diagnose-reverse-rules79";
-            let fallback_diagnostic = args.command == "diagnose-fallback-pg-rules79";
+            let avatar_v2_diagnostic = matches!(
+                args.command.as_str(),
+                "diagnose-reverse-rules79-avatar-claim-v2"
+                    | "diagnose-fallback-pg-rules79-avatar-claim-v2"
+            );
+            let reverse_diagnostic = matches!(
+                args.command.as_str(),
+                "diagnose-reverse-rules79" | "diagnose-reverse-rules79-avatar-claim-v2"
+            );
+            let fallback_diagnostic = matches!(
+                args.command.as_str(),
+                "diagnose-fallback-pg-rules79" | "diagnose-fallback-pg-rules79-avatar-claim-v2"
+            );
             let scope_verify = args.command == "verify-historical-scope-rules79"
                 || reverse_diagnostic
                 || fallback_diagnostic;
@@ -406,39 +423,41 @@ async fn main() -> Result<()> {
                 };
                 if fallback_diagnostic {
                     use anatase_turso_migration::turso::post_floor::{
+                        diagnose_rules79_avatar_claim_v2_fallback_read_only,
                         diagnose_rules79_fallback_read_only, Rules79FallbackDiagnosticInputs,
                     };
-                    let report =
-                        diagnose_rules79_fallback_read_only(&Rules79FallbackDiagnosticInputs {
-                            baseline: &audit_inputs,
-                            scope_artifact: Path::new(required(&args, "scope-artifact")?),
-                            scope_pin: &scope_pin,
-                            expected_instance: required(&args, "expected-instance")?,
-                            expected_discussion_chat: expected_discussion,
-                            expected_source_channel: expected_channel,
-                            fallback_pg_url: required(&args, "fallback-pg-url")?,
-                            expected_fallback_system_identifier: required(
-                                &args,
-                                "expected-fallback-system-identifier",
-                            )?,
-                            expected_fallback_database: required(
-                                &args,
-                                "expected-fallback-database",
-                            )?,
-                            expected_fallback_database_oid: required(
-                                &args,
-                                "expected-fallback-database-oid",
-                            )?
-                            .parse()
-                            .context("parse expected fallback database oid")?,
-                            fallback_quiesced: required(&args, "fallback-quiesced")? == "true",
-                        })
-                        .await?;
+                    let input = Rules79FallbackDiagnosticInputs {
+                        baseline: &audit_inputs,
+                        scope_artifact: Path::new(required(&args, "scope-artifact")?),
+                        scope_pin: &scope_pin,
+                        expected_instance: required(&args, "expected-instance")?,
+                        expected_discussion_chat: expected_discussion,
+                        expected_source_channel: expected_channel,
+                        fallback_pg_url: required(&args, "fallback-pg-url")?,
+                        expected_fallback_system_identifier: required(
+                            &args,
+                            "expected-fallback-system-identifier",
+                        )?,
+                        expected_fallback_database: required(&args, "expected-fallback-database")?,
+                        expected_fallback_database_oid: required(
+                            &args,
+                            "expected-fallback-database-oid",
+                        )?
+                        .parse()
+                        .context("parse expected fallback database oid")?,
+                        fallback_quiesced: required(&args, "fallback-quiesced")? == "true",
+                    };
+                    let report = if avatar_v2_diagnostic {
+                        diagnose_rules79_avatar_claim_v2_fallback_read_only(&input).await?
+                    } else {
+                        diagnose_rules79_fallback_read_only(&input).await?
+                    };
                     println!("{}", serde_json::to_string(&report)?);
                     return Ok(());
                 }
                 if reverse_diagnostic {
                     use anatase_turso_migration::turso::post_floor::{
+                        diagnose_rules79_avatar_claim_v2_reverse_read_only,
                         diagnose_rules79_reverse_read_only, Rules79ReverseDiagnosticInputs,
                     };
                     let after_main = FilePin {
@@ -458,20 +477,23 @@ async fn main() -> Result<()> {
                             bytes: bytes.parse().context("parse after WAL length")?,
                         }),
                     };
-                    let report =
-                        diagnose_rules79_reverse_read_only(&Rules79ReverseDiagnosticInputs {
-                            baseline: &audit_inputs,
-                            scope_artifact: Path::new(required(&args, "scope-artifact")?),
-                            scope_pin: &scope_pin,
-                            expected_instance: required(&args, "expected-instance")?,
-                            expected_discussion_chat: expected_discussion,
-                            expected_source_channel: expected_channel,
-                            after_target: Path::new(required(&args, "after-target-path")?),
-                            after_main: &after_main,
-                            after_wal: after_wal.as_ref(),
-                            after_quiesced: required(&args, "after-quiesced")? == "true",
-                        })
-                        .await?;
+                    let input = Rules79ReverseDiagnosticInputs {
+                        baseline: &audit_inputs,
+                        scope_artifact: Path::new(required(&args, "scope-artifact")?),
+                        scope_pin: &scope_pin,
+                        expected_instance: required(&args, "expected-instance")?,
+                        expected_discussion_chat: expected_discussion,
+                        expected_source_channel: expected_channel,
+                        after_target: Path::new(required(&args, "after-target-path")?),
+                        after_main: &after_main,
+                        after_wal: after_wal.as_ref(),
+                        after_quiesced: required(&args, "after-quiesced")? == "true",
+                    };
+                    let report = if avatar_v2_diagnostic {
+                        diagnose_rules79_avatar_claim_v2_reverse_read_only(&input).await?
+                    } else {
+                        diagnose_rules79_reverse_read_only(&input).await?
+                    };
                     println!("{}", serde_json::to_string(&report)?);
                     return Ok(());
                 }

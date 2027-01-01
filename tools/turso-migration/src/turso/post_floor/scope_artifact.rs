@@ -1,5 +1,8 @@
 //! Historical scope association only; no owner or current serving permission.
-use super::{file_pin, private_regular, valid_sha, FilePin, VerifiedRules79ReadOnlyOrigin};
+use super::{
+    file_pin, private_regular, valid_sha, FilePin, OrderedRulesStorageReadback,
+    VerifiedRules79ReadOnlyOrigin,
+};
 use crate::{model::hex_encode, pg::CapturedSourceScope};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -139,6 +142,51 @@ pub fn verify_rules79_historical_scope(
     expected_discussion_chat: i64,
     expected_source_channel: Option<i64>,
 ) -> Result<VerifiedHistoricalRules79Scope> {
+    let record = checked_storage_historical_scope(
+        origin,
+        artifact,
+        independently_approved_scope_pin,
+        expected_instance,
+        expected_discussion_chat,
+        expected_source_channel,
+    )?;
+    Ok(VerifiedHistoricalRules79Scope {
+        artifact: record,
+        approved_scope_pin: independently_approved_scope_pin.clone(),
+        approved_storage_pins_sha256: origin.storage().approved_pins_sha256.clone(),
+    })
+}
+
+/// Read-only diagnostic scope check. V2 consumes the same generic
+/// same-snapshot artifact format, but the verified V2 origin pins its own
+/// distinct exact source catalogue. No public V2 scope or owner is minted.
+pub(super) fn verify_storage_historical_scope(
+    origin: &impl OrderedRulesStorageReadback,
+    artifact: &Path,
+    independently_approved_scope_pin: &FilePin,
+    expected_instance: &str,
+    expected_discussion_chat: i64,
+    expected_source_channel: Option<i64>,
+) -> Result<()> {
+    checked_storage_historical_scope(
+        origin,
+        artifact,
+        independently_approved_scope_pin,
+        expected_instance,
+        expected_discussion_chat,
+        expected_source_channel,
+    )
+    .map(|_| ())
+}
+
+fn checked_storage_historical_scope(
+    origin: &impl OrderedRulesStorageReadback,
+    artifact: &Path,
+    independently_approved_scope_pin: &FilePin,
+    expected_instance: &str,
+    expected_discussion_chat: i64,
+    expected_source_channel: Option<i64>,
+) -> Result<ScopeArtifact> {
     let record = read_approved_artifact(artifact, independently_approved_scope_pin)?;
     let header = origin.header();
     ensure!(
@@ -161,9 +209,5 @@ pub fn verify_rules79_historical_scope(
             && record.source_channel_id == expected_source_channel,
         "historical scope differs from independently expected identity"
     );
-    Ok(VerifiedHistoricalRules79Scope {
-        artifact: record,
-        approved_scope_pin: independently_approved_scope_pin.clone(),
-        approved_storage_pins_sha256: origin.storage().approved_pins_sha256.clone(),
-    })
+    Ok(record)
 }

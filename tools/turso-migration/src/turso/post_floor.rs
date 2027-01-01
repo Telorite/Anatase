@@ -94,7 +94,7 @@ pub const ORDERED_RULES_AVATAR_CLAIM_V2_POST_FLOOR_PINS_FORMAT: &str =
 /// Explicit immutable storage-audit contract; never infer the epoch from
 /// files or database contents.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PostFloorEpoch {
+pub(super) enum PostFloorEpoch {
     Legacy66,
     Ordered67,
     Rules79,
@@ -147,6 +147,26 @@ impl PostFloorEpoch {
             Self::Rules79AvatarClaimV2 => {
                 "anatase-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2-post-floor-storage-audit-v1"
             }
+        }
+    }
+
+    pub(super) fn reverse_diagnostic_format(self) -> Result<&'static str> {
+        match self {
+            Self::Rules79 => Ok("rules79-streamed-reverse-diagnostic-v2"),
+            Self::Rules79AvatarClaimV2 => {
+                Ok("rules79-avatar-claim-v2-streamed-reverse-diagnostic-v1")
+            }
+            _ => bail!("not an ordered Rules79 readback epoch"),
+        }
+    }
+
+    pub(super) fn fallback_diagnostic_format(self) -> Result<&'static str> {
+        match self {
+            Self::Rules79 => Ok("rules79-fallback-historical-match-v1"),
+            Self::Rules79AvatarClaimV2 => {
+                Ok("rules79-avatar-claim-v2-fallback-historical-match-v1")
+            }
+            _ => bail!("not an ordered Rules79 readback epoch"),
         }
     }
 
@@ -785,16 +805,17 @@ async fn verify_post_floor_schema_with_actual(
 pub(super) async fn verify_rules79_after_image_schema_on(
     conn: &Connection,
     manifest: &NativeSchemaManifest,
+    epoch: PostFloorEpoch,
 ) -> Result<()> {
     require_target_fk(conn).await?;
-    verify_post_floor_schema_for_epoch(
-        conn,
-        manifest,
-        OfflineOverlay::None,
-        None,
-        PostFloorEpoch::Rules79,
-    )
-    .await
+    ensure!(
+        matches!(
+            epoch,
+            PostFloorEpoch::Rules79 | PostFloorEpoch::Rules79AvatarClaimV2
+        ),
+        "invalid ordered Rules79 after-image epoch"
+    );
+    verify_post_floor_schema_for_epoch(conn, manifest, OfflineOverlay::None, None, epoch).await
 }
 
 async fn verify_post_floor_schema_for_epoch(
@@ -1134,18 +1155,99 @@ pub async fn audit_post_floor_ordered_rules_v1(
         .into_storage_audit())
 }
 
-/// Explicit aggregate-only audit for an Avatar Claim V2 fresh import. This
-/// is deliberately a separate pin/report format, not a conversion to the
-/// historical Rules79 origin type used by the older rollback diagnostics.
-pub async fn audit_post_floor_ordered_rules_avatar_claim_v2(
+/// Internal read-only facts used by the two explicitly selected diagnostics.
+/// Neither this trait nor the V2 origin is exposed to the application or
+/// a writer. The existing public V1 origin remains a distinct concrete type.
+pub(super) trait OrderedRulesStorageReadback {
+    fn epoch(&self) -> PostFloorEpoch;
+    fn header(&self) -> &crate::SnapshotHeader;
+    fn native_manifest(&self) -> &NativeSchemaManifest;
+    fn sequences(&self) -> &crate::sequences::SequenceManifest;
+    fn floors(&self) -> &CoreIdentityFloor;
+    fn storage(&self) -> &PostFloorAudit;
+    fn artifact_pins(&self) -> &PostFloorPins;
+}
+
+impl OrderedRulesStorageReadback for VerifiedRules79ReadOnlyOrigin {
+    fn epoch(&self) -> PostFloorEpoch {
+        PostFloorEpoch::Rules79
+    }
+    fn header(&self) -> &crate::SnapshotHeader {
+        self.header()
+    }
+    fn native_manifest(&self) -> &NativeSchemaManifest {
+        self.native_manifest()
+    }
+    fn sequences(&self) -> &crate::sequences::SequenceManifest {
+        self.sequences()
+    }
+    fn floors(&self) -> &CoreIdentityFloor {
+        self.floors()
+    }
+    fn storage(&self) -> &PostFloorAudit {
+        self.storage()
+    }
+    fn artifact_pins(&self) -> &PostFloorPins {
+        self.artifact_pins()
+    }
+}
+
+struct VerifiedRules79AvatarV2ReadOnlyOrigin {
+    reconciled: ReconciledImport,
+    pins: PostFloorPins,
+}
+impl OrderedRulesStorageReadback for VerifiedRules79AvatarV2ReadOnlyOrigin {
+    fn epoch(&self) -> PostFloorEpoch {
+        PostFloorEpoch::Rules79AvatarClaimV2
+    }
+    fn header(&self) -> &crate::SnapshotHeader {
+        &self.reconciled.header
+    }
+    fn native_manifest(&self) -> &NativeSchemaManifest {
+        &self.reconciled.manifest
+    }
+    fn sequences(&self) -> &crate::sequences::SequenceManifest {
+        &self.reconciled.sequences
+    }
+    fn floors(&self) -> &CoreIdentityFloor {
+        &self.reconciled.floors
+    }
+    fn storage(&self) -> &PostFloorAudit {
+        &self.reconciled.storage
+    }
+    fn artifact_pins(&self) -> &PostFloorPins {
+        &self.pins
+    }
+}
+
+async fn verify_ordered_rules_avatar_v2_read_only_origin(
     i: &PostFloorAuditInputs<'_>,
-) -> Result<PostFloorAudit> {
+) -> Result<VerifiedRules79AvatarV2ReadOnlyOrigin> {
     let epoch = PostFloorEpoch::Rules79AvatarClaimV2;
-    let (reconciled, pins, _, _) =
+    let (reconciled, pins, rag, vectors) =
         reconcile_exact_post_floor(i, false, false, None, LegacyAuditSelection::None, epoch)
             .await?;
     validate_reconciled_evidence(&reconciled, &pins, epoch)?;
-    Ok(reconciled.storage)
+    ensure!(
+        rag.is_none()
+            && vectors.is_none()
+            && reconciled.scope.is_none()
+            && reconciled.legacy_disposition.is_none()
+            && reconciled.initial_ledger.is_none(),
+        "Avatar V2 read-only verification unexpectedly selected scoped evidence"
+    );
+    Ok(VerifiedRules79AvatarV2ReadOnlyOrigin { reconciled, pins })
+}
+
+/// Explicit aggregate-only audit for an Avatar Claim V2 fresh import. No
+/// conversion to the historical Rules79 origin type used by the V1 writer.
+pub async fn audit_post_floor_ordered_rules_avatar_claim_v2(
+    i: &PostFloorAuditInputs<'_>,
+) -> Result<PostFloorAudit> {
+    Ok(verify_ordered_rules_avatar_v2_read_only_origin(i)
+        .await?
+        .reconciled
+        .storage)
 }
 
 /// Separate aggregate-only diagnostic. Current model and status counts are
@@ -1918,11 +2020,34 @@ async fn diagnose_rules79_fallback_inner(
     );
     let i = input.baseline;
     let origin = verify_ordered_rules_read_only_origin(i).await?;
+    diagnose_ordered_rules_fallback_with_origin(input, &origin).await
+}
+
+pub async fn diagnose_rules79_avatar_claim_v2_fallback_read_only(
+    input: &Rules79FallbackDiagnosticInputs<'_>,
+) -> Result<Rules79FallbackDiagnostic> {
+    let result = async {
+        ensure!(
+            input.fallback_quiesced,
+            "externally quiesced fallback required"
+        );
+        let origin = verify_ordered_rules_avatar_v2_read_only_origin(input.baseline).await?;
+        diagnose_ordered_rules_fallback_with_origin(input, &origin).await
+    }
+    .await;
+    result.map_err(|_| anyhow::anyhow!("Avatar Claim V2 fallback historical match rejected (identity, scope, schema, rows, allocator or quiescence)"))
+}
+
+async fn diagnose_ordered_rules_fallback_with_origin(
+    input: &Rules79FallbackDiagnosticInputs<'_>,
+    origin: &impl OrderedRulesStorageReadback,
+) -> Result<Rules79FallbackDiagnostic> {
+    let i = input.baseline;
     let pins = origin.artifact_pins();
     let check = || -> Result<()> {
-        validate_components_for_epoch(i, pins, PostFloorEpoch::Rules79)?;
-        verify_rules79_historical_scope(
-            &origin,
+        validate_components_for_epoch(i, pins, origin.epoch())?;
+        scope_artifact::verify_storage_historical_scope(
+            origin,
             input.scope_artifact,
             input.scope_pin,
             input.expected_instance,
@@ -1933,10 +2058,14 @@ async fn diagnose_rules79_fallback_inner(
     };
     check()?;
     let result = async {
-        let prepared =
-            streaming::PreparedSource::prepare(utf8(i.snapshot)?, origin.native_manifest()).await?;
+        let prepared = streaming::PreparedSource::prepare_domain(
+            utf8(i.snapshot)?,
+            origin.native_manifest(),
+            Some(origin.epoch().import_domain()),
+        )
+        .await?;
         super::fallback_preflight::verify_fallback_pg(
-            &origin,
+            origin,
             &prepared,
             &super::fallback_preflight::ExpectedFallback {
                 url: input.fallback_pg_url,
@@ -1997,11 +2126,36 @@ async fn diagnose_rules79_reverse_inner(
     );
     let i = input.baseline;
     let origin = verify_ordered_rules_read_only_origin(i).await?;
+    diagnose_ordered_rules_reverse_with_origin(input, &origin).await
+}
+
+pub async fn diagnose_rules79_avatar_claim_v2_reverse_read_only(
+    input: &Rules79ReverseDiagnosticInputs<'_>,
+) -> Result<Rules79ReverseDiagnostic> {
+    let result = async {
+        ensure!(
+            input.after_quiesced
+                && valid_sha(&input.after_main.sha256)
+                && input.after_wal.is_none_or(|p| valid_sha(&p.sha256)),
+            "after-image quiescence and valid independent pins required"
+        );
+        let origin = verify_ordered_rules_avatar_v2_read_only_origin(input.baseline).await?;
+        diagnose_ordered_rules_reverse_with_origin(input, &origin).await
+    }
+    .await;
+    result.map_err(|_| anyhow::anyhow!("Avatar Claim V2 reverse diagnostic rejected (identity, schema, data, allocator or resource bound)"))
+}
+
+async fn diagnose_ordered_rules_reverse_with_origin(
+    input: &Rules79ReverseDiagnosticInputs<'_>,
+    origin: &impl OrderedRulesStorageReadback,
+) -> Result<Rules79ReverseDiagnostic> {
+    let i = input.baseline;
     let pins = origin.artifact_pins();
     let check = || -> Result<()> {
-        validate_components_for_epoch(i, pins, PostFloorEpoch::Rules79)?;
-        verify_rules79_historical_scope(
-            &origin,
+        validate_components_for_epoch(i, pins, origin.epoch())?;
+        scope_artifact::verify_storage_historical_scope(
+            origin,
             input.scope_artifact,
             input.scope_pin,
             input.expected_instance,
@@ -2046,7 +2200,7 @@ async fn diagnose_rules79_reverse_inner(
     let result = super::reverse_data::reverse_after_image::summarize_scoped_reverse_data(
         i.target,
         input.after_target,
-        &origin,
+        origin,
     )
     .await;
     // Recheck even if readback/plan failed; do not emit any counts on error.

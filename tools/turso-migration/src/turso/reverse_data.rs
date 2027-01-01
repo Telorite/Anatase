@@ -95,6 +95,15 @@ pub(super) fn decode_reverse_row(t: &TableSchema, row: &turso::Row) -> Result<Ro
         }
         values.insert(c.name.clone(), v);
     }
+    if t.name == "spammer_avatar_embeddings" && t.column("claim_token").is_some() {
+        let row = crate::SnapshotRow {
+            table: t.name.clone(),
+            values,
+        };
+        NativeImportDomain::UnifiedCompositeVoiceV3OrderedReactionsRulesAvatarClaimV2
+            .validate_row(&row, t)?;
+        return Ok(row.values);
+    }
     Ok(values)
 }
 

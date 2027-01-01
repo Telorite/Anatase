@@ -1,6 +1,8 @@
 //! Read-only historical match of a separately addressed fallback PostgreSQL.
 //! No restore lineage, reverse execution, owner or current authority claim.
-use super::{post_floor::VerifiedRules79ReadOnlyOrigin, streaming::PreparedSource};
+#[cfg(test)]
+use super::post_floor::VerifiedRules79ReadOnlyOrigin;
+use super::{post_floor::OrderedRulesStorageReadback, streaming::PreparedSource};
 use crate::{model::quote_identifier, pg, sequences};
 use anyhow::{ensure, Context, Result};
 use sqlx::{postgres::PgConnectOptions, Connection as _};
@@ -33,7 +35,7 @@ pub struct Rules79FallbackDiagnostic {
 }
 
 fn validate_expected_fallback(
-    origin: &VerifiedRules79ReadOnlyOrigin,
+    origin: &impl OrderedRulesStorageReadback,
     source: &PreparedSource,
     expected: &ExpectedFallback<'_>,
 ) -> Result<()> {
@@ -66,7 +68,7 @@ fn validate_expected_fallback(
 }
 
 pub(super) async fn verify_fallback_pg(
-    origin: &VerifiedRules79ReadOnlyOrigin,
+    origin: &impl OrderedRulesStorageReadback,
     source: &PreparedSource,
     expected: &ExpectedFallback<'_>,
 ) -> Result<Rules79FallbackDiagnostic> {
@@ -125,7 +127,7 @@ async fn verify_fallback_identity_on(
 // transaction. Shared exact readback only: no writing or authority creation.
 async fn verify_fallback_baseline_locked_on(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    origin: &VerifiedRules79ReadOnlyOrigin,
+    origin: &impl OrderedRulesStorageReadback,
     source: &PreparedSource,
     expected: &ExpectedFallback<'_>,
 ) -> Result<Rules79FallbackDiagnostic> {
@@ -205,7 +207,7 @@ async fn verify_fallback_baseline_locked_on(
     let scope_after = pg::read_instance_scope(tx).await?;
     ensure!(scope_after == scope, "fallback scope drift during read");
     Ok(Rules79FallbackDiagnostic {
-        format: "rules79-fallback-historical-match-v1",
+        format: origin.epoch().fallback_diagnostic_format()?,
         tables: names.len(),
         rows,
         foreign_keys,

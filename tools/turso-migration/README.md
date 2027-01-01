@@ -152,9 +152,13 @@ Do not pass it off as the historical Rules V1 catalogue.
 - Pin the snapshot, manifest, sequence sidecar, seed output, main and WAL using format `anatase-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2-post-floor-pins-v1`; use `audit-post-floor-ordered-rules-avatar-claim-v2` for the immutable storage audit.
 
 All these commands remain storage-only. Their receipts report
-`writable_target_supported=false`; the historical V1 scope, fallback and
-reverse diagnostics are not V2 authority. A successful V2 audit does not
-qualify a current owner, serving startup, production cutover, or rollback.
+`writable_target_supported=false`. The distinct read-only
+`diagnose-fallback-pg-rules79-avatar-claim-v2` and
+`diagnose-reverse-rules79-avatar-claim-v2` use the V2 baseline and independently
+pinned same-snapshot historical scope, exact local fallback identity or
+quiesced pinned after-image. They return historical/delta aggregates only.
+Neither V1 nor V2 diagnostics establish current authority, serving startup,
+production cutover, or permission to apply a rollback.
 
 ## Local integration proof
 

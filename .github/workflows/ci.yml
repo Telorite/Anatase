@@ -1039,15 +1039,18 @@ jobs:
           # A new dedicated source, with the actual Avatar Claim V2 additive
           # migration. Historical V1 source/fallback and their handoff remain untouched.
           psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
-            -c 'CREATE DATABASE synthetic_avatar_v2_storage_ci TEMPLATE template0'
+            -c 'CREATE DATABASE synthetic_avatar_v2_storage_ci TEMPLATE template0' \
+            -c 'CREATE DATABASE synthetic_avatar_v2_fallback_ci TEMPLATE template0'
           name=fallback_preflight::avatar_v2_operator::actual_avatar_v2_storage_cli
           ANATASE_TEST_AVATAR_V2_CLI_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_avatar_v2_storage_ci?host=$socket&sslmode=disable" \
+          ANATASE_TEST_AVATAR_V2_CLI_FALLBACK_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_avatar_v2_fallback_ci?host=$socket&sslmode=disable" \
           ANATASE_TEST_FALLBACK_MIGRATE_BIN="$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate" \
           ANATASE_TEST_FALLBACK_PROVISION_BIN="$RUNNER_TEMP/anatase-avatar-v1-migrator/provision_mcp_instance_scope" \
           QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
           psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
-            -c 'DROP DATABASE synthetic_avatar_v2_storage_ci'
+            -c 'DROP DATABASE synthetic_avatar_v2_storage_ci' \
+            -c 'DROP DATABASE synthetic_avatar_v2_fallback_ci'
 
           # Use the exact original independent pins handed off by the same
           # actual test; no fresh/reconstructed pins, no second PG fixture.

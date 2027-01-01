@@ -7,6 +7,8 @@ use super::reverse_plan::plan_allocator_restarts;
 #[cfg(test)]
 use super::reverse_plan::{plan_rows, PlanningBudget, RowDelta};
 use super::*;
+use crate::turso::post_floor::OrderedRulesStorageReadback;
+#[cfg(test)]
 use crate::turso::post_floor::VerifiedRules79ReadOnlyOrigin;
 
 #[derive(PartialEq, Eq)]
@@ -40,12 +42,13 @@ fn max_positive_id(rows: &Tables, table: &str, column: &str) -> Result<Option<i6
 
 pub(super) async fn capture_native79_metadata_on(
     tx: &turso::transaction::Transaction<'_>,
-    origin: &VerifiedRules79ReadOnlyOrigin,
+    origin: &impl OrderedRulesStorageReadback,
 ) -> Result<Native79Metadata> {
     let manifest = origin.native_manifest();
     let header = origin.header();
     manifest.require_header(header)?;
-    crate::turso::post_floor::verify_rules79_after_image_schema_on(tx, manifest).await?;
+    crate::turso::post_floor::verify_rules79_after_image_schema_on(tx, manifest, origin.epoch())
+        .await?;
     ensure!(
         fk_violation_count_for_tables(tx, &header.tables).await? == 0,
         "after-image FK violation"
@@ -239,7 +242,7 @@ async fn capture_pair(
 pub(in crate::turso) async fn summarize_scoped_reverse_data(
     baseline: &Path,
     after_path: &Path,
-    origin: &VerifiedRules79ReadOnlyOrigin,
+    origin: &impl OrderedRulesStorageReadback,
 ) -> Result<Rules79ReverseDiagnostic> {
     let open = |path: &Path| -> Result<_> {
         Ok(
@@ -299,7 +302,7 @@ pub(in crate::turso) async fn summarize_scoped_reverse_data(
         "observation allocator regression"
     );
     Ok(Rules79ReverseDiagnostic {
-        format: "rules79-streamed-reverse-diagnostic-v2",
+        format: origin.epoch().reverse_diagnostic_format()?,
         tables: origin.header().tables.len(),
         before_rows,
         after_rows,

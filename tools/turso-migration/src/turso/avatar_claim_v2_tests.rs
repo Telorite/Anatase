@@ -279,6 +279,33 @@ async fn avatar_claim_v2_schema_import_and_reverse_storage() -> Result<()> {
     }
     assert!(rows.next().await?.is_none());
     drop(rows);
+    // Reverse diagnostics consume typed data from an untrusted after-image.
+    // Exercise malformed UUID and token/status via a synthetic SELECT, not
+    // by disabling table CHECKs or writing invalid facts into the target.
+    for (column, literal) in [
+        ("claim_token", "'71943D11-60c3-4f20-bcf5-29a185104599'"),
+        ("status", "'pending'"),
+    ] {
+        let fields = table
+            .columns
+            .iter()
+            .map(|c| {
+                if c.name == column {
+                    Ok(literal.to_owned())
+                } else {
+                    quote_identifier(&c.name)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        let mut bad = conn.query(&format!("SELECT {fields} FROM spammer_avatar_embeddings WHERE avatar_file_unique_id='a-claimed'"),()).await?;
+        assert!(reverse_data::decode_reverse_row(
+            table,
+            &bad.next().await?.context("synthetic malformed avatar")?
+        )
+        .is_err());
+    }
+
     for invalid in [
         "73943D11-60c3-4f20-bcf5-29a185104599",
         "73943d11_60c3-4f20-bcf5-29a185104599",
