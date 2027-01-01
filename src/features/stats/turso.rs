@@ -161,7 +161,7 @@ pub(crate) async fn actual_top_word_rows_on(
     let rows = top_word_users_projection_rows(conn, scope, word, limit, profile).await?;
     #[cfg(test)]
     ensure!(
-        rows == top_word_users_current(conn, scope, word, limit, profile).await?,
+        rows == top_word_source_oracle(conn, scope, word, limit, profile).await?,
         "actual lexical projection disagrees with exact original source scorer"
     );
     Ok(rows)
@@ -177,7 +177,9 @@ pub(crate) async fn top_word_source_oracle(
     limit: i64,
     profile: PgLexicalProfile,
 ) -> anyhow::Result<Vec<TopWordUserRow>> {
-    top_word_users_current(conn, scope, word, limit, profile).await
+    let needle = Needle::from_command_word(word, profile)?;
+    let limit = usize::try_from(limit).context("invalid ranking limit")?;
+    top_word_users_scan_reference(conn, scope, limit, &|text| needle.occurrences(text)).await
 }
 
 /// Template scan over the same verified transaction and fragments. The
@@ -214,7 +216,8 @@ async fn top_word_users_in_connection(
     top_word_users_scan(conn, scope_chat_id, limit, &|text| needle.occurrences(text)).await
 }
 
-async fn top_word_users_scan(
+#[cfg(test)]
+async fn top_word_users_scan_reference(
     conn: &Connection,
     scope_chat_id: i64,
     limit: usize,
@@ -270,6 +273,129 @@ async fn top_word_users_scan(
         fill_display_name(conn, scope_chat_id, row.user_id, &mut row.first_name).await?;
     }
     Ok(best)
+}
+
+/// Scan the full eligible text source, returning only the actor and text
+/// per message. Resolve the profile/member projection once per matching
+/// actor, including those outside the final ranking. The caller owns one
+/// verified read transaction; both statements use this same connection.
+async fn top_word_users_scan(
+    conn: &Connection,
+    scope_chat_id: i64,
+    limit: usize,
+    count: &(dyn Fn(&str) -> anyhow::Result<i64> + Sync),
+) -> anyhow::Result<Vec<TopWordUserRow>> {
+    const METADATA_BATCH: usize = 256;
+    let mut rows = conn
+        .query(
+            r#"
+        SELECT m.user_id,m.text
+        FROM telegram_messages m
+        LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id
+        WHERE m.chat_id=?1 AND m.user_id IS NOT NULL AND m.source_channel_id IS NULL
+          AND m.user_id<>?2 AND coalesce(p.is_bot,0)=0 AND m.text IS NOT NULL AND m.text<>''
+        ORDER BY m.user_id
+    "#,
+            (scope_chat_id, TELEGRAM_SERVICE_USER_ID),
+        )
+        .await?;
+    let mut batch = Vec::with_capacity(METADATA_BATCH);
+    let mut best = Vec::with_capacity(limit.min(64));
+    let mut current: Option<(i64, i64, i64)> = None;
+    let mut metadata_read = false;
+    while let Some(row) = rows.next().await? {
+        if limit == 0 {
+            break;
+        }
+        let occurrences = count(&row.get::<String>(1)?)?;
+        if occurrences == 0 {
+            continue;
+        }
+        let uid = row.get::<i64>(0)?;
+        if let Some(value) = current.as_mut().filter(|value| value.0 == uid) {
+            value.1 = checked(value.1, occurrences)?;
+            value.2 = checked(value.2, 1)?;
+            continue;
+        }
+        if let Some(previous) = current.replace((uid, occurrences, 1)) {
+            batch.push(previous);
+            if batch.len() == METADATA_BATCH {
+                append_word_metadata(conn, scope_chat_id, &batch, limit, &mut best).await?;
+                metadata_read = true;
+                batch.clear();
+            }
+        }
+    }
+    drop(rows);
+    if let Some(previous) = current {
+        batch.push(previous);
+    }
+    // Even an empty ranking checks the required metadata query shape, as
+    // the original joined SELECT did. No source rows are fabricated.
+    if !batch.is_empty() || !metadata_read {
+        append_word_metadata(conn, scope_chat_id, &batch, limit, &mut best).await?;
+    }
+    for row in &mut best {
+        fill_display_name(conn, scope_chat_id, row.user_id, &mut row.first_name).await?;
+    }
+    Ok(best)
+}
+
+async fn append_word_metadata(
+    conn: &Connection,
+    scope_chat_id: i64,
+    batch: &[(i64, i64, i64)],
+    limit: usize,
+    best: &mut Vec<TopWordUserRow>,
+) -> anyhow::Result<()> {
+    let values = if batch.is_empty() {
+        "(NULL)".to_owned()
+    } else {
+        std::iter::repeat_n("(?)", batch.len())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let sql = format!(
+        r#"
+        WITH ids(user_id) AS (VALUES {values})
+        SELECT ids.user_id,p.username,p.first_name,p.last_name,
+          coalesce(p.is_bot,0),coalesce(s.status,'unknown'),coalesce(s.is_admin,0),coalesce(s.is_present,0)
+        FROM ids
+        LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=ids.user_id
+        LEFT JOIN telegram_chat_member_snapshots s ON s.chat_id=? AND s.telegram_user_id=ids.user_id
+        WHERE ids.user_id IS NOT NULL
+        ORDER BY ids.user_id
+    "#
+    );
+    let mut args = Vec::with_capacity(batch.len() + 1);
+    args.extend(batch.iter().map(|&(uid, _, _)| uid));
+    args.push(scope_chat_id);
+    let params = turso::params_from_iter(args);
+    let mut rows = conn.query(&sql, params).await?;
+    for &(uid, occurrences, messages) in batch {
+        let row = rows
+            .next()
+            .await?
+            .context("missing matched actor metadata")?;
+        ensure!(row.get::<i64>(0)? == uid, "matched actor metadata mismatch");
+        let item = TopWordUserRow {
+            user_id: uid,
+            username: row.get(1)?,
+            first_name: row.get(2)?,
+            last_name: row.get(3)?,
+            is_bot: boolean(&row, 4)?,
+            status: row.get(5)?,
+            is_admin: boolean(&row, 6)?,
+            is_present: boolean(&row, 7)?,
+            occurrences,
+            messages,
+        };
+        // Validate matching losers too; do not silently ignore malformed
+        // typed fields just because they rank outside the returned limit.
+        retain_top(best, item, limit, word_order);
+    }
+    ensure!(rows.next().await?.is_none(), "extra matched actor metadata");
+    Ok(())
 }
 
 /// Shared ranked-message scorer in caller-owned verified read transaction.
@@ -2022,6 +2148,154 @@ mod tests {
         render_html, render_rich, repo, service::ranked_message_report, strings::StatsStrings,
         types::RankingLookback,
     };
+
+    #[tokio::test]
+    async fn native_topword_batched_metadata_matches_reference_and_validates_losers()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("topword-batch-fixture.db");
+        let db = Builder::new_local(path.to_str().context("fixture path")?)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute_batch(r#"
+          CREATE TABLE telegram_user_profiles(telegram_user_id INTEGER PRIMARY KEY,username TEXT,first_name TEXT,last_name TEXT,is_bot INTEGER);
+          CREATE TABLE telegram_chat_member_snapshots(chat_id INTEGER,telegram_user_id INTEGER,status TEXT,is_admin INTEGER,is_present INTEGER,PRIMARY KEY(chat_id,telegram_user_id));
+          CREATE TABLE telegram_messages(chat_id INTEGER,message_id INTEGER,user_id INTEGER,source_channel_id INTEGER,text TEXT,created_at TEXT,raw_json TEXT,PRIMARY KEY(chat_id,message_id));
+          CREATE INDEX telegram_message_chat_user ON telegram_messages(chat_id,user_id);
+          WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<641)
+          INSERT INTO telegram_user_profiles SELECT i,'user'||i,'Fixture'||i,NULL,(i%17=0) FROM seq WHERE i%23!=0;
+          WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<641)
+          INSERT INTO telegram_chat_member_snapshots SELECT -42,i,'member',(i%101=0),(i%19!=0) FROM seq WHERE i%29!=0;
+          WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<6400)
+          INSERT INTO telegram_messages SELECT CASE WHEN i%11=0 THEN -43 ELSE -42 END,
+            i,1+(i%641),CASE WHEN i%13=0 THEN -99 ELSE NULL END,
+            CASE WHEN i%997=0 THEN 'rare marker alpha beta alpha beta' WHEN i%3=0 THEN 'alpha beta alpha beta' ELSE 'other sentence' END,
+            '2026-01-01 01:00:00+00:00',NULL FROM seq;
+          INSERT INTO telegram_chat_member_snapshots VALUES(-43,1,'member',2,1);
+        "#).await?;
+        let profile = crate::features::lexical_profile::fixture_profile();
+        conn.execute("BEGIN", ()).await?;
+        let mut matched = Vec::new();
+        for term in ["alpha beta", "rare marker", "absent sentinel"] {
+            let needle = Needle::from_command_word(term, profile)?;
+            let count = |text: &str| needle.occurrences(text);
+            for limit in [0, 1, 20, 255, 256, 257, usize::MAX] {
+                let old = top_word_users_scan_reference(&conn, -42, limit, &count).await?;
+                let new = top_word_users_scan(&conn, -42, limit, &count).await?;
+                assert_eq!(old, new, "limit={limit} term={term}");
+                if term == "alpha beta" && limit == usize::MAX {
+                    assert!(
+                        new.len() > 512,
+                        "fixture exercises several metadata batches"
+                    );
+                    matched = new;
+                }
+            }
+        }
+        for query in [
+            anatase_engine_api::WordQuery::Mask("alp* bet*"),
+            anatase_engine_api::WordQuery::Regex("alph[a] beta"),
+        ] {
+            let pattern =
+                super::super::word_pattern::WordPattern::compile_with_lower(&query, &|text| {
+                    profile.lower(text)
+                })?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            let count =
+                |text: &str| pattern.count_message(&message_fragments(text, profile), deadline);
+            assert_eq!(
+                top_word_users_scan_reference(&conn, -42, 20, &count).await?,
+                top_word_users_template_current(&conn, -42, &query, 20, profile, deadline).await?
+            );
+        }
+        conn.execute("ROLLBACK", ()).await?;
+        // Corrupt a matching loser that cannot enter the top-one ranking.
+        // Old and new must both reject rather than validating only winners.
+        let loser = matched
+            .iter()
+            .rev()
+            .find(|r| r.status == "member" && r.user_id != matched[0].user_id)
+            .context("fixture matching loser")?
+            .user_id;
+        conn.execute("UPDATE telegram_chat_member_snapshots SET is_admin=2 WHERE chat_id=-42 AND telegram_user_id=?1",(loser,)).await?;
+        conn.execute("BEGIN", ()).await?;
+        let needle = Needle::from_command_word("alpha beta", profile)?;
+        let count = |text: &str| needle.occurrences(text);
+        assert!(
+            top_word_users_scan_reference(&conn, -42, 1, &count)
+                .await
+                .is_err()
+        );
+        assert!(top_word_users_scan(&conn, -42, 1, &count).await.is_err());
+        let absent = Needle::from_command_word("absent sentinel", profile)?;
+        let count = |text: &str| absent.occurrences(text);
+        assert_eq!(
+            top_word_users_scan_reference(&conn, -42, 20, &count).await?,
+            top_word_users_scan(&conn, -42, 20, &count).await?
+        );
+        conn.execute("ROLLBACK", ()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "local synthetic timing probe; exact result differential"]
+    async fn native_topword_lean_scan_shape_benchmark() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("topword-lean-probe.db");
+        let db = Builder::new_local(path.to_str().context("fixture path")?)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute_batch(r#"
+          CREATE TABLE telegram_user_profiles(telegram_user_id INTEGER PRIMARY KEY,username TEXT,first_name TEXT,last_name TEXT,is_bot INTEGER);
+          CREATE TABLE telegram_chat_member_snapshots(chat_id INTEGER,telegram_user_id INTEGER,status TEXT,is_admin INTEGER,is_present INTEGER,PRIMARY KEY(chat_id,telegram_user_id));
+          CREATE TABLE telegram_messages(chat_id INTEGER,message_id INTEGER,user_id INTEGER,source_channel_id INTEGER,text TEXT,created_at TEXT,raw_json TEXT,PRIMARY KEY(chat_id,message_id));
+          CREATE INDEX telegram_message_chat_user ON telegram_messages(chat_id,user_id);
+          WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<2000)
+          INSERT INTO telegram_user_profiles SELECT i,'user'||i,'Fixture'||i,NULL,(i%17=0) FROM seq WHERE i%23!=0;
+          WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<2000)
+          INSERT INTO telegram_chat_member_snapshots SELECT -42,i,'member',(i%101=0),(i%19!=0) FROM seq WHERE i%29!=0;
+          WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<120000)
+          INSERT INTO telegram_messages SELECT CASE WHEN i%11=0 THEN -43 ELSE -42 END,
+            i,1+(i%2000),CASE WHEN i%13=0 THEN -99 ELSE NULL END,
+            CASE WHEN i%997=0 THEN 'rare marker alpha beta alpha beta' WHEN i%3=0 THEN 'alpha beta alpha beta' ELSE 'other sentence' END,
+            '2026-01-01 01:00:00+00:00',NULL FROM seq;
+        "#).await?;
+        conn.execute("BEGIN", ()).await?;
+        let profile = crate::features::lexical_profile::fixture_profile();
+        for term in ["alpha beta", "rare marker", "absent sentinel"] {
+            let needle = Needle::from_command_word(term, profile)?;
+            let count = |text: &str| needle.occurrences(text);
+            let mut regular = Vec::new();
+            let mut lean = Vec::new();
+            for trial in 0..3 {
+                let (old, new) = if trial % 2 == 0 {
+                    let started = std::time::Instant::now();
+                    let old = top_word_users_scan_reference(&conn, -42, 20, &count).await?;
+                    regular.push(started.elapsed().as_millis());
+                    let started = std::time::Instant::now();
+                    let new = top_word_users_scan(&conn, -42, 20, &count).await?;
+                    lean.push(started.elapsed().as_millis());
+                    (old, new)
+                } else {
+                    let started = std::time::Instant::now();
+                    let new = top_word_users_scan(&conn, -42, 20, &count).await?;
+                    lean.push(started.elapsed().as_millis());
+                    let started = std::time::Instant::now();
+                    let old = top_word_users_scan_reference(&conn, -42, 20, &count).await?;
+                    regular.push(started.elapsed().as_millis());
+                    (old, new)
+                };
+                assert_eq!(old, new, "exact result mismatch for {term}");
+            }
+            regular.sort_unstable();
+            lean.sort_unstable();
+            eprintln!("TOPWORD_LEAN term={term:?} original_ms={regular:?} lean_ms={lean:?}");
+        }
+        conn.execute("ROLLBACK", ()).await?;
+        Ok(())
+    }
 
     #[test]
     fn explicit_stable_utf8_personal_words_preserve_exact_counts_and_cutoff() {
