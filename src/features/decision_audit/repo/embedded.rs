@@ -26,7 +26,6 @@ pub(crate) mod profile_staged;
 pub(crate) mod revocation;
 pub mod risk;
 mod source;
-#[cfg(test)]
 pub(crate) use source::{
     CONTENT as NATIVE_AUTHORED_CONTENT_SQL, NATIVE_SPAM_LABEL_EVENTS_DDL, authored_age_seconds,
 };

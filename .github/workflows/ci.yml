@@ -673,6 +673,8 @@ jobs:
             derived_worker_lifecycle::staged_latest_shadow_link_source_pg_differential \
             derived_worker_lifecycle::staged_native_shadow_relationship_source_pg_differential \
             derived_worker_lifecycle::staged_native_shadow_promotional_source_pg_differential \
+            derived_worker_lifecycle::staged_native_shadow_atomic_observation_owner_pg_differential \
+            derived_worker_lifecycle::staged_native_shadow_mutable_observation_owner_pg_differential \
             gemma_worker_lifecycle::native_gemma2_generation_worker_actual_pg_lifecycle_differential \
             gemma_worker_lifecycle::native_gemma2_qr_shadow_one_owner_actual_pg_differential; do
             run_case archive_mock_fixture TEST_DATABASE_URL "$prefix::$suffix"

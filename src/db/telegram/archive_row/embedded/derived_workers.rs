@@ -142,12 +142,47 @@ pub(super) async fn latest_shadow_link_evidence(
     )))
 }
 
-/// Exact existing observation materializer, **not an admission boundary**.
-/// The test-stage caller must own the admitted same-owner transaction,
-/// configured scope and all source layouts. No caller-supplied projection,
-/// no queue completion. A direct edit refresh and a claimed QR wakeup can
-/// share this current-source kernel; the profile-audit producer has a
-/// different trigger fingerprint and remains a separate transaction.
+/// A diagnostic projection of the current held source snapshot, not an
+/// observation receipt, write permission, or moderation action.
+#[cfg(feature = "moderation")]
+#[allow(dead_code)] // Not yet selected by the native runtime; tested through the real PG projection.
+pub(crate) struct NativeLinkShadowProjection {
+    pub(crate) observation: crate::features::new_user_analysis::LinkShadowObservation,
+    pub(crate) relationships: serde_json::Value,
+}
+
+#[cfg(feature = "moderation")]
+async fn read_link_shadow_on(
+    conn: &Connection,
+    config: &Config,
+    chat: i64,
+    user: i64,
+    feed: Option<&crate::features::url_feeds::FeedSnapshot>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<NativeLinkShadowProjection> {
+    use crate::features::new_user_analysis::{
+        project_link_shadow_observation, shadow_context_native,
+    };
+    // Both source loaders verify their exact inputs and do not accept a
+    // caller-provided feature vector. Read the fingerprint only after the
+    // message/evidence layouts have been verified in this same transaction.
+    let relationships = crate::features::url_relations::native_link_relationship_summary_on(
+        conn, now, config, chat, user, feed,
+    )
+    .await?;
+    let promotional = shadow_context_native::native_inputs(conn, chat, user, now)
+        .await?
+        .is_some_and(|p| p.promotional_content());
+    let latest = latest_shadow_link_evidence(conn, chat, user, now).await?;
+    let observation = project_link_shadow_observation(&latest, &relationships, promotional)?;
+    Ok(NativeLinkShadowProjection {
+        observation,
+        relationships,
+    })
+}
+
+/// The independent test-stage writer retains its entire existing admission,
+/// receipt, lease and transaction boundary. Only its read projection is shared.
 #[cfg(all(test, feature = "moderation"))]
 async fn materialize_link_shadow_in_transaction(
     conn: &Connection,
@@ -157,18 +192,10 @@ async fn materialize_link_shadow_in_transaction(
     feed: Option<&crate::features::url_feeds::FeedSnapshot>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    use crate::features::new_user_analysis::{
-        project_link_shadow_observation, shadow_context_native,
-    };
-    let latest = latest_shadow_link_evidence(conn, chat, user, now).await?;
-    let relationships = crate::features::url_relations::staged_native_link_relationship_summary(
-        conn, now, config, chat, user, feed,
-    )
-    .await?;
-    let promotional = shadow_context_native::native_inputs(conn, chat, user, now)
-        .await?
-        .is_some_and(|p| p.promotional_content());
-    let projected = project_link_shadow_observation(&latest, &relationships, promotional)?;
+    let NativeLinkShadowProjection {
+        observation: projected,
+        relationships,
+    } = read_link_shadow_on(conn, config, chat, user, feed, now).await?;
     let evidence = serde_json::to_string(
         &serde_json::json!({"relationships":relationships,"analysis":projected.analysis}),
     )?;
@@ -278,7 +305,7 @@ impl TursoArchiveRepository {
             tx.rollback().await?;
             return Ok(value);
         }
-        let value = crate::features::url_relations::staged_native_link_relationship_summary(
+        let value = crate::features::url_relations::native_link_relationship_summary_on(
             &tx,
             now_micros()?,
             config,
@@ -328,6 +355,39 @@ impl TursoArchiveRepository {
         .await?;
         tx.rollback().await?;
         Ok(value)
+    }
+
+    /// Compute the existing advisory URL projection using the already
+    /// bound archive's chat and one consistent read transaction. No queue
+    /// transition, observation write, side effect or runtime admission.
+    #[cfg(feature = "moderation")]
+    pub(crate) async fn native_link_shadow_projection(
+        &self,
+        config: &Config,
+        chat_id: i64,
+        telegram_user_id: i64,
+        feed: Option<&crate::features::url_feeds::FeedSnapshot>,
+    ) -> anyhow::Result<NativeLinkShadowProjection> {
+        ensure!(
+            chat_id == self.chat_id
+                && telegram_user_id > 0
+                && config.community.moderation.qr_evidence_enabled
+                && config.chat_by_id(chat_id).is_some(),
+            "native link shadow scope mismatch"
+        );
+        self.require_qr_worker()?;
+        let _guard = self.gate.lock().await;
+        let mut conn = self.connect()?;
+        enable_archive_fk(&conn).await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        let result =
+            read_link_shadow_on(&tx, config, chat_id, telegram_user_id, feed, now_micros()?)
+                .await?;
+        tx.rollback().await?;
+        Ok(result)
     }
 
     /// One scoped current-source read for QR classification. The same

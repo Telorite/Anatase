@@ -1241,6 +1241,12 @@ async fn staged_native_shadow_relationship_source_pg_differential() {
             .is_err(),
         "missing source tables must not masquerade as empty"
     );
+    assert!(
+        repo.native_link_shadow_projection(&cfg, CHAT, user, None)
+            .await
+            .is_err(),
+        "combined source must also refuse missing tables"
+    );
     let conn = repo.connect().unwrap();
     for ddl in [LINK_DDL, LINK_INDEX, NATIVE_SPAM_LABEL_EVENTS_DDL] {
         conn.execute(ddl, ()).await.unwrap();
@@ -1262,8 +1268,55 @@ async fn staged_native_shadow_relationship_source_pg_differential() {
             .await
             .unwrap();
         assert_eq!(native, pg);
+        // Actual native read projection versus the existing PG observation
+        // path, not two copies of the fixture's projection algorithm.
+        let projection = repo
+            .native_link_shadow_projection(cfg, CHAT, user, feed)
+            .await
+            .unwrap();
+        crate::features::new_user_analysis::refresh_url_shadow_observation_from_links(
+            pool, cfg, CHAT, user, feed,
+        )
+        .await
+        .unwrap();
+        let pg: (String, i16, Json) = sqlx::query_as(
+            "SELECT source_fingerprint,shadow_score,evidence FROM telegram_url_shadow_observations WHERE chat_id=$1 AND telegram_user_id=$2"
+        ).bind(CHAT).bind(user).fetch_one(pool).await.unwrap();
+        assert_eq!(projection.relationships, native);
+        assert_eq!(projection.observation.source_fingerprint, pg.0);
+        assert_eq!(projection.observation.shadow_score, pg.1);
+        assert_eq!(
+            json!({"relationships":projection.relationships,"analysis":projection.observation.analysis}),
+            pg.2
+        );
+        // A read projection neither admits a writer nor creates a queue or
+        // observation table. The ordinary repository must remain unchanged.
+        let conn = repo.connect().unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT count(*) FROM sqlite_schema WHERE name='telegram_url_shadow_observations'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            0
+        );
         native
     }
+    assert!(
+        repo.native_link_shadow_projection(&cfg, CHAT - 1, user, None)
+            .await
+            .is_err()
+    );
+    let mut disabled = cfg.clone();
+    disabled.community.moderation.qr_evidence_enabled = false;
+    assert!(
+        repo.native_link_shadow_projection(&disabled, CHAT, user, None)
+            .await
+            .is_err()
+    );
     let empty = pair(&pool, &repo, &cfg, user, None).await;
     assert_eq!(empty["scanned_target_count"], 0);
     let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
@@ -1790,9 +1843,16 @@ async fn staged_native_shadow_atomic_observation_owner_pg_differential() {
         .await
         .unwrap();
     assert_eq!(n, 0, "fresh test DB only");
-    let tmp = tempfile::tempdir().unwrap();
-    let reference = tempfile::tempdir().unwrap();
-    let bad_reference = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let private_dir = || {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    };
+    let tmp = private_dir();
+    let reference = private_dir();
+    let bad_reference = private_dir();
     let path = tmp.path().join(FIXTURE_DB);
     let reference_path = reference.path().join(FIXTURE_DB);
     let bad_reference_path = bad_reference.path().join(FIXTURE_DB);
@@ -2187,8 +2247,15 @@ async fn staged_native_shadow_mutable_observation_owner_pg_differential() {
             .unwrap(),
         0
     );
-    let tmp = tempfile::tempdir().unwrap();
-    let reference = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let private_dir = || {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    };
+    let tmp = private_dir();
+    let reference = private_dir();
     let path = tmp.path().join(FIXTURE_DB);
     for path in [&path, &reference.path().join(FIXTURE_DB)] {
         prepare_worker(path, true).await;

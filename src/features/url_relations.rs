@@ -502,8 +502,8 @@ pub async fn recent_link_relationship_summary(
 
 mod relation_read_source;
 use relation_read_source::RelationReadSource;
-#[cfg(all(test, feature = "turso-ops"))]
-pub(crate) async fn staged_native_link_relationship_summary(
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn native_link_relationship_summary_on(
     conn: &turso::Connection,
     now: chrono::DateTime<chrono::Utc>,
     config: &Config,
@@ -511,7 +511,10 @@ pub(crate) async fn staged_native_link_relationship_summary(
     telegram_user_id: i64,
     feed: Option<&FeedSnapshot>,
 ) -> anyhow::Result<Value> {
-    anyhow::ensure!(telegram_user_id > 0, "invalid native relationship subject");
+    anyhow::ensure!(
+        telegram_user_id > 0 && config.chat_by_id(chat_id).is_some(),
+        "invalid native relationship scope"
+    );
     let source = RelationReadSource::native(conn, now).await?;
     recent_link_relationship_summary_from(&source, config, chat_id, telegram_user_id, feed).await
 }

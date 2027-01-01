@@ -1,4 +1,4 @@
-//! Explicit synthetic same-owner source adapter. No writer, worker or
+//! Scoped, read-only native source adapter. No writer, worker or
 //! production selection. All source reads use the caller's held transaction.
 use super::*;
 use crate::db::{
@@ -49,12 +49,12 @@ impl<'a> NativeSource<'a> {
         Self::new_inner(
             conn,
             now,
-            #[cfg(feature = "search-turso")]
+            #[cfg(all(test, feature = "search-turso"))]
             None,
         )
         .await
     }
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     pub(super) async fn new_revision_for_test(
         conn: &'a Connection,
         now: DateTime<Utc>,
@@ -65,7 +65,7 @@ impl<'a> NativeSource<'a> {
     async fn new_inner(
         conn: &'a Connection,
         now: DateTime<Utc>,
-        #[cfg(feature = "search-turso")] gate: Option<
+        #[cfg(all(test, feature = "search-turso"))] gate: Option<
             &crate::features::search_turso::native_revision::RevisionGate,
         >,
     ) -> anyhow::Result<Self> {
@@ -88,7 +88,7 @@ impl<'a> NativeSource<'a> {
         ] {
             require_definition(conn, kind, name, ddl).await?;
         }
-        #[cfg(feature = "search-turso")]
+        #[cfg(all(test, feature = "search-turso"))]
         if let Some(gate) = gate {
             // Exactly the same table set. The existing current owner checks
             // its epoch, schema cookie and canonical program; no wildcard.

@@ -1,8 +1,10 @@
-//! Explicit synthetic same-owner source adapter for the **third** real URL
+//! Read-only same-owner source adapter for the **third** real URL
 //! shadow refresh input. No observation writer, queue completion, provider,
 //! or startup selection. Reuses the existing exact authored predicate and
 //! campaign planner, not a second heuristic.
-use super::{audit_planner::deterministic_campaign_for_input, audit_snapshot::SnapshotLoader};
+use super::audit_planner::deterministic_campaign_for_input;
+#[cfg(test)]
+use super::audit_snapshot::SnapshotLoader;
 use crate::db::{
     telegram::{NATIVE_CHAT_USERS_DDL, NATIVE_MESSAGES_DDL, NATIVE_USER_PROFILES_DDL},
     turso_time::parse_canonical_timestamp,
@@ -12,6 +14,7 @@ use crate::features::decision_audit::repo::embedded::{
 };
 use anyhow::{Context, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
+#[cfg(test)]
 use sqlx::PgPool;
 use turso::Connection;
 
@@ -38,6 +41,7 @@ impl ShadowPromoInputs {
 }
 /// Legacy PG SnapshotLoader, not a reimplementation/oracle query. Only the
 /// exact fields used by the campaign projection are returned in tests.
+#[cfg(test)]
 pub(crate) async fn pg_inputs(
     pool: &PgPool,
     chat: i64,
@@ -74,13 +78,13 @@ pub(crate) async fn native_inputs(
         chat,
         user,
         now,
-        #[cfg(feature = "search-turso")]
+        #[cfg(all(test, feature = "search-turso"))]
         None,
     )
     .await
 }
 
-#[cfg(feature = "search-turso")]
+#[cfg(all(test, feature = "search-turso"))]
 pub(crate) async fn native_inputs_for_revision_test(
     conn: &Connection,
     chat: i64,
@@ -97,7 +101,7 @@ async fn native_inputs_inner(
     chat: i64,
     user: i64,
     now: DateTime<Utc>,
-    #[cfg(feature = "search-turso")] gate: Option<
+    #[cfg(all(test, feature = "search-turso"))] gate: Option<
         &crate::features::search_turso::native_revision::RevisionGate,
     >,
 ) -> anyhow::Result<Option<ShadowPromoInputs>> {
@@ -108,7 +112,7 @@ async fn native_inputs_inner(
     ] {
         require_definition(conn, "table", name, ddl).await?;
     }
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     let revision_bound = if let Some(gate) = gate {
         gate.require_writer_tables(
             conn,
@@ -123,7 +127,7 @@ async fn native_inputs_inner(
     } else {
         false
     };
-    #[cfg(not(feature = "search-turso"))]
+    #[cfg(not(all(test, feature = "search-turso")))]
     let revision_bound = false;
     if !revision_bound {
         let mut triggers=conn.query("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('telegram_messages','telegram_chat_users','telegram_user_profiles') LIMIT 1",()).await?;

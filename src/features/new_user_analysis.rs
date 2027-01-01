@@ -35,7 +35,7 @@ mod audit_materializer;
 mod audit_planner;
 mod audit_snapshot;
 pub(crate) mod profile_context;
-#[cfg(all(test, feature = "turso-ops"))]
+#[cfg(feature = "turso-ops")]
 pub(crate) mod shadow_context_native;
 use profile_context::looks_like_feminine_first_name;
 

@@ -1,15 +1,15 @@
 //! Source reads only; the relationship algorithm remains shared in the parent.
 use super::*;
-#[cfg(all(test, feature = "turso-ops"))]
+#[cfg(feature = "turso-ops")]
 mod native;
 
 pub(super) enum RelationReadSource<'a> {
     Pg(&'a PgPool),
-    #[cfg(all(test, feature = "turso-ops"))]
+    #[cfg(feature = "turso-ops")]
     Native(native::NativeSource<'a>),
 }
 impl<'a> RelationReadSource<'a> {
-    #[cfg(all(test, feature = "turso-ops"))]
+    #[cfg(feature = "turso-ops")]
     pub(super) async fn native(
         conn: &'a turso::Connection,
         now: chrono::DateTime<chrono::Utc>,
@@ -29,7 +29,7 @@ impl<'a> RelationReadSource<'a> {
     pub(super) fn unix_now(&self) -> u64 {
         match self {
             Self::Pg(_) => super::unix_now(),
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(n) => n.unix_now(),
         }
     }
@@ -40,7 +40,7 @@ impl<'a> RelationReadSource<'a> {
     ) -> anyhow::Result<HashSet<i64>> {
         match self {
             Self::Pg(pool) => load_affiliated_peer_ids(pool, config, chat_id).await,
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(n) => n.affiliated(config, chat_id).await,
         }
     }
@@ -50,7 +50,7 @@ impl<'a> RelationReadSource<'a> {
     ) -> anyhow::Result<HashMap<String, TelegramUsernameResolution>> {
         match self {
             Self::Pg(pool) => resolve_current_username_aliases(pool, usernames).await,
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(n) => n.resolve_aliases(usernames).await,
         }
     }
@@ -73,7 +73,7 @@ impl<'a> RelationReadSource<'a> {
             .fetch_all(*pool)
             .await
             .map_err(Into::into),
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(n) => n.recent_messages(chat_id, telegram_user_id, limit).await,
         }
     }
@@ -112,7 +112,7 @@ impl<'a> RelationReadSource<'a> {
             .fetch_all(*pool)
             .await
             .map_err(Into::into),
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(n) => n.linked_user_rows(chat_id, user_ids).await,
         }
     }
@@ -143,7 +143,7 @@ impl<'a> RelationReadSource<'a> {
             .fetch_all(*pool)
             .await
             .map_err(Into::into),
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(n) => n.url_target_rows(chat_id, telegram_user_id).await,
         }
     }
@@ -171,7 +171,7 @@ impl<'a> RelationReadSource<'a> {
             .fetch_all(*pool)
             .await
             .map_err(Into::into),
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(n) => n.qr_hashes(chat_id, telegram_user_id).await,
         }
     }
