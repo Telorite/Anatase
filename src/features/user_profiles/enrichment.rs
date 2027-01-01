@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use crate::{
     config::Config,
     db::telegram::{mark_user_profile_refresh_error, user_profile_needs_refresh},
-    features::jobs::worker::{WorkerId, WorkerSupervisor},
+    features::jobs::worker::{WorkerId, WorkerSupervisor, shutdown_requested},
     features::user_profiles::service::refresh_profile,
 };
 
@@ -642,17 +642,22 @@ async fn next_profile_refresh_job(
     draining: &mut bool,
 ) -> Option<ProfileRefreshJob> {
     loop {
+        if !*draining && shutdown_requested(shutdown) {
+            receiver.lock().await.close();
+            *draining = true;
+        }
         if *draining {
             return receiver.lock().await.recv().await;
         }
         tokio::select! {
-            job = async { receiver.lock().await.recv().await } => return job,
+            biased;
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
+                if changed.is_err() || shutdown_requested(shutdown) {
                     receiver.lock().await.close();
                     *draining = true;
                 }
             }
+            job = async { receiver.lock().await.recv().await } => return job,
         }
     }
 }
@@ -1430,6 +1435,51 @@ mod tests {
             queue.try_enqueue(-1001, 42),
             ProfileRefreshEnqueueResult::Queued
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_profile_queue_closes_intake_before_draining() {
+        use std::time::Duration;
+        for closed in [false, true] {
+            for pending in [false, true] {
+                let (queue, receiver) = ProfileRefreshQueue::new(2);
+                if pending {
+                    assert_eq!(
+                        queue.try_enqueue(-1001, 42),
+                        ProfileRefreshEnqueueResult::Queued
+                    );
+                }
+                let (sender, mut shutdown) = tokio::sync::watch::channel(!closed);
+                let _retained = if closed {
+                    drop(sender);
+                    None
+                } else {
+                    Some(sender)
+                };
+                let mut draining = false;
+                let job = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    next_profile_refresh_job(&receiver, &mut shutdown, &mut draining),
+                )
+                .await
+                .expect("terminal profile queue must not wait for another signal");
+                assert!(draining);
+                assert_eq!(
+                    queue.try_enqueue(-1001, 43),
+                    ProfileRefreshEnqueueResult::Closed
+                );
+                assert_eq!(job.is_some(), pending);
+                if let Some(job) = job {
+                    assert_eq!((job.chat_id, job.user_id), (-1001, 42));
+                    queue.mark_completed(job);
+                    assert!(
+                        next_profile_refresh_job(&receiver, &mut shutdown, &mut draining)
+                            .await
+                            .is_none()
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

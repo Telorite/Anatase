@@ -443,6 +443,13 @@ impl WorkerSupervisor {
     }
 }
 
+/// Terminal watch state is checked before starting work, not only after
+/// `changed()`: a new subscriber may already have seen the stop, and a
+/// dropped supervisor has no future signal to wait for.
+pub(crate) fn shutdown_requested(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
 pub async fn run_poll_worker<F, Fut>(
     spec: WorkerSpec,
     mut shutdown: watch::Receiver<bool>,
@@ -452,7 +459,7 @@ pub async fn run_poll_worker<F, Fut>(
     Fut: Future<Output = PollOutcome>,
 {
     loop {
-        if *shutdown.borrow() {
+        if shutdown_requested(&shutdown) {
             return;
         }
 
@@ -480,7 +487,7 @@ pub async fn run_poll_worker<F, Fut>(
         tokio::select! {
             _ = sleep(Duration::from_secs(delay_seconds)) => {}
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
+                if changed.is_err() || shutdown_requested(&shutdown) {
                     return;
                 }
             }
@@ -499,6 +506,9 @@ pub async fn run_interval_worker<F, Fut>(
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<&'static str>>,
 {
+    if shutdown_requested(&shutdown) {
+        return;
+    }
     let mut interval = tokio::time::interval(period);
     if skip_missed_ticks {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -507,16 +517,19 @@ pub async fn run_interval_worker<F, Fut>(
         tokio::select! {
             _ = interval.tick() => {}
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
+                if changed.is_err() || shutdown_requested(&shutdown) {
                     return;
                 }
             }
         }
     }
     loop {
+        if shutdown_requested(&shutdown) {
+            return;
+        }
         tokio::select! {
             _ = interval.tick() => {
-                if *shutdown.borrow() {
+                if shutdown_requested(&shutdown) {
                     return;
                 }
                 let started = Instant::now();
@@ -527,7 +540,7 @@ pub async fn run_interval_worker<F, Fut>(
                 }
             }
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
+                if changed.is_err() || shutdown_requested(&shutdown) {
                     return;
                 }
             }
@@ -545,7 +558,7 @@ pub async fn run_fixed_delay_worker<F, Fut>(
     Fut: Future<Output = Option<&'static str>>,
 {
     loop {
-        if *shutdown.borrow() {
+        if shutdown_requested(&shutdown) {
             return;
         }
         let started = Instant::now();
@@ -569,7 +582,7 @@ pub async fn run_fixed_delay_worker<F, Fut>(
         tokio::select! {
             _ = sleep(delay) => {}
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
+                if changed.is_err() || shutdown_requested(&shutdown) {
                     return;
                 }
             }
@@ -1027,6 +1040,67 @@ mod tests {
         shutdown_tx.send_replace(true);
         worker.await.expect("worker should stop on cancellation");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_signal_prevents_all_periodic_workers_starting() {
+        use std::time::Duration;
+        for closed in [false, true] {
+            let (sender, receiver) = tokio::sync::watch::channel(!closed);
+            let _retained = if closed {
+                drop(sender);
+                None
+            } else {
+                Some(sender)
+            };
+            let calls = AtomicUsize::new(0);
+            for delayed in [false, true] {
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    run_interval_worker(
+                        WorkerId::LinkedChatRefresh,
+                        receiver.clone(),
+                        Duration::from_secs(3600),
+                        true,
+                        delayed,
+                        || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            async { None }
+                        },
+                    ),
+                )
+                .await
+                .expect("terminal interval worker must stop without waiting for a tick");
+            }
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                run_poll_worker(
+                    WorkerSpec::new(WorkerId::PostHistory, WorkerPollPolicy::new(3600, 3600)),
+                    receiver.clone(),
+                    || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async { PollOutcome::Idle }
+                    },
+                ),
+            )
+            .await
+            .expect("terminal poll worker must stop without starting a poll");
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                super::run_fixed_delay_worker(
+                    WorkerId::HealthArchive,
+                    receiver,
+                    Duration::from_secs(3600),
+                    || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async { None }
+                    },
+                ),
+            )
+            .await
+            .expect("terminal delay worker must stop without starting an operation");
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

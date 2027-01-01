@@ -119,7 +119,7 @@ pub(crate) async fn fetch_profile_details(
     bot: &Bot,
     user_id: i64,
 ) -> anyhow::Result<UserProfileDetails> {
-    fetch_profile_details_inner(bot, user_id, false).await
+    fetch_profile_details_inner(bot, user_id).await
 }
 
 #[cfg(any(
@@ -130,7 +130,7 @@ pub(crate) async fn fetch_selected_profile_details(
     bot: &Bot,
     user_id: i64,
 ) -> anyhow::Result<UserProfileDetails> {
-    fetch_profile_details_inner(bot, user_id, true).await
+    fetch_profile_details(bot, user_id).await
 }
 
 #[derive(Debug)]
@@ -145,7 +145,6 @@ impl std::error::Error for SelectedProfileIdentityMismatch {}
 async fn fetch_profile_details_inner(
     bot: &Bot,
     user_id: i64,
-    verify_identity: bool,
 ) -> anyhow::Result<UserProfileDetails> {
     let user_id_u64 = u64::try_from(user_id).context("negative user id")?;
     let user_id = UserId(user_id_u64);
@@ -158,8 +157,9 @@ async fn fetch_profile_details_inner(
     );
 
     let chat = chat_result.as_ref().ok();
-    if verify_identity
-        && let Some(chat) = chat
+    // Both storage backends must reject a getChat response for another
+    // identity or chat kind before constructing persistable profile facts.
+    if let Some(chat) = chat
         && (chat.id.0 != user_id.0 as i64 || !chat.is_private())
     {
         return Err(SelectedProfileIdentityMismatch.into());
@@ -359,6 +359,101 @@ mod tests {
             }]]
         }))
         .expect("synthetic profile photos must deserialize")
+    }
+
+    #[tokio::test]
+    async fn ordinary_profile_fetch_requires_matching_private_identity() {
+        use axum::{
+            Json, Router,
+            http::{StatusCode, Uri},
+            response::IntoResponse,
+            routing::post,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+        let mode = Arc::new(AtomicU8::new(0));
+        let control = mode.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let router = Router::new().fallback(post(move |uri: Uri| {
+                let scenario = control.load(Ordering::SeqCst);
+                async move {
+                    let method = uri.path().rsplit('/').next().unwrap().to_ascii_lowercase();
+                    if method == "getchat" && scenario == 3 {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error_code":400,"description":"synthetic upstream failure"}))).into_response();
+                    }
+                    let gifts = json!({"unlimited_gifts":false,"limited_gifts":false,"unique_gifts":false,"premium_subscription":false});
+                    let result = match method.as_str() {
+                        "getchat" if scenario == 2 => json!({"id":42,"type":"supergroup","title":"Synthetic group","max_reaction_count":0,"accepted_gift_types":gifts}),
+                        "getchat" => json!({"id":if scenario == 1 {43} else {42},"type":"private","first_name":"Synthetic","max_reaction_count":0,"accepted_gift_types":gifts}),
+                        "getuserprofilephotos" => json!({"total_count":0,"photos":[]}),
+                        "getuserpersonalchatmessages" => json!([]),
+                        _ => panic!("unexpected fixture method"),
+                    };
+                    Json(json!({"ok":true,"result":result})).into_response()
+                }
+            }));
+            axum::serve(listener, router).await.unwrap();
+        });
+        let bot = Bot::with_client(
+            "123456:offline_fixture",
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+        )
+        .set_api_url(format!("http://{addr}/").parse().unwrap());
+        for scenario in 0..4 {
+            mode.store(scenario, Ordering::SeqCst);
+            let ordinary = fetch_profile_details(&bot, 42).await;
+            match scenario {
+                0 => {
+                    let details = ordinary.unwrap();
+                    assert_eq!(details.telegram_user_id, 42);
+                    assert!(
+                        details.chat_fetched
+                            && details.photos_fetched
+                            && details.profile_refresh_error.is_none()
+                    );
+                }
+                1 | 2 => assert!(
+                    ordinary
+                        .err()
+                        .unwrap()
+                        .is::<SelectedProfileIdentityMismatch>()
+                ),
+                3 => {
+                    let details = ordinary.unwrap();
+                    assert!(
+                        !details.chat_fetched
+                            && details.photos_fetched
+                            && details.profile_refresh_error.is_some()
+                    );
+                }
+                _ => unreachable!(),
+            }
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            {
+                let selected = fetch_selected_profile_details(&bot, 42).await;
+                match scenario {
+                    0 => assert!(selected.unwrap().chat_fetched),
+                    1 | 2 => assert!(
+                        selected
+                            .err()
+                            .unwrap()
+                            .is::<SelectedProfileIdentityMismatch>()
+                    ),
+                    3 => assert!(!selected.unwrap().chat_fetched),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        server.abort();
     }
 
     #[test]

@@ -632,6 +632,9 @@ jobs:
             features::stats::turso::tests::native_topword_batched_metadata_matches_reference_and_validates_losers \
             db::telegram::linked_refresh_native::linked_refresh_shared_native_worker_scope_and_responses \
             db::telegram::archive_row::embedded::tests::native_profile_freshness_scoped_matrix \
+            features::user_profiles::service::tests::ordinary_profile_fetch_requires_matching_private_identity \
+            features::jobs::worker::tests::terminal_signal_prevents_all_periodic_workers_starting \
+            features::user_profiles::enrichment::tests::terminal_profile_queue_closes_intake_before_draining \
             features::url_relations::tests::qr_batch_classification_native_exact_order_and_freshness \
             features::sticker_embeddings::native::tests::native_sticker_processed_then_idle_and_bounded_shutdown \
             features::spammer_avatar_embeddings::native::tests::native_avatar_queue_scope_reclaim_and_shared_processor \
@@ -694,6 +697,12 @@ jobs:
           run_case archive_mock_fixture TEST_DATABASE_URL app::worker_plan::tests::ordinary_pg_registry_matches_enabled_plan_without_external_io
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::linked_refresh_native::linked_refresh_shared_worker_actual_pg_native_differential
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_profile_freshness_actual_pg_differential
+          # The preceding fixture test migrates the fresh database. Exercise the
+          # existing actual two-chat refresh worker against that same isolated DB.
+          name=features::user_profiles::enrichment::tests::two_chats_share_profile_fetch_but_keep_both_audits
+          TEST_DATABASE_URL="postgres://postgres@127.0.0.1:$PGPORT/archive_mock_fixture" \
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
           run_case archive_mock_fixture TEST_DATABASE_URL features::url_relations::tests::qr_batch_classification_actual_pg_native_differential
           run_case archive_mock_fixture TEST_DATABASE_URL features::spammer_avatar_embeddings::native::tests::native_avatar_queue_actual_pg_lifecycle_differential
           run_case archive_mock_fixture TEST_DATABASE_URL features::spammer_avatar_embeddings::native::tests::avatar_enqueue_revocation_actual_pg_native_interleavings
