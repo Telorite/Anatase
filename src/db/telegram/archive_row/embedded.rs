@@ -845,6 +845,34 @@ impl TursoArchiveRepository {
         self.derived.is_some()
     }
 
+    /// Read eligibility for an already archived author on this repository's
+    /// exact scope. This does not start a refresh, claim work, or admit any
+    /// profile writer; unknown/foreign authors are refused, not looked up.
+    #[allow(dead_code)] // Ordinary native profile composition is not enabled yet.
+    pub(crate) async fn profile_refresh_due_for_archived_author(
+        &self,
+        user_id: i64,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        ensure!(user_id > 0, "invalid refresh user");
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        self.require_archive_triggers(&tx).await?;
+        let mut rows = tx.query(
+            "SELECT p.is_bot,p.profile_refreshed_at,p.personal_channel_refreshed_at,p.profile_refresh_error,p.profile_refresh_retry_at,p.profile_refresh_failure_count FROM telegram_user_profiles p WHERE p.telegram_user_id=?1 AND EXISTS(SELECT 1 FROM telegram_messages m WHERE m.user_id=p.telegram_user_id AND m.chat_id=?2)",
+            (user_id,self.chat_id),
+        ).await?;
+        let row = rows.next().await?.context("no scoped archived profile")?;
+        let (facts, _) = crate::db::telegram::profile_freshness::native_facts(&row, 0)?;
+        ensure!(rows.next().await?.is_none(), "duplicate profile freshness");
+        drop(rows);
+        tx.commit().await?;
+        Ok(facts.due(now))
+    }
+
     /// The archive row and history transition are one transaction. Other PG
     /// save_message effects remain unsupported; never select this repository
     /// as the production handler's persistence backend.
@@ -3232,6 +3260,161 @@ mod tests {
             1
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    async fn exercise_profile_freshness(pool: Option<&PgPool>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile-freshness.db");
+        prepare(&path).await;
+        let repo = TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+            .await
+            .unwrap();
+        let config = fixture_config();
+        let message = fixture(1, None, Some("synthetic profile freshness"));
+        repo.persist_incoming(&message, &config, None)
+            .await
+            .unwrap();
+        let user = 9876543210_i64;
+        let now: DateTime<Utc> = if let Some(pool) = pool {
+            save_telegram_message(pool, &message, &config)
+                .await
+                .unwrap();
+            sqlx::query_scalar("SELECT now()")
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        } else {
+            DateTime::from_timestamp(1700000100, 123456000).unwrap()
+        };
+        let past = now - chrono::Duration::days(1);
+        let future = now + chrono::Duration::days(1);
+        let conn = repo.connect().unwrap();
+        let mut count = 0;
+        for bot in [false, true] {
+            for profile in [false, true] {
+                for channel in [false, true] {
+                    for error in [None, Some(""), Some("fixture error")] {
+                        for (retry, is_due) in [
+                            (None, true),
+                            (Some(past), true),
+                            (Some(now), true),
+                            (Some(future), false),
+                        ] {
+                            let profile_at = profile.then_some(past);
+                            let channel_at = channel.then_some(past);
+                            conn.execute("UPDATE telegram_user_profiles SET is_bot=?2, profile_refreshed_at=?3, personal_channel_refreshed_at=?4, profile_refresh_error=?5, profile_refresh_retry_at=?6 WHERE telegram_user_id=?1",
+                                (user, i64::from(bot), profile_at.map(time_text), channel_at.map(time_text), error, retry.map(time_text))).await.unwrap();
+                            let expected = match (bot, error, profile, channel) {
+                                (true, _, _, _) => false,
+                                (false, Some(_), _, _) => is_due,
+                                (false, None, true, true) => false,
+                                (false, None, _, _) => true,
+                            };
+                            assert_eq!(
+                                repo.profile_refresh_due_for_archived_author(user, now)
+                                    .await
+                                    .unwrap(),
+                                expected,
+                                "bot={bot}, profile={profile}, channel={channel}, error={error:?}, retry={retry:?}"
+                            );
+                            if let Some(pool) = pool {
+                                sqlx::query("UPDATE telegram_user_profiles SET is_bot=$2, profile_refreshed_at=$3, personal_channel_refreshed_at=$4, profile_refresh_error=$5, profile_refresh_retry_at=$6 WHERE telegram_user_id=$1")
+                                    .bind(user).bind(bot).bind(profile_at).bind(channel_at).bind(error).bind(retry).execute(pool).await.unwrap();
+                                // Previous PG SQL is the independent oracle; now is fixed for the boundary.
+                                let previous: bool = sqlx::query_scalar("SELECT not is_bot AND (profile_refreshed_at IS NULL OR personal_channel_refreshed_at IS NULL OR profile_refresh_error IS NOT NULL) AND (profile_refresh_error IS NULL OR profile_refresh_retry_at IS NULL OR profile_refresh_retry_at <= $2) FROM telegram_user_profiles WHERE telegram_user_id=$1")
+                                    .bind(user).bind(now).fetch_one(pool).await.unwrap();
+                                assert_eq!(previous, expected);
+                                assert_eq!(
+                                    crate::db::telegram::user_profile_needs_refresh(pool, user)
+                                        .await
+                                        .unwrap(),
+                                    expected
+                                );
+                            }
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 96);
+        // A global profile not observed in the scoped archive is not a
+        // license to read or refresh it. The missing-profile PG contract is
+        // deliberately different and retains its historic true result.
+        conn.execute("INSERT INTO telegram_user_profiles(telegram_user_id,is_bot,last_seen_at,updated_at,personal_channel_has_adult_links,profile_refresh_failure_count) VALUES(?1,0,?2,?2,0,0)", (user+1,time_text(now))).await.unwrap();
+        assert!(
+            repo.profile_refresh_due_for_archived_author(user + 1, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.profile_refresh_due_for_archived_author(user + 2, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.profile_refresh_due_for_archived_author(0, now)
+                .await
+                .is_err()
+        );
+        if let Some(pool) = pool {
+            assert!(
+                crate::db::telegram::user_profile_needs_refresh(pool, user + 2)
+                    .await
+                    .unwrap()
+            );
+        }
+        // Malformed imported state fails closed before any refresh is possible.
+        for update in [
+            "is_bot=2,profile_refresh_failure_count=0,profile_refresh_retry_at=NULL",
+            "is_bot=0,profile_refresh_failure_count=-1,profile_refresh_retry_at=NULL",
+            "is_bot=0,profile_refresh_failure_count=0,profile_refresh_retry_at='invalid'",
+        ] {
+            conn.execute(
+                format!("UPDATE telegram_user_profiles SET {update} WHERE telegram_user_id=?1"),
+                (user,),
+            )
+            .await
+            .unwrap();
+            assert!(
+                repo.profile_refresh_due_for_archived_author(user, now)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_profile_freshness_scoped_matrix() {
+        exercise_profile_freshness(None).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh local disposable PostgreSQL archive_mock_fixture"]
+    async fn native_profile_freshness_actual_pg_differential() {
+        let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+        let url: url::Url = dsn.parse().unwrap();
+        assert_eq!(url.scheme(), "postgres");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.path(), "/archive_mock_fixture");
+        assert!(url.query().is_none() && url.fragment().is_none() && url.port().is_some());
+        let pool = PgPool::connect(&dsn).await.unwrap();
+        let version: i32 =
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version / 10000, 16);
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(empty, "fixture must be empty");
+        crate::db::migrate(&pool).await.unwrap();
+        exercise_profile_freshness(Some(&pool)).await;
+        pool.close().await;
     }
 
     #[tokio::test]

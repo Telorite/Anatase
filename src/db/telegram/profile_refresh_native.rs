@@ -2,10 +2,7 @@
 //! actual-v4 synthetic caller-held operation. Not an AppState admission
 //! or a new production worker. No separate queue or wire client.
 use super::{ProfileIdentityObservation, UserProfileDetails, normalize_telegram_username};
-use crate::db::{
-    turso_native::norm_ddl,
-    turso_time::{canonical_pg_timestamp, parse_canonical_timestamp},
-};
+use crate::db::{turso_native::norm_ddl, turso_time::canonical_pg_timestamp};
 use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
 use turso::{Connection, Value, params_from_iter, transaction::Transaction};
@@ -46,33 +43,8 @@ pub(crate) struct RefreshToken {
 /// The same typed freshness decoder is used by direct begin and the selected
 /// persisted-author recovery scan; no SQL lexical timestamp approximation.
 fn freshness(row: &turso::Row, offset: usize, now: DateTime<Utc>) -> anyhow::Result<(bool, i32)> {
-    let bot = row.get::<i64>(offset)?;
-    ensure!(bot == 0 || bot == 1, "malformed profile bot status");
-    let time = |i| -> anyhow::Result<Option<DateTime<Utc>>> {
-        match row.get_value(offset + i)? {
-            Value::Null => Ok(None),
-            Value::Text(t) => Ok(Some(
-                parse_canonical_timestamp(&t).context("invalid profile timestamp")?,
-            )),
-            _ => anyhow::bail!("invalid profile timestamp type"),
-        }
-    };
-    let profile = time(1)?;
-    let channel = time(2)?;
-    let has_error = match row.get_value(offset + 3)? {
-        Value::Null => false,
-        Value::Text(_) => true,
-        _ => anyhow::bail!("invalid profile error"),
-    };
-    let retry = time(4)?;
-    let failure_count = i32::try_from(row.get::<i64>(offset + 5)?)?;
-    ensure!(failure_count >= 0, "negative profile failure count");
-    Ok((
-        bot == 0
-            && (profile.is_none() || channel.is_none() || has_error)
-            && (!has_error || retry.is_none_or(|t| t <= now)),
-        failure_count,
-    ))
+    let (facts, failure_count) = super::profile_freshness::native_facts(row, offset)?;
+    Ok((facts.due(now), failure_count))
 }
 
 async fn scalar(conn: &Connection, sql: &str) -> anyhow::Result<i64> {

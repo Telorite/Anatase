@@ -19,6 +19,7 @@ mod archive_row;
 pub(crate) mod ingress_store;
 #[cfg(all(feature = "turso-ops", any(test, feature = "moderation")))]
 pub(crate) mod linked_refresh_native;
+mod profile_freshness;
 #[cfg(any(
     all(test, feature = "turso-ops", feature = "search-turso"),
     all(feature = "turso-origin-audit", unix)
@@ -1273,33 +1274,33 @@ pub async fn user_profile_needs_refresh(
     pool: &PgPool,
     telegram_user_id: i64,
 ) -> anyhow::Result<bool> {
-    let row = sqlx::query_as::<_, (bool,)>(
+    // Use PostgreSQL's clock in the same statement/snapshot, as the original
+    // SQL predicate did. Only the pure decision is backend-independent.
+    let row = sqlx::query_as::<_, (bool, bool, bool, bool, Option<DateTime<Utc>>, DateTime<Utc>)>(
         r#"
-        select coalesce(
-            (
-                select not is_bot
-                   and (
-                        profile_refreshed_at is null
-                        or personal_channel_refreshed_at is null
-                        or profile_refresh_error is not null
-                   )
-                   and (
-                        profile_refresh_error is null
-                        or profile_refresh_retry_at is null
-                        or profile_refresh_retry_at <= now()
-                   )
-                from telegram_user_profiles
-                where telegram_user_id = $1
-            ),
-            true
-        )
+        select is_bot, profile_refreshed_at is not null,
+               personal_channel_refreshed_at is not null,
+               profile_refresh_error is not null, profile_refresh_retry_at, now()
+        from telegram_user_profiles where telegram_user_id = $1
         "#,
     )
     .bind(telegram_user_id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
-
-    Ok(row.0)
+    // Preserve the existing PG contract for an absent profile. The native
+    // scoped reader below separately refuses an unobserved author.
+    Ok(row.is_none_or(
+        |(is_bot, profile_present, channel_present, has_error, retry_at, now)| {
+            profile_freshness::ProfileRefreshFacts {
+                is_bot,
+                profile_present,
+                channel_present,
+                has_error,
+                retry_at,
+            }
+            .due(now)
+        },
+    ))
 }
 
 // These are the wire-to-row projections shared by PostgreSQL's actual
