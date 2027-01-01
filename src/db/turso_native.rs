@@ -43,6 +43,32 @@ pub(crate) fn norm_ddl(value: &str) -> Vec<String> {
     tokens
 }
 
+/// Exact authored object check for native stores without an ID allocator.
+/// This is a schema gate only; owner and scope remain the caller's contract.
+pub(crate) async fn require_native_definition(
+    conn: &Connection,
+    kind: &str,
+    name: &str,
+    expected: &str,
+) -> Result<()> {
+    let mut rows = conn
+        .query(
+            "SELECT sql FROM sqlite_schema WHERE type=? AND name=?",
+            (kind, name),
+        )
+        .await?;
+    let actual = rows
+        .next()
+        .await?
+        .context("missing native runtime schema object")?
+        .get::<String>(0)?;
+    ensure!(
+        rows.next().await?.is_none() && norm_ddl(&actual) == norm_ddl(expected),
+        "incompatible native runtime layout; generic shadows are read-only"
+    );
+    Ok(())
+}
+
 async fn require_native_identity_shape(
     conn: &Connection,
     table: &str,
@@ -62,22 +88,7 @@ async fn require_native_identity_shape(
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
         "invalid native table identifier"
     );
-    let mut rows = conn
-        .query(
-            "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?",
-            (table,),
-        )
-        .await?;
-    let actual = rows
-        .next()
-        .await?
-        .context("missing native runtime table")?
-        .get::<String>(0)?;
-    ensure!(
-        rows.next().await?.is_none() && norm_ddl(&actual) == norm_ddl(ddl),
-        "incompatible native runtime DDL; generic shadows are read-only"
-    );
-    drop(rows);
+    require_native_definition(conn, "table", table, ddl).await?;
     let mut rows = conn
         .query("SELECT seq FROM sqlite_sequence WHERE name=?", (table,))
         .await?;

@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     db::{
-        turso_native::{norm_ddl, require_native_identity},
+        turso_native::require_native_identity,
         turso_time::{canonical_timestamp, parse_canonical_timestamp},
     },
     features::decision_audit::{
@@ -253,29 +253,7 @@ impl TursoDecisionRepository {
     }
 }
 
-pub(crate) async fn require_definition(
-    c: &Connection,
-    kind: &str,
-    name: &str,
-    expected: &str,
-) -> Result<()> {
-    let mut rows = c
-        .query(
-            "SELECT sql FROM sqlite_schema WHERE type=? AND name=?",
-            (kind, name),
-        )
-        .await?;
-    let actual = rows
-        .next()
-        .await?
-        .context("missing native Decision schema object")?
-        .get::<String>(0)?;
-    ensure!(
-        rows.next().await?.is_none() && norm_ddl(&actual) == norm_ddl(expected),
-        "incompatible native Decision layout; generic shadows are read-only"
-    );
-    Ok(())
-}
+pub(crate) use crate::db::turso_native::require_native_definition as require_definition;
 
 fn parse_time(s: &str) -> Result<DateTime<Utc>> {
     parse_canonical_timestamp(s).context("invalid canonical Decision timestamp")
