@@ -330,6 +330,87 @@ impl TursoArchiveRepository {
         Ok(value)
     }
 
+    /// One scoped current-source read for QR classification. The same
+    /// existing repository owns its queue and media, and completion still
+    /// rechecks the claimed media/lease atomically. No admission here.
+    #[cfg(feature = "moderation")]
+    pub(crate) async fn classify_qr_scan_urls(
+        &self,
+        config: &Config,
+        chat_id: i64,
+        targets: &[String],
+    ) -> anyhow::Result<Vec<crate::db::url_evidence::QrUrlRelation>> {
+        ensure!(
+            chat_id == self.chat_id
+                && config.community.moderation.qr_evidence_enabled
+                && config.chat_by_id(chat_id).is_some(),
+            "native QR classification scope mismatch"
+        );
+        self.require_qr_worker()?;
+        let _guard = self.gate.lock().await;
+        let mut conn = self.connect()?;
+        enable_archive_fk(&conn).await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        let relations = crate::features::url_relations::classify_native_qr_urls_on(
+            &tx,
+            config,
+            chat_id,
+            targets,
+            now_micros()?,
+        )
+        .await?;
+        tx.rollback().await?;
+        Ok(relations)
+    }
+
+    #[cfg(feature = "moderation")]
+    pub(crate) async fn validate_qr_scan_profile(&self, config: &Config) -> anyhow::Result<()> {
+        self.classify_qr_scan_urls(config, self.chat_id, &[])
+            .await?;
+        Ok(())
+    }
+
+    /// Scoped archive media lookup for an already admitted QR command.
+    /// No access to other chats, no download, and no new route selector.
+    #[cfg(feature = "moderation")]
+    pub(crate) async fn qr_media_snapshot_raw(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        ensure!(
+            chat_id == self.chat_id && message_id > 0,
+            "native QR media scope mismatch"
+        );
+        let _guard = self.gate.lock().await;
+        let mut conn = self.connect()?;
+        enable_archive_fk(&conn).await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        let mut rows = tx
+            .query(
+                "SELECT raw_json FROM telegram_messages WHERE chat_id=? AND message_id=?",
+                (chat_id, i64::from(message_id)),
+            )
+            .await?;
+        let raw = match rows.next().await? {
+            Some(row) => Some(serde_json::from_str(&row.get::<String>(0)?)?),
+            None => None,
+        };
+        ensure!(
+            rows.next().await?.is_none(),
+            "ambiguous native QR media snapshot"
+        );
+        drop(rows);
+        tx.rollback().await?;
+        Ok(raw)
+    }
+
     fn require_qr_worker(&self) -> anyhow::Result<()> {
         ensure!(
             self.derived

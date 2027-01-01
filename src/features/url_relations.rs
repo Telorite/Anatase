@@ -887,6 +887,24 @@ async fn classify_qr_urls_from_source(
     chat_id: i64,
     affiliated_channels: &HashSet<i64>,
 ) -> anyhow::Result<Vec<QrUrlRelation>> {
+    classify_qr_urls_with_resolver(targets, chat_id, affiliated_channels, |names| async move {
+        source.resolve_aliases(&names).await
+    })
+    .await
+}
+
+// One actual QR classification kernel for both database read adapters.
+// Only distinct normalized aliases are passed to the resolver.
+async fn classify_qr_urls_with_resolver<R, F>(
+    targets: &[String],
+    chat_id: i64,
+    affiliated_channels: &HashSet<i64>,
+    resolve: R,
+) -> anyhow::Result<Vec<QrUrlRelation>>
+where
+    R: FnOnce(Vec<String>) -> F,
+    F: std::future::Future<Output = anyhow::Result<HashMap<String, TelegramUsernameResolution>>>,
+{
     enum Target<'a> {
         Username(Option<String>),
         Other(&'a str),
@@ -910,7 +928,7 @@ async fn classify_qr_urls_from_source(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let resolutions = source.resolve_aliases(&names).await?;
+    let resolutions = resolve(names).await?;
     Ok(targets
         .into_iter()
         .map(|target| match target {
@@ -943,6 +961,64 @@ pub(crate) async fn classify_qr_urls_with_aliases(
         chat_id,
         affiliated_channels,
     )
+    .await
+}
+
+// Only an existing bound repository's transaction may supply this read
+// adapter. No external lookup, writable owner, or runtime selection here.
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn classify_native_qr_urls_on(
+    conn: &turso::Connection,
+    config: &Config,
+    chat_id: i64,
+    targets: &[String],
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<QrUrlRelation>> {
+    use crate::db::telegram::{
+        NATIVE_USERNAME_ALIASES_DDL,
+        linked_refresh_native::{self, LINK_DDL, LINK_INDEX},
+    };
+    use crate::db::turso_native::require_native_definition;
+    anyhow::ensure!(
+        config.chat_by_id(chat_id).is_some(),
+        "unconfigured native QR chat"
+    );
+    for (kind, name, ddl) in [
+        (
+            "table",
+            "telegram_username_aliases",
+            NATIVE_USERNAME_ALIASES_DDL,
+        ),
+        ("table", "telegram_linked_chat_cache", LINK_DDL),
+        ("index", "telegram_linked_chat_cache_fresh_idx", LINK_INDEX),
+    ] {
+        require_native_definition(conn, kind, name, ddl).await?;
+    }
+    let mut triggers=conn.query("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('telegram_username_aliases','telegram_linked_chat_cache') LIMIT 1",()).await?;
+    anyhow::ensure!(
+        triggers.next().await?.is_none(),
+        "unexpected native QR relationship source trigger"
+    );
+    drop(triggers);
+    let sources = config
+        .first_comment_route_for_chat(chat_id)
+        .map(|r| r.source_channel_id)
+        .collect::<BTreeSet<_>>();
+    let affiliated = linked_refresh_native::read_affiliated_on(conn, &sources, now)
+        .await?
+        .into_iter()
+        .collect::<HashSet<_>>();
+    classify_qr_urls_with_resolver(targets, chat_id, &affiliated, |names| async move {
+        let mut results = HashMap::new();
+        for name in names {
+            let resolution =
+                linked_refresh_native::resolve_current_alias_on(conn, &name, now).await?;
+            if resolution != TelegramUsernameResolution::Unknown {
+                results.insert(name, resolution);
+            }
+        }
+        Ok(results)
+    })
     .await
 }
 

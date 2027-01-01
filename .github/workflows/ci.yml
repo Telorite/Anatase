@@ -668,6 +668,7 @@ jobs:
           for suffix in \
             derived_archive::native_qr_gemma2_archive_revision_actual_pg_differential \
             derived_worker_lifecycle::native_qr_worker_actual_pg_lifecycle_differential \
+            derived_worker_lifecycle::native_qr_common_scan_and_media_freshness_actual_pg_differential \
             derived_worker_lifecycle::native_shadow_queue_actual_pg_failure_lifecycle_differential \
             derived_worker_lifecycle::staged_latest_shadow_link_source_pg_differential \
             derived_worker_lifecycle::staged_native_shadow_relationship_source_pg_differential \

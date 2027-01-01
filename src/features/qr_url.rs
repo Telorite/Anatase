@@ -89,8 +89,6 @@ pub async fn handle_qr_command(
     state: &AppState,
     audience: Option<crate::telegram::service_messages::MessageAudience>,
 ) -> ResponseResult<()> {
-    use crate::telegram::service_messages::{self, MessageAudience};
-
     let Some(audience) = audience else {
         return Ok(());
     };
@@ -110,6 +108,16 @@ pub async fn handle_qr_command(
     let pool = state.require_postgres_pool().map_err(|_| {
         teloxide::RequestError::Io(std::io::Error::other("QR backend not qualified").into())
     })?;
+    handle_qr_command_with_media(bot, command, audience, QrMediaStore::Postgres(pool)).await
+}
+
+async fn handle_qr_command_with_media(
+    bot: &DefaultParseMode<Bot>,
+    command: &Message,
+    audience: crate::telegram::service_messages::MessageAudience,
+    store: QrMediaStore<'_>,
+) -> ResponseResult<()> {
+    use crate::telegram::service_messages::{self, MessageAudience};
     let Some(target) = command.reply_to_message() else {
         send_qr_status(
             bot,
@@ -164,7 +172,7 @@ pub async fn handle_qr_command(
         send_qr_status(bot, command, "Сканер QR занят. Повторите позже.", audience).await?;
         return Ok(());
     };
-    match tokio::time::timeout(QR_FRESHNESS_TIMEOUT, qr_media_is_current(pool, target)).await {
+    match tokio::time::timeout(QR_FRESHNESS_TIMEOUT, qr_media_is_current(store, target)).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
             drop(download_slot);
@@ -241,7 +249,7 @@ pub async fn handle_qr_command(
             return Ok(());
         }
     };
-    match tokio::time::timeout(QR_FRESHNESS_TIMEOUT, qr_media_is_current(pool, target)).await {
+    match tokio::time::timeout(QR_FRESHNESS_TIMEOUT, qr_media_is_current(store, target)).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => {
             drop(download_slot);
@@ -316,22 +324,35 @@ fn try_acquire_qr_command_slot(
     Arc::clone(slots).try_acquire_owned().ok()
 }
 
-async fn qr_media_is_current(pool: &sqlx::PgPool, snapshot: &Message) -> Result<bool, sqlx::Error> {
-    if snapshot.has_protected_content() {
+#[derive(Clone, Copy)]
+enum QrMediaStore<'a> {
+    Postgres(&'a sqlx::PgPool),
+    #[cfg(feature = "turso-ops")]
+    #[allow(dead_code)] // Not selected before a qualified native command owner.
+    Native(&'a crate::db::telegram::TursoArchiveRepository),
+}
+
+async fn qr_media_is_current(store: QrMediaStore<'_>, snapshot: &Message) -> anyhow::Result<bool> {
+    if snapshot.has_protected_content()
+        || crate::db::url_evidence::qr_media_candidate(snapshot).is_none()
+    {
         return Ok(false);
     }
-    if crate::db::url_evidence::qr_media_candidate(snapshot).is_none() {
-        return Ok(false);
-    }
-    let stored: Option<serde_json::Value> = sqlx::query_scalar(
-        "select raw_json from public.telegram_messages where chat_id = $1 and message_id = $2",
-    )
-    .bind(snapshot.chat.id.0)
-    .bind(snapshot.id.0)
-    .fetch_optional(pool)
-    .await?;
-    is_stored_media_snapshot_current(snapshot, stored)
-        .map_err(|error| sqlx::Error::Decode(Box::new(error)))
+    let stored: Option<serde_json::Value> = match store {
+        QrMediaStore::Postgres(pool) => sqlx::query_scalar(
+            "select raw_json from public.telegram_messages where chat_id = $1 and message_id = $2",
+        )
+        .bind(snapshot.chat.id.0)
+        .bind(snapshot.id.0)
+        .fetch_optional(pool)
+        .await?,
+        #[cfg(feature = "turso-ops")]
+        QrMediaStore::Native(repo) => {
+            repo.qr_media_snapshot_raw(snapshot.chat.id.0, snapshot.id.0)
+                .await?
+        }
+    };
+    Ok(is_stored_media_snapshot_current(snapshot, stored)?)
 }
 
 fn is_stored_media_snapshot_current(
@@ -593,6 +614,117 @@ impl QrScanStore for PgQrScanStore<'_> {
             .await
             .map_err(|_| "finish_failed")
     }
+}
+
+// The scan adapter is compiled and uses the existing exact queue/media
+// transaction. It is not scheduled without a qualified downstream shadow
+// materializer and instance owner; no partial worker is admitted.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)]
+struct NativeQrScanStore<'a> {
+    repo: &'a crate::db::telegram::TursoArchiveRepository,
+    config: &'a crate::config::Config,
+}
+
+#[cfg(feature = "turso-ops")]
+impl QrScanStore for NativeQrScanStore<'_> {
+    async fn claim(&self) -> Result<Option<QrScanJob>, &'static str> {
+        self.repo
+            .validate_qr_scan_profile(self.config)
+            .await
+            .map_err(|_| "qr_backend_unqualified")?;
+        self.repo
+            .claim_qr_scan_job()
+            .await
+            .map_err(|_| "claim_failed")
+    }
+    async fn classify(
+        &self,
+        chat_id: i64,
+        urls: &[String],
+    ) -> Result<Vec<QrUrlRelation>, &'static str> {
+        self.repo
+            .classify_qr_scan_urls(self.config, chat_id, urls)
+            .await
+            .map_err(|_| "alias_resolution_failed")
+    }
+    async fn complete(
+        &self,
+        job: &QrScanJob,
+        urls: &[QrUrlEvidence],
+    ) -> Result<Option<usize>, &'static str> {
+        self.repo
+            .complete_qr_scan_job(&self.config.community.instance.id, job, urls)
+            .await
+            .map_err(|_| "evidence_write_failed")
+    }
+    async fn fail(&self, job: &QrScanJob, reason: &'static str) -> Result<(), &'static str> {
+        self.repo
+            .fail_qr_scan_job(job, reason)
+            .await
+            .map_err(|_| "finish_failed")
+    }
+}
+
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) async fn fixture_scan_both(
+    pool: &sqlx::PgPool,
+    repo: &crate::db::telegram::TursoArchiveRepository,
+    config: &crate::config::Config,
+    payloads: Vec<Vec<u8>>,
+    fail: bool,
+) -> (Result<bool, &'static str>, Result<bool, &'static str>) {
+    let postgres = PgQrScanStore { pool, config };
+    let native = NativeQrScanStore { repo, config };
+    let result_pg = process_next_job_with(&postgres, QR_SCAN_TIMEOUT, |_| async {
+        if fail {
+            Err(QrDownloadError::Decode)
+        } else {
+            Ok(payloads.clone())
+        }
+    })
+    .await;
+    let result_native = process_next_job_with(&native, QR_SCAN_TIMEOUT, |_| async {
+        if fail {
+            Err(QrDownloadError::Decode)
+        } else {
+            Ok(payloads)
+        }
+    })
+    .await;
+    (result_pg, result_native)
+}
+
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) async fn fixture_scan_both_with_bot(
+    pool: &sqlx::PgPool,
+    repo: &crate::db::telegram::TursoArchiveRepository,
+    config: &crate::config::Config,
+    bot: &Bot,
+) -> (Result<bool, &'static str>, Result<bool, &'static str>) {
+    let postgres = PgQrScanStore { pool, config };
+    let native = NativeQrScanStore { repo, config };
+    let p = process_next_job_with(&postgres, QR_SCAN_TIMEOUT, |id| async move {
+        download_and_decode_payloads(bot, &id).await
+    })
+    .await;
+    let n = process_next_job_with(&native, QR_SCAN_TIMEOUT, |id| async move {
+        download_and_decode_payloads(bot, &id).await
+    })
+    .await;
+    (p, n)
+}
+
+#[cfg(all(test, feature = "turso-ops"))]
+pub(crate) async fn fixture_qr_freshness_both(
+    pool: &sqlx::PgPool,
+    repo: &crate::db::telegram::TursoArchiveRepository,
+    snapshot: &Message,
+) -> (anyhow::Result<bool>, anyhow::Result<bool>) {
+    (
+        qr_media_is_current(QrMediaStore::Postgres(pool), snapshot).await,
+        qr_media_is_current(QrMediaStore::Native(repo), snapshot).await,
+    )
 }
 
 async fn process_next_job(bot: &Bot, state: &AppState) -> Result<bool, &'static str> {

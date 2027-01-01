@@ -2399,3 +2399,256 @@ async fn staged_native_shadow_mutable_observation_owner_pg_differential() {
     let owner = MutableShadowOwner::open(&fixture, &cfg).await.unwrap();
     assert_eq!(owner.observation(7002).await.unwrap().unwrap(), committed);
 }
+
+#[cfg(feature = "moderation")]
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+async fn native_qr_common_scan_and_media_freshness_actual_pg_differential() {
+    use crate::db::telegram::linked_refresh_native::{LINK_DDL, LINK_INDEX};
+    use crate::features::qr_url::{
+        fixture_qr_freshness_both, fixture_scan_both, fixture_scan_both_with_bot,
+    };
+    use axum::{
+        Json as AxumJson, Router,
+        routing::{get, post},
+    };
+    use teloxide::prelude::*;
+
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SHOW server_version_num")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "160014"
+    );
+    crate::db::migrate(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("qr-common.db");
+    prepare_worker(&path, true).await;
+    {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for ddl in [LINK_DDL, LINK_INDEX] {
+            conn.execute(ddl, ()).await.unwrap();
+        }
+    }
+    let repo = open_worker(&path).await;
+    let cfg = worker_cfg();
+    repo.validate_qr_scan_profile(&cfg).await.unwrap();
+    let now = Utc::now();
+    let stale = now - chrono::TimeDelta::hours(25);
+    for (name, peer_id, kind, at, active) in [
+        ("fixturechat", CHAT, "supergroup", now, true),
+        ("fixtureoutside", -1006666, "channel", now, true),
+        ("fixtureambiguous", CHAT, "supergroup", now, true),
+        ("fixtureambiguous", -1006666, "channel", now, true),
+        ("fixturestale", CHAT, "supergroup", stale, true),
+        ("fixtureinactive", CHAT, "supergroup", now, false),
+        ("fixture_qr_alias", CHAT, "supergroup", now, true),
+    ] {
+        sqlx::query("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES($1,$2,$3,'configured_chat_refresh',$4,$5)").bind(name).bind(peer_id).bind(kind).bind(at).bind(active).execute(&pool).await.unwrap();
+        repo.connect().unwrap().execute("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES(?1,?2,?3,'configured_chat_refresh',?4,?5)",
+            (name,peer_id,kind,time_text(at),i64::from(active))).await.unwrap();
+    }
+    let current = photo(1701, "fixture-current", "caption", None);
+    save_both(&pool, &repo, &current, &cfg).await;
+    let changed = photo(1701, "other-file", "caption", None);
+    for (msg, want) in [
+        (&current, true),
+        (&changed, false),
+        (&photo(1702, "missing", "caption", None), false),
+    ] {
+        let (p, n) = fixture_qr_freshness_both(&pool, &repo, msg).await;
+        assert_eq!(p.unwrap(), want);
+        assert_eq!(n.unwrap(), want);
+    }
+    let mut protected_wire = serde_json::to_value(&current).unwrap();
+    protected_wire["has_protected_content"] = json!(true);
+    let protected: Message = serde_json::from_value(protected_wire.clone()).unwrap();
+    let (p, n) = fixture_qr_freshness_both(&pool, &repo, &protected).await;
+    assert!(!p.unwrap() && !n.unwrap());
+    let mut other_wire = serde_json::to_value(&current).unwrap();
+    other_wire["chat"]["id"] = json!(CHAT - 1);
+    let other: Message = serde_json::from_value(other_wire).unwrap();
+    let (p, n) = fixture_qr_freshness_both(&pool, &repo, &other).await;
+    assert!(
+        !p.unwrap() && n.is_err(),
+        "native source refuses a foreign chat"
+    );
+
+    // Policy changes in the persisted current message must hide a previously
+    // valid snapshot. These are isolated fixture rows, not Telegram traffic.
+    sqlx::query("UPDATE telegram_messages SET raw_json=$3 WHERE chat_id=$1 AND message_id=$2")
+        .bind(CHAT)
+        .bind(1701)
+        .bind(&protected_wire)
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.connect()
+        .unwrap()
+        .execute(
+            "UPDATE telegram_messages SET raw_json=?3 WHERE chat_id=?1 AND message_id=?2",
+            (CHAT, 1701_i64, protected_wire.to_string()),
+        )
+        .await
+        .unwrap();
+    let (p, n) = fixture_qr_freshness_both(&pool, &repo, &current).await;
+    assert!(!p.unwrap() && !n.unwrap());
+    let malformed = json!(["synthetic wrong media shape"]);
+    sqlx::query("UPDATE telegram_messages SET raw_json=$3 WHERE chat_id=$1 AND message_id=$2")
+        .bind(CHAT)
+        .bind(1701)
+        .bind(&malformed)
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.connect()
+        .unwrap()
+        .execute(
+            "UPDATE telegram_messages SET raw_json=?3 WHERE chat_id=?1 AND message_id=?2",
+            (CHAT, 1701_i64, malformed.to_string()),
+        )
+        .await
+        .unwrap();
+    let (p, n) = fixture_qr_freshness_both(&pool, &repo, &current).await;
+    assert!(
+        p.is_err() && n.is_err(),
+        "invalid stored media must fail closed"
+    );
+    let original_wire = serde_json::to_value(&current).unwrap();
+    sqlx::query("UPDATE telegram_messages SET raw_json=$3 WHERE chat_id=$1 AND message_id=$2")
+        .bind(CHAT)
+        .bind(1701)
+        .bind(&original_wire)
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.connect()
+        .unwrap()
+        .execute(
+            "UPDATE telegram_messages SET raw_json=?3 WHERE chat_id=?1 AND message_id=?2",
+            (CHAT, 1701_i64, original_wire.to_string()),
+        )
+        .await
+        .unwrap();
+
+    let payloads = [
+        "https://t.me/fixturechat/1",
+        "https://t.me/fixtureoutside/2",
+        "https://t.me/fixtureambiguous/3",
+        "https://t.me/fixturestale/4",
+        "https://t.me/fixtureinactive/5",
+        "https://example.org/qr",
+        "https://t.me/fixturechat/1",
+    ]
+    .map(|s| s.as_bytes().to_vec())
+    .to_vec();
+    let (pg, native) = fixture_scan_both(&pool, &repo, &cfg, payloads, false).await;
+    assert_eq!(pg, Ok(true));
+    assert_eq!(native, Ok(true));
+    let (qr, ev, _runs, shadow) = compare(&pool, &repo).await;
+    assert_eq!(qr[0][3], "succeeded");
+    assert_eq!(shadow.len(), 1);
+    let relations: Vec<_> = ev
+        .iter()
+        .filter(|row| row[4] == "qr")
+        .map(|row| row[9].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        relations,
+        vec![
+            "affiliated",
+            "external",
+            "unresolved",
+            "unresolved",
+            "unresolved",
+            "external"
+        ]
+    );
+
+    // Second scan fails through the exact shared retry loop; neither store
+    // commits QR evidence or another shadow request for this failed decode.
+    let second = photo(1702, "fixture-failure", "caption", None);
+    save_both(&pool, &repo, &second, &cfg).await;
+    let (pg, native) = fixture_scan_both(&pool, &repo, &cfg, vec![], true).await;
+    assert_eq!((pg, native), (Ok(true), Ok(true)));
+    let (qr, ev, _, shadow) = compare(&pool, &repo).await;
+    assert_eq!(qr[1][3], "pending");
+    assert_eq!(qr[1][8], "image_decode_failed");
+    assert!(ev.iter().all(|row| row[0] != 1702 || row[4] != "qr"));
+    assert_eq!(shadow.len(), 1);
+    assert_eq!(
+        fixture_scan_both(&pool, &repo, &cfg, vec![], false).await,
+        (Ok(false), Ok(false))
+    );
+
+    // Real bounded download and actual QR decoder, via the same in-process
+    // loopback Bot API fixture for both stores. No production Telegram.
+    const PNG: &[u8] = include_bytes!("../../../../../../tests/fixtures/deep_audit_qr.png");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route(
+            "/botfixture/GetFile",
+            post(|| async {
+                AxumJson(json!({"ok":true,"result":{
+                    "file_id":"fixture","file_unique_id":"fixture-wire",
+                    "file_size":PNG.len(),"file_path":"fixture.png"
+                }}))
+            }),
+        )
+        .route("/file/botfixture/fixture.png", get(|| async { PNG }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let bot = Bot::new("fixture").set_api_url(format!("http://{address}/").parse().unwrap());
+    save_both(
+        &pool,
+        &repo,
+        &photo(1703, "fixture-wire", "caption", None),
+        &cfg,
+    )
+    .await;
+    let (p, n) = fixture_scan_both_with_bot(&pool, &repo, &cfg, &bot).await;
+    server.abort();
+    assert_eq!((p, n), (Ok(true), Ok(true)));
+    let (qr, ev, runs, shadow) = compare(&pool, &repo).await;
+    assert_eq!(qr[2][3], "succeeded");
+    let wire = ev
+        .iter()
+        .filter(|row| row[0] == 1703 && row[4] == "qr")
+        .collect::<Vec<_>>();
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire[0][9], "affiliated");
+    assert_eq!(shadow.len(), 2);
+
+    // Refuse the wrong feature profile or incomplete exact link schema
+    // before ever claiming another native QR job.
+    let mut disabled = cfg.clone();
+    disabled.community.moderation.qr_evidence_enabled = false;
+    assert!(repo.validate_qr_scan_profile(&disabled).await.is_err());
+    repo.connect()
+        .unwrap()
+        .execute("DROP INDEX telegram_linked_chat_cache_fresh_idx", ())
+        .await
+        .unwrap();
+    assert!(repo.validate_qr_scan_profile(&cfg).await.is_err());
+    assert_eq!(compare(&pool, &repo).await, (qr, ev, runs, shadow));
+}
