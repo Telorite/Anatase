@@ -909,6 +909,37 @@ mod tests {
 
     #[tokio::test]
     async fn record_exit_logs_graceful_and_unexpected_completion_differently() {
+        // Tracing's callsite interest and max-level caches are process-wide.
+        // Other tests may install/drop scoped subscribers concurrently. Run
+        // these actual log assertions in an isolated test process rather than
+        // relaxing the assertions or serializing the entire test suite.
+        const CHILD: &str = "ANATASE_TEST_WORKER_LOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .env_clear()
+                .env(CHILD, "1")
+                .args([
+                    "features::jobs::worker::tests::record_exit_logs_graceful_and_unexpected_completion_differently",
+                    "--exact",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+                .await
+                .expect("isolated log test timed out")
+                .expect("run isolated log test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("worker log assertions passed"),
+                "isolated log test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let mut supervisor = WorkerSupervisor::new();
         supervisor.spawn(WorkerId::ProfileRefresh, |_| async {});
         tokio::task::yield_now().await;
@@ -942,6 +973,7 @@ mod tests {
         });
         assert!(graceful.contains("background worker stopped"));
         assert!(!graceful.contains("exited unexpectedly"));
+        println!("worker log assertions passed");
     }
 
     #[tokio::test(start_paused = true)]
