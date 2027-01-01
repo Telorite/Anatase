@@ -1399,7 +1399,9 @@ async fn actual_offline_archive_index_statistics_oracle() -> Result<()> {
 #[test]
 fn offline_input_guards_refuse_nonlocal_or_unpinned_artifacts() -> Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = tempfile::tempdir()?;
+    let root = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let socket = root.path().join("pg-local");
     fs::create_dir(&socket)?;
     let listener = std::os::unix::net::UnixListener::bind(socket.join(".s.PGSQL.5432"))?;
@@ -1415,6 +1417,11 @@ fn offline_input_guards_refuse_nonlocal_or_unpinned_artifacts() -> Result<()> {
         post_floor_pins_sha256: "a".repeat(64),
         post_floor_audit_sha256: "b".repeat(64),
     };
+    // The test owns a synthetic directory. Prove that the guard rejects
+    // broader permissions, then restore the exact private fixture mode.
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755))?;
+    assert!(validate_socket(&spec).is_err());
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
     validate_socket(&spec)?;
     let local = format!(
         "postgres://fixture:synthetic@localhost/fixture?host={}",
