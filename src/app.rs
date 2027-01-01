@@ -6,6 +6,7 @@
 //! cancelled before polling, while a running dispatcher drains normally.
 
 mod shutdown;
+mod worker_plan;
 
 use std::sync::Arc;
 
@@ -31,8 +32,6 @@ use crate::{
 
 #[cfg(feature = "spam-sync")]
 use crate::features::spam_reputation::SpamReputationStore;
-#[cfg(feature = "moderation")]
-use crate::features::spam_review::review_delivery_enabled;
 #[cfg(feature = "moderation")]
 use crate::features::user_profiles::enrichment::spawn_profile_refresh_intent_reconciler;
 use crate::features::user_profiles::enrichment::spawn_profile_refresh_workers;
@@ -365,124 +364,147 @@ async fn register_workers(
     AppState,
     crate::features::user_profiles::enrichment::ProfileRefreshQueue,
 )> {
+    // The ordinary registry is still PG-only until the full native owner
+    // and every enabled lane are qualified. The plan conveys requirements,
+    // never admission or permission to serve a native database.
     require_postgres_worker_registration(&state)?;
     let pg_pool = state.require_postgres_pool()?.clone();
-    #[cfg(feature = "moderation")]
-    if state.config.community.moderation.url_feed_enabled {
-        features::url_feeds::spawn_worker(
-            workers,
-            state.url_feed_snapshot.clone(),
-            Arc::clone(&state.config),
-        );
-    }
+    // These are pure state updates, not worker registrations or external I/O.
     #[cfg(feature = "ask")]
     let state = match bot_identity {
         Some(identity) => state.with_telegram_bot_identity(identity),
         None => state,
     };
-    #[cfg(feature = "ask")]
-    features::ask::conversation_memory::spawn_memory_expiry_worker(workers, pg_pool.clone());
     #[cfg(feature = "spam-sync")]
     let state = match spam_reputation_store {
         Some(store) => state.with_spam_reputation(store),
         None => state,
     };
-    #[cfg(feature = "spam-sync")]
-    features::spam_reputation::spawn_sync_worker(
-        workers,
-        state.spam_reputation.clone(),
-        pg_pool.clone(),
-        Arc::clone(&state.config),
+    use worker_plan::OrdinaryLane;
+    let plan = worker_plan::ordinary_worker_plan(
+        &state.config,
+        #[cfg(feature = "spam-sync")]
+        state.spam_reputation.is_some(),
     );
-    #[cfg(feature = "moderation")]
-    if state.config.community.moderation.qr_evidence_enabled {
-        features::qr_url::spawn_worker(workers, bot.inner().clone(), state.clone())?;
+    let mut profile_refresh_queue = None;
+    for lane in plan {
+        match lane {
+            #[cfg(feature = "moderation")]
+            OrdinaryLane::UrlFeed => features::url_feeds::spawn_worker(
+                workers,
+                state.url_feed_snapshot.clone(),
+                Arc::clone(&state.config),
+            ),
+            #[cfg(feature = "ask")]
+            OrdinaryLane::AskMemoryExpiry => {
+                features::ask::conversation_memory::spawn_memory_expiry_worker(
+                    workers,
+                    pg_pool.clone(),
+                )
+            }
+            #[cfg(feature = "spam-sync")]
+            OrdinaryLane::SpamReputationSync => features::spam_reputation::spawn_sync_worker(
+                workers,
+                state.spam_reputation.clone(),
+                pg_pool.clone(),
+                Arc::clone(&state.config),
+            ),
+            #[cfg(feature = "moderation")]
+            OrdinaryLane::QrEvidenceAndShadow => {
+                features::qr_url::spawn_worker(workers, bot.inner().clone(), state.clone())?
+            }
+            #[cfg(feature = "moderation")]
+            OrdinaryLane::DecisionAudit => features::decision_audit::service::spawn_worker(
+                workers,
+                bot.inner().clone(),
+                pg_pool.clone(),
+                Arc::clone(&state.config),
+            )?,
+            OrdinaryLane::ProfileRefresh => {
+                profile_refresh_queue = Some(spawn_profile_refresh_workers(
+                    workers,
+                    bot.inner().clone(),
+                    pg_pool.clone(),
+                    Arc::clone(&state.config),
+                    #[cfg(feature = "moderation")]
+                    state.url_feed_snapshot.clone(),
+                ));
+            }
+            #[cfg(feature = "moderation")]
+            OrdinaryLane::ProfileRefreshReconciler => spawn_profile_refresh_intent_reconciler(
+                workers,
+                pg_pool.clone(),
+                Arc::clone(&state.config),
+                state.url_feed_snapshot.clone(),
+            ),
+            OrdinaryLane::AvatarEmbedding => features::spammer_avatar_embeddings::spawn_worker(
+                workers,
+                bot.inner().clone(),
+                pg_pool.clone(),
+                Arc::clone(&state.config),
+            ),
+            OrdinaryLane::StickerEmbedding => features::sticker_embeddings::spawn_worker(
+                workers,
+                bot.inner().clone(),
+                pg_pool.clone(),
+                Arc::clone(&state.config),
+            ),
+            #[cfg(feature = "moderation")]
+            OrdinaryLane::NewUserAudit => features::new_user_audit::service::spawn_worker(
+                workers,
+                bot.inner().clone(),
+                pg_pool.clone(),
+                Arc::clone(&state.config),
+            ),
+            #[cfg(feature = "moderation")]
+            OrdinaryLane::RiskCaptchaLifecycle => features::risk_captcha::spawn_worker(
+                workers,
+                bot.inner().clone(),
+                pg_pool.clone(),
+                Arc::clone(&state.config),
+            ),
+            #[cfg(feature = "moderation")]
+            OrdinaryLane::SpamReviewDelivery => features::spam_review::spawn_delivery_worker(
+                workers,
+                bot.inner().clone(),
+                state.clone(),
+            )?,
+            #[cfg(feature = "moderation")]
+            OrdinaryLane::ReportDelivery => features::reports::spawn_delivery_worker(
+                workers,
+                bot.inner().clone(),
+                pg_pool.clone(),
+            ),
+            #[cfg(feature = "auto-comment")]
+            OrdinaryLane::FirstComment => features::first_comment::pipeline::spawn_worker(
+                workers,
+                bot.clone(),
+                state.clone(),
+            )?,
+            OrdinaryLane::PostHistory => features::memory::service::spawn_post_history_worker(
+                workers,
+                pg_pool.clone(),
+                Arc::clone(&state.config),
+            ),
+            OrdinaryLane::ChatRetrievalEmbedding => {
+                features::chat_retrieval::spawn_selected_embedding_worker(workers, state.clone())?
+            }
+            #[cfg(feature = "voice")]
+            OrdinaryLane::VoiceTranscription => {
+                features::voice::pipeline::spawn_transcription_worker(
+                    workers,
+                    bot.clone(),
+                    state.clone(),
+                )
+            }
+        }
     }
-    #[cfg(feature = "moderation")]
-    features::decision_audit::service::spawn_worker(
-        workers,
-        bot.inner().clone(),
-        pg_pool.clone(),
-        Arc::clone(&state.config),
-    )?;
-    let profile_refresh_queue = spawn_profile_refresh_workers(
-        workers,
-        bot.inner().clone(),
-        pg_pool.clone(),
-        Arc::clone(&state.config),
-        #[cfg(feature = "moderation")]
-        state.url_feed_snapshot.clone(),
-    );
-    #[cfg(feature = "moderation")]
-    if state.config.new_user_audit_enabled {
-        spawn_profile_refresh_intent_reconciler(
-            workers,
-            pg_pool.clone(),
-            Arc::clone(&state.config),
-            state.url_feed_snapshot.clone(),
-        );
-    }
-    features::spammer_avatar_embeddings::spawn_worker(
-        workers,
-        bot.inner().clone(),
-        pg_pool.clone(),
-        Arc::clone(&state.config),
-    );
-    features::sticker_embeddings::spawn_worker(
-        workers,
-        bot.inner().clone(),
-        pg_pool.clone(),
-        Arc::clone(&state.config),
-    );
-    #[cfg(feature = "moderation")]
-    if state.config.new_user_audit_enabled {
-        features::new_user_audit::service::spawn_worker(
-            workers,
-            bot.inner().clone(),
-            pg_pool.clone(),
-            Arc::clone(&state.config),
-        );
-    }
-    #[cfg(feature = "moderation")]
-    if state.config.community.moderation.captcha_enabled
-        && !state.config.community.moderation.captcha_dry_run
-    {
-        features::risk_captcha::spawn_worker(
-            workers,
-            bot.inner().clone(),
-            pg_pool.clone(),
-            Arc::clone(&state.config),
-        );
-    }
-    #[cfg(feature = "moderation")]
-    if state.config.new_user_audit_enabled
-        || review_delivery_enabled(&state.config.community.moderation)
-    {
-        features::spam_review::spawn_delivery_worker(workers, bot.inner().clone(), state.clone())?;
-    }
-    #[cfg(feature = "moderation")]
-    if state
-        .config
-        .community
-        .chats
-        .values()
-        .any(|chat| chat.reports)
-    {
-        features::reports::spawn_delivery_worker(workers, bot.inner().clone(), pg_pool.clone());
-    }
-    #[cfg(feature = "auto-comment")]
-    if state.config.community.first_comment.enabled {
-        features::first_comment::pipeline::spawn_worker(workers, bot.clone(), state.clone())?;
-    }
-    features::memory::service::spawn_post_history_worker(
-        workers,
-        pg_pool.clone(),
-        Arc::clone(&state.config),
-    );
-    features::chat_retrieval::spawn_selected_embedding_worker(workers, state.clone())?;
-    #[cfg(feature = "voice")]
-    features::voice::pipeline::spawn_transcription_worker(workers, bot.clone(), state.clone());
-    Ok((state, profile_refresh_queue))
+    Ok((
+        state,
+        profile_refresh_queue.ok_or_else(|| {
+            anyhow::anyhow!("ordinary worker plan omitted profile refresh registration")
+        })?,
+    ))
 }
 
 /// Shared periodic inbox retention. The database is the per-instance
