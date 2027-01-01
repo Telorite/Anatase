@@ -17,7 +17,7 @@ use crate::text::normalize_cyrillic_homoglyphs;
 
 mod archive_row;
 pub(crate) mod ingress_store;
-#[cfg(all(test, feature = "turso-ops"))]
+#[cfg(all(feature = "turso-ops", any(test, feature = "moderation")))]
 pub(crate) mod linked_refresh_native;
 #[cfg(any(
     all(test, feature = "turso-ops", feature = "search-turso"),

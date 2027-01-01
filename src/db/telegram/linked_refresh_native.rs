@@ -1,5 +1,5 @@
-//! Explicit test-only repository for existing configured linked-chat and alias
-//! refresh semantics. No Bot API/network calls, production worker or fallback.
+//! Explicit scoped repository for configured linked-chat and alias refresh.
+//! Construction checks the existing native layout; this is not runtime admission.
 use super::{
     NATIVE_USER_PROFILES_DDL, NATIVE_USERNAME_ALIASES_DDL, TelegramPeerType,
     normalize_telegram_username,
@@ -24,7 +24,8 @@ const LINK_MAX_AGE: TimeDelta = TimeDelta::days(14);
 const BOT_REFRESH_AGE: TimeDelta = TimeDelta::hours(12);
 const ALIAS_MAX_AGE: TimeDelta = TimeDelta::hours(24);
 
-struct LinkedRefreshRepository {
+#[allow(dead_code)] // Not selected at startup; explicit staged repository.
+pub(crate) struct LinkedRefreshRepository {
     db: turso::Database,
     configured_sources: BTreeSet<i64>,
 }
@@ -64,8 +65,12 @@ async fn require_object(conn: &Connection, kind: &str, name: &str, ddl: &str) ->
     Ok(())
 }
 
+#[allow(dead_code)] // Scoped repository construction is not startup admission.
 impl LinkedRefreshRepository {
-    async fn from_database(db: turso::Database, configured_sources: BTreeSet<i64>) -> Result<Self> {
+    pub(crate) async fn from_database(
+        db: turso::Database,
+        configured_sources: BTreeSet<i64>,
+    ) -> Result<Self> {
         let conn = db.connect()?;
         for (kind, name, ddl) in [
             ("table", "telegram_linked_chat_cache", LINK_DDL),
@@ -107,6 +112,10 @@ impl LinkedRefreshRepository {
         })
     }
 
+    pub(crate) fn configured_sources(&self) -> &BTreeSet<i64> {
+        &self.configured_sources
+    }
+
     fn require_source(&self, source_id: i64) -> Result<()> {
         ensure!(
             self.configured_sources.contains(&source_id),
@@ -117,7 +126,7 @@ impl LinkedRefreshRepository {
 
     // Success with absent linked ID is authoritative. A failed request never
     // creates a row or changes the last success observation.
-    async fn record_link_success(
+    pub(crate) async fn record_link_success(
         &self,
         source_id: i64,
         linked_id: Option<i64>,
@@ -128,7 +137,11 @@ impl LinkedRefreshRepository {
         self.db.connect()?.execute("INSERT INTO telegram_linked_chat_cache(source_channel_id,linked_chat_id,observed_at,checked_at) VALUES(?1,?2,?3,?3) ON CONFLICT(source_channel_id) DO UPDATE SET linked_chat_id=excluded.linked_chat_id,observed_at=excluded.observed_at,checked_at=excluded.checked_at",(source_id,linked_id,now.as_str())).await?;
         Ok(())
     }
-    async fn record_link_failure(&self, source_id: i64, now: DateTime<Utc>) -> Result<()> {
+    pub(crate) async fn record_link_failure(
+        &self,
+        source_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
         self.require_source(source_id)?;
         let now = now_text(now)?;
         self.db
@@ -154,7 +167,7 @@ impl LinkedRefreshRepository {
 
     // Bot API typed response must already be obtained for the configured
     // source/linked peer. This repo never resolves caller-supplied URLs.
-    async fn replace_configured_aliases(
+    pub(crate) async fn replace_configured_aliases(
         &self,
         source: i64,
         peer: i64,
@@ -184,7 +197,7 @@ impl LinkedRefreshRepository {
         tx.commit().await?;
         Ok(())
     }
-    async fn known_bots_due(&self, now: DateTime<Utc>) -> Result<Vec<i64>> {
+    pub(crate) async fn known_bots_due(&self, now: DateTime<Utc>) -> Result<Vec<i64>> {
         let threshold = cutoff(now, BOT_REFRESH_AGE)?;
         let conn = self.db.connect()?;
         let mut rows=conn.query("SELECT profile.telegram_user_id FROM telegram_user_profiles profile WHERE profile.is_bot=1 AND profile.username IS NOT NULL AND NOT EXISTS (SELECT 1 FROM telegram_username_aliases alias WHERE alias.telegram_peer_id=profile.telegram_user_id AND alias.peer_type='bot' AND alias.source='known_bot_refresh' AND alias.is_active=1 AND alias.observed_at>=?1) ORDER BY profile.updated_at ASC LIMIT 32",(threshold,)).await?;
@@ -194,7 +207,7 @@ impl LinkedRefreshRepository {
         }
         Ok(result)
     }
-    async fn replace_known_bot_aliases(
+    pub(crate) async fn replace_known_bot_aliases(
         &self,
         peer: i64,
         usernames: &[String],
@@ -459,65 +472,14 @@ async fn staged_linked_refresh_scope_freshness_and_aliases() {
     );
 }
 
-/// Test-only staged actual Bot API read path. Native repository mutations
-/// remain opt-in for this explicit configured scope and physical copied
-/// database. No production worker or fallback is selected.
-#[cfg(feature = "moderation")]
+/// Same compiled worker operation, existing explicit synthetic scope and clock.
+#[cfg(all(test, feature = "moderation"))]
 async fn refresh_native_configured(
     bot: &teloxide::Bot,
     repo: &LinkedRefreshRepository,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    use crate::features::url_relations::chat_username_observation;
-    use teloxide::{prelude::Requester, types::ChatId};
-    for &source in &repo.configured_sources {
-        match bot.get_chat(ChatId(source)).await {
-            Ok(chat) => {
-                ensure!(
-                    chat.id.0 == source && chat.is_channel(),
-                    "invalid configured source response"
-                );
-                repo.record_link_success(source, chat.linked_chat_id(), now)
-                    .await?;
-                repo.replace_configured_aliases(
-                    source,
-                    source,
-                    TelegramPeerType::Channel,
-                    &chat_username_observation(&chat),
-                    now,
-                )
-                .await?;
-                if let Some(linked) = chat.linked_chat_id()
-                    && let Ok(linked_chat) = bot.get_chat(ChatId(linked)).await
-                {
-                    ensure!(
-                        linked_chat.id.0 == linked && linked_chat.is_supergroup(),
-                        "invalid linked peer response"
-                    );
-                    repo.replace_configured_aliases(
-                        source,
-                        linked,
-                        TelegramPeerType::Supergroup,
-                        &chat_username_observation(&linked_chat),
-                        now,
-                    )
-                    .await?;
-                }
-            }
-            Err(_) => repo.record_link_failure(source, now).await?,
-        }
-    }
-    for bot_id in repo.known_bots_due(now).await? {
-        if let Ok(chat) = bot.get_chat(ChatId(bot_id)).await {
-            ensure!(
-                chat.id.0 == bot_id && chat.is_private(),
-                "invalid known bot peer response"
-            );
-            repo.replace_known_bot_aliases(bot_id, &chat_username_observation(&chat), now)
-                .await?;
-        }
-    }
-    Ok(())
+    crate::features::url_relations::refresh_native_configured(bot, repo, now).await
 }
 
 #[cfg(feature = "moderation")]
@@ -880,4 +842,294 @@ async fn actual_imported_linked_refresh_postgres_native_differential() {
     println!(
         "actual_imported_linked_refresh_pg_native=pass source_scope=3 success_failure_null=true alias_ambiguity=true known_bot_freshness=true immutable=true"
     );
+}
+
+#[cfg(all(test, feature = "moderation"))]
+async fn shared_linked_refresh_fixture(pool: Option<&sqlx::PgPool>) {
+    use crate::{
+        config::test_config,
+        features::{
+            jobs::worker::{WorkerId, WorkerSupervisor},
+            url_relations::{
+                refresh_configured_linked_chats, spawn_selected_linked_chat_refresh_worker,
+            },
+        },
+    };
+    use axum::{
+        Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::post,
+    };
+    use serde_json::{Value, json};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use teloxide::Bot;
+    const SOURCE: i64 = -10071001;
+    const LINK: i64 = -10071002;
+    const KNOWN_BOT: i64 = 71003;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = turso::Builder::new_local(tmp.path().join("linked-shared.db").to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    for sql in [
+        LINK_DDL,
+        LINK_INDEX,
+        NATIVE_USERNAME_ALIASES_DDL,
+        NATIVE_USER_PROFILES_DDL,
+    ] {
+        conn.execute_batch(sql).await.unwrap();
+    }
+    let now = canonical_timestamp(Utc::now());
+    conn.execute("INSERT INTO telegram_user_profiles(telegram_user_id,username,is_bot,last_seen_at,updated_at,personal_channel_has_adult_links,profile_refresh_failure_count) VALUES(?1,'fixturebot',1,?2,?2,0,0)",(KNOWN_BOT,now.as_str())).await.unwrap();
+    if let Some(pool) = pool {
+        sqlx::query("INSERT INTO telegram_user_profiles(telegram_user_id,username,is_bot,last_seen_at,updated_at,personal_channel_has_adult_links,profile_refresh_failure_count) VALUES($1,'fixturebot',true,now(),now(),false,0)").bind(KNOWN_BOT).execute(pool).await.unwrap();
+    }
+    let repo = LinkedRefreshRepository::from_database(db.clone(), BTreeSet::from([SOURCE]))
+        .await
+        .unwrap();
+    let mut cfg = test_config();
+    cfg.discussion_chat_id = LINK;
+    cfg.community.chats.get_mut("main").unwrap().id = LINK;
+    cfg.community.first_comment.enabled = true;
+    cfg.community.first_comment.routes = vec![crate::config_file::FirstCommentRoute {
+        source_channel_id: SOURCE,
+        discussion_chat: "main".into(),
+        post_signature_marker: "fixture".into(),
+        post_signature_aliases: vec![],
+        blocked_post_terms: vec![],
+        invite_label: "fixture".into(),
+        invite_url_env: None,
+        prompt_profile: None,
+    }];
+    cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+    #[derive(Default)]
+    struct Mock {
+        phase: u8,
+        calls: Vec<i64>,
+    }
+    async fn handler(
+        State(mock): State<Arc<Mutex<Mock>>>,
+        body: axum::body::Bytes,
+    ) -> impl IntoResponse {
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let id = value["chat_id"].as_i64().unwrap();
+        let mut state = mock.lock().unwrap();
+        state.calls.push(id);
+        let phase = state.phase;
+        if id == SOURCE && phase == 2 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error_code":400,"description":"synthetic missing chat"})),
+            );
+        }
+        let gifts = json!({"unlimited_gifts":false,"limited_gifts":false,"unique_gifts":false,"premium_subscription":false});
+        let result = match id {
+            SOURCE => {
+                json!({"id":if phase==1 {SOURCE-99} else {SOURCE},"type":"channel","title":"Synthetic source","username":if phase>=4 {"workerfinal"} else if phase>=3 {"sourcefinal"} else {"sourceone"},"linked_chat_id":if phase==0 {Some(LINK)} else {None},"max_reaction_count":0,"accepted_gift_types":gifts})
+            }
+            LINK => {
+                json!({"id":LINK,"type":"supergroup","title":"Synthetic linked","username":"linkedone","max_reaction_count":0,"accepted_gift_types":gifts})
+            }
+            KNOWN_BOT => {
+                json!({"id":KNOWN_BOT,"type":"private","first_name":"Synthetic bot","username":"fixturebot","max_reaction_count":0,"accepted_gift_types":gifts})
+            }
+            _ => panic!("unexpected fixture getChat ID {id}"),
+        };
+        (StatusCode::OK, Json(json!({"ok":true,"result":result})))
+    }
+    let mock = Arc::new(Mutex::new(Mock::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new()
+        .fallback(post(handler))
+        .with_state(mock.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let bot = Bot::with_client(
+        "123456:fixture",
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+    )
+    .set_api_url(format!("http://{address}/").parse().unwrap());
+    type Alias = (String, i64, String, String, bool);
+    async fn native_state(conn: &Connection) -> (Option<i64>, Vec<Alias>) {
+        let mut rows = conn
+            .query(
+                "SELECT linked_chat_id FROM telegram_linked_chat_cache WHERE source_channel_id=?",
+                (SOURCE,),
+            )
+            .await
+            .unwrap();
+        let link = rows
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<Option<i64>>(0)
+            .unwrap();
+        assert!(rows.next().await.unwrap().is_none());
+        drop(rows);
+        let mut rows=conn.query("SELECT username_normalized,telegram_peer_id,peer_type,source,is_active FROM telegram_username_aliases ORDER BY 1,2,3,4",()).await.unwrap();
+        let mut aliases = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            aliases.push((
+                row.get(0).unwrap(),
+                row.get(1).unwrap(),
+                row.get(2).unwrap(),
+                row.get(3).unwrap(),
+                row.get::<i64>(4).unwrap() != 0,
+            ));
+        }
+        (link, aliases)
+    }
+    async fn pg_state(pool: &sqlx::PgPool) -> (Option<i64>, Vec<Alias>) {
+        let link = sqlx::query_scalar(
+            "SELECT linked_chat_id FROM telegram_linked_chat_cache WHERE source_channel_id=$1",
+        )
+        .bind(SOURCE)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let aliases=sqlx::query_as("SELECT username_normalized,telegram_peer_id,peer_type,source,is_active FROM telegram_username_aliases ORDER BY 1,2,3,4").fetch_all(pool).await.unwrap();
+        (link, aliases)
+    }
+    let mut baseline = None;
+    for phase in 0..4 {
+        mock.lock().unwrap().phase = phase;
+        mock.lock().unwrap().calls.clear();
+        if let Some(pool) = pool {
+            let result = refresh_configured_linked_chats(&bot, pool, &cfg).await;
+            assert_eq!(result.is_err(), phase == 1, "PG phase {phase}");
+            let calls = std::mem::take(&mut mock.lock().unwrap().calls);
+            let expected = if phase == 0 {
+                vec![SOURCE, LINK, KNOWN_BOT]
+            } else {
+                vec![SOURCE]
+            };
+            assert_eq!(calls, expected, "PG requests phase {phase}");
+        }
+        let result = refresh_native_configured(&bot, &repo, Utc::now()).await;
+        assert_eq!(result.is_err(), phase == 1, "native phase {phase}");
+        let calls = std::mem::take(&mut mock.lock().unwrap().calls);
+        let expected = if phase == 0 {
+            vec![SOURCE, LINK, KNOWN_BOT]
+        } else {
+            vec![SOURCE]
+        };
+        assert_eq!(calls, expected, "native requests phase {phase}");
+        let state = native_state(&conn).await;
+        if let Some(pool) = pool {
+            assert_eq!(pg_state(pool).await, state, "cross-backend phase {phase}");
+        }
+        match phase {
+            0 => {
+                assert_eq!(state.0, Some(LINK));
+                assert_eq!(state.1.iter().filter(|x| x.4).count(), 3);
+                baseline = Some(state);
+            }
+            1 | 2 => assert_eq!(
+                Some(state),
+                baseline,
+                "invalid response or transient error changed associations"
+            ),
+            3 => {
+                assert_eq!(state.0, None);
+                assert!(state.1.iter().any(|a| a.0 == "sourcefinal" && a.4));
+                assert!(state.1.iter().any(|a| a.0 == "sourceone" && !a.4));
+            }
+            _ => unreachable!(),
+        }
+    }
+    let mut wrong_cfg = cfg.clone();
+    wrong_cfg.community.first_comment.routes.clear();
+    let mismatch_repo =
+        LinkedRefreshRepository::from_database(db.clone(), BTreeSet::from([SOURCE]))
+            .await
+            .unwrap();
+    let mut mismatch = WorkerSupervisor::new();
+    assert!(
+        spawn_selected_linked_chat_refresh_worker(
+            &mut mismatch,
+            bot.clone(),
+            mismatch_repo,
+            wrong_cfg
+        )
+        .is_err()
+    );
+    assert_eq!(mismatch.registered_count(WorkerId::LinkedChatRefresh), 0);
+    assert!(mock.lock().unwrap().calls.is_empty());
+    mock.lock().unwrap().phase = 4;
+    tokio::time::pause();
+    let mut workers = WorkerSupervisor::new();
+    spawn_selected_linked_chat_refresh_worker(&mut workers, bot, repo, cfg).unwrap();
+    assert_eq!(workers.registered_count(WorkerId::LinkedChatRefresh), 1);
+    tokio::task::yield_now().await;
+    assert!(
+        mock.lock().unwrap().calls.is_empty(),
+        "startup already refreshed"
+    );
+    tokio::time::advance(Duration::from_secs(12 * 60 * 60 - 1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        mock.lock().unwrap().calls.is_empty(),
+        "worker refreshed before scheduled tick"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let state = native_state(&conn).await;
+            if state.1.iter().any(|a| a.0 == "workerfinal" && a.4) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("native worker must persist the actual scheduled refresh");
+    workers.shutdown_and_drain().await;
+    assert_eq!(mock.lock().unwrap().calls, vec![SOURCE]);
+    server.abort();
+}
+
+#[cfg(all(test, feature = "moderation"))]
+#[tokio::test]
+async fn linked_refresh_shared_native_worker_scope_and_responses() {
+    shared_linked_refresh_fixture(None).await;
+}
+
+#[cfg(all(test, feature = "moderation"))]
+#[tokio::test]
+#[ignore = "requires fresh local disposable PostgreSQL archive_mock_fixture"]
+async fn linked_refresh_shared_worker_actual_pg_native_differential() {
+    let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = dsn.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SHOW server_version_num")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "160014"
+    );
+    crate::db::migrate(&pool).await.unwrap();
+    for sql in [
+        "SELECT count(*) FROM telegram_user_profiles",
+        "SELECT count(*) FROM telegram_username_aliases",
+        "SELECT count(*) FROM telegram_linked_chat_cache",
+    ] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    shared_linked_refresh_fixture(Some(&pool)).await;
 }
