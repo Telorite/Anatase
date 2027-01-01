@@ -355,6 +355,93 @@ mod tests {
                 .unwrap(),
             1
         );
+        struct FixtureProvider(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl StickerProvider for FixtureProvider {
+            fn embed<'a>(
+                &'a self,
+                _: &'a Config,
+                file_id: String,
+            ) -> impl std::future::Future<
+                Output = Result<Vec<f32>, StickerEmbeddingFailureKind>,
+            > + Send
+            + 'a {
+                assert_eq!(file_id, "synthetic-shared-worker");
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::ready(Ok(vec_for(0)))
+            }
+        }
+        let mut cfg = crate::config::test_config();
+        cfg.rag_embedding_model = "sticker-fixture".into();
+        cfg.community.moderation.decision.sticker_embeddings_enabled = true;
+        let cfg = std::sync::Arc::new(cfg);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut supervisor = WorkerSupervisor::new();
+        spawn_worker_with(
+            &mut supervisor,
+            FixtureProvider(calls.clone()),
+            store.into(),
+            cfg.clone(),
+        );
+        assert_eq!(supervisor.registered_count(WorkerId::StickerEmbedding), 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = conn
+                    .query("SELECT status FROM sticker_message_embeddings", ())
+                    .await
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get::<String>(0)
+                    .unwrap();
+                if ready == "ready" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sticker worker must process its native queue");
+        tokio::time::timeout(Duration::from_secs(5), supervisor.shutdown_and_drain())
+            .await
+            .expect("sticker supervisor must stop and drain");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut rows = conn
+            .query(
+                "SELECT status,attempts,embedding_model FROM sticker_message_embeddings",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "ready");
+        assert_eq!(row.get::<i64>(1).unwrap(), 1);
+        assert_eq!(row.get::<String>(2).unwrap(), cfg.rag_embedding_model);
+        assert!(rows.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_sticker_processed_then_idle_and_bounded_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = turso::Builder::new_local(tmp.path().join("sticker.db").to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(NATIVE_MESSAGES_DDL, ()).await.unwrap();
+        conn.execute(NATIVE_STICKER_DDL, ()).await.unwrap();
+        let store = NativeStickerStore::from_database(db.clone(), 0)
+            .await
+            .unwrap();
+        conn.execute("INSERT INTO telegram_messages(chat_id,message_id,user_id,is_automatic_forward,text,raw_json,has_photo,has_video,has_document,has_audio,has_voice,has_sticker,has_animation,has_links,is_forwarded,created_at,updated_at,edit_count) VALUES(?1,?2,?3,0,'fixture','{}',0,0,0,0,0,1,0,0,0,?4,?4,0)",(-1002i64,1i64,7001i64,"2026-01-01 00:00:00+00:00")).await.unwrap();
+        assert_eq!(
+            store
+                .enqueue(-1002, 7001, 1, &sticker("shared-worker"))
+                .await
+                .unwrap(),
+            1
+        );
         let mut cfg = crate::config::test_config();
         cfg.rag_embedding_model = "sticker-fixture".into();
         let (stop, shutdown) = tokio::sync::watch::channel(false);

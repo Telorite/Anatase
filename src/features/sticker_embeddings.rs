@@ -192,7 +192,6 @@ enum StickerDownloadFailure {
 enum StickerStore<'a> {
     Postgres(&'a PgPool),
     #[cfg(feature = "turso-ops")]
-    #[allow(dead_code)]
     Native(&'a native::NativeStickerStore),
 }
 impl StickerStore<'_> {
@@ -236,28 +235,31 @@ impl StickerStore<'_> {
     }
 }
 
+async fn fetch_sticker_embedding(
+    bot: &Bot,
+    config: &Config,
+    file_id: String,
+) -> Result<Vec<f32>, StickerEmbeddingFailureKind> {
+    let image_base64 =
+        download_sticker_base64(bot, &file_id)
+            .await
+            .map_err(|error| match error {
+                StickerDownloadFailure::TooLarge => StickerEmbeddingFailureKind::StickerTooLarge,
+                StickerDownloadFailure::Failed => StickerEmbeddingFailureKind::DownloadFailed,
+            })?;
+    embed_profile_image(config, &image_base64)
+        .await
+        .map_err(|_| StickerEmbeddingFailureKind::EmbeddingFailed)
+}
+
 pub async fn process_next_sticker_embedding(
     bot: &Bot,
     pool: &PgPool,
     config: &Config,
 ) -> anyhow::Result<bool> {
-    process_next_sticker_embedding_with(
-        StickerStore::Postgres(pool),
-        config,
-        |file_id| async move {
-            let image_base64 = download_sticker_base64(bot, &file_id)
-                .await
-                .map_err(|error| match error {
-                    StickerDownloadFailure::TooLarge => {
-                        StickerEmbeddingFailureKind::StickerTooLarge
-                    }
-                    StickerDownloadFailure::Failed => StickerEmbeddingFailureKind::DownloadFailed,
-                })?;
-            embed_profile_image(config, &image_base64)
-                .await
-                .map_err(|_| StickerEmbeddingFailureKind::EmbeddingFailed)
-        },
-    )
+    process_next_sticker_embedding_with(StickerStore::Postgres(pool), config, |file_id| {
+        fetch_sticker_embedding(bot, config, file_id)
+    })
     .await
 }
 
@@ -485,10 +487,61 @@ async fn run_sticker_poll_worker<F, Fut>(
     .await;
 }
 
-pub fn spawn_worker(
+/// An already constructed worker repository, owned for the worker lifetime.
+/// Native construction still requires the existing layout/identity checks;
+/// selecting a repository here is not startup or observer admission.
+pub(crate) enum StickerWorkerStore {
+    Postgres(PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(native::NativeStickerStore),
+}
+
+impl From<PgPool> for StickerWorkerStore {
+    fn from(pool: PgPool) -> Self {
+        Self::Postgres(pool)
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+impl From<native::NativeStickerStore> for StickerWorkerStore {
+    fn from(store: native::NativeStickerStore) -> Self {
+        Self::Native(store)
+    }
+}
+
+impl StickerWorkerStore {
+    fn borrowed(&self) -> StickerStore<'_> {
+        match self {
+            Self::Postgres(pool) => StickerStore::Postgres(pool),
+            #[cfg(feature = "turso-ops")]
+            Self::Native(store) => StickerStore::Native(store),
+        }
+    }
+}
+
+trait StickerProvider: Send + Sync + 'static {
+    fn embed<'a>(
+        &'a self,
+        config: &'a Config,
+        file_id: String,
+    ) -> impl std::future::Future<Output = Result<Vec<f32>, StickerEmbeddingFailureKind>> + Send + 'a;
+}
+
+impl StickerProvider for Bot {
+    fn embed<'a>(
+        &'a self,
+        config: &'a Config,
+        file_id: String,
+    ) -> impl std::future::Future<Output = Result<Vec<f32>, StickerEmbeddingFailureKind>> + Send + 'a
+    {
+        fetch_sticker_embedding(self, config, file_id)
+    }
+}
+
+fn spawn_worker_with(
     supervisor: &mut WorkerSupervisor,
-    bot: Bot,
-    pool: PgPool,
+    provider: impl StickerProvider,
+    store: StickerWorkerStore,
     config: std::sync::Arc<Config>,
 ) {
     if !config
@@ -501,10 +554,30 @@ pub fn spawn_worker(
     }
     supervisor.spawn(WorkerId::StickerEmbedding, move |shutdown| async move {
         run_sticker_poll_worker(shutdown, || {
-            process_next_sticker_embedding(&bot, &pool, &config)
+            process_next_sticker_embedding_with(store.borrowed(), &config, |file_id| {
+                provider.embed(&config, file_id)
+            })
         })
         .await;
     });
+}
+
+pub(crate) fn spawn_selected_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    store: impl Into<StickerWorkerStore>,
+    config: std::sync::Arc<Config>,
+) {
+    spawn_worker_with(supervisor, bot, store.into(), config);
+}
+
+pub fn spawn_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    pool: PgPool,
+    config: std::sync::Arc<Config>,
+) {
+    spawn_selected_worker(supervisor, bot, pool, config);
 }
 
 #[cfg(test)]
