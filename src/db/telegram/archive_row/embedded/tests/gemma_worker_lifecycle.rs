@@ -303,6 +303,235 @@ async fn ordinary_document_worker_actual_pg_native_differential() {
     pool.close().await;
 }
 
+#[cfg(feature = "search-turso")]
+async fn exercise_native_semantic_shadow(pool: Option<&PgPool>) {
+    use crate::features::chat_retrieval::RetrievalCandidate;
+    use crate::features::memory::embedding::{EMBEDDINGGEMMA2_MODEL_ID, pgvector_literal};
+    async fn pg_ready(pool: Option<&PgPool>, id: i32, vec: &[f32]) {
+        if let Some(pg) = pool {
+            let changed = sqlx::query("UPDATE telegram_message_embeddings_gemma2 SET status='ready',embedding=$1::vector,embedding_model=$2 WHERE chat_id=$3 AND message_id=$4").bind(pgvector_literal(vec).unwrap()).bind(EMBEDDINGGEMMA2_MODEL_ID).bind(CHAT).bind(id).execute(pg).await.unwrap();
+            assert_eq!(changed.rows_affected(), 1);
+        }
+    }
+    async fn compare_pg(
+        pool: Option<&PgPool>,
+        got: &[RetrievalCandidate],
+        query: &[f32],
+        now: DateTime<Utc>,
+        cutoff: DateTime<Utc>,
+    ) {
+        if let Some(pg) = pool {
+            let expected: Vec<(i32,String,f64,f64)> = sqlx::query_as("SELECT m.message_id,m.text,(1.0-(e.embedding <=> $1::vector))::double precision,(extract(epoch from ($2::timestamptz-m.created_at))/86400.0)::double precision FROM telegram_messages m JOIN telegram_message_embeddings_gemma2 e ON e.chat_id=m.chat_id AND e.message_id=m.message_id AND e.status='ready' LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id WHERE m.chat_id=$3 AND m.created_at>=$4 AND m.deleted_by_bot_at IS NULL AND m.spam_marked_at IS NULL AND m.is_automatic_forward=false AND m.user_id IS NOT NULL AND COALESCE(p.is_bot,false)=false AND e.embedding IS NOT NULL ORDER BY e.embedding <=> $1::vector,m.created_at DESC,m.message_id DESC LIMIT 12").bind(pgvector_literal(query).unwrap()).bind(now).bind(CHAT).bind(cutoff).fetch_all(pg).await.unwrap();
+            assert_eq!(
+                got.iter()
+                    .map(|r| (
+                        r.message_id,
+                        r.text.clone(),
+                        r.semantic_score,
+                        r.freshness_score
+                    ))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("semantic-shadow.db");
+    prepare_v2(&path).await;
+    let repo = open_v2(&path).await;
+    let mut cfg = fixture_config();
+    cfg.new_user_audit_enabled = false;
+    cfg.discussion_chat_id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().ingest = true;
+    cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+    cfg.chat_retrieval_embeddings_enabled = true;
+    cfg.chat_retrieval_shadow_enabled = true;
+    let now = DateTime::from_timestamp(1700000000, 0).unwrap();
+    let cutoff = now - chrono::Duration::days(cfg.chat_retrieval_window_days);
+    let basis = |x: f32, y: f32| {
+        let mut v = vec![0.0; 512];
+        v[0] = x;
+        v[1] = y;
+        v
+    };
+    let query = basis(1.0, 0.0);
+    for id in 1..=8 {
+        let msg = fixture(id, None, Some("synthetic vector"));
+        repo.persist_incoming(&msg, &cfg, None).await.unwrap();
+        if let Some(pg) = pool {
+            save_telegram_message(pg, &msg, &cfg).await.unwrap();
+        }
+    }
+    let jobs = repo.claim_gemma2_jobs(64).await.unwrap();
+    assert_eq!(jobs.len(), 8);
+    for job in &jobs {
+        if job.message_id == 8 {
+            continue;
+        } // processing, not visible
+        let vector = match job.message_id {
+            2 => basis(0.0, 1.0),
+            3 => basis(-1.0, 0.0),
+            _ => query.clone(),
+        };
+        assert_eq!(
+            repo.mark_gemma2_ready(job, &vector, EMBEDDINGGEMMA2_MODEL_ID)
+                .await
+                .unwrap(),
+            CasResult::Applied
+        );
+        pg_ready(pool, job.message_id, &vector).await;
+    }
+    let conn = repo.connect().unwrap();
+    // Each archive writer stamps ingestion independently. Pin fixture time in
+    // both stores before comparing numeric scores and timestamp ties.
+    conn.execute(
+        "UPDATE telegram_messages SET created_at=?1 WHERE chat_id=?2",
+        (time_text(now), CHAT),
+    )
+    .await
+    .unwrap();
+    if let Some(pg) = pool {
+        sqlx::query("UPDATE telegram_messages SET created_at=$1 WHERE chat_id=$2")
+            .bind(now)
+            .bind(CHAT)
+            .execute(pg)
+            .await
+            .unwrap();
+    }
+    conn.execute(
+        "UPDATE telegram_messages SET deleted_by_bot_at=?1 WHERE chat_id=?2 AND message_id=4",
+        (time_text(now), CHAT),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "UPDATE telegram_messages SET spam_marked_at=?1 WHERE chat_id=?2 AND message_id=5",
+        (time_text(now), CHAT),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "UPDATE telegram_messages SET is_automatic_forward=1 WHERE chat_id=?1 AND message_id=6",
+        (CHAT,),
+    )
+    .await
+    .unwrap();
+    conn.execute(
+        "UPDATE telegram_messages SET created_at=?1 WHERE chat_id=?2 AND message_id=7",
+        (time_text(cutoff - chrono::Duration::microseconds(1)), CHAT),
+    )
+    .await
+    .unwrap();
+    if let Some(pg) = pool {
+        sqlx::query("UPDATE telegram_messages SET deleted_by_bot_at=CASE WHEN message_id=4 THEN $1 ELSE deleted_by_bot_at END,spam_marked_at=CASE WHEN message_id=5 THEN $1 ELSE spam_marked_at END,is_automatic_forward=CASE WHEN message_id=6 THEN true ELSE is_automatic_forward END,created_at=CASE WHEN message_id=7 THEN $2 ELSE created_at END WHERE chat_id=$3 AND message_id BETWEEN 4 AND 7").bind(now).bind(cutoff-chrono::Duration::microseconds(1)).bind(CHAT).execute(pg).await.unwrap();
+    }
+    let candidates = repo
+        .semantic_shadow_candidates(CHAT, &cfg, &query, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|r| (r.message_id, r.semantic_score))
+            .collect::<Vec<_>>(),
+        [(1, 1.0), (2, 0.0), (3, -1.0)]
+    );
+    assert!(
+        candidates.iter().all(|r| r.text == "synthetic vector"
+            && r.lexical_score == 0.0
+            && r.exact_score == 0.0)
+    );
+    compare_pg(pool, &candidates, &query, now, cutoff).await;
+    // Populate ties beyond the cap. Equal timestamp and distance retain newest IDs.
+    for id in 9..=22 {
+        let msg = fixture(id, None, Some("synthetic tie"));
+        repo.persist_incoming(&msg, &cfg, None).await.unwrap();
+        if let Some(pg) = pool {
+            save_telegram_message(pg, &msg, &cfg).await.unwrap();
+        }
+    }
+    conn.execute("UPDATE telegram_messages SET created_at=?1 WHERE chat_id=?2 AND message_id BETWEEN 9 AND 22",(time_text(now),CHAT)).await.unwrap();
+    if let Some(pg) = pool {
+        sqlx::query("UPDATE telegram_messages SET created_at=$1 WHERE chat_id=$2 AND message_id BETWEEN 9 AND 22").bind(now).bind(CHAT).execute(pg).await.unwrap();
+    }
+    let jobs = repo.claim_gemma2_jobs(64).await.unwrap();
+    assert_eq!(jobs.len(), 14);
+    for job in &jobs {
+        assert_eq!(
+            repo.mark_gemma2_ready(job, &query, EMBEDDINGGEMMA2_MODEL_ID)
+                .await
+                .unwrap(),
+            CasResult::Applied
+        );
+        pg_ready(pool, job.message_id, &query).await;
+    }
+    let candidates = repo
+        .semantic_shadow_candidates(CHAT, &cfg, &query, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        candidates.iter().map(|r| r.message_id).collect::<Vec<_>>(),
+        (11..=22).rev().collect::<Vec<_>>()
+    );
+    compare_pg(pool, &candidates, &query, now, cutoff).await;
+    assert!(
+        repo.semantic_shadow_candidates(CHAT + 1, &cfg, &query, now)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.semantic_shadow_candidates(CHAT, &cfg, &[0.0; 512], now)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.semantic_shadow_candidates(CHAT, &cfg, &[1.0; 511], now)
+            .await
+            .is_err()
+    );
+    // An incompatible embedding outside the winning top-K is still rejected.
+    conn.execute("UPDATE telegram_message_embeddings_gemma2 SET embedding_model='different' WHERE chat_id=?1 AND message_id=1", (CHAT,)).await.unwrap();
+    assert!(
+        repo.semantic_shadow_candidates(CHAT, &cfg, &query, now)
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(feature = "search-turso")]
+#[tokio::test]
+async fn ordinary_native_semantic_shadow_reads_ready_scoped_vectors() {
+    exercise_native_semantic_shadow(None).await;
+}
+
+#[cfg(feature = "search-turso")]
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+async fn ordinary_semantic_shadow_actual_pg_native_differential() {
+    let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = dsn.parse().unwrap();
+    assert_eq!(url.scheme(), "postgres");
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    assert!(url.query().is_none() && url.fragment().is_none() && url.port().is_some());
+    let pool = PgPool::connect(&dsn).await.unwrap();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version / 10000, 16);
+    let empty: bool =
+        sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(empty, "fixture must be empty");
+    crate::db::migrate(&pool).await.unwrap();
+    exercise_native_semantic_shadow(Some(&pool)).await;
+    pool.close().await;
+}
+
 /// Authored local queue shape only: not an imported receipt, revision
 /// activation, runtime startup, provider or real-corpus qualification.
 #[tokio::test]

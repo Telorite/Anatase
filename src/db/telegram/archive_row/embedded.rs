@@ -845,6 +845,65 @@ impl TursoArchiveRepository {
         self.derived.is_some()
     }
 
+    /// Internal bounded context-kind query on this already scoped native
+    /// archive. No content is returned, and no public read access or archive
+    /// ownership is granted by this method.
+    #[allow(dead_code)] // Native full shadow retrieval composition is not enabled yet.
+    pub(crate) async fn shadow_context_kinds(
+        &self,
+        chat_id: i64,
+        anchors: &[i32],
+    ) -> anyhow::Result<Vec<bool>> {
+        ensure!(chat_id == self.chat_id, "shadow context scope mismatch");
+        ensure!(
+            anchors.len() <= crate::features::chat_retrieval::SHADOW_CONTEXT_LIMIT,
+            "too many shadow anchors"
+        );
+        #[cfg(feature = "search-turso")]
+        ensure!(
+            self.search_revision.is_none(),
+            "revision fixture requires its separate selected reader"
+        );
+        ensure!(
+            self.personal_words.is_none(),
+            "selected personal archive requires its separate reader"
+        );
+        if anchors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        self.require_archive_triggers(&tx).await?;
+        let mut kinds = Vec::with_capacity(anchors.len());
+        // Bounded (at most four indexed probes) in one read snapshot. The
+        // fixed predicate is identical to the existing PostgreSQL query.
+        for anchor in anchors {
+            let mut rows = tx.query(
+                "SELECT EXISTS(SELECT 1 FROM telegram_messages m WHERE m.chat_id=?1 AND m.message_id=?2 AND (m.reply_to_message_id IS NOT NULL OR EXISTS(SELECT 1 FROM telegram_messages child WHERE child.chat_id=m.chat_id AND child.reply_to_message_id=m.message_id)))",
+                (self.chat_id, i64::from(*anchor)),
+            ).await?;
+            let row = rows
+                .next()
+                .await?
+                .context("missing shadow context result")?;
+            let kind = match row.get::<i64>(0)? {
+                0 => false,
+                1 => true,
+                _ => anyhow::bail!("invalid shadow context result"),
+            };
+            ensure!(
+                rows.next().await?.is_none(),
+                "duplicate shadow context result"
+            );
+            kinds.push(kind);
+        }
+        tx.commit().await?;
+        Ok(kinds)
+    }
+
     /// Read eligibility for an already archived author on this repository's
     /// exact scope. This does not start a refresh, claim work, or admit any
     /// profile writer; unknown/foreign authors are refused, not looked up.
@@ -871,6 +930,207 @@ impl TursoArchiveRepository {
         drop(rows);
         tx.commit().await?;
         Ok(facts.due(now))
+    }
+
+    #[cfg(feature = "search-turso")]
+    fn require_ordinary_shadow_scope(&self, chat_id: i64, config: &Config) -> anyhow::Result<()> {
+        ensure!(
+            chat_id == self.chat_id
+                && config.discussion_chat_id == chat_id
+                && config.managed_chat_ids().eq(std::iter::once(chat_id))
+                && config.chat_allows(chat_id, |chat| chat.ingest)
+                && config.chat_retrieval_shadow_enabled,
+            "native shadow scope or profile mismatch"
+        );
+        ensure!(
+            self.search_revision.is_none() && self.personal_words.is_none(),
+            "selected archive requires its separate reader"
+        );
+        Ok(())
+    }
+
+    /// Retrieve the semantic signal directly from the ordinary scoped archive's
+    /// ready document embeddings. A caller supplies the pinned query vector;
+    /// the storage reader neither contacts a provider nor enables serving.
+    #[cfg(feature = "search-turso")]
+    #[allow(dead_code)] // Full native retrieval composition remains separate.
+    pub(crate) async fn semantic_shadow_candidates(
+        &self,
+        chat_id: i64,
+        config: &Config,
+        query: &[f32],
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<crate::features::chat_retrieval::RetrievalCandidate>> {
+        use crate::features::{
+            chat_retrieval::{RetrievalCandidate, SHADOW_CANDIDATE_LIMIT},
+            memory::embedding::{
+                CHAT_EMBEDDING_DIMENSIONS, EMBEDDINGGEMMA2_MODEL_ID,
+                EMBEDDINGGEMMA2_RAG_DOCUMENT_PREFIX, EMBEDDINGGEMMA2_RAG_QUERY_PREFIX,
+                pgvector_literal_for_dimensions,
+            },
+        };
+        self.require_ordinary_shadow_scope(chat_id, config)?;
+        self.require_ordinary_gemma2_scope(chat_id)?;
+        ensure!(
+            config.chat_retrieval_embeddings_enabled
+                && config.chat_retrieval_embedding_model == EMBEDDINGGEMMA2_MODEL_ID
+                && config.chat_retrieval_embedding_document_prefix
+                    == EMBEDDINGGEMMA2_RAG_DOCUMENT_PREFIX
+                && config.chat_retrieval_embedding_query_prefix == EMBEDDINGGEMMA2_RAG_QUERY_PREFIX,
+            "native semantic shadow requires the exact pinned document and query encoder"
+        );
+        let literal = pgvector_literal_for_dimensions(query, CHAT_EMBEDDING_DIMENSIONS)?;
+        ensure!(query.iter().any(|v| *v != 0.0), "zero-norm semantic query");
+        let now = DateTime::from_timestamp_micros(now.timestamp_micros())
+            .context("invalid semantic shadow clock")?;
+        let cutoff = now
+            .checked_sub_signed(chrono::Duration::days(
+                config.chat_retrieval_window_days.clamp(1, 90),
+            ))
+            .context("invalid semantic shadow cutoff")?;
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        self.require_archive_triggers(&tx).await?;
+        // Both the mismatch check and distance ranking share this read snapshot.
+        // A model mismatch must never silently become a low-scoring candidate.
+        const FROM_ELIGIBLE: &str = " FROM telegram_messages m JOIN telegram_message_embeddings_gemma2 e ON e.chat_id=m.chat_id AND e.message_id=m.message_id AND e.status='ready' LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id WHERE m.chat_id=?1 AND m.created_at>=?2 AND m.deleted_by_bot_at IS NULL AND m.spam_marked_at IS NULL AND m.is_automatic_forward=0 AND m.user_id IS NOT NULL AND COALESCE(p.is_bot,0)=0 AND m.text IS NOT NULL AND e.embedding IS NOT NULL";
+        let mismatch_sql = format!(
+            "SELECT 1{FROM_ELIGIBLE} AND (e.embedding_model IS NULL OR e.embedding_model<>?3) LIMIT 1"
+        );
+        let cutoff_text = time_text(cutoff);
+        let mut mismatch = tx
+            .query(
+                &mismatch_sql,
+                (self.chat_id, cutoff_text.as_str(), EMBEDDINGGEMMA2_MODEL_ID),
+            )
+            .await?;
+        ensure!(
+            mismatch.next().await?.is_none(),
+            "native semantic shadow contains an incompatible ready embedding"
+        );
+        drop(mismatch);
+        let sql = format!(
+            "SELECT m.message_id,m.text,m.created_at,vector_distance_cos(e.embedding,?3) AS distance{FROM_ELIGIBLE} ORDER BY distance ASC,m.created_at DESC,m.message_id DESC LIMIT ?4"
+        );
+        let mut rows = tx
+            .query(
+                &sql,
+                (
+                    self.chat_id,
+                    cutoff_text.as_str(),
+                    literal.as_str(),
+                    SHADOW_CANDIDATE_LIMIT,
+                ),
+            )
+            .await?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let distance: f64 = row.get(3)?;
+            ensure!(
+                distance.is_finite() && (0.0..=2.0).contains(&distance),
+                "invalid native semantic shadow distance"
+            );
+            let created_at = parse_time(&row.get::<String>(2)?)?;
+            let age_micros = (now - created_at)
+                .num_microseconds()
+                .context("semantic shadow age out of range")?;
+            candidates.push(RetrievalCandidate {
+                message_id: i32::try_from(row.get::<i64>(0)?)?,
+                text: row.get(1)?,
+                semantic_score: 1.0 - distance,
+                lexical_score: 0.0,
+                exact_score: 0.0,
+                freshness_score: crate::features::chat_retrieval::pg_shadow_age_days(age_micros),
+                total_score: 0.0,
+            });
+        }
+        drop(rows);
+        tx.commit().await?;
+        Ok(candidates)
+    }
+
+    /// Actual native exact-literal shadow retrieval signal. Only this
+    /// repository's independently bound ordinary archive is read; no public
+    /// endpoint, owner, or live runtime admission is conferred here.
+    #[cfg(feature = "search-turso")]
+    #[allow(dead_code)] // Full native retrieval composition remains separate.
+    pub(crate) async fn exact_shadow_candidates(
+        &self,
+        chat_id: i64,
+        config: &Config,
+        profile: crate::features::lexical_profile::PgWholeWordProfile,
+        plan: &crate::features::search::types::ResearchPlan,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<Vec<crate::features::chat_retrieval::RetrievalCandidate>>> {
+        use crate::features::chat_retrieval::{
+            RetrievalCandidate, SHADOW_CANDIDATE_LIMIT, prepare_native_exact_literals,
+        };
+        self.require_ordinary_shadow_scope(chat_id, config)?;
+        let literals = prepare_native_exact_literals(profile, &plan.chat_lexical_terms)?;
+        let mut groups = vec![Vec::new(); literals.len()];
+        if literals.is_empty() {
+            return Ok(groups);
+        }
+        let now = DateTime::from_timestamp_micros(now.timestamp_micros())
+            .context("invalid exact shadow clock")?;
+        let cutoff = now
+            .checked_sub_signed(chrono::Duration::days(
+                config.chat_retrieval_window_days.clamp(1, 90),
+            ))
+            .context("invalid exact shadow cutoff")?;
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        self.require_archive_triggers(&tx).await?;
+        let mut rows = tx.query(
+            "SELECT m.message_id,m.text,m.created_at FROM telegram_messages m LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id WHERE m.chat_id=?1 AND m.created_at>=?2 AND m.deleted_by_bot_at IS NULL AND m.spam_marked_at IS NULL AND m.is_automatic_forward=0 AND m.user_id IS NOT NULL AND COALESCE(p.is_bot,0)=0 AND m.text IS NOT NULL ORDER BY m.created_at DESC,m.message_id DESC",
+            (self.chat_id, time_text(cutoff)),
+        ).await?;
+        let limit = usize::try_from(SHADOW_CANDIDATE_LIMIT)?;
+        let mut unfinished = literals.len();
+        while let Some(row) = rows.next().await? {
+            let text: String = row.get(1)?;
+            let chars = text.chars().collect::<Vec<_>>();
+            let mut matching = literals
+                .iter()
+                .zip(groups.iter_mut())
+                .filter(|(literal, group)| group.len() < limit && literal.matcher.matches(&chars))
+                .peekable();
+            if matching.peek().is_none() {
+                continue;
+            }
+            let message_id = i32::try_from(row.get::<i64>(0)?)?;
+            let created_at = parse_time(&row.get::<String>(2)?)?;
+            let age_micros = (now - created_at)
+                .num_microseconds()
+                .context("exact shadow age out of range")?;
+            let age_days = crate::features::chat_retrieval::pg_shadow_age_days(age_micros);
+            for (literal, group) in matching {
+                group.push(RetrievalCandidate {
+                    message_id,
+                    text: text.clone(),
+                    semantic_score: 0.0,
+                    lexical_score: 0.0,
+                    exact_score: literal.score,
+                    freshness_score: age_days,
+                    total_score: 0.0,
+                });
+                if group.len() == limit {
+                    unfinished -= 1;
+                }
+            }
+            if unfinished == 0 {
+                break;
+            }
+        }
+        drop(rows);
+        tx.commit().await?;
+        Ok(groups)
     }
 
     /// The archive row and history transition are one transaction. Other PG
@@ -2723,6 +2983,305 @@ mod tests {
         conn.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('telegram_messages',?),('telegram_message_edits',?)",
             (MSG_FLOOR,EDIT_FLOOR)).await.unwrap();
     }
+    #[cfg(feature = "search-turso")]
+    async fn exercise_native_exact_shadow(pool: Option<&PgPool>) {
+        use crate::features::{
+            chat_retrieval::literal_variants, lexical_profile::fixture_whole_word_profile,
+            search::types::ResearchPlan,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shadow-exact.db");
+        prepare(&path).await;
+        let repo = TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+            .await
+            .unwrap();
+        let mut config = fixture_config();
+        let now = DateTime::from_timestamp(1700000000, 0).unwrap();
+        let mut fixtures = vec![
+            (1, "fooC++bar"),
+            (2, "Sigma: Σσς"),
+            (3, "строка [тест]"),
+            (4, "skip C++"),
+            (5, "skip C++"),
+            (6, "skip C++"),
+            (7, "skip C++"),
+            (8, "literal \\.*"),
+            (24, "cutoff"),
+            (25, "skip"),
+            (26, "skip"),
+            (27, "ς"),
+            (28, "σ"),
+            (29, "Σ"),
+            (31, "unknown"),
+        ];
+        fixtures.extend((10..=23).map(|id| (id, "C++ repeated")));
+        for (id, body) in fixtures {
+            let msg = fixture(id, None, Some(body));
+            repo.persist_incoming(&msg, &config, None).await.unwrap();
+            if let Some(pool) = pool {
+                save_telegram_message(pool, &msg, &config).await.unwrap();
+            }
+        }
+        let mut bot_message = serde_json::to_value(fixture(30, None, Some("skip"))).unwrap();
+        bot_message["from"]["id"] = json!(9876543211_u64);
+        bot_message["from"]["is_bot"] = json!(true);
+        let bot_message: Message = serde_json::from_value(bot_message).unwrap();
+        repo.persist_incoming(&bot_message, &config, None)
+            .await
+            .unwrap();
+        if let Some(pool) = pool {
+            save_telegram_message(pool, &bot_message, &config)
+                .await
+                .unwrap();
+        }
+        config.chat_retrieval_shadow_enabled = true;
+        let conn = repo.connect().unwrap();
+        // Both normal archive writers stamp their own actual ingest clock;
+        // align the synthetic fixture once so age and tie behavior are tested
+        // independently of the elapsed time between the two writes.
+        conn.execute(
+            "UPDATE telegram_messages SET created_at=?1 WHERE chat_id=?2",
+            (time_text(now), CHAT),
+        )
+        .await
+        .unwrap();
+        if let Some(pg) = pool {
+            sqlx::query("UPDATE telegram_messages SET created_at=$1 WHERE chat_id=$2")
+                .bind(now)
+                .bind(CHAT)
+                .execute(pg)
+                .await
+                .unwrap();
+        }
+        let cutoff = now - chrono::Duration::days(config.chat_retrieval_window_days);
+        let fractional = now - chrono::Duration::microseconds(164741003919);
+        conn.execute(
+            "UPDATE telegram_messages SET created_at=?1 WHERE chat_id=?2 AND message_id=31",
+            (time_text(fractional), CHAT),
+        )
+        .await
+        .unwrap();
+        if let Some(pool) = pool {
+            sqlx::query(
+                "UPDATE telegram_messages SET created_at=$1 WHERE chat_id=$2 AND message_id=31",
+            )
+            .bind(fractional)
+            .bind(CHAT)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE telegram_messages SET created_at=?1 WHERE chat_id=?2 AND message_id=24",
+            (time_text(cutoff), CHAT),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "UPDATE telegram_messages SET user_id=NULL WHERE chat_id=?1 AND message_id=25",
+            (CHAT,),
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "UPDATE telegram_messages SET text=NULL WHERE chat_id=?1 AND message_id=26",
+            (CHAT,),
+        )
+        .await
+        .unwrap();
+        if let Some(pool) = pool {
+            sqlx::query(
+                "UPDATE telegram_messages SET created_at=$1 WHERE chat_id=$2 AND message_id=24",
+            )
+            .bind(cutoff)
+            .bind(CHAT)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE telegram_messages SET user_id=NULL WHERE chat_id=$1 AND message_id=25",
+            )
+            .bind(CHAT)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE telegram_messages SET text=NULL WHERE chat_id=$1 AND message_id=26",
+            )
+            .bind(CHAT)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        // Same instant for the repeated candidates (stable ID tiebreaker).
+        for (id, deleted, spam, forward, old) in [
+            (4, true, false, false, false),
+            (5, false, true, false, false),
+            (6, false, false, true, false),
+            (7, false, false, false, true),
+        ] {
+            let created = if old {
+                cutoff - chrono::Duration::microseconds(1)
+            } else {
+                now
+            };
+            conn.execute("UPDATE telegram_messages SET deleted_by_bot_at=?1,spam_marked_at=?2,is_automatic_forward=?3,created_at=?4 WHERE chat_id=?5 AND message_id=?6",turso::params![deleted.then(||time_text(now)),spam.then(||time_text(now)),i64::from(forward),time_text(created),CHAT,i64::from(id)]).await.unwrap();
+            if let Some(pool) = pool {
+                sqlx::query("UPDATE telegram_messages SET deleted_by_bot_at=$1,spam_marked_at=$2,is_automatic_forward=$3,created_at=$4 WHERE chat_id=$5 AND message_id=$6").bind(deleted.then_some(now)).bind(spam.then_some(now)).bind(forward).bind(created).bind(CHAT).bind(id).execute(pool).await.unwrap();
+            }
+        }
+        let plan = ResearchPlan {
+            chat_lexical_terms: vec![
+                "C++".into(),
+                "Σ".into(),
+                "[тест]".into(),
+                "\\.*".into(),
+                "unknown".into(),
+                "skip".into(),
+                "cutoff".into(),
+                "ς".into(),
+            ],
+            ..Default::default()
+        };
+        let profile = fixture_whole_word_profile();
+        let groups = repo
+            .exact_shadow_candidates(CHAT, &config, profile, &plan, now)
+            .await
+            .unwrap();
+        let variants = plan
+            .chat_lexical_terms
+            .iter()
+            .flat_map(|term| literal_variants(term))
+            .collect::<Vec<_>>();
+        assert_eq!(groups.len(), variants.len());
+        assert_eq!(
+            groups[0]
+                .iter()
+                .map(|row| row.message_id)
+                .collect::<Vec<_>>(),
+            (12..=23).rev().collect::<Vec<_>>()
+        );
+        assert!(
+            groups
+                .iter()
+                .flatten()
+                .all(|row| ![4, 5, 6, 7].contains(&row.message_id))
+        );
+        assert!(groups.iter().flatten().any(|row| row.message_id == 2));
+        assert!(groups.iter().flatten().any(|row| row.message_id == 3));
+        assert!(groups.iter().flatten().any(|row| row.message_id == 8));
+        // Independent variant can't be masked by the top-12 cap for C++.
+        let skip = variants.iter().position(|v| v == "skip").unwrap();
+        assert!(groups[skip].is_empty());
+        assert!(
+            groups
+                .iter()
+                .flatten()
+                .all(|row| ![4, 5, 6, 7, 25, 26, 30].contains(&row.message_id))
+        );
+        let fractional_variant = variants.iter().position(|v| v == "unknown").unwrap();
+        assert_eq!(
+            groups[fractional_variant]
+                .iter()
+                .map(|r| (r.message_id, r.freshness_score))
+                .collect::<Vec<_>>(),
+            [(31, 1.9067245823958332)]
+        );
+        let exact_cutoff = variants.iter().position(|v| v == "cutoff").unwrap();
+        assert_eq!(
+            groups[exact_cutoff]
+                .iter()
+                .map(|r| (r.message_id, r.freshness_score))
+                .collect::<Vec<_>>(),
+            [(24, config.chat_retrieval_window_days as f64)]
+        );
+        let cap_sigma = variants.iter().position(|v| v == "Σ").unwrap();
+        let final_sigma = variants.iter().position(|v| v == "ς").unwrap();
+        assert_eq!(
+            groups[cap_sigma]
+                .iter()
+                .map(|r| r.message_id)
+                .collect::<Vec<_>>(),
+            [29, 28, 2]
+        );
+        assert_eq!(
+            groups[final_sigma]
+                .iter()
+                .map(|r| r.message_id)
+                .collect::<Vec<_>>(),
+            [29, 27, 2]
+        );
+        if let Some(pool) = pool {
+            for (variant, actual) in variants.iter().zip(&groups) {
+                let expected: Vec<(i32,String,f64)> = sqlx::query_as("SELECT m.message_id,m.text,(extract(epoch from ($1::timestamptz-m.created_at))/86400.0)::double precision FROM telegram_messages m LEFT JOIN telegram_user_profiles p ON p.telegram_user_id=m.user_id WHERE m.chat_id=$2 AND m.created_at>=$3 AND m.deleted_by_bot_at IS NULL AND m.spam_marked_at IS NULL AND m.is_automatic_forward=false AND m.user_id IS NOT NULL AND COALESCE(p.is_bot,false)=false AND m.text ~* $4 ORDER BY m.created_at DESC,m.message_id DESC LIMIT 12").bind(now).bind(CHAT).bind(cutoff).bind(variant).fetch_all(pool).await.unwrap();
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|row| (row.message_id, row.text.clone(), row.freshness_score))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+        assert!(
+            repo.exact_shadow_candidates(CHAT + 1, &config, profile, &plan, now)
+                .await
+                .is_err()
+        );
+        config.chat_retrieval_shadow_enabled = false;
+        assert!(
+            repo.exact_shadow_candidates(CHAT, &config, profile, &plan, now)
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "search-turso")]
+    #[tokio::test]
+    async fn native_exact_shadow_literal_candidates() {
+        exercise_native_exact_shadow(None).await;
+    }
+
+    #[cfg(feature = "search-turso")]
+    #[tokio::test]
+    #[ignore = "requires fresh local disposable PostgreSQL archive_mock_fixture"]
+    async fn native_exact_shadow_actual_pg_differential() {
+        let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+        let url: url::Url = dsn.parse().unwrap();
+        assert_eq!(url.scheme(), "postgres");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.path(), "/archive_mock_fixture");
+        assert!(url.query().is_none() && url.fragment().is_none() && url.port().is_some());
+        let pool = PgPool::connect(&dsn).await.unwrap();
+        let version: i32 =
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version / 10000, 16);
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(empty, "fixture must be empty");
+        crate::db::migrate(&pool).await.unwrap();
+        // A broad numeric oracle independent of Rust's implementation. This
+        // catches one-ULP age changes that otherwise alter score/tie ordering.
+        let ages: Vec<(i64, f64)> = sqlx::query_as("WITH n AS (SELECT ((i::bigint*9876543210987)%15552000000000)-7776000000000 AS x FROM generate_series(1,10000) i UNION ALL SELECT x FROM (VALUES (-1::bigint),(0),(1),(999999),(1000000),(86399999999),(86400000000),(86400000001),(164741003919)) AS boundary(x)) SELECT x,(extract(epoch from x*interval '1 microsecond')/86400.0)::double precision FROM n").fetch_all(&pool).await.unwrap();
+        assert_eq!(ages.len(), 10009);
+        for (micros, pg_age) in ages {
+            assert_eq!(
+                crate::features::chat_retrieval::pg_shadow_age_days(micros).to_bits(),
+                pg_age.to_bits(),
+                "age {micros}"
+            );
+        }
+        exercise_native_exact_shadow(Some(&pool)).await;
+        pool.close().await;
+    }
+
     async fn embedded_snapshot(repo: &TursoArchiveRepository) -> serde_json::Value {
         let conn = repo.connect().unwrap();
         let mut rows=conn.query("SELECT message_id,user_id,text,raw_json,edited_at,edit_count FROM telegram_messages WHERE chat_id=? ORDER BY message_id",(CHAT,)).await.unwrap();
@@ -3260,6 +3819,120 @@ mod tests {
             1
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    async fn exercise_shadow_context_kinds(pool: Option<&PgPool>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shadow-context.db");
+        prepare(&path).await;
+        let repo = TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+            .await
+            .unwrap();
+        let config = fixture_config();
+        for id in 1..=4 {
+            let msg = fixture(id, None, Some("synthetic context"));
+            repo.persist_incoming(&msg, &config, None).await.unwrap();
+            if let Some(pool) = pool {
+                save_telegram_message(pool, &msg, &config).await.unwrap();
+            }
+        }
+        let conn = repo.connect().unwrap();
+        // Root with a child; child; independent anchor; dangling parent.
+        for (child, parent) in [(2_i32, 1_i32), (4, 999)] {
+            conn.execute("UPDATE telegram_messages SET reply_to_message_id=?1 WHERE chat_id=?2 AND message_id=?3",(i64::from(parent),CHAT,i64::from(child))).await.unwrap();
+            if let Some(pool) = pool {
+                sqlx::query("UPDATE telegram_messages SET reply_to_message_id=$1 WHERE chat_id=$2 AND message_id=$3").bind(parent).bind(CHAT).bind(child).execute(pool).await.unwrap();
+            }
+        }
+        let scenarios: &[(&[i32], &[bool])] = &[
+            (&[], &[]),
+            (&[1, 2, 3, 4], &[true, true, false, true]),
+            (&[3, 1, 3, 999], &[false, true, false, false]),
+            (&[i32::MIN, i32::MAX, 0, 2], &[false, false, false, true]),
+        ];
+        for (anchors, expected) in scenarios {
+            assert_eq!(
+                repo.shadow_context_kinds(CHAT, anchors).await.unwrap(),
+                *expected
+            );
+            if let Some(pool) = pool {
+                let batch =
+                    crate::features::chat_retrieval::pg_shadow_context_kinds(pool, CHAT, anchors)
+                        .await
+                        .unwrap();
+                let mut old = Vec::new();
+                for anchor in *anchors {
+                    old.push(sqlx::query_scalar::<_, bool>("select exists (select 1 from telegram_messages m where m.chat_id = $1 and m.message_id = $2 and (m.reply_to_message_id is not null or exists (select 1 from telegram_messages child where child.chat_id = m.chat_id and child.reply_to_message_id = m.message_id)))").bind(CHAT).bind(anchor).fetch_one(pool).await.unwrap());
+                }
+                assert_eq!(batch, old);
+                assert_eq!(batch, *expected);
+            }
+        }
+        assert!(repo.shadow_context_kinds(CHAT + 1, &[1]).await.is_err());
+        assert!(
+            repo.shadow_context_kinds(CHAT, &[1, 2, 3, 4, 5])
+                .await
+                .is_err()
+        );
+        if let Some(pool) = pool {
+            assert!(
+                crate::features::chat_retrieval::pg_shadow_context_kinds(
+                    pool,
+                    CHAT,
+                    &[1, 2, 3, 4, 5]
+                )
+                .await
+                .is_err()
+            );
+        }
+        // A subsequent archive update changes the plan; no stale cache.
+        conn.execute("UPDATE telegram_messages SET reply_to_message_id=NULL WHERE chat_id=?1 AND message_id=2",(CHAT,)).await.unwrap();
+        assert_eq!(
+            repo.shadow_context_kinds(CHAT, &[1, 2]).await.unwrap(),
+            [false, false]
+        );
+        if let Some(pool) = pool {
+            sqlx::query("UPDATE telegram_messages SET reply_to_message_id=NULL WHERE chat_id=$1 AND message_id=2").bind(CHAT).execute(pool).await.unwrap();
+            assert_eq!(
+                crate::features::chat_retrieval::pg_shadow_context_kinds(pool, CHAT, &[1, 2])
+                    .await
+                    .unwrap(),
+                [false, false]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_shadow_context_kinds_matrix() {
+        exercise_shadow_context_kinds(None).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires fresh local disposable PostgreSQL archive_mock_fixture"]
+    async fn native_shadow_context_kinds_actual_pg_differential() {
+        let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+        let url: url::Url = dsn.parse().unwrap();
+        assert_eq!(url.scheme(), "postgres");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.path(), "/archive_mock_fixture");
+        assert!(url.query().is_none() && url.fragment().is_none() && url.port().is_some());
+        let pool = PgPool::connect(&dsn).await.unwrap();
+        let version: i32 =
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version / 10000, 16);
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(empty, "fixture must be empty");
+        crate::db::migrate(&pool).await.unwrap();
+        exercise_shadow_context_kinds(Some(&pool)).await;
+        pool.close().await;
     }
 
     async fn exercise_profile_freshness(pool: Option<&PgPool>) {

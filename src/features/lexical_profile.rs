@@ -202,6 +202,28 @@ impl PgWholeWordProfile {
     }
 }
 
+/// PostgreSQL's case-insensitive escaped literal regex without word
+/// boundaries. Do not substitute symmetric Unicode lowercase substring
+/// matching: the pattern's directional lower/upper cases are significant.
+#[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+pub(crate) struct PgRegexSubstringMatcher(Vec<(char, char)>);
+#[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+impl PgRegexSubstringMatcher {
+    pub(crate) fn new(profile: PgWholeWordProfile, literal: &str) -> Self {
+        Self(literal.chars().map(|c| profile.pattern_cases(c)).collect())
+    }
+
+    pub(crate) fn matches(&self, chars: &[char]) -> bool {
+        !self.0.is_empty()
+            && chars.windows(self.0.len()).any(|window| {
+                window
+                    .iter()
+                    .zip(&self.0)
+                    .all(|(actual, (lower, upper))| actual == lower || actual == upper)
+            })
+    }
+}
+
 /// Exact PG semantics for the verified locale. Literal uses the SQL lower
 /// mapping. WholeWord is not symmetric lowercasing: PG REG_ICASE literal
 /// `allcases` adds the *pattern character's* lower/upper variants and applies
@@ -391,6 +413,15 @@ pub(super) fn fixture_observation() -> PgLexicalObservation<'static> {
 #[cfg(test)]
 pub(crate) fn fixture_profile() -> PgLexicalProfile {
     PgLexicalProfile::verify(fixture_observation()).unwrap()
+}
+
+#[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
+pub(crate) fn fixture_whole_word_profile() -> PgWholeWordProfile {
+    PgWholeWordProfile::verify(
+        fixture_observation(),
+        PgWholeWordProfile::uppercase_fingerprint(),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]

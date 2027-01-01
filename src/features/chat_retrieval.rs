@@ -14,7 +14,7 @@ use crate::features::memory::embedding::{
 };
 use crate::features::search::types::ResearchPlan;
 
-const SHADOW_CANDIDATE_LIMIT: i64 = 12;
+pub(crate) const SHADOW_CANDIDATE_LIMIT: i64 = 12;
 const MAX_CANDIDATES_PER_SIGNAL: usize = 4;
 const PRECISE_LITERAL_SCORE: f64 = 1.0;
 const BROAD_LITERAL_SCORE: f64 = 0.2;
@@ -37,40 +37,61 @@ pub struct ExpandedChatContext {
     pub messages: Vec<crate::features::chat_search::ChatMessage>,
 }
 
+pub(crate) const SHADOW_CONTEXT_LIMIT: usize = 4;
+
+/// Determine which bounded context reader to use. This is the ordinary
+/// internal shadow-retrieval policy, not a public authorization decision.
+/// Preserve the original raw archive relationship predicate, order, and
+/// duplicate anchors; the context reader still applies its visibility rules.
+pub(crate) async fn pg_shadow_context_kinds(
+    pool: &PgPool,
+    chat_id: i64,
+    anchors: &[i32],
+) -> anyhow::Result<Vec<bool>> {
+    anyhow::ensure!(
+        anchors.len() <= SHADOW_CONTEXT_LIMIT,
+        "too many shadow anchors"
+    );
+    let kinds = sqlx::query_scalar::<_, bool>(
+        "select exists (select 1 from telegram_messages m where m.chat_id = $1 and m.message_id = anchor.message_id and (m.reply_to_message_id is not null or exists (select 1 from telegram_messages child where child.chat_id = m.chat_id and child.reply_to_message_id = m.message_id))) from unnest($2::int[]) with ordinality as anchor(message_id, position) order by anchor.position",
+    )
+    .bind(chat_id)
+    .bind(anchors)
+    .fetch_all(pool)
+    .await?;
+    anyhow::ensure!(
+        kinds.len() == anchors.len(),
+        "shadow context cardinality mismatch"
+    );
+    Ok(kinds)
+}
+
 pub async fn expand_shadow_contexts(
     pool: &PgPool,
     chat_id: i64,
     candidates: &[RetrievalCandidate],
 ) -> anyhow::Result<Vec<ExpandedChatContext>> {
     let mut contexts = Vec::new();
-    for candidate in candidates.iter().take(4) {
-        let belongs_to_thread = sqlx::query_scalar::<_, bool>(
-            "select exists (select 1 from telegram_messages m where m.chat_id = $1 and m.message_id = $2 and (m.reply_to_message_id is not null or exists (select 1 from telegram_messages child where child.chat_id = m.chat_id and child.reply_to_message_id = m.message_id)))",
-        )
-        .bind(chat_id)
-        .bind(candidate.message_id)
-        .fetch_one(pool)
-        .await?;
+    let anchors = candidates
+        .iter()
+        .take(SHADOW_CONTEXT_LIMIT)
+        .map(|c| c.message_id)
+        .collect::<Vec<_>>();
+    let kinds = pg_shadow_context_kinds(pool, chat_id, &anchors).await?;
+    for (message_id, belongs_to_thread) in anchors.into_iter().zip(kinds) {
         let (kind, messages) = if belongs_to_thread {
             let (messages, _truncated) =
-                crate::features::chat_search::reply_thread(pool, chat_id, candidate.message_id)
-                    .await?;
+                crate::features::chat_search::reply_thread(pool, chat_id, message_id).await?;
             ("reply_thread", messages)
         } else {
             (
                 "neighbor_context",
-                crate::features::chat_search::message_context(
-                    pool,
-                    chat_id,
-                    candidate.message_id,
-                    3,
-                    3,
-                )
-                .await?,
+                crate::features::chat_search::message_context(pool, chat_id, message_id, 3, 3)
+                    .await?,
             )
         };
         contexts.push(ExpandedChatContext {
-            anchor_message_id: candidate.message_id,
+            anchor_message_id: message_id,
             kind,
             messages,
         });
@@ -254,7 +275,7 @@ async fn load_candidates(
           and m.deleted_by_bot_at is null and m.spam_marked_at is null and m.is_automatic_forward = false
           and m.user_id is not null and coalesce(p.is_bot, false) = false
           and (($5 = 'semantic' and e.embedding is not null) or ($5 = 'lexical' and (to_tsvector('russian', m.text) @@ websearch_to_tsquery('russian', $2) or to_tsvector('simple', m.text) @@ websearch_to_tsquery('simple', $2))) or ($5 = 'exact' and m.text ~* $2))
-        order by case when $5 = 'semantic' then e.embedding <=> $2::vector end, lexical_score desc, m.created_at desc
+        order by case when $5 = 'semantic' then e.embedding <=> $2::vector end, lexical_score desc, m.created_at desc, case when $5 in ('exact', 'semantic') then m.message_id end desc
         limit $4
     "#).bind(chat_id).bind(query).bind(config.chat_retrieval_window_days.clamp(1, 90)).bind(SHADOW_CANDIDATE_LIMIT).bind(kind).bind(exact_score).fetch_all(pool).await?;
     Ok(rows
@@ -271,6 +292,36 @@ async fn load_candidates(
         .collect())
 }
 
+/// Prepared exact-literal lane shared with the native scoped archive. This
+/// is only one of the three shadow retrieval signals, not an implicit
+/// fallback that would silently omit semantic or lexical candidates.
+#[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+pub(crate) struct NativeExactLiteral {
+    pub(crate) matcher: crate::features::lexical_profile::PgRegexSubstringMatcher,
+    pub(crate) score: f64,
+}
+
+#[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn prepare_native_exact_literals(
+    profile: crate::features::lexical_profile::PgWholeWordProfile,
+    terms: &[String],
+) -> anyhow::Result<Vec<NativeExactLiteral>> {
+    anyhow::ensure!(terms.len() <= 8 && terms.iter().all(|term| term.chars().count() <= crate::features::search::types::MAX_QUERY_CHARS), "shadow literal plan exceeds bounds");
+    let mut result = Vec::new();
+    for term in terms {
+        for raw in raw_literal_variants(term) {
+            result.push(NativeExactLiteral {
+                matcher: crate::features::lexical_profile::PgRegexSubstringMatcher::new(
+                    profile, &raw,
+                ),
+                // Score the escaped pattern, as the existing PG lane does.
+                score: literal_match_score(&regex_escape(&raw)),
+            });
+        }
+    }
+    Ok(result)
+}
+
 fn literal_match_score(term: &str) -> f64 {
     let words = term.split_whitespace().count();
     let has_digit = term.chars().any(|character| character.is_ascii_digit());
@@ -282,11 +333,71 @@ fn literal_match_score(term: &str) -> f64 {
     }
 }
 
+/// Reproduce PG16's decimal `extract(epoch from interval) / 86400.0`
+/// conversion for an integral microsecond interval. A direct f64 division
+/// can differ by one ULP after PostgreSQL rounds the NUMERIC quotient.
+#[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn pg_shadow_age_days(micros: i64) -> f64 {
+    let abs = u128::from(micros.unsigned_abs());
+    if abs == 0 {
+        return 0.0;
+    }
+    // Epoch seconds have six decimal places; PostgreSQL NUMERIC groups
+    // digits in base 10000. 86400.0 has leading group 8 at weight 1.
+    let (mut leading, mut weight) = (abs, 0_i32);
+    let mut unit = 1_000_000_u128;
+    while leading < unit {
+        leading *= 10_000;
+        weight -= 1;
+    }
+    while leading >= unit * 10_000 {
+        unit *= 10_000;
+        weight += 1;
+    }
+    let first = leading / unit;
+    let quotient_weight = weight - 1 - i32::from(first <= 8);
+    let scale = (16 - 4 * quotient_weight).max(6) as u32;
+    let divisor = 86_400_000_000_u128;
+    // The chosen scale tracks the magnitude, so the scaled numerator fits
+    // u128 for every i64 microsecond interval. PG NUMERIC rounds ties away.
+    let scaled = abs * 10_u128.pow(scale);
+    let rounded = (scaled + divisor / 2) / divisor;
+    let sign = if micros < 0 { "-" } else { "" };
+    format!("{sign}{rounded}e-{scale}")
+        .parse::<f64>()
+        .expect("finite decimal age")
+}
+
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+#[test]
+fn pg_shadow_age_matches_decimal_rounding() {
+    // Independently observed PostgreSQL 16 numeric division results.
+    let rows = [
+        (-2624394956235_i64, -30.37494162309028_f64),
+        (-199505967405, -2.309096844965278),
+        (164741003919, 1.9067245823958332),
+        (-137086062186, -1.586644238263889),
+        (1, 1.1574074074074074e-11),
+        (0, 0.0),
+        (86400000000, 1.0),
+    ];
+    for (micros, pg) in rows {
+        assert_eq!(pg_shadow_age_days(micros).to_bits(), pg.to_bits());
+    }
+}
+
 pub fn geometric_freshness(age_days: f64, half_life_days: f64) -> f64 {
     2_f64.powf(-age_days.max(0.0) / half_life_days.max(0.1))
 }
 
 pub fn literal_variants(term: &str) -> Vec<String> {
+    raw_literal_variants(term)
+        .iter()
+        .map(|value| regex_escape(value))
+        .collect()
+}
+
+fn raw_literal_variants(term: &str) -> Vec<String> {
     let normalized = crate::text::normalize_cyrillic_homoglyphs(term);
     let mut variants = vec![
         term.to_string(),
@@ -297,11 +408,7 @@ pub fn literal_variants(term: &str) -> Vec<String> {
     // Cyrillic terms often make several variants identical; dedup before
     // they multiply into identical SQL queries per term.
     let mut deduped: Vec<String> = Vec::new();
-    for value in variants
-        .into_iter()
-        .map(|value| regex_escape(&value))
-        .filter(|value| !value.is_empty())
-    {
+    for value in variants.into_iter().filter(|value| !value.is_empty()) {
         if !deduped.contains(&value) {
             deduped.push(value);
         }

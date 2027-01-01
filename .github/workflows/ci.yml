@@ -633,7 +633,9 @@ jobs:
             features::stats::turso::tests::native_topword_batched_metadata_matches_reference_and_validates_losers \
             db::telegram::linked_refresh_native::linked_refresh_shared_native_worker_scope_and_responses \
             db::telegram::archive_row::embedded::tests::native_profile_freshness_scoped_matrix \
+            db::telegram::archive_row::embedded::tests::native_shadow_context_kinds_matrix \
             db::telegram::archive_row::embedded::tests::gemma_worker_lifecycle::ordinary_native_document_worker_uses_common_loop \
+            db::telegram::archive_row::embedded::tests::gemma_worker_lifecycle::ordinary_native_semantic_shadow_reads_ready_scoped_vectors \
             features::user_profiles::service::tests::ordinary_profile_fetch_requires_matching_private_identity \
             features::jobs::worker::tests::terminal_signal_prevents_all_periodic_workers_starting \
             features::user_profiles::enrichment::tests::terminal_profile_queue_closes_intake_before_draining \
@@ -642,6 +644,7 @@ jobs:
             features::spammer_avatar_embeddings::native::tests::native_avatar_queue_scope_reclaim_and_shared_processor \
             features::spammer_avatar_embeddings::native::tests::native_avatar_selected_worker_backfills_processes_and_drains \
             features::memory::service::tests::history_query_preparation_preserves_backend_outcomes \
+            db::telegram::archive_row::embedded::tests::native_exact_shadow_literal_candidates \
             features::sticker_embeddings::tests::sticker_worker_honors_error_idle_and_shutdown \
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_uncertain_sending_recovery_without_replay \
             features::memory::service::native_history::tests::native_rag_history_worker_keeps_empty_profile_and_preserves_summary_retry \
@@ -697,9 +700,12 @@ jobs:
           run_case archive_mock_fixture TEST_DATABASE_URL features::health::native::tests::native_runtime_health_actual_pg_differential
           run_case history_worker_loopback_fixture TEST_HISTORY_WORKER_DATABASE_URL features::memory::service::native_history::tests::native_rag_history_worker_loopback_pg_lifecycle_parity
           run_case archive_mock_fixture TEST_DATABASE_URL features::new_user_audit::repo::native::tests::native_audit_queue_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_exact_shadow_actual_pg_differential
           run_case archive_mock_fixture TEST_DATABASE_URL app::worker_plan::tests::ordinary_pg_registry_matches_enabled_plan_without_external_io
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::linked_refresh_native::linked_refresh_shared_worker_actual_pg_native_differential
           run_case archive_mock_fixture TEST_DATABASE_URL features::first_comment::pipeline::runtime_tests::native::native_prepared_research_context_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_shadow_context_kinds_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::gemma_worker_lifecycle::ordinary_semantic_shadow_actual_pg_native_differential
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_profile_freshness_actual_pg_differential
           # The preceding fixture test migrates the fresh database. Exercise the
           # existing actual two-chat refresh worker against that same isolated DB.

@@ -4362,30 +4362,24 @@ mod scripts {
             parse_trigger_ts("bounded.trigger.ts",&format!("register({{id:'bound',on:'message.created',needs:['state.get','state.put','reply']}},async (e: Message)=>{{{body}}})")).unwrap()
         };
         let wait = program("await state.get('x'); return []");
-        // Generous deadline: this run must reach the paused host read, not
-        // expire first (500 ms default is too tight under parallel load).
+        // This is a cancellation/host-read test, not a VM startup benchmark.
+        // Debug interpreters on slow CI hardware must actually reach the host
+        // read, not pass or fail on an unrelated cold compilation deadline.
         let limits = djs::TriggerLimits {
-            deadline: std::time::Duration::from_secs(10),
+            deadline: std::time::Duration::from_secs(60),
             ..djs::TriggerLimits::default()
         };
         {
             let suspended = djs::execute_trigger(&vm, &wait, &db, &policy, &e, &limits);
             tokio::pin!(suspended);
             tokio::select! {
+                biased;
+                _=pause.0.notified()=>{},
                 r=&mut suspended=>panic!("no suspension: {r:?}"),
-                _=pause.0.notified()=>{}
             }
             // Leaving the scope drops the suspended future: run cancelled,
             // its sandbox dropped, nothing poisoned for the next run.
         }
-        let short = djs::TriggerLimits {
-            deadline: std::time::Duration::from_millis(150),
-            ..limits.clone()
-        };
-        assert!(matches!(
-            djs::execute_trigger(&vm, &wait, &db, &policy, &e, &short).await,
-            Err(djs::TriggerRunError::LimitExceeded(_))
-        ));
         db.pause_read = None;
         let random = program("return [['put','rng',Math.random()]]");
         let first = djs::execute_trigger(&vm, &random, &db, &policy, &e, &limits)
@@ -4441,6 +4435,27 @@ mod scripts {
                 .actions
                 .is_empty()
         );
+        db.pause_read = Some(pause.clone());
+        {
+            // Confirm the second run got to the same host suspension. Then
+            // advance only Tokio's host timeout clock; guest compilation uses
+            // wall time and must not be mistaken for a host-read timeout.
+            let suspended = djs::execute_trigger(&vm, &wait, &db, &policy, &e, &limits);
+            tokio::pin!(suspended);
+            tokio::select! {
+                biased;
+                _=pause.0.notified()=>{},
+                r=&mut suspended=>panic!("no host suspension before deadline: {r:?}"),
+            }
+            tokio::time::pause();
+            tokio::time::advance(limits.deadline + std::time::Duration::from_millis(1)).await;
+            let outcome = suspended.await;
+            tokio::time::resume();
+            assert_eq!(
+                outcome.unwrap_err(),
+                djs::TriggerRunError::LimitExceeded("deadline".into())
+            );
+        }
     }
     #[test]
     fn registration_is_static_and_closures_are_local() {
