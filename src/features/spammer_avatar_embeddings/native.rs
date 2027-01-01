@@ -428,6 +428,7 @@ mod tests {
     // Compare every durable field except the absolute statement-clock
     // timestamps, which necessarily differ between two independent engines.
     // Timing transitions are checked independently below.
+    #[cfg(feature = "moderation")]
     async fn paired_rows(pool: &PgPool, conn: &Connection) -> Vec<serde_json::Value> {
         let pg = sqlx::query_scalar::<_, serde_json::Value>(
             "SELECT jsonb_build_array(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,dataset_avatar_file_id,embedding::text,embedding_model,status,attempts,lease_reclaim_count,error_kind,(processing_started_at IS NULL)::integer,(lease_expires_at IS NULL)::integer,(claim_token IS NULL)::integer) FROM spammer_avatar_embeddings ORDER BY chat_id,telegram_user_id,avatar_file_unique_id",
@@ -446,6 +447,7 @@ mod tests {
         pg
     }
 
+    #[cfg(feature = "moderation")]
     async fn paired_delay(pool: &PgPool, conn: &Connection, status: &str, expected: i64) {
         let pg = sqlx::query_scalar::<_, i64>("SELECT (extract(epoch FROM CASE WHEN status='processing' THEN lease_expires_at-processing_started_at ELSE next_attempt_at-updated_at END)*1000000)::bigint FROM spammer_avatar_embeddings WHERE telegram_user_id=7001 AND status=$1")
             .bind(status).fetch_one(pool).await.unwrap();
@@ -458,6 +460,7 @@ mod tests {
         assert!(rows.next().await.unwrap().is_none());
     }
 
+    #[cfg(feature = "moderation")]
     async fn paired_seed(pool: &PgPool, conn: &Connection, chat: i64) {
         let stamp = "2026-01-01 00:00:00+00:00";
         for (user, spam) in [
@@ -517,6 +520,7 @@ mod tests {
         tx.rollback().await.unwrap();
     }
 
+    #[cfg(feature = "moderation")]
     #[tokio::test]
     #[ignore = "requires a fresh local disposable PostgreSQL archive_mock_fixture"]
     async fn native_avatar_queue_actual_pg_lifecycle_differential() {
@@ -627,6 +631,7 @@ mod tests {
         paired_legacy_null_claim(&pool, &conn, &repo, chat).await;
     }
 
+    #[cfg(feature = "moderation")]
     async fn paired_legacy_null_claim(
         pool: &PgPool,
         conn: &Connection,
@@ -668,6 +673,7 @@ mod tests {
     // Real normal/spam label paths in both engines, including physical corpus
     // deletion and confirmed-avatar enqueue. This is a private synthetic V2
     // layout seam, not a live label/owner route.
+    #[cfg(feature = "moderation")]
     async fn paired_relabel(
         pool: &PgPool,
         repo: &NativeAvatarQueue,
@@ -755,6 +761,7 @@ mod tests {
         tx.commit().await.unwrap();
     }
 
+    #[cfg(feature = "moderation")]
     async fn assert_avatar_deleted(pool: &PgPool, conn: &Connection, chat: i64, user: i64) {
         let deleted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spammer_avatar_embeddings WHERE chat_id=$1 AND telegram_user_id=$2").bind(chat).bind(user).fetch_one(pool).await.unwrap();
         assert_eq!(deleted, 0);
@@ -768,6 +775,7 @@ mod tests {
 
     // Exact per-engine row snapshots include absolute timestamp bytes and
     // each engine's own UUID. Never normalize a stale mutation away.
+    #[cfg(feature = "moderation")]
     async fn exact_replacement_states(
         pool: &PgPool,
         conn: &Connection,
@@ -782,6 +790,7 @@ mod tests {
         (pg, native)
     }
 
+    #[cfg(feature = "moderation")]
     async fn paired_recreated_claims(
         pool: &PgPool,
         conn: &Connection,
@@ -868,6 +877,7 @@ mod tests {
         assert_eq!(unchanged, vec![true; 2]);
     }
 
+    #[cfg(feature = "moderation")]
     #[derive(Debug, Clone, Copy)]
     enum PgEnqueuePath {
         Existing,
@@ -875,6 +885,7 @@ mod tests {
         Confirmed,
     }
 
+    #[cfg(feature = "moderation")]
     async fn run_pg_enqueue(
         path: PgEnqueuePath,
         pool: &PgPool,
@@ -897,6 +908,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "moderation")]
     async fn pg_pid(pool: &PgPool) -> i32 {
         sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(pool)
@@ -904,6 +916,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "moderation")]
     async fn pg_wait_blocked(
         observer: &PgPool,
         blocker: i32,
@@ -932,6 +945,7 @@ mod tests {
         .expect("contender did not block on the expected transaction");
     }
 
+    #[cfg(feature = "moderation")]
     async fn await_pg_task(task: tokio::task::JoinHandle<anyhow::Result<()>>) {
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -940,6 +954,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "moderation")]
     async fn seed_pg_privacy(pool: &PgPool, chat: i64, user: i64) {
         sqlx::query("INSERT INTO telegram_chat_users(chat_id,telegram_user_id,is_spammer) VALUES($1,$2,true)")
             .bind(chat).bind(user).execute(pool).await.unwrap();
@@ -947,17 +962,20 @@ mod tests {
             .bind(user).execute(pool).await.unwrap();
     }
 
+    #[cfg(feature = "moderation")]
     async fn seed_native_privacy(conn: &Connection, chat: i64, user: i64) {
         let stamp = "2026-01-01 00:00:00+00:00";
         conn.execute("INSERT INTO telegram_chat_users(chat_id,telegram_user_id,message_count,reply_count,link_count,media_count,reply_to_channel_post_count,reply_to_bot_count,is_admin,via_chat_folder_invite_link,created_at,updated_at,is_spammer,spam_score,spam_message_count,spam_types,spam_profile_labels) VALUES(?1,?2,0,0,0,0,0,0,0,0,?3,?3,1,0,0,'{}','[]')",(chat,user,stamp)).await.unwrap();
         conn.execute("INSERT INTO telegram_user_profiles(telegram_user_id,is_bot,last_seen_at,updated_at,profile_photo_file_id,personal_channel_has_adult_links,profile_refresh_failure_count) VALUES(?1,0,?2,?2,'synthetic-profile-file',0,0)",(user,stamp)).await.unwrap();
     }
 
+    #[cfg(feature = "moderation")]
     async fn assert_pg_privacy(pool: &PgPool, chat: i64, user: i64) {
         let state:(bool,i64)=sqlx::query_as("SELECT cu.is_spammer,(SELECT count(*) FROM spammer_avatar_embeddings e WHERE e.chat_id=cu.chat_id AND e.telegram_user_id=cu.telegram_user_id) FROM telegram_chat_users cu WHERE cu.chat_id=$1 AND cu.telegram_user_id=$2").bind(chat).bind(user).fetch_one(pool).await.unwrap();
         assert_eq!(state, (false, 0), "revoked subject retained a corpus row");
     }
 
+    #[cfg(feature = "moderation")]
     async fn native_normal(
         tx: &turso::transaction::Transaction<'_>,
         config: &Config,
@@ -985,6 +1003,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "moderation")]
     async fn native_expect_busy(conn: &mut Connection) {
         conn.busy_timeout(Duration::ZERO).unwrap();
         match conn
@@ -1000,6 +1019,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "moderation")]
     async fn assert_native_privacy(conn: &Connection, chat: i64, user: i64) {
         let mut rows=conn.query("SELECT cu.is_spammer,(SELECT count(*) FROM spammer_avatar_embeddings e WHERE e.chat_id=cu.chat_id AND e.telegram_user_id=cu.telegram_user_id) FROM telegram_chat_users cu WHERE cu.chat_id=? AND cu.telegram_user_id=?",(chat,user)).await.unwrap();
         let row = rows.next().await.unwrap().unwrap();
@@ -1010,6 +1030,7 @@ mod tests {
         assert!(rows.next().await.unwrap().is_none());
     }
 
+    #[cfg(feature = "moderation")]
     #[tokio::test]
     #[ignore = "requires a fresh local disposable PostgreSQL archive_mock_fixture"]
     async fn avatar_enqueue_revocation_actual_pg_native_interleavings() {
@@ -1191,6 +1212,7 @@ mod tests {
         paired_historical_mixed_keys(&pool, &conn, &repo, chat).await;
     }
 
+    #[cfg(feature = "moderation")]
     async fn paired_historical_mixed_keys(
         pool: &PgPool,
         conn: &Connection,
@@ -1233,6 +1255,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "moderation")]
     async fn paired_claim_tokens(
         pool: &PgPool,
         conn: &Connection,
@@ -1259,6 +1282,7 @@ mod tests {
         assert!(rows.next().await.unwrap().is_none());
     }
 
+    #[cfg(feature = "moderation")]
     async fn paired_reclaim(
         pool: &PgPool,
         conn: &Connection,
@@ -1320,6 +1344,7 @@ mod tests {
         paired_rows(pool, conn).await;
     }
 
+    #[cfg(feature = "moderation")]
     async fn paired_finish(
         pool: &PgPool,
         conn: &Connection,
