@@ -257,15 +257,19 @@ pub(in crate::turso) fn plan_allocator_restarts<'a>(
             .iter()
             .find(|s| s.table_name == *name)
             .context("unsupported allocator")?;
-        ensure!(frozen_seq.contains_key(name), "missing frozen allocator");
+        // The independently verified importer reserves the PostgreSQL
+        // last_value even if nextval has never been called, and may raise
+        // it to cover explicit keys. The frozen PG state must still match
+        // its exact captured pair, not the conservative SQLite floor.
+        ensure!(
+            frozen_seq.get(name) == Some(&(s.last_value, s.is_called)) && old >= s.last_value,
+            "native/PG floor mismatch"
+        );
         if *new == old {
             continue;
         }
         ensure!(
-            s.increment == 1
-                && s.cache == 1
-                && !s.cycle
-                && frozen_seq.get(name) == Some(&(old, true)),
+            s.increment == 1 && s.cache == 1 && !s.cycle,
             "native/PG floor mismatch"
         );
         let next = new.checked_add(1).context("floor overflow")?;
@@ -421,6 +425,60 @@ mod tests {
             );
         }
         assert!(plan_allocator_restarts(&[], &frozen, &new, &old).is_err());
+        // The importer reserves the stored value even when PostgreSQL has
+        // never called nextval. The first native allocation advances past
+        // that reserved value; a reverse plan must not reuse it.
+        let mut uncalled = s.clone();
+        uncalled.last_value = 1;
+        uncalled.is_called = false;
+        let frozen = PgFloors::from([("items".into(), (1, false))]);
+        let old = Floors::from([("items".into(), 1)]);
+        let new = Floors::from([("items".into(), 2)]);
+        let (moves, expected) =
+            plan_allocator_restarts(std::slice::from_ref(&uncalled), &frozen, &new, &old).unwrap();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].next, 3);
+        assert_eq!(expected, PgFloors::from([("items".into(), (3, false))]));
+        let (moves, expected) =
+            plan_allocator_restarts(std::slice::from_ref(&uncalled), &frozen, &old, &old).unwrap();
+        assert!(moves.is_empty());
+        assert_eq!(expected, frozen);
+        // A source row inserted with an explicit ID may have raised the
+        // imported SQLite floor, without calling the PostgreSQL sequence.
+        for called in [true, false] {
+            let mut observed = uncalled.clone();
+            observed.is_called = called;
+            let source = PgFloors::from([("items".into(), (1, called))]);
+            let higher = Floors::from([("items".into(), 10)]);
+            let allocated = Floors::from([("items".into(), 11)]);
+            let (moves, expected) = plan_allocator_restarts(
+                std::slice::from_ref(&observed),
+                &source,
+                &allocated,
+                &higher,
+            )
+            .unwrap();
+            assert_eq!(moves.len(), 1);
+            assert_eq!(moves[0].next, 12);
+            assert_eq!(expected, PgFloors::from([("items".into(), (12, false))]));
+        }
+        let below_source = Floors::from([("items".into(), 0)]);
+        assert!(plan_allocator_restarts(
+            std::slice::from_ref(&uncalled),
+            &frozen,
+            &old,
+            &below_source,
+        )
+        .is_err());
+        for wrong in [(1, true), (2, false), (0, false)] {
+            assert!(plan_allocator_restarts(
+                std::slice::from_ref(&uncalled),
+                &PgFloors::from([("items".into(), wrong)]),
+                &new,
+                &old,
+            )
+            .is_err());
+        }
     }
 
     // Uses the already existing dense fixture pins (not the older reverse

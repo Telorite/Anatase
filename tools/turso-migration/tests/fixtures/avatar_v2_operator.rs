@@ -93,6 +93,10 @@ async fn actual_avatar_v2_storage_cli() -> Result<()> {
     h.cli_ok(&capture)?;
     for db in [&mut pg, &mut fallback] {
         sqlx::raw_sql(SEED).execute(&mut *db).await?;
+        // An explicitly assigned key does not advance this PG sequence.
+        sqlx::query("INSERT INTO ask_runs(id,chat_id,command_message_id,requester_user_id,question,status,created_at) VALUES(10,-1004242,100,7001,'synthetic explicit ID','succeeded','2026-01-01 00:00:00+00')")
+            .execute(&mut *db).await?;
+
         sqlx::query("INSERT INTO telegram_chat_users(chat_id,telegram_user_id,is_spammer,created_at,updated_at) VALUES(-1004242,7001,true,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00')")
             .execute(&mut *db).await?;
         sqlx::query("INSERT INTO spammer_avatar_embeddings(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,status,attempts,processing_started_at,lease_expires_at,claim_token,next_attempt_at,confirmed_at,created_at,updated_at) VALUES(-1004242,7001,'synthetic-claimed','fixture-file','processing',1,'2026-01-01 00:00:00+00','2026-01-01 00:10:00+00',$1::text::uuid,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00'),(-1004242,7001,'synthetic-pending','fixture-file','pending',0,NULL,NULL,NULL,'2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00','2026-01-01 00:00:00+00')")
@@ -335,6 +339,21 @@ async fn actual_avatar_v2_storage_cli() -> Result<()> {
         "-1004243",
     ]);
     let sequence = anatase_turso_migration::sequences::read_sequence_manifest(seq_s)?;
+    let unused = sequence
+        .evidence
+        .sequences
+        .iter()
+        .find(|s| s.table_name == "admin_events")
+        .context("unused admin_events sequence")?;
+    assert_eq!((unused.last_value, unused.is_called), (1, false));
+    let explicit = sequence
+        .evidence
+        .sequences
+        .iter()
+        .find(|s| s.table_name == "ask_runs")
+        .context("explicit ID sequence")?;
+    assert_eq!((explicit.last_value, explicit.is_called), (1, false));
+
     let fallback_before = fingerprint(&mut fallback, &header, &sequence).await?;
     let (oid,sys):(i64,String)=sqlx::query_as("SELECT oid::bigint,(pg_control_system()).system_identifier::text FROM pg_database WHERE datname=current_database()").fetch_one(&mut fallback).await?;
     let oid = oid.to_string();
@@ -433,6 +452,41 @@ async fn actual_avatar_v2_storage_cli() -> Result<()> {
         .await?,
         1
     );
+    // First ever allocation from a table whose PostgreSQL sequence was
+    // uncalled. The seed reserves 1; SQLite must allocate 2, not reuse 1.
+    assert_eq!(tx.execute("INSERT INTO admin_events(event_type,payload,created_at) VALUES('synthetic-reverse-first-allocation','{}','2026-01-01 00:12:00+00:00')",()).await?,1);
+    let mut allocated = tx.query("SELECT id FROM admin_events", ()).await?;
+    assert_eq!(
+        allocated
+            .next()
+            .await?
+            .context("first native allocation")?
+            .get::<i64>(0)?,
+        2
+    );
+    assert!(allocated.next().await?.is_none());
+    drop(allocated);
+    assert_eq!(tx.execute("INSERT INTO ask_runs(chat_id,command_message_id,requester_user_id,question,status,created_at) VALUES(-1004242,101,7001,'synthetic after explicit ID','succeeded','2026-01-01 00:12:00+00:00')",()).await?,1);
+    let mut allocated = tx.query("SELECT id FROM ask_runs ORDER BY id", ()).await?;
+    assert_eq!(
+        allocated
+            .next()
+            .await?
+            .context("source explicit allocation")?
+            .get::<i64>(0)?,
+        10
+    );
+    assert_eq!(
+        allocated
+            .next()
+            .await?
+            .context("native generated allocation")?
+            .get::<i64>(0)?,
+        11
+    );
+    assert!(allocated.next().await?.is_none());
+    drop(allocated);
+
     tx.commit().await?;
     drop(ac);
     drop(adb);
@@ -469,13 +523,13 @@ async fn actual_avatar_v2_storage_cli() -> Result<()> {
     );
     assert_eq!(report["tables"], 79);
     assert_eq!(report["serial_allocators"], 35);
-    assert_eq!(report["serial_floors_changed"], 1);
+    assert_eq!(report["serial_floors_changed"], 3);
     assert_eq!(report["observation_allocator_changed"], false);
     assert_eq!(report["current_authority"], false);
     assert_eq!(report["operator_apply_supported"], false);
     assert_eq!(
         report["after_rows"].as_u64().unwrap(),
-        report["before_rows"].as_u64().unwrap() + 1
+        report["before_rows"].as_u64().unwrap() + 3
     );
     let delta = report["deltas"].as_array().context("delta counts")?;
     let avatar = delta
@@ -490,6 +544,21 @@ async fn actual_avatar_v2_storage_cli() -> Result<()> {
         .find(|x| x["table"] == "telegram_messages")
         .context("archive delta")?;
     assert_eq!(archive["inserts"], 1);
+    let admin = delta
+        .iter()
+        .find(|x| x["table"] == "admin_events")
+        .context("first allocation delta")?;
+    assert_eq!(admin["inserts"], 1);
+    assert_eq!(admin["updates"], 0);
+    assert_eq!(admin["deletes"], 0);
+    let ask = delta
+        .iter()
+        .find(|x| x["table"] == "ask_runs")
+        .context("explicit key allocator delta")?;
+    assert_eq!(ask["inserts"], 1);
+    assert_eq!(ask["updates"], 0);
+    assert_eq!(ask["deletes"], 0);
+
     reverse_args[0] = "diagnose-reverse-rules79";
     assert!(!h.cli(&reverse_args)?.status.success());
     assert_eq!(pair_pins(&after)?, after_pins);
