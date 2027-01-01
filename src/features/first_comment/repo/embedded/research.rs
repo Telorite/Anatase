@@ -1,5 +1,6 @@
-//! Optional exact research storage in the existing private staged comment
-//! repository. No search/retrieval provider or runtime selector is admitted.
+//! Optional exact research storage for an already bound comment repository.
+//! Accepts prepared data only, no search/retrieval provider, delivery or runtime
+//! selector. The existing disabled-only staged boundary remains separate.
 use super::*;
 use crate::features::search::{repo::SearchRunRecord, types::SearchContext};
 
@@ -120,6 +121,7 @@ async fn validate_rows(c: &Connection) -> Result<()> {
 impl TursoCommentQueue {
     /// Existing queue identity and exact two additional imported allocator
     /// floors; no DDL creation or new connection/authority.
+    #[allow(dead_code)] // Not registered by app until native owner qualification.
     pub(crate) async fn with_research(mut self, floors: ResearchIdentityFloors) -> Result<Self> {
         ensure!(self.research.is_none(), "research already selected");
         self.research = Some(floors);
@@ -129,6 +131,20 @@ impl TursoCommentQueue {
         Ok(self)
     }
 
+    /// Store the exact prepared context of an active scoped attempt, with
+    /// the PG two-commit boundary. No provider or delivery is initiated.
+    #[allow(dead_code)] // Not registered by app until native owner qualification.
+    pub(crate) async fn record_prepared_search(
+        &self,
+        job: &PostCommentJob,
+        context: &SearchContext,
+    ) -> Result<()> {
+        ensure!(self.research.is_some(), "research storage not selected");
+        self.record_search_with_hook(job, context, true, || async { Ok(()) })
+            .await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn record_staged_search(
         &self,
         job: &PostCommentJob,
@@ -140,6 +156,7 @@ impl TursoCommentQueue {
 
     // Test-only seam to prove the actual two-commit failure boundary without
     // loosening the schema checks or inserting fake research rows.
+    #[cfg(test)]
     pub(crate) async fn record_staged_search_after_append<F, Fut>(
         &self,
         job: &PostCommentJob,
@@ -161,44 +178,125 @@ impl TursoCommentQueue {
                 && context.results.is_empty(),
             "only disabled search preparation is staged"
         );
+        self.record_search_with_hook(job, context, false, after_append)
+            .await
+    }
+
+    async fn record_search_with_hook<F, Fut>(
+        &self,
+        job: &PostCommentJob,
+        context: &SearchContext,
+        active: bool,
+        after_append: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let record = SearchRunRecord::from_context(context)?;
-        // Preserve the existing PG two-commit boundary: a second-statement
-        // failure leaves the first search record visible and is returned.
-        self.append_search(job, &record).await?;
+        self.append_search(job, &record, active).await?;
         after_append().await?;
-        self.upsert_plan(job, &record).await
+        self.upsert_plan(job, &record, active).await
+    }
+
+    /// All ordinary research mutations retain the route and full job-attempt
+    /// guard and require a live processing lease in this same transaction.
+    /// Nothing here authorizes a worker, archive owner, or delivery.
+    async fn require_research_attempt(
+        &self,
+        tx: &Connection,
+        job: &PostCommentJob,
+        now: &str,
+        active: bool,
+    ) -> Result<()> {
+        ensure!(
+            owned(tx, job, &self.scope).await?,
+            "research job outside scoped attempt"
+        );
+        if active {
+            let mut rows = tx.query("SELECT 1 FROM post_comment_jobs WHERE id=?1 AND status='processing' AND lease_expires_at>?2", (job.id,now)).await?;
+            ensure!(
+                rows.next().await?.is_some(),
+                "research attempt is no longer processing"
+            );
+        }
+        Ok(())
     }
 
     async fn append_search(
         &self,
         job: &PostCommentJob,
         record: &SearchRunRecord<'_>,
+        active: bool,
     ) -> Result<()> {
         let queries = serde_json::to_string(&record.queries)?;
         let results = serde_json::to_string(&record.results)?;
         write_tx!(self, |tx, _instant, now| {
-            ensure!(
-                owned(&tx, job, &self.scope).await?,
-                "research job outside scoped attempt"
-            );
+            self.require_research_attempt(&tx, job, &now, active)
+                .await?;
             ensure!(tx.execute("INSERT INTO search_runs(post_comment_job_id,status,skipped_reason,latency_ms,queries,results,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",turso::params![job.id,record.status,record.skipped_reason,record.latency_ms,queries,results,now.as_str()]).await?==1,"search append affected unexpected rows");
             Ok(())
         })
     }
 
-    async fn upsert_plan(&self, job: &PostCommentJob, record: &SearchRunRecord<'_>) -> Result<()> {
+    async fn upsert_plan(
+        &self,
+        job: &PostCommentJob,
+        record: &SearchRunRecord<'_>,
+        active: bool,
+    ) -> Result<()> {
         // JSON literal null is a string binding, not SQL NULL.
         let plan = serde_json::to_string(&record.plan)?;
         write_tx!(self, |tx, _instant, now| {
-            ensure!(
-                owned(&tx, job, &self.scope).await?,
-                "research job outside scoped attempt"
-            );
+            self.require_research_attempt(&tx, job, &now, active)
+                .await?;
             ensure!(tx.execute("INSERT INTO chat_research_runs(post_comment_job_id,plan,created_at,updated_at) VALUES(?1,?2,?3,?3) ON CONFLICT(post_comment_job_id) DO UPDATE SET plan=excluded.plan,updated_at=excluded.updated_at",turso::params![job.id,plan,now.as_str()]).await?==1,"research plan upsert affected unexpected rows");
             Ok(())
         })
     }
 
+    #[allow(dead_code)] // Data-only component, not a live retrieval binding.
+    pub(crate) async fn record_prepared_retrieval(
+        &self,
+        job: &PostCommentJob,
+        candidates: &[crate::features::chat_retrieval::RetrievalCandidate],
+    ) -> Result<()> {
+        ensure!(self.research.is_some(), "research storage not selected");
+        let values = serde_json::to_string(candidates)?;
+        write_tx!(self, |tx, _instant, now| {
+            self.require_research_attempt(&tx, job, &now, true).await?;
+            ensure!(tx.execute("UPDATE chat_research_runs SET retrieval_candidates=?2,updated_at=?3 WHERE post_comment_job_id=?1",(job.id,values,now.as_str())).await?<=1,"research candidates affected unexpected rows");
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn record_prepared_contexts(
+        &self,
+        job: &PostCommentJob,
+        contexts: &[crate::features::chat_retrieval::ExpandedChatContext],
+    ) -> Result<()> {
+        ensure!(self.research.is_some(), "research storage not selected");
+        let values = serde_json::to_string(contexts)?;
+        write_tx!(self, |tx, _instant, now| {
+            self.require_research_attempt(&tx, job, &now, true).await?;
+            ensure!(tx.execute("UPDATE chat_research_runs SET expanded_contexts=?2,updated_at=?3 WHERE post_comment_job_id=?1",(job.id,values,now.as_str())).await?<=1,"research contexts affected unexpected rows");
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)] // Persist already prepared data, not a delivery plan.
+    pub(crate) async fn record_prepared_evidence(
+        &self,
+        job: &PostCommentJob,
+        ids: &[i32],
+        reason: Option<&str>,
+    ) -> Result<()> {
+        ensure!(self.research.is_some(), "research storage not selected");
+        self.write_evidence(job, ids, reason, true).await
+    }
+
+    #[cfg(test)]
     pub(crate) async fn record_staged_evidence_disabled(
         &self,
         job: &PostCommentJob,
@@ -212,12 +310,20 @@ impl TursoCommentQueue {
             ids.is_empty() && reason == Some("evidence_disabled"),
             "only disabled evidence is staged"
         );
+        self.write_evidence(job, ids, reason, false).await
+    }
+
+    async fn write_evidence(
+        &self,
+        job: &PostCommentJob,
+        ids: &[i32],
+        reason: Option<&str>,
+        active: bool,
+    ) -> Result<()> {
         let ids = serde_json::to_string(ids)?;
         write_tx!(self, |tx, _instant, now| {
-            ensure!(
-                owned(&tx, job, &self.scope).await?,
-                "research job outside scoped attempt"
-            );
+            self.require_research_attempt(&tx, job, &now, active)
+                .await?;
             // PG UPDATE intentionally succeeds with zero rows if plan insert
             // failed; do not synthesize missing research rows here.
             ensure!(tx.execute("UPDATE chat_research_runs SET used_chat_message_ids=?2,evidence_rejection_reason=?3,updated_at=?4 WHERE post_comment_job_id=?1",turso::params![job.id,ids,reason,now.as_str()]).await?<=1,"research outcome affected unexpected rows");

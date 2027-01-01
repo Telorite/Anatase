@@ -624,6 +624,7 @@ jobs:
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_loopback_runtime \
             features::first_comment::pipeline::runtime_tests::native::native_derived_actual_first_comment_photo_ingress_and_worker_loopback \
             features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_research_storage_worker \
+            features::first_comment::pipeline::runtime_tests::native::native_prepared_research_context_scoped_attempt \
             features::sticker_embeddings::native::tests::native_sticker_runs_shared_periodic_worker \
             app::worker_plan::tests::disabled_optional_lanes_do_not_require_worker_stores \
             app::worker_plan::tests::ordinary_plan_stable_order_and_feature_gates \
@@ -698,6 +699,7 @@ jobs:
           run_case archive_mock_fixture TEST_DATABASE_URL features::new_user_audit::repo::native::tests::native_audit_queue_actual_pg_differential
           run_case archive_mock_fixture TEST_DATABASE_URL app::worker_plan::tests::ordinary_pg_registry_matches_enabled_plan_without_external_io
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::linked_refresh_native::linked_refresh_shared_worker_actual_pg_native_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::first_comment::pipeline::runtime_tests::native::native_prepared_research_context_actual_pg_differential
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_profile_freshness_actual_pg_differential
           # The preceding fixture test migrates the fresh database. Exercise the
           # existing actual two-chat refresh worker against that same isolated DB.

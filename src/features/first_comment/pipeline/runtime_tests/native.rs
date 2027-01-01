@@ -641,6 +641,332 @@ pub(super) async fn verify_native_research_worker_and_pg(pg: Option<&sqlx::PgPoo
     }
 }
 
+async fn prepared_research_native_rows(conn: &turso::Connection, job: i64) -> Vec<Value> {
+    let mut rows = conn.query("SELECT s.status,s.skipped_reason,s.latency_ms,s.queries,s.results,r.plan,r.plan IS NULL,r.retrieval_candidates,r.expanded_contexts,r.used_chat_message_ids,r.evidence_rejection_reason FROM search_runs s JOIN chat_research_runs r USING(post_comment_job_id) WHERE s.post_comment_job_id=?1 ORDER BY s.id", (job,)).await.unwrap();
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        let json_at = |i| serde_json::from_str::<Value>(&row.get::<String>(i).unwrap()).unwrap();
+        result.push(json!([
+            row.get::<String>(0).unwrap(),
+            row.get::<Option<String>>(1).unwrap(),
+            row.get::<i64>(2).unwrap(),
+            json_at(3),
+            json_at(4),
+            row.get::<Option<String>>(5)
+                .unwrap()
+                .map(|plan| serde_json::from_str::<Value>(&plan).unwrap()),
+            row.get::<i64>(6).unwrap() != 0,
+            json_at(7),
+            json_at(8),
+            json_at(9),
+            row.get::<Option<String>>(10).unwrap()
+        ]));
+    }
+    result
+}
+
+/// Exercise only the ordinary data persistence component with a genuinely
+/// prepared synthetic queue and typed context, no AppState selection, HTTP,
+/// provider, retrieval, model draft, or delivery.
+async fn exercise_prepared_research_context(pg: Option<&sqlx::PgPool>) {
+    use crate::features::{
+        chat_read_api::types::{ChatMediaFlags, ChatMessage},
+        chat_retrieval::{ExpandedChatContext, RetrievalCandidate},
+        search::types::{ResearchPlan, SearchQuery, SearchResult, SearchSource},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = NativeFixture::prepare_research(&dir.path().join("prepared-research.db")).await;
+    let db = turso::Builder::new_local(fixture.path.to_str().unwrap())
+        .experimental_multiprocess_wal(false)
+        .build()
+        .await
+        .unwrap();
+    let clock = fixture.clock.clone();
+    let repo = TursoCommentQueue::from_database_with_clock(
+        db.clone(),
+        &[(CHAT, CHANNEL)],
+        CommentIdentityFloors {
+            jobs: 0,
+            audit: 0,
+            generations: 0,
+            history: 0,
+        },
+        move || DateTime::<Utc>::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap(),
+    )
+    .await
+    .unwrap()
+    .with_research(ResearchIdentityFloors {
+        searches: 11,
+        research: 13,
+    })
+    .await
+    .unwrap();
+    let params = || CreatePostCommentJobParams {
+        discussion_chat_id: CHAT,
+        discussion_message_id: 601,
+        source_channel_id: CHANNEL,
+        source_message_id: 1601,
+        cleaned_post_text: "synthetic prepared context",
+        image_file_id: None,
+        image_file_unique_id: None,
+    };
+    let id = create_post_comment_job(&repo, params())
+        .await
+        .unwrap()
+        .unwrap();
+    let job = claim_next_post_comment_job(&repo).await.unwrap().unwrap();
+    assert_eq!(job.id, id);
+    let plan = ResearchPlan {
+        primary_subject: "synthetic subject".into(),
+        chat_semantic_queries: vec!["synthetic query".into()],
+        ..Default::default()
+    };
+    let context = SearchContext {
+        plan: Some(plan),
+        queries: vec![
+            SearchQuery {
+                source: SearchSource::Web,
+                text: "synthetic query".into(),
+            },
+            SearchQuery {
+                source: SearchSource::Github,
+                text: "synthetic query 2".into(),
+            },
+        ],
+        results: vec![SearchResult {
+            source: SearchSource::Web,
+            title: "synthetic result".into(),
+            url: "https://example.test/fixture".into(),
+            snippet: "sample only".into(),
+        }],
+        skipped_reason: None,
+        latency_ms: 19,
+    };
+    // The disabled-only staged path must keep refusing completed research.
+    assert!(repo.record_staged_search(&job, &context).await.is_err());
+    let candidates = [RetrievalCandidate {
+        message_id: 101,
+        text: "synthetic retrieval".into(),
+        semantic_score: 0.625,
+        lexical_score: 0.25,
+        exact_score: 0.5,
+        freshness_score: 0.75,
+        total_score: 0.6875,
+    }];
+    let contexts = [ExpandedChatContext {
+        anchor_message_id: 101,
+        kind: "neighbor_context",
+        messages: vec![ChatMessage {
+            message_id: 101,
+            user_id: Some(7001),
+            via_bot_id: None,
+            author_name: "fixture".into(),
+            author: "fixture".into(),
+            author_url: None,
+            is_forwarded: false,
+            forwarded_from: None,
+            text: "synthetic retrieval".into(),
+            rich_message: None,
+            poll: None,
+            media: ChatMediaFlags::default(),
+            transcription: None,
+            reply_to_message_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            relevance: 1,
+            source_id: "fixture-101".into(),
+            message_url: None,
+        }],
+    }];
+    repo.record_prepared_search(&job, &context).await.unwrap();
+    repo.record_prepared_retrieval(&job, &candidates)
+        .await
+        .unwrap();
+    repo.record_prepared_contexts(&job, &contexts)
+        .await
+        .unwrap();
+    repo.record_prepared_evidence(&job, &[101], None)
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    let expected = vec![json!([
+        "completed",
+        null,
+        19,
+        context.queries,
+        context.results,
+        context.plan,
+        false,
+        candidates,
+        contexts,
+        [101],
+        null
+    ])];
+    assert_eq!(prepared_research_native_rows(&conn, id).await, expected);
+    let skipped = SearchContext::skipped("fixture-skipped", 23);
+    repo.record_prepared_search(&job, &skipped).await.unwrap();
+    let expected_after = vec![
+        json!([
+            "completed",
+            null,
+            19,
+            context.queries,
+            context.results,
+            null,
+            false,
+            candidates,
+            contexts,
+            [101],
+            null
+        ]),
+        json!([
+            "skipped",
+            "fixture-skipped",
+            23,
+            [],
+            [],
+            null,
+            false,
+            candidates,
+            contexts,
+            [101],
+            null
+        ]),
+    ];
+    assert_eq!(
+        prepared_research_native_rows(&conn, id).await,
+        expected_after
+    );
+    if let Some(pg) = pg {
+        let pg_id = create_post_comment_job(pg, params())
+            .await
+            .unwrap()
+            .unwrap();
+        let pg_job = claim_next_post_comment_job(pg).await.unwrap().unwrap();
+        assert_eq!(pg_job.id, pg_id);
+        insert_search_run(pg, pg_id, &context).await.unwrap();
+        save_chat_retrieval_candidates(pg, pg_id, &candidates)
+            .await
+            .unwrap();
+        save_expanded_chat_contexts(pg, pg_id, &contexts)
+            .await
+            .unwrap();
+        save_chat_evidence_outcome(pg, pg_id, &[101], None)
+            .await
+            .unwrap();
+        let snapshot = |pool: &sqlx::PgPool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_,Value>("SELECT jsonb_build_array(s.status,s.skipped_reason,s.latency_ms,s.queries,s.results,r.plan,r.plan IS NULL,r.retrieval_candidates,r.expanded_contexts,r.used_chat_message_ids,r.evidence_rejection_reason) FROM search_runs s JOIN chat_research_runs r USING(post_comment_job_id) WHERE s.post_comment_job_id=$1 ORDER BY s.id").bind(pg_id).fetch_all(&pool).await.unwrap()
+            }
+        };
+        assert_eq!(snapshot(pg).await, expected);
+        insert_search_run(pg, pg_id, &skipped).await.unwrap();
+        assert_eq!(snapshot(pg).await, expected_after);
+    }
+    let mut foreign = job.clone();
+    foreign.discussion_chat_id = CHAT + 10;
+    let mut stale = job.clone();
+    stale.attempts += 1;
+    for wrong in [&foreign, &stale] {
+        assert!(repo.record_prepared_search(wrong, &context).await.is_err());
+        assert!(
+            repo.record_prepared_retrieval(wrong, &candidates)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.record_prepared_contexts(wrong, &contexts)
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.record_prepared_evidence(wrong, &[101], None)
+                .await
+                .is_err()
+        );
+    }
+    // Exact lease-deadline equality closes ordinary writes. Reclaim creates
+    // a new attempt; the old attempt still cannot mutate any research row.
+    fixture.clock.fetch_add(600, Ordering::SeqCst);
+    assert!(repo.record_prepared_search(&job, &context).await.is_err());
+    assert!(
+        repo.record_prepared_retrieval(&job, &candidates)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.record_prepared_contexts(&job, &contexts)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.record_prepared_evidence(&job, &[101], None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        prepared_research_native_rows(&conn, id).await,
+        expected_after
+    );
+    let new_job = claim_next_post_comment_job(&repo).await.unwrap().unwrap();
+    assert_eq!((new_job.id, new_job.attempts), (job.id, job.attempts + 1));
+    assert!(repo.record_prepared_search(&job, &context).await.is_err());
+    assert!(
+        repo.record_prepared_evidence(&job, &[], Some("fixture-stale"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        prepared_research_native_rows(&conn, id).await,
+        expected_after
+    );
+    repo.record_prepared_evidence(&new_job, &[], Some("fixture-new-attempt"))
+        .await
+        .unwrap();
+    let mut row=conn.query("SELECT used_chat_message_ids,evidence_rejection_reason FROM chat_research_runs WHERE post_comment_job_id=?1",(id,)).await.unwrap();
+    let row = row.next().await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&row.get::<String>(0).unwrap()).unwrap(),
+        json!([])
+    );
+    assert_eq!(row.get::<String>(1).unwrap(), "fixture-new-attempt");
+}
+
+#[test]
+fn native_prepared_research_context_scoped_attempt() {
+    fixture_runtime(|| async { exercise_prepared_research_context(None).await });
+}
+
+#[test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+fn native_prepared_research_context_actual_pg_differential() {
+    fixture_runtime(|| async {
+        let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+        let url: url::Url = dsn.parse().unwrap();
+        assert_eq!(url.scheme(), "postgres");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.path(), "/archive_mock_fixture");
+        assert!(url.query().is_none() && url.fragment().is_none() && url.port().is_some());
+        let pool = sqlx::PgPool::connect(&dsn).await.unwrap();
+        let version: i32 =
+            sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(version / 10000, 16);
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(empty, "fixture must be empty");
+        crate::db::migrate(&pool).await.unwrap();
+        exercise_prepared_research_context(Some(&pool)).await;
+        pool.close().await;
+    });
+}
+
 #[test]
 fn native_actual_first_comment_uncertain_sending_recovery_without_replay() {
     fixture_runtime(run_native_actual_first_comment_uncertain_sending_recovery_without_replay);
