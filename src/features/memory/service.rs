@@ -255,14 +255,14 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
 #[derive(Clone, Copy)]
 enum HistoryStore<'a> {
     Pg(&'a PgPool),
-    #[cfg(all(test, feature = "turso-ops"))]
+    #[cfg(feature = "turso-ops")]
     Native(&'a native_history::TursoHistoryRepository),
 }
 impl HistoryStore<'_> {
     async fn claim(self) -> anyhow::Result<Option<HistoryEntryClaim>> {
         match self {
             Self::Pg(pool) => claim_next_history_entry(pool).await,
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.claim().await,
         }
     }
@@ -273,7 +273,7 @@ impl HistoryStore<'_> {
     ) -> anyhow::Result<CasResult> {
         match self {
             Self::Pg(pool) => finalize_history_entry(pool, entry, completion).await,
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.ready(entry, completion).await,
         }
     }
@@ -290,7 +290,7 @@ impl HistoryStore<'_> {
                 finalize_history_preserve_summary(pool, entry, summary, provider, model, error)
                     .await
             }
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.preserve(entry, summary, provider, model, error).await,
         }
     }
@@ -308,7 +308,7 @@ impl HistoryStore<'_> {
                     finalize_history_failed(pool, entry, error).await
                 }
             }
-            #[cfg(all(test, feature = "turso-ops"))]
+            #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.failure(entry, error, retry).await,
         }
     }
@@ -902,20 +902,80 @@ use crate::features::jobs::worker::{
     PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
 };
 
+#[derive(Clone)]
+enum HistoryWorkerStore {
+    Pg(PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(std::sync::Arc<native_history::TursoHistoryRepository>),
+}
+impl HistoryWorkerStore {
+    fn borrow(&self) -> HistoryStore<'_> {
+        match self {
+            Self::Pg(pool) => HistoryStore::Pg(pool),
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => HistoryStore::Native(repo),
+        }
+    }
+}
+
 pub fn spawn_post_history_worker(
     supervisor: &mut WorkerSupervisor,
-    pool: sqlx::PgPool,
-    config: std::sync::Arc<crate::config::Config>,
+    pool: PgPool,
+    config: std::sync::Arc<Config>,
 ) {
     if !config.rag_enabled {
         return;
     }
+    spawn_history_worker(supervisor, HistoryWorkerStore::Pg(pool), config);
+}
+
+/// An already-bound ordinary native repository may use the same lifecycle.
+/// This is not application selection or authority to access another database.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered by app until native owner qualification.
+pub(crate) fn spawn_native_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    repo: std::sync::Arc<native_history::TursoHistoryRepository>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    repo.require_worker_config(&config)?;
+    spawn_history_worker(supervisor, HistoryWorkerStore::Native(repo), config);
+    Ok(())
+}
+
+/// Prepare the ordinary repository on the already selected database handle.
+/// The caller provides verified source floors, never a new file path.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered by app until native owner qualification.
+pub(crate) async fn bind_native_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    db: turso::Database,
+    jobs_floor: i64,
+    history_floor: i64,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    let repo = native_history::TursoHistoryRepository::from_database_with_clock(
+        db,
+        config.discussion_chat_id,
+        jobs_floor,
+        history_floor,
+        chrono::Utc::now,
+    )
+    .await?;
+    spawn_native_history_worker(supervisor, std::sync::Arc::new(repo), config)
+}
+
+fn spawn_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    store: HistoryWorkerStore,
+    config: std::sync::Arc<Config>,
+) {
     supervisor.spawn(WorkerId::PostHistory, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::PostHistory, POST_HISTORY_POLL),
             shutdown,
             || async {
-                match process_next_history_entry(&pool, &config).await {
+                match process_history_entry(store.borrow(), &config).await {
                     Ok(true) => PollOutcome::Processed,
                     Ok(false) => PollOutcome::Idle,
                     Err(_) => PollOutcome::Failed("claim_or_process_failed"),
@@ -950,20 +1010,7 @@ pub(crate) fn spawn_staged_composed_history_worker(
     config: std::sync::Arc<Config>,
 ) -> anyhow::Result<()> {
     repo.require_selected_config(&config)?;
-    supervisor.spawn(WorkerId::PostHistory, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::PostHistory, POST_HISTORY_POLL),
-            shutdown,
-            || async {
-                match process_history_entry(HistoryStore::Native(&repo), &config).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                }
-            },
-        )
-        .await;
-    });
+    spawn_history_worker(supervisor, HistoryWorkerStore::Native(repo), config);
     Ok(())
 }
 
@@ -1312,6 +1359,6 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "turso-ops"))]
+#[cfg(feature = "turso-ops")]
 #[path = "service/native_history.rs"]
 pub(crate) mod native_history;

@@ -63,7 +63,8 @@ fn objects() -> anyhow::Result<Vec<Object>> {
 }
 
 // These are arithmetic choices only, never storage or serving authority.
-// This module is compiled only in the existing staged test configuration.
+// The ranking arithmetic remains confined to the staged test configuration.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 enum HistoryRankArithmetic {
     Scalar,
@@ -72,6 +73,7 @@ enum HistoryRankArithmetic {
     PinnedPgvector082X86Fma,
 }
 
+#[cfg(test)]
 struct HistoryRankRequest<'a> {
     source_channel_id: i64,
     model: &'a str,
@@ -89,7 +91,7 @@ pub(crate) struct TursoHistoryRepository {
     history_floor: i64,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     gate: Mutex<()>,
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     search_revision: Option<Arc<crate::features::search_turso::native_revision::RevisionGate>>,
 }
 impl TursoHistoryRepository {
@@ -106,16 +108,40 @@ impl TursoHistoryRepository {
             jobs_floor,
             history_floor,
             clock,
-            #[cfg(feature = "search-turso")]
+            #[cfg(all(test, feature = "search-turso"))]
             None,
         )
         .await
     }
 
+    /// Ordinary source storage is already bound to one managed discussion
+    /// chat. The revision-specific fixture's additional transport/admission
+    /// checks remain separate and are not promoted into this path.
+    pub(super) fn require_worker_config(&self, config: &Config) -> anyhow::Result<()> {
+        ensure!(
+            config.rag_enabled
+                && config.discussion_chat_id == self.scope_chat
+                && config
+                    .managed_chat_ids()
+                    .eq(std::iter::once(self.scope_chat))
+                && config.chat_allows(self.scope_chat, |chat| chat.ingest)
+                && config.rag_embedding_model
+                    == crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID
+                && config.rag_embedding_timeout_sec > 0,
+            "native history worker scope or embedding profile mismatch"
+        );
+        #[cfg(all(test, feature = "search-turso"))]
+        ensure!(
+            self.search_revision.is_none(),
+            "revision fixture requires its separate selected worker gate"
+        );
+        Ok(())
+    }
+
     /// Future exact combined history admission obtains its Database solely
     /// from a scoped current reader. This cannot initialize or add the
     /// missing history relation on the existing V3/V4 projections.
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) async fn from_revision_reader_with_clock(
         reader: &crate::features::search_turso::readiness::RevisionBoundNativeReader,
         chat_id: i64,
@@ -132,7 +158,7 @@ impl TursoHistoryRepository {
         .await
     }
 
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) async fn from_revision_writer_with_clock(
         writer: &crate::features::search_turso::readiness::RevisionWriterBinding,
         jobs_floor: i64,
@@ -169,7 +195,7 @@ impl TursoHistoryRepository {
     /// Staged local contract only; the ordinary app registration remains
     /// PostgreSQL-only. Preserve true shadow/evidence flags, refuse their
     /// consumers, and never permit a non-loopback provider in this fixture.
-    #[cfg(feature = "search-turso")]
+    #[cfg(all(test, feature = "search-turso"))]
     pub(crate) fn require_selected_config(&self, config: &Config) -> anyhow::Result<()> {
         use crate::llm::profiles::{Egress, GenAiAdapter, LlmDriver, RouteRequirements};
         let loopback = |value: &str| -> anyhow::Result<()> {
@@ -236,7 +262,7 @@ impl TursoHistoryRepository {
         jobs_floor: i64,
         history_floor: i64,
         clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
-        #[cfg(feature = "search-turso")] search_revision: Option<
+        #[cfg(all(test, feature = "search-turso"))] search_revision: Option<
             Arc<crate::features::search_turso::native_revision::RevisionGate>,
         >,
     ) -> anyhow::Result<Self> {
@@ -251,7 +277,7 @@ impl TursoHistoryRepository {
             history_floor,
             clock: Arc::new(clock),
             gate: Mutex::new(()),
-            #[cfg(feature = "search-turso")]
+            #[cfg(all(test, feature = "search-turso"))]
             search_revision,
         };
         let conn = repo.connect().await?;
@@ -276,7 +302,7 @@ impl TursoHistoryRepository {
         Ok(c)
     }
     async fn require_layout(&self, c: &Connection) -> anyhow::Result<()> {
-        #[cfg(feature = "search-turso")]
+        #[cfg(all(test, feature = "search-turso"))]
         if let Some(gate) = &self.search_revision {
             // Same snapshot as claim/finalization, no second database and
             // never a trigger allowlist. History has no revision trigger
@@ -371,6 +397,7 @@ impl TursoHistoryRepository {
     /// and an already prepared embedding; no provider call or new DB owner.
     /// The scalar float32 cosine follows pgvector's operation class. Native
     /// versus actual PG decision parity at near-threshold values remains a gate.
+    #[cfg(test)]
     pub(super) async fn relevant_notes(
         &self,
         source_channel_id: i64,
@@ -392,6 +419,7 @@ impl TursoHistoryRepository {
         .await
     }
 
+    #[cfg(test)]
     async fn relevant_notes_with_arithmetic(
         &self,
         request: HistoryRankRequest<'_>,
@@ -647,6 +675,7 @@ fn nullable(v: Option<&str>) -> SqlValue {
 }
 
 // Preserve the stored pgvector binary32 components; no JSON f64 intermediate.
+#[cfg(test)]
 fn history_rank_vector(text: &str) -> anyhow::Result<Vec<f32>> {
     use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
     ensure!(
@@ -673,6 +702,7 @@ fn history_rank_vector(text: &str) -> anyhow::Result<Vec<f32>> {
     Ok(values)
 }
 
+#[cfg(test)]
 fn history_rank_cosine(a: &[f32], b: &[f32]) -> anyhow::Result<f64> {
     history_rank_cosine_with_arithmetic(a, b, HistoryRankArithmetic::Scalar)
 }
@@ -682,6 +712,7 @@ fn history_rank_cosine(a: &[f32], b: &[f32]) -> anyhow::Result<f64> {
 // observed high-half-first 8 -> 4 -> 2 -> 1 horizontal reduction.
 // Explicit mul_add defines the fused arithmetic regardless of the native
 // CPU. This is NOT a generic pgvector or cross-platform profile claim.
+#[cfg(test)]
 fn history_rank_fma8(a: &[f32], b: &[f32]) -> anyhow::Result<(f32, f32, f32)> {
     use crate::features::memory::embedding::EMBEDDINGGEMMA2_DIMENSIONS;
     ensure!(
@@ -705,6 +736,7 @@ fn history_rank_fma8(a: &[f32], b: &[f32]) -> anyhow::Result<(f32, f32, f32)> {
     Ok((reduce(dot), reduce(aa), reduce(bb)))
 }
 
+#[cfg(test)]
 fn history_rank_cosine_with_arithmetic(
     a: &[f32],
     b: &[f32],
@@ -760,10 +792,7 @@ fn source_url(v: &Option<Value>) -> anyhow::Result<Option<String>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::features::jobs::{
-        policy::POST_HISTORY_POLL,
-        worker::{PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker},
-    };
+    use crate::features::jobs::worker::{WorkerId, WorkerSupervisor};
     use axum::{
         Json, Router,
         extract::State,
@@ -1350,20 +1379,7 @@ models=["fixture"]
     }
     fn supervisor(repo: Arc<TursoHistoryRepository>, config: Arc<Config>) -> WorkerSupervisor {
         let mut supervisor = WorkerSupervisor::new();
-        supervisor.spawn(WorkerId::PostHistory, move |shutdown| async move {
-            run_poll_worker(
-                WorkerSpec::new(WorkerId::PostHistory, POST_HISTORY_POLL),
-                shutdown,
-                || async {
-                    match process_history_entry(HistoryStore::Native(&repo), &config).await {
-                        Ok(true) => PollOutcome::Processed,
-                        Ok(false) => PollOutcome::Idle,
-                        Err(_) => PollOutcome::Failed("fixture_history_failed"),
-                    }
-                },
-            )
-            .await;
-        });
+        spawn_native_history_worker(&mut supervisor, repo, config).unwrap();
         supervisor
     }
 
@@ -1762,9 +1778,33 @@ models=["fixture"]
         let _lock = KEY_LOCK.lock().await;
         let _key = Key::new();
         let local = Local::start().await;
-        let cfg = Arc::new(local.config());
+        let mut cfg = local.config();
+        cfg.discussion_chat_id = CHAT;
+        cfg.community.chats.get_mut("main").unwrap().id = CHAT;
+        cfg.community.chats.get_mut("main").unwrap().ingest = true;
+        cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+        let cfg = Arc::new(cfg);
         let (_dir, db, clock) = fixture().await;
         let repo = selected(&db, clock.clone()).await;
+        for mode in 0..4 {
+            let mut bad = (*cfg).clone();
+            match mode {
+                0 => bad.rag_enabled = false,
+                1 => bad.rag_embedding_model = "not-embeddinggemma".into(),
+                2 => bad.discussion_chat_id = CHAT - 1,
+                _ => {
+                    bad.community.chats.get_mut("main").unwrap().id = CHAT - 1;
+                    bad.chat_registry =
+                        crate::community::ChatRegistry::new(&bad.community).unwrap();
+                }
+            }
+            let mut supervisor = WorkerSupervisor::new();
+            assert!(
+                spawn_native_history_worker(&mut supervisor, repo.clone(), Arc::new(bad)).is_err()
+            );
+            assert_eq!(supervisor.registered_count(WorkerId::PostHistory), 0);
+        }
+        assert_eq!(local.counts(), (0, 0));
         assert!(cfg.rag_enabled);
         assert!(
             !process_history_entry(HistoryStore::Native(&repo), &cfg)
@@ -1909,6 +1949,50 @@ models=["fixture"]
                     .build()
                     .unwrap()
                     .block_on(pg_parity())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[test]
+    #[ignore = "requires fresh dedicated loopback PG16 history_worker_loopback_fixture"]
+    fn native_rag_history_worker_loopback_pg_lifecycle_parity() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let _lock = KEY_LOCK.lock().await;
+                        let _key = Key::new();
+                        let dsn = std::env::var("TEST_HISTORY_WORKER_DATABASE_URL")
+                            .expect("fresh isolated loopback PG16 fixture");
+                        let parsed = url::Url::parse(&dsn).unwrap();
+                        assert_eq!(parsed.scheme(), "postgres");
+                        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+                        assert_eq!(parsed.path(), "/history_worker_loopback_fixture");
+                        assert!(parsed.query().is_none());
+                        assert!(parsed.fragment().is_none());
+                        assert!(parsed.port().is_some());
+                        let pool = PgPool::connect(&dsn).await.unwrap();
+                        let version: i32 = sqlx::query_scalar(
+                            "SELECT current_setting('server_version_num')::integer",
+                        )
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                        assert_eq!(version / 10000, 16);
+                        let empty: bool = sqlx::query_scalar(
+                            "SELECT NOT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public')",
+                        )
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                        assert!(empty, "fixture must be empty");
+                        pg_parity_on(pool).await;
+                    })
             })
             .unwrap()
             .join()
@@ -2353,6 +2437,10 @@ models=["fixture"]
             .await
             .unwrap()
         );
+        pg_parity_on(pool).await;
+    }
+
+    async fn pg_parity_on(pool: PgPool) {
         crate::db::migrate(&pool).await.unwrap();
         let (_dir, db, clock) = fixture().await;
         let repo = selected(&db, clock.clone()).await;
