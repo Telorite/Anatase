@@ -12,7 +12,86 @@ use std::{
 use sqlx::PgPool;
 use tokio::{sync::watch, task::JoinSet};
 
-use crate::{config::Config, features::jobs::observability::load_job_lifecycle_report};
+use crate::{
+    config::Config,
+    features::jobs::observability::{JobQueueMetrics, load_job_lifecycle_report},
+};
+
+#[cfg(feature = "turso-ops")]
+mod native;
+
+fn queue_summary(queues: Vec<JobQueueMetrics>) -> (HealthStatus, String) {
+    let mut all = Vec::with_capacity(queues.len());
+    let mut degraded = false;
+    for q in queues {
+        let queued: i64 = q
+            .statuses
+            .iter()
+            .filter(|row| matches!(row.status.as_str(), "pending" | "retry" | "retry_wait"))
+            .map(|row| row.jobs)
+            .sum();
+        let due_age = q.oldest_ready_age_seconds.unwrap_or(0.0).max(0.0);
+        if q.expired_lease_count > 0 || due_age > 600.0 {
+            degraded = true;
+        }
+        all.push(format!(
+            "{}={} queued oldest_due={}s expired={}",
+            q.queue, queued, due_age as u64, q.expired_lease_count
+        ));
+    }
+    (
+        if degraded {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Healthy
+        },
+        all.join("; "),
+    )
+}
+
+fn ask_summary((done, failed, delivery_pending): (i64, i64, i64)) -> (HealthStatus, String) {
+    (
+        if failed > 0 {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Healthy
+        },
+        format!("1h completed={done} failed={failed} delivery_pending={delivery_pending}"),
+    )
+}
+
+fn voice_summary((ready, failed, unknown): (i64, i64, i64)) -> (HealthStatus, String) {
+    (
+        if ready > 20 || unknown > 0 {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Healthy
+        },
+        format!("ready={ready} failed_total={failed} delivery_unknown={unknown}"),
+    )
+}
+
+fn moderation_summary((decision, new_users): (i64, i64)) -> (HealthStatus, String) {
+    (
+        if decision > 20 || new_users > 20 {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Healthy
+        },
+        format!("decision_ready={decision} new_user_ready={new_users}"),
+    )
+}
+
+fn qr_summary((qr, shadow): (i64, i64)) -> (HealthStatus, String) {
+    (
+        if qr > 50 || shadow > 50 {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Healthy
+        },
+        format!("qr_ready={qr} url_shadow_ready={shadow}"),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthStatus {
@@ -530,36 +609,7 @@ impl HealthRegistry {
             let result =
                 tokio::time::timeout(Duration::from_secs(3), load_job_lifecycle_report(&p)).await;
             let (status, detail) = match result {
-                Ok(Ok(queues)) => {
-                    let mut all = Vec::with_capacity(queues.len());
-                    let mut degraded = false;
-                    for q in queues {
-                        let queued: i64 = q
-                            .statuses
-                            .iter()
-                            .filter(|row| {
-                                matches!(row.status.as_str(), "pending" | "retry" | "retry_wait")
-                            })
-                            .map(|row| row.jobs)
-                            .sum();
-                        let due_age = q.oldest_ready_age_seconds.unwrap_or(0.0).max(0.0);
-                        if q.expired_lease_count > 0 || due_age > 600.0 {
-                            degraded = true;
-                        }
-                        all.push(format!(
-                            "{}={} queued oldest_due={}s expired={}",
-                            q.queue, queued, due_age as u64, q.expired_lease_count
-                        ));
-                    }
-                    (
-                        if degraded {
-                            HealthStatus::Degraded
-                        } else {
-                            HealthStatus::Healthy
-                        },
-                        all.join("; "),
-                    )
-                }
+                Ok(Ok(queues)) => queue_summary(queues),
                 Ok(Err(_)) => (
                     HealthStatus::Unavailable,
                     "queue metrics unavailable".to_owned(),
@@ -589,16 +639,7 @@ impl HealthRegistry {
             )
             .await;
             let (status, detail) = match result {
-                Ok(Ok((done, failed, delivery_pending))) => (
-                    if failed > 0 {
-                        HealthStatus::Degraded
-                    } else {
-                        HealthStatus::Healthy
-                    },
-                    format!(
-                        "1h completed={done} failed={failed} delivery_pending={delivery_pending}"
-                    ),
-                ),
+                Ok(Ok(counts)) => ask_summary(counts),
                 Ok(Err(_)) => (
                     HealthStatus::Unavailable,
                     "ask metrics query failed".to_owned(),
@@ -621,10 +662,7 @@ impl HealthRegistry {
                      count(*) filter (where status='delivery_unknown')::bigint from voice_transcription_jobs"
                 ).fetch_one(&p)).await;
             let (status, detail) = match result {
-                Ok(Ok((ready, failed, unknown))) => (
-                    if ready > 20 || unknown > 0 { HealthStatus::Degraded } else { HealthStatus::Healthy },
-                    format!("ready={ready} failed_total={failed} delivery_unknown={unknown}")
-                ),
+                Ok(Ok(counts)) => voice_summary(counts),
                 Ok(Err(_)) => (HealthStatus::Unavailable, "voice queue metrics failed".to_owned()),
                 Err(_) => (HealthStatus::TimedOut, "voice queue deadline exceeded".to_owned()),
             };
@@ -643,10 +681,7 @@ impl HealthRegistry {
                      (select count(*) from new_user_audit_jobs where chat_id=$2 and status in ('pending','retry_wait') and next_attempt_at<=now())::bigint"
                 ).bind(&instance).bind(chat_id).fetch_one(&p)).await;
             let (status, detail) = match result {
-                Ok(Ok((decision, new_users))) => (
-                    if decision > 20 || new_users > 20 { HealthStatus::Degraded } else { HealthStatus::Healthy },
-                    format!("decision_ready={decision} new_user_ready={new_users}")
-                ),
+                Ok(Ok(counts)) => moderation_summary(counts),
                 Ok(Err(_)) => (HealthStatus::Unavailable, "moderation queue metrics failed".to_owned()),
                 Err(_) => (HealthStatus::TimedOut, "moderation queue deadline exceeded".to_owned()),
             };
@@ -665,10 +700,7 @@ impl HealthRegistry {
                     (select count(*) from telegram_url_shadow_refresh_jobs where instance_id=$2 and status='pending' and retry_at<=now())::bigint"
                 ).bind(chat_id).bind(&instance).fetch_one(&p)).await;
             let (status, detail) = match result {
-                Ok(Ok((qr, shadow))) => (
-                    if qr > 50 || shadow > 50 { HealthStatus::Degraded } else { HealthStatus::Healthy },
-                    format!("qr_ready={qr} url_shadow_ready={shadow}")
-                ),
+                Ok(Ok(counts)) => qr_summary(counts),
                 Ok(Err(_)) => (HealthStatus::Unavailable, "QR queue metrics failed".to_owned()),
                 Err(_) => (HealthStatus::TimedOut, "QR queue deadline exceeded".to_owned()),
             };

@@ -300,6 +300,8 @@ async fn load_queue_metrics(
 mod native;
 #[cfg(feature = "turso-ops")]
 pub use native::load_native_job_lifecycle_report;
+#[cfg(feature = "turso-ops")]
+pub(crate) use native::load_native_job_lifecycle_snapshot;
 
 fn normalize_error_metrics(rows: Vec<(String, i64, i64, i64)>) -> Vec<JobErrorMetrics> {
     let mut grouped = BTreeMap::<String, JobErrorMetrics>::new();

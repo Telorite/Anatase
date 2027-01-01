@@ -24,12 +24,22 @@ async fn load_at(path: &Path, now: DateTime<Utc>) -> Result<Vec<JobQueueMetrics>
         .await?;
     let conn = db.connect()?;
     conn.execute("BEGIN", ()).await?;
+    let report = load_native_job_lifecycle_snapshot(&conn, now).await?;
+    conn.execute("COMMIT", ()).await?;
+    Ok(report)
+}
+
+/// The caller holds a consistent read transaction on the selected database.
+/// Used by both the operator CLI and the native health collector.
+pub(crate) async fn load_native_job_lifecycle_snapshot(
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<Vec<JobQueueMetrics>> {
     let mut report = Vec::with_capacity(QUEUES.len());
     let cutoff = canonical_timestamp(now);
     for definition in &QUEUES {
-        report.push(load_queue(&conn, definition, now, &cutoff).await?);
+        report.push(load_queue(conn, definition, now, &cutoff).await?);
     }
-    conn.execute("COMMIT", ()).await?;
     Ok(report)
 }
 

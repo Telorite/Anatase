@@ -680,6 +680,7 @@ jobs:
           run_case archive_mock_fixture TEST_DATABASE_URL features::sticker_embeddings::native::tests::native_sticker_worker_actual_pg_lifecycle_differential
           run_case archive_mock_fixture TEST_DATABASE_URL features::spam_reputation::native_snapshot_tests::native_reputation_shared_worker_actual_pg_differential
           run_case archive_mock_fixture TEST_DATABASE_URL features::decision_audit::repo::embedded::tests::native_decision_shadow_worker_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::health::native::tests::native_runtime_health_actual_pg_differential
           run_case archive_mock_fixture TEST_DATABASE_URL app::worker_plan::tests::ordinary_pg_registry_matches_enabled_plan_without_external_io
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::linked_refresh_native::linked_refresh_shared_worker_actual_pg_native_differential
           run_case archive_mock_fixture TEST_DATABASE_URL features::url_relations::tests::qr_batch_classification_actual_pg_native_differential
