@@ -3529,6 +3529,185 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
         }
     }
     assert_eq!(count_rows(()).await, [1, 1, 1, 1]);
+
+    // Internal profile work is already present from actual fixture ingress.
+    // Test its completion separately from Telegram update admission.
+    use audit_activity::OrdinaryIntentOutcome as Intent;
+    let c = db.connect().unwrap();
+    let instance = cfg.community.instance.id.as_str();
+    let clock = Utc::now() + chrono::Duration::seconds(1);
+    let at = crate::db::turso_time::canonical_pg_timestamp(clock).unwrap();
+    let due = crate::db::turso_time::canonical_pg_timestamp(clock - chrono::Duration::seconds(10))
+        .unwrap();
+    let future =
+        crate::db::turso_time::canonical_pg_timestamp(clock + chrono::Duration::days(1)).unwrap();
+    c.execute("UPDATE telegram_profile_refresh_intents SET next_attempt_at=CASE WHEN telegram_user_id=?1 THEN ?2 ELSE ?3 END WHERE instance_id=?4 AND chat_id=?5",
+        (user,due.as_str(),future.as_str(),instance,CHAT)).await.unwrap();
+    let mut rows=c.query("SELECT revision,attempts FROM telegram_profile_refresh_intents WHERE instance_id=?1 AND chat_id=?2 AND telegram_user_id=?3",(instance,CHAT,user)).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    let rev = row.get::<i64>(0).unwrap();
+    assert!(rev > 0);
+    assert_eq!(row.get::<i64>(1).unwrap(), 0);
+    drop(rows);
+    if let Some(pool) = pool {
+        sqlx::query("UPDATE telegram_profile_refresh_intents SET next_attempt_at=CASE WHEN telegram_user_id=$1 THEN $2 ELSE $3 END WHERE instance_id=$4 AND chat_id=$5")
+            .bind(user).bind(clock-chrono::Duration::seconds(10)).bind(clock+chrono::Duration::days(1)).bind(instance).bind(CHAT).execute(pool).await.unwrap();
+        assert_eq!(
+            crate::features::user_profiles::enrichment::reconcile_profile_refresh_intents(
+                pool, &cfg, None, 32
+            )
+            .await
+            .unwrap(),
+            1
+        );
+    }
+    let (a, b) = tokio::join!(
+        store.process_due_intent_with_clock(&cfg, None, None, || clock),
+        store.process_due_intent_with_clock(&cfg, Some(user), None, || clock),
+    );
+    let completed = Intent::Materialized {
+        user,
+        revision: rev,
+        attempt: 1,
+    };
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(
+        (a == completed && b == Intent::Idle) || (b == completed && a == Intent::Idle),
+        "same internal revision was not completed exactly once"
+    );
+    let read_state = |_: ()| async {
+        let c = db.connect().unwrap();
+        let mut rows=c.query("SELECT revision,attempts,completed_revision,failed_at,last_error,next_attempt_at FROM telegram_profile_refresh_intents WHERE instance_id=?1 AND chat_id=?2 AND telegram_user_id=?3",(instance,CHAT,user)).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (
+            row.get::<i64>(0).unwrap(),
+            row.get::<i64>(1).unwrap(),
+            row.get::<Option<i64>>(2).unwrap(),
+            row.get::<Option<String>>(3).unwrap(),
+            row.get::<Option<String>>(4).unwrap(),
+            row.get::<String>(5).unwrap(),
+        )
+    };
+    let state = read_state(()).await;
+    assert_eq!(
+        (state.0, state.1, state.2, state.3, state.4),
+        (rev, 1, Some(rev), None, None)
+    );
+    if let Some(pool) = pool {
+        let pg:(i64,i32,Option<i64>,Option<DateTime<Utc>>,Option<String>)=sqlx::query_as("SELECT revision,attempts,completed_revision,failed_at,last_error FROM telegram_profile_refresh_intents WHERE instance_id=$1 AND chat_id=$2 AND telegram_user_id=$3").bind(instance).bind(CHAT).bind(user).fetch_one(pool).await.unwrap();
+        assert_eq!(pg, (rev, 1, Some(rev), None, None));
+    }
+    let generation = |_: ()| async {
+        let c = db.connect().unwrap();
+        let mut rows=c.query("SELECT unified_audit_generation FROM telegram_new_user_profile_audits WHERE chat_id=?1 AND telegram_user_id=?2",(CHAT,user)).await.unwrap();
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+    };
+    assert_eq!(generation(()).await, 3);
+    assert_eq!(
+        store
+            .process_due_intent_with_clock(&cfg, Some(user), None, || clock)
+            .await
+            .unwrap(),
+        Intent::Idle
+    );
+    assert_eq!(generation(()).await, 3);
+    // Synthetic newer revision and changed profile photo cause URL, baseline
+    // and job writes before the review allocator refuses. The savepoint
+    // must roll all of them back but retain the internal retry record.
+    let before_counts = count_rows(()).await;
+    let before_observations = |_: ()| async {
+        let c = db.connect().unwrap();
+        let mut rows=c.query("SELECT a.profile_photo_file_unique_id,a.unified_audit_snapshot_hash,u.source_fingerprint,(SELECT COALESCE(seq,0) FROM sqlite_sequence WHERE name='new_user_audit_jobs') FROM telegram_new_user_profile_audits a JOIN telegram_url_shadow_observations u USING(chat_id,telegram_user_id) WHERE a.chat_id=?1 AND a.telegram_user_id=?2",(CHAT,user)).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (
+            row.get::<Option<String>>(0).unwrap(),
+            row.get::<String>(1).unwrap(),
+            row.get::<String>(2).unwrap(),
+            row.get::<Option<i64>>(3).unwrap(),
+        )
+    };
+    let before = before_observations(()).await;
+    assert_ne!(before.0.as_deref(), Some("new-fixture-avatar"));
+    c.execute("UPDATE telegram_user_profiles SET profile_photo_file_unique_id='new-fixture-avatar' WHERE telegram_user_id=?1",(user,)).await.unwrap();
+    c.execute("UPDATE telegram_profile_refresh_intents SET revision=revision+1,attempts=0,next_attempt_at=?1,failed_at=NULL,last_error=NULL WHERE instance_id=?2 AND chat_id=?3 AND telegram_user_id=?4",
+        (at.as_str(),instance,CHAT,user)).await.unwrap();
+    assert_eq!(
+        wrong_floor_store
+            .process_due_intent_with_clock(&cfg, Some(user), None, || clock)
+            .await
+            .unwrap(),
+        Intent::Retry {
+            user,
+            revision: rev + 1,
+            attempt: 1
+        }
+    );
+    assert_eq!(count_rows(()).await, before_counts);
+    assert_eq!(before_observations(()).await, before);
+    let state = read_state(()).await;
+    assert_eq!(
+        (state.0, state.1, state.2, state.3, state.4),
+        (
+            rev + 1,
+            1,
+            Some(rev),
+            None,
+            Some("audit_materialization_failed".into())
+        )
+    );
+    assert_eq!(
+        state.5,
+        crate::db::turso_time::canonical_pg_timestamp(clock + chrono::Duration::seconds(15))
+            .unwrap()
+    );
+    assert_eq!(generation(()).await, 3);
+    assert_eq!(
+        store
+            .process_due_intent_with_clock(&cfg, Some(user), None, || clock
+                + chrono::Duration::seconds(14))
+            .await
+            .unwrap(),
+        Intent::Idle
+    );
+    assert_eq!(
+        store
+            .process_due_intent_with_clock(&cfg, Some(user), None, || clock
+                + chrono::Duration::seconds(15))
+            .await
+            .unwrap(),
+        Intent::Materialized {
+            user,
+            revision: rev + 1,
+            attempt: 2
+        }
+    );
+    assert_eq!(generation(()).await, 4);
+    c.execute("UPDATE telegram_profile_refresh_intents SET revision=revision+1,attempts=8,next_attempt_at=?1,failed_at=NULL,last_error=NULL WHERE instance_id=?2 AND chat_id=?3 AND telegram_user_id=?4",
+        (at.as_str(),instance,CHAT,user)).await.unwrap();
+    assert_eq!(
+        store
+            .process_due_intent_with_clock(&cfg, Some(user), None, || clock
+                + chrono::Duration::seconds(16))
+            .await
+            .unwrap(),
+        Intent::Exhausted {
+            user,
+            revision: rev + 2,
+            attempt: 8
+        }
+    );
+    let state = read_state(()).await;
+    assert_eq!(
+        (state.0, state.1, state.2, state.3.is_some(), state.4),
+        (
+            rev + 2,
+            8,
+            Some(rev + 1),
+            true,
+            Some("lease_exhausted".into())
+        )
+    );
+    assert_eq!(generation(()).await, 4);
 }
 
 #[cfg(feature = "moderation")]

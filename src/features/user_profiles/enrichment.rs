@@ -35,7 +35,14 @@ const PROFILE_REFRESH_QUEUE_CAPACITY: usize = 256;
 #[cfg(feature = "moderation")]
 const PROFILE_REFRESH_INTENT_BATCH: i64 = 64;
 #[cfg(feature = "moderation")]
-const PROFILE_REFRESH_INTENT_MAX_ATTEMPTS: i32 = 8;
+pub(crate) const PROFILE_REFRESH_INTENT_MAX_ATTEMPTS: i32 = 8;
+
+#[cfg(feature = "moderation")]
+pub(crate) fn profile_intent_retry_delay(attempts_before: i32) -> i64 {
+    15_i64
+        .saturating_mul(1_i64 << (attempts_before.clamp(0, 10) as u32))
+        .min(3600)
+}
 
 /// Profile snapshots are global per Telegram user while refresh jobs are keyed
 /// by chat. Two chats can therefore race one upstream fetch. This process-wide
@@ -988,9 +995,7 @@ pub async fn reconcile_profile_refresh_intents(
             }
             Err(error) => {
                 let terminal = attempts + 1 >= PROFILE_REFRESH_INTENT_MAX_ATTEMPTS;
-                let delay_seconds = 15_i64
-                    .saturating_mul(1_i64 << (attempts.clamp(0, 10) as u32))
-                    .min(3_600);
+                let delay_seconds = profile_intent_retry_delay(attempts);
                 sqlx::query(
                     r#"
                     update public.telegram_profile_refresh_intents

@@ -235,10 +235,7 @@ impl OrdinaryProfileAuditStore {
     ) -> anyhow::Result<
         Option<crate::features::new_user_audit::repo::native::planned::PreparedJobReceipt>,
     > {
-        use crate::features::new_user_analysis::bounded_audit_text;
-        use crate::features::new_user_audit::repo::native::{
-            NativeAuditQueue, review_sync::PreparedOrdinaryEffects,
-        };
+        use crate::features::new_user_audit::repo::native::NativeAuditQueue;
         self.require_scope(config)?;
         ensure!(user > 0, "invalid ordinary audit subject");
         let queue =
@@ -251,25 +248,48 @@ impl OrdinaryProfileAuditStore {
             .await?;
         let now = clock();
         self.require_read_layout(&tx).await?;
-        let Some(source) = read_ordinary_audit_source_on(&tx, config, self.chat, user, now).await?
-        else {
+        let result = self
+            .materialize_on(&tx, &queue, config, user, feed, now)
+            .await?;
+        if result.is_some() {
+            tx.commit().await?;
+        } else {
             tx.rollback().await?;
+        }
+        Ok(result)
+    }
+
+    async fn materialize_on(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        queue: &crate::features::new_user_audit::repo::native::NativeAuditQueue,
+        config: &Config,
+        user: i64,
+        feed: Option<&crate::features::url_feeds::FeedSnapshot>,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<
+        Option<crate::features::new_user_audit::repo::native::planned::PreparedJobReceipt>,
+    > {
+        use crate::features::new_user_analysis::bounded_audit_text;
+        use crate::features::new_user_audit::repo::native::review_sync::PreparedOrdinaryEffects;
+        let Some(source) = read_ordinary_audit_source_on(tx, config, self.chat, user, now).await?
+        else {
             return Ok(None);
         };
         let full = source.into_full_snapshot();
         let preview = bounded_audit_text(full.features.first_message_text.as_deref());
         let prior = queue
-            .ordinary_prior_on(&tx, self.chat, user, preview.as_deref())
+            .ordinary_prior_on(tx, self.chat, user, preview.as_deref())
             .await?;
         let prepared = full.prepare_audit(config, &prior.facts)?;
         let relationships = crate::features::url_relations::native_link_relationship_summary_on(
-            &tx, now, config, self.chat, user, feed,
+            tx, now, config, self.chat, user, feed,
         )
         .await?;
         let at = crate::db::turso_time::canonical_pg_timestamp(now)?;
         let receipt = queue
             .persist_prepared_ordinary_audit_with_effects_on(
-                &tx,
+                tx,
                 PreparedOrdinaryEffects {
                     prepared: &prepared,
                     expected: prior.witness(),
@@ -280,10 +300,13 @@ impl OrdinaryProfileAuditStore {
                 &at,
             )
             .await?;
-        tx.commit().await?;
         Ok(Some(receipt))
     }
 }
+
+mod audit_intent;
+#[cfg(test)]
+pub(super) use audit_intent::OrdinaryIntentOutcome;
 
 /// The complete typed source projection, before planner selection or any
 /// mutation. The IDs and evidence are retained from the scoped read itself.
