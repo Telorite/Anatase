@@ -170,6 +170,38 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
     }
     check_independent_word_classes(&pool).await?;
     check_word_search_commands_do_not_count_themselves(&pool).await?;
+    // Frequent first-token phrase hit, frequent-first miss with absent last
+    // token, and a miss where both tokens occur but not consecutively.
+    // Repeats and URL-separated spans never affect the historical counts.
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO telegram_messages(chat_id,message_id,user_id,text,created_at)
+        SELECT 543210,i,CASE WHEN i % 2=0 THEN 1 ELSE 2 END,
+          CASE WHEN i % 2=0 THEN 'обычное сообщение обычное сообщение'
+               ELSE 'обычное лишнее сообщение обычное https://example.invalid/path сообщение' END,
+          '2020-01-01T00:00:00Z' FROM generate_series(1,1200) i;
+        INSERT INTO telegram_messages(chat_id,message_id,user_id,text,created_at)
+        VALUES(543210,1201,1,'/topword обычное сообщение','2020-01-01T00:00:00Z');
+    "#,
+    )
+    .execute(&pool)
+    .await?;
+    let first = top_word_users(&pool, 543210, "обычное сообщение", 20).await?;
+    assert_eq!(compact(first.clone()), [(1, 1200, 600)]);
+    assert_eq!(
+        top_word_users(&pool, 543210, "обычное сообщение", 20).await?,
+        first
+    );
+    assert!(
+        top_word_users(&pool, 543210, "обычное несуществующее", 20)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        top_word_users(&pool, 543210, "сообщение лишнее", 20)
+            .await?
+            .is_empty()
+    );
     check_topword_templates_and_shared_counting(&pool).await?;
     check_full_history_template_boundaries(&pool).await?;
     Ok(())

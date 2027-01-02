@@ -6,6 +6,7 @@ use anyhow::{Context, ensure};
 
 pub(super) struct Needle {
     tokens: Vec<String>,
+    prefix: Vec<usize>,
     profile: PgLexicalProfile,
 }
 
@@ -20,8 +21,23 @@ impl Needle {
                     .all(|token| !token.is_empty() && token.chars().all(char::is_alphanumeric)),
             "topword staging requires a normalized command word"
         );
+        let tokens: Vec<String> = word.split(' ').map(|token| profile.lower(token)).collect();
+        // Prefix failure lengths for the same whole-token sequence. Prepare
+        // once per query; no allocation or backtracking per archived message.
+        let mut prefix = vec![0; tokens.len()];
+        for i in 1..tokens.len() {
+            let mut k = prefix[i - 1];
+            while k > 0 && tokens[i] != tokens[k] {
+                k = prefix[k - 1];
+            }
+            if tokens[i] == tokens[k] {
+                k += 1;
+            }
+            prefix[i] = k;
+        }
         Ok(Self {
-            tokens: word.split(' ').map(|token| profile.lower(token)).collect(),
+            tokens,
+            prefix,
             profile,
         })
     }
@@ -36,7 +52,9 @@ impl Needle {
 
     pub(super) fn occurrences(&self, source: &str) -> anyhow::Result<i64> {
         let source = self.profile.lower(source);
-        if !source.contains(self.tokens[0].as_str()) {
+        if !source.contains(self.tokens[0].as_str())
+            || (self.tokens.len() > 1 && !source.contains(self.tokens.last().unwrap().as_str()))
+        {
             return Ok(0);
         }
         let mut count = 0i64;
@@ -50,20 +68,25 @@ impl Needle {
     }
 
     fn count_span(&self, span: &str) -> anyhow::Result<i64> {
-        let words = words_in_span(span, self.profile).collect::<Vec<_>>();
-        // Sliding windows preserve overlapping phrase occurrences.
-        i64::try_from(
-            words
-                .windows(self.tokens.len())
-                .filter(|window| {
-                    window
-                        .iter()
-                        .zip(&self.tokens)
-                        .all(|(actual, expected)| *actual == expected.as_str())
-                })
-                .count(),
-        )
-        .context("topword occurrence overflow")
+        let mut matched = 0;
+        let mut count = 0i64;
+        for token in words_in_span(span, self.profile) {
+            while matched > 0 && token != self.tokens[matched] {
+                matched = self.prefix[matched - 1];
+            }
+            if token == self.tokens[matched] {
+                matched += 1;
+                if matched == self.tokens.len() {
+                    count = count
+                        .checked_add(1)
+                        .context("topword occurrence overflow")?;
+                    // Preserve overlapping occurrences. A new URL-separated
+                    // span always begins with a fresh matched state.
+                    matched = self.prefix[matched - 1];
+                }
+            }
+        }
+        Ok(count)
     }
 }
 
@@ -190,6 +213,52 @@ fn url_end(text: &str, at: usize, profile: PgLexicalProfile) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_phrase_counts_match_independent_sliding_windows() -> anyhow::Result<()> {
+        let profile = crate::features::lexical_profile::fixture_profile();
+        let alphabet = ["а", "б", "ёж"];
+        let sequence = |mut index: usize, len: usize| {
+            (0..len)
+                .map(|_| {
+                    let value = alphabet[index % alphabet.len()];
+                    index /= alphabet.len();
+                    value
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut cases = 0;
+        for len in 1..=4 {
+            for i in 0..alphabet.len().pow(len as u32) {
+                let query = sequence(i, len);
+                let needle = Needle::from_command_word(&query, profile)?;
+                for text_len in 0..=6 {
+                    for j in 0..alphabet.len().pow(text_len as u32) {
+                        let text = sequence(j, text_len);
+                        let tokens = words_in_span(&text, profile).collect::<Vec<_>>();
+                        let expected = tokens
+                            .windows(needle.tokens.len())
+                            .filter(|window| {
+                                window
+                                    .iter()
+                                    .zip(&needle.tokens)
+                                    .all(|(a, b)| *a == b.as_str())
+                            })
+                            .count() as i64;
+                        assert_eq!(
+                            needle.occurrences(&text)?,
+                            expected,
+                            "{query:?} in {text:?}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 131160);
+        Ok(())
+    }
 
     #[test]
     fn exact_russian_and_ascii_phrase_lexer_independent_cases() -> anyhow::Result<()> {

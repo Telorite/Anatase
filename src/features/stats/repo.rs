@@ -668,6 +668,7 @@ pub async fn top_word_users(
             where m.chat_id = $1 and {human_message_filter}
               and lower(coalesce(m.text, '')) !~ {word_search_command}
               and lower(coalesce(m.text, '')) like '%' || split_part(lower($3), ' ', 1) || '%'
+              {phrase_prefilter}
         ), matches_per_message as (
             select m.user_id, m.message_id, count(*)::bigint as occurrences
             from eligible_messages m
@@ -702,9 +703,21 @@ pub async fn top_word_users(
     // Keep the exact same fragment and token boundaries as the phrase path.
     // Rank before resolving metadata; profile and member rows are unique by
     // their keys, so this cannot change the selected authors.
+    let normalized_phrase = word.contains(' ')
+        && word
+            .split(' ')
+            .all(|token| !token.is_empty() && token.chars().all(char::is_alphanumeric));
     let word_matches = if !word.is_empty() && !word.contains(' ') {
         r#"cross join lateral regexp_split_to_table(segment, {word_token_split}) as haystack(token)
             where haystack.token = lower($3)"#
+    } else if normalized_phrase {
+        // Only positions with the first token can match. Preserve overlapping
+        // matches by checking the same complete token slice at every position.
+        r#"cross join lateral (
+                select regexp_split_to_array(segment, {word_token_split}) as tokens
+            ) as haystack
+            cross join lateral unnest(array_positions(haystack.tokens, n.tokens[1])) as positions(i)
+            where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens"#
     } else {
         r#"cross join lateral (
                 select regexp_split_to_array(segment, {word_token_split}) as tokens
@@ -712,8 +725,19 @@ pub async fn top_word_users(
             cross join lateral generate_subscripts(haystack.tokens, 1) as positions(i)
             where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens"#
     };
+    // If even the final literal is absent from the source, there can be no
+    // exact phrase. This only rejects impossible candidates; token, URL,
+    // message and chat boundaries are still checked by the existing matcher.
+    let phrase_prefilter = if normalized_phrase {
+        "and strpos(lower(coalesce(m.text,'')), (string_to_array(lower($3),' '))[cardinality(string_to_array(lower($3),' '))]) > 0"
+    } else {
+        ""
+    };
     let sql = with_human_message_filter(
-        &stats_word_sql(&sql.replace("{word_matches}", word_matches)),
+        &stats_word_sql(
+            &sql.replace("{word_matches}", word_matches)
+                .replace("{phrase_prefilter}", phrase_prefilter),
+        ),
         "$2",
     );
 
@@ -1566,6 +1590,92 @@ pub(super) fn clean_target_arg(target: &str) -> &str {
 mod tests {
     use super::statement_timeout_millis;
     use std::time::Duration;
+
+    /// Optional read-only timing on a dedicated, prepopulated local synthetic
+    /// fixture. The elapsed total is command parsing through card rendering,
+    /// not Telegram client/network delivery.
+    #[tokio::test]
+    #[ignore = "requires dedicated 350k-message loopback synthetic fixture"]
+    async fn pg_topword_phrase_parse_to_card_timing() -> anyhow::Result<()> {
+        use super::{TELEGRAM_SERVICE_USER_ID, TopWordUserRow, top_word_users};
+        use crate::features::stats::{render_html, service, strings::StatsStrings};
+        use crate::telegram::commands::Command;
+        use std::time::Instant;
+        use teloxide::utils::command::BotCommands;
+
+        let url = std::env::var("ANATASE_TEST_STATS_PG_URL")?;
+        let parsed = url::Url::parse(&url)?;
+        anyhow::ensure!(
+            parsed.scheme() == "postgres"
+                && parsed.host_str() == Some("127.0.0.1")
+                && parsed.path() == "/anatase_stats_probe"
+                && parsed.query().is_none()
+                && parsed.port().is_some(),
+            "dedicated loopback fixture required"
+        );
+        let pool = sqlx::PgPool::connect(&url).await?;
+        let identity: (String, i64) =
+            sqlx::query_as("SELECT current_database(), (SELECT count(*) FROM telegram_messages)")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(identity, ("anatase_stats_probe".into(), 350000));
+        let strings = StatsStrings::russian();
+        let baseline = include_str!("../../../tests/support/topword_phrase_pg_baseline.sql");
+
+        for command in [
+            "/topword обычное сообщение",
+            "/topword обычное несуществующее",
+            "/topword обычное поиска",
+            "/topword сообщение для проверки",
+            "/topword обычное сообщение",
+        ] {
+            let mut rows_by_variant = Vec::new();
+            for old in [true, false] {
+                let started = Instant::now();
+                let Command::TopWord(args) = Command::parse(command, "fixture")? else {
+                    panic!("wrong command")
+                };
+                let word = args
+                    .query
+                    .as_ref()
+                    .and_then(anatase_commands::WordQuery::phrase)
+                    .expect("exact phrase");
+                let sql_start = Instant::now();
+                let rows = if old {
+                    sqlx::query_as::<_, TopWordUserRow>(baseline)
+                        .bind(42_i64)
+                        .bind(TELEGRAM_SERVICE_USER_ID)
+                        .bind(word)
+                        .bind(20_i64)
+                        .fetch_all(&pool)
+                        .await?
+                } else {
+                    top_word_users(&pool, 42, word, 20).await?
+                };
+                let sql = sql_start.elapsed();
+                let count = rows.len();
+                let card =
+                    render_html::top_word(&service::top_word_report(rows.clone(), word), &strings);
+                eprintln!(
+                    "PHRASE_LATENCY old={old} rows={count} sql_ms={:.3} parse_card_ms={:.3} term={word:?}",
+                    sql.as_secs_f64() * 1000.0,
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                rows_by_variant.push((rows, card));
+            }
+            assert_eq!(rows_by_variant[0], rows_by_variant[1]);
+        }
+        let started = Instant::now();
+        let Command::TopWord(args) = Command::parse("/topword", "fixture")? else {
+            panic!("wrong command")
+        };
+        assert!(args.query.is_none() && args.hint == Some(anatase_commands::WordHint::Usage));
+        eprintln!(
+            "PHRASE_HELP no_sql=true parse_us={:.3}",
+            started.elapsed().as_secs_f64() * 1_000_000.0
+        );
+        Ok(())
+    }
 
     #[test]
     fn sub_millisecond_remainder_never_becomes_zero_timeout() {
