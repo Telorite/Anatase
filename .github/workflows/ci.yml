@@ -791,9 +791,41 @@ jobs:
             python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
           psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c 'DROP DATABASE avatar_schema_v2_fixture'
-          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+          # Docker's service port mapping reaches a bridge address inside the
+          # server, not its loopback interface. The actual reverse fixture
+          # deliberately requires both a loopback DSN and server identity.
+          # Reuse the pinned service image, but isolate this one fixture on a
+          # separate loopback-only host-network port.
+          reverse_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+          [[ "$reverse_port" =~ ^[0-9]+$ && "$reverse_port" != "$PGPORT" ]]
+          reverse_container="$(docker run --pull=never --rm --detach --network host \
+            --env POSTGRES_USER=postgres --env POSTGRES_HOST_AUTH_METHOD=trust \
+            pgvector/pgvector@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc \
+            -c listen_addresses=127.0.0.1 -c "port=$reverse_port")"
+          trap 'docker rm -f "$reverse_container" >/dev/null 2>&1 || true' EXIT
+          reverse_ready=false
+          for _ in {1..60}; do
+            if ! docker inspect --format '{{.State.Running}}' "$reverse_container" | grep -Fxq true; then
+              echo 'Dedicated avatar reverse fixture exited before readiness' >&2
+              exit 1
+            fi
+            # The initialization server is Unix-socket only. Query our own
+            # container socket to require the final server, not just any
+            # listener on the selected TCP port.
+            if docker exec "$reverse_container" psql -h /var/run/postgresql -p "$reverse_port" -U postgres -d postgres -v ON_ERROR_STOP=1 -At \
+              -c 'SHOW listen_addresses' 2>/dev/null | grep -Fxq 127.0.0.1; then
+              reverse_ready=true
+              break
+            fi
+            sleep 1
+          done
+          [[ "$reverse_ready" == true ]]
+          reverse_identity="$(PGCONNECT_TIMEOUT=5 psql -h 127.0.0.1 -p "$reverse_port" -U postgres -d postgres -v ON_ERROR_STOP=1 -At \
+            -c "SELECT COALESCE(inet_server_addr()='127.0.0.1'::inet,false),current_setting('server_version_num')")"
+          [[ "$reverse_identity" == 't|160014' ]]
+          psql -h 127.0.0.1 -p "$reverse_port" -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c 'CREATE DATABASE avatar_schema_v2_reverse_fixture TEMPLATE template0'
-          reverse_url="postgres://postgres@127.0.0.1:$PGPORT/avatar_schema_v2_reverse_fixture"
+          reverse_url="postgres://postgres@127.0.0.1:$reverse_port/avatar_schema_v2_reverse_fixture"
           ENV_FILE=/dev/null DATABASE_URL="$reverse_url" ANATASE_EXPECTED_DATABASE_NAME=avatar_schema_v2_reverse_fixture \
             "$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate"
           name=turso::avatar_claim_v2_tests::avatar_claim_v2_actual_pg_reverse_roundtrip
@@ -801,7 +833,7 @@ jobs:
             QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
             QUALITY_EXPECTED_NAMES="$name" \
             python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
-          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+          psql -h 127.0.0.1 -p "$reverse_port" -U postgres -d postgres -v ON_ERROR_STOP=1 \
             -c 'DROP DATABASE avatar_schema_v2_reverse_fixture'
 
       - name: Run both exact native79 reverse reconciliations on separate disposable databases
