@@ -1,4 +1,11 @@
 use super::*;
+use chrono::{DateTime, TimeDelta, Utc};
+
+pub(super) fn profile_channel_stale(refreshed: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    // Absolute 30-day observation horizon, as the previous Rust check.
+    now.checked_sub_signed(TimeDelta::days(30))
+        .is_none_or(|cutoff| refreshed.is_none_or(|at| at < cutoff))
+}
 
 pub(super) struct LoadedAnalysisSnapshot {
     pub(super) features: NewUserFeatures,
@@ -193,7 +200,7 @@ impl SnapshotLoader {
         -- Stale member snapshots (bot missed leave/demote events) must not
         -- masquerade as current membership/admin state in risk scoring.
         left join telegram_chat_member_snapshots s on s.chat_id = cu.chat_id and s.telegram_user_id = cu.telegram_user_id
-          and s.observed_at >= now() - interval '30 days'
+          and s.observed_at >= now() - interval '720 hours'
         left join msg_stats ms on true
         left join first_msg fm on true
         left join telegram_messages reply_parent
@@ -302,15 +309,10 @@ impl SnapshotLoader {
             // Personal-channel data refreshed long ago (or never) is not
             // evidence about the current channel: consumers do not gate
             // on refreshed_at themselves.
-            let personal_channel_stale = row
-                .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(
-                    "personal_channel_refreshed_at",
-                )
-                .ok()
-                .flatten()
-                .is_none_or(|refreshed| {
-                    refreshed < chrono::Utc::now() - chrono::Duration::days(30)
-                });
+            let personal_channel_stale = profile_channel_stale(
+                row.try_get("personal_channel_refreshed_at").ok().flatten(),
+                row.get("snapshot_now"),
+            );
 
             let features = NewUserFeatures {
                 chat_id: row.get("chat_id"),
@@ -568,5 +570,28 @@ mod authored_content_snapshot_tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod profile_freshness_contract {
+    use super::*;
+    #[test]
+    fn channel_freshness_absolute_window_and_equality() {
+        let now = DateTime::parse_from_rfc3339("2027-03-29T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let boundary = now - TimeDelta::days(30);
+        assert!(profile_channel_stale(None, now));
+        assert!(profile_channel_stale(
+            Some(boundary - TimeDelta::microseconds(1)),
+            now
+        ));
+        assert!(!profile_channel_stale(Some(boundary), now));
+        assert!(!profile_channel_stale(
+            Some(boundary + TimeDelta::microseconds(1)),
+            now
+        ));
+        assert!(!profile_channel_stale(Some(now + TimeDelta::hours(1)), now));
     }
 }

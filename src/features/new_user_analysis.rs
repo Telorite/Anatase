@@ -36,6 +36,8 @@ pub(crate) mod audit_activity_native;
 mod audit_fingerprint;
 mod audit_materializer;
 mod audit_planner;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod audit_profile_native;
 mod audit_snapshot;
 pub(crate) mod profile_context;
 #[cfg(feature = "turso-ops")]
