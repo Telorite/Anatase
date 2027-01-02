@@ -31,6 +31,45 @@ pub(crate) struct NativeAuditQueue {
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
+/// Durable observations used by the audit planner. Read-only history is not
+/// a moderation decision or permission to schedule/apply one.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NativeAuditHistory {
+    pub previous_trigger: Option<(String, NewUserAuditStatus, bool)>,
+    pub previous_link_message_id: Option<i32>,
+    pub first_message_materialized: bool,
+}
+
+// The application writes nullable strings for both fields. Refuse an
+// unexpected stored type rather than treating it as absent evidence.
+fn nullable_json_text(row: &turso::Row, kind: usize, value: usize) -> Result<Option<String>> {
+    match row.get::<Option<String>>(kind)?.as_deref() {
+        None | Some("null") => Ok(None),
+        Some("text") => Ok(Some(row.get::<String>(value)?)),
+        _ => anyhow::bail!("invalid native audit history text"),
+    }
+}
+
+fn history_link_id(row: &turso::Row, kind: usize, value: usize) -> Result<Option<i32>> {
+    match row.get::<Option<String>>(kind)?.as_deref() {
+        None | Some("null") => Ok(None),
+        Some("integer") => Ok(Some(i32::try_from(row.get::<i64>(value)?)?)),
+        Some("text") => {
+            let text = row.get::<String>(value)?;
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(
+                    text.trim()
+                        .parse::<i32>()
+                        .context("invalid audit link ID")?,
+                ))
+            }
+        }
+        _ => anyhow::bail!("invalid native audit history link ID"),
+    }
+}
+
 fn plus(now: DateTime<Utc>, seconds: i64) -> Result<String> {
     let delay = TimeDelta::try_seconds(seconds).context("audit delay overflow")?;
     canonical_pg_timestamp(
@@ -148,6 +187,82 @@ impl NativeAuditQueue {
             );
         }
         Ok(())
+    }
+
+    /// Read all three prior-history observations in one scoped snapshot.
+    /// PostgreSQL computes these with three separate queries. The latest link
+    /// and trigger must refer to the same fingerprint-bearing row; JSON null
+    /// in an assessment is a distinct value from a missing key or SQL NULL.
+    pub(crate) async fn history(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+        first_message_preview: Option<&str>,
+    ) -> Result<NativeAuditHistory> {
+        ensure!(
+            self.chats.contains(&chat_id) && user_id > 0,
+            "native audit history scope mismatch"
+        );
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        self.require_layout(&tx).await?;
+        let mut rows = tx
+            .query(
+                "SELECT id,updated_at,status,materialization_status,
+                    json_type(input_json,'$.audit_trigger_fingerprint'),
+                    json_extract(input_json,'$.audit_trigger_fingerprint'),
+                    json_type(input_json,'$.latest_link_message_id'),
+                    json_extract(input_json,'$.latest_link_message_id'),
+                    json_type(input_json,'$.text.first_message_preview'),
+                    json_extract(input_json,'$.text.first_message_preview'),
+                    assessment_json IS NOT NULL,
+                    json_type(assessment_json,'$.first_message_assessment')
+             FROM new_user_audit_jobs WHERE chat_id=?1 AND telegram_user_id=?2
+             ORDER BY updated_at DESC,id DESC",
+                (chat_id, user_id),
+            )
+            .await?;
+        let mut result = NativeAuditHistory::default();
+        let mut latest = None;
+        while let Some(row) = rows.next().await? {
+            let status = NewUserAuditStatus::try_from(row.get::<String>(2)?.as_str())?;
+            let material = MaterializationStatus::try_from(row.get::<String>(3)?.as_str())?;
+            if status == NewUserAuditStatus::Succeeded
+                && material == MaterializationStatus::Succeeded
+                && nullable_json_text(&row, 8, 9)?.as_deref() == first_message_preview
+            {
+                let kind = row.get::<Option<String>>(11)?;
+                let covered = match first_message_preview {
+                    None => kind.as_deref() == Some("null"),
+                    Some(_) => kind.is_some() && kind.as_deref() != Some("null"),
+                };
+                result.first_message_materialized |= covered;
+            }
+            if let Some(fingerprint) = nullable_json_text(&row, 4, 5)? {
+                let updated = parse_canonical_timestamp(&row.get::<String>(1)?)
+                    .context("invalid audit history timestamp")?;
+                let id = row.get::<i64>(0)?;
+                ensure!(id > 0, "invalid audit history ID");
+                let key = (updated, id);
+                if let Some(previous) = latest {
+                    ensure!(key < previous, "audit history ordering drift");
+                } else {
+                    let has_assessment = match row.get::<i64>(10)? {
+                        0 => false,
+                        1 => true,
+                        _ => anyhow::bail!("invalid audit assessment presence"),
+                    };
+                    latest = Some(key);
+                    result.previous_trigger = Some((fingerprint, status, has_assessment));
+                    result.previous_link_message_id = history_link_id(&row, 6, 7)?;
+                }
+            }
+        }
+        drop(rows);
+        tx.commit().await?;
+        Ok(result)
     }
 
     /// The two phases share the exact source ordering: generation first,

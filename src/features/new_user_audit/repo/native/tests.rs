@@ -549,3 +549,218 @@ async fn native_audit_queue_actual_pg_differential() {
         );
     }
 }
+
+struct HistoryFixture {
+    id: i64,
+    chat: i64,
+    user: i64,
+    status: &'static str,
+    material: &'static str,
+    updated: DateTime<Utc>,
+    input: Value,
+    assessment: Option<Value>,
+}
+
+fn history_fixtures(chat: i64) -> Vec<HistoryFixture> {
+    let epoch = DateTime::parse_from_rfc3339("2027-01-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    // Distinct snapshots intentionally include SQL NULL, JSON-null root,
+    // missing assessment key, explicit null, and an actual assessment.
+    [
+        (1, chat, 1, "succeeded", "succeeded", 0, json!({"audit_trigger_fingerprint":"old","latest_link_message_id":1,"text":{"first_message_preview":"alpha"}}), Some(json!({"first_message_assessment":{"confidence":1}}))),
+        (2, chat, 1, "succeeded", "succeeded", 1, json!({"text":{"first_message_preview":"beta"}}), Some(json!({}))),
+        (3, chat, 1, "succeeded", "succeeded", 2, json!({"text":{"first_message_preview":null}}), Some(json!({"first_message_assessment":null}))),
+        (4, chat, 1, "pending", "pending", 3, json!({"audit_trigger_fingerprint":"tie-a","latest_link_message_id":42}), None),
+        (5, chat, 1, "succeeded", "pending", 3, json!({"audit_trigger_fingerprint":"tie-b","latest_link_message_id":""}), Some(Value::Null)),
+        (6, chat, 1, "succeeded", "pending", 4, json!({"audit_trigger_fingerprint":null,"latest_link_message_id":999}), None),
+        (7, chat, 2, "succeeded", "succeeded", 1, json!({}), Some(json!({}))),
+        (8, chat, 2, "succeeded", "succeeded", 2, json!({"text":{"first_message_preview":null}}), None),
+        (9, chat, 2, "succeeded", "succeeded", 3, json!({"text":{"first_message_preview":null}}), Some(Value::Null)),
+        (10, chat, 3, "succeeded", "pending", 1, json!({"text":{"first_message_preview":"alpha"}}), Some(json!({"first_message_assessment":{}}))),
+        (11, chat, 3, "succeeded", "succeeded", 2, json!({"text":{"first_message_preview":"alpha"}}), Some(json!({"first_message_assessment":null}))),
+        (12, chat - 1, 1, "succeeded", "succeeded", 5, json!({"audit_trigger_fingerprint":"foreign","latest_link_message_id":999,"text":{"first_message_preview":"foreign"}}), Some(json!({"first_message_assessment":{}}))),
+        (13, chat, 4, "failed", "pending", 1, json!({"audit_trigger_fingerprint":"latest-id","latest_link_message_id":" +17 "}), None),
+        (14, chat, 5, "pending", "pending", 1, json!({"audit_trigger_fingerprint":"numeric","latest_link_message_id":123}), None),
+        (15, chat, 6, "succeeded", "succeeded", 1, json!({"audit_trigger_fingerprint":"null","latest_link_message_id":null,"text":{"first_message_preview":""}}), Some(json!({"first_message_assessment":{}}))),
+    ].into_iter().map(|(id,chat,user,status,material,micros,input,assessment)| HistoryFixture {
+        id,chat,user,status,material,updated:epoch+TimeDelta::microseconds(micros),input,assessment,
+    }).collect()
+}
+
+async fn insert_history_native(conn: &Connection, fixture: &HistoryFixture) {
+    let at = canonical_pg_timestamp(fixture.updated).unwrap();
+    let hash = format!("fixture-{}", fixture.id);
+    let input = fixture.input.to_string();
+    let assessment = fixture.assessment.as_ref().map(Value::to_string);
+    conn.execute(
+        "INSERT INTO new_user_audit_jobs(id,chat_id,telegram_user_id,snapshot_hash,prompt_version,input_json,status,materialization_status,assessment_json,next_attempt_at,materialization_next_attempt_at,created_at,updated_at) VALUES(?1,?2,?3,?4,'fixture',?5,?6,?7,?8,?9,?9,?9,?9)",
+        (fixture.id, fixture.chat, fixture.user,hash.as_str(), input.as_str(),fixture.status,fixture.material,assessment.as_deref(), at.as_str())
+    ).await.unwrap();
+}
+
+async fn insert_history_pg(pool: &PgPool, fixture: &HistoryFixture) {
+    sqlx::query("INSERT INTO new_user_audit_jobs(id,chat_id,telegram_user_id,snapshot_hash,prompt_version,input_json,status,materialization_status,assessment_json,next_attempt_at,materialization_next_attempt_at,created_at,updated_at) VALUES($1,$2,$3,$4,'fixture',$5,$6,$7,$8,$9,$9,$9,$9)")
+        .bind(fixture.id)
+        .bind(fixture.chat)
+        .bind(fixture.user)
+        .bind(format!("fixture-{}",fixture.id))
+        .bind(&fixture.input)
+        .bind(fixture.status)
+        .bind(fixture.material)
+        .bind(&fixture.assessment)
+        .bind(fixture.updated)
+        .execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn native_audit_history_preserves_scope_order_and_json_null() {
+    let (_temp, db) = db_fixture().await;
+    let cfg = config();
+    let chat = cfg.discussion_chat_id;
+    let conn = db.connect().unwrap();
+    // Insert out of order so ordering cannot be inferred from insertion.
+    for fixture in history_fixtures(chat).iter().rev() {
+        insert_history_native(&conn, fixture).await;
+    }
+    let queue = NativeAuditQueue::from_database(db.clone(), &cfg, 15)
+        .await
+        .unwrap();
+    let expected = (String::from("tie-b"), NewUserAuditStatus::Succeeded, true);
+    for (preview, covered) in [
+        (Some("alpha"), true),
+        (Some("beta"), false),
+        (None, true),
+        (Some("foreign"), false),
+    ] {
+        assert_eq!(
+            queue.history(chat, 1, preview).await.unwrap(),
+            NativeAuditHistory {
+                previous_trigger: Some(expected.clone()),
+                previous_link_message_id: None,
+                first_message_materialized: covered,
+            }
+        );
+    }
+    assert_eq!(
+        queue.history(chat, 2, None).await.unwrap(),
+        NativeAuditHistory::default()
+    );
+    assert_eq!(
+        queue.history(chat, 3, Some("alpha")).await.unwrap(),
+        NativeAuditHistory::default()
+    );
+    let last = queue.history(chat, 4, None).await.unwrap();
+    assert_eq!(last.previous_link_message_id, Some(17));
+    assert_eq!(
+        last.previous_trigger,
+        Some(("latest-id".into(), NewUserAuditStatus::Failed, false))
+    );
+    assert_eq!(
+        queue
+            .history(chat, 5, None)
+            .await
+            .unwrap()
+            .previous_link_message_id,
+        Some(123)
+    );
+    assert!(
+        queue
+            .history(chat, 6, Some(""))
+            .await
+            .unwrap()
+            .first_message_materialized
+    );
+    assert!(
+        !queue
+            .history(chat, 6, None)
+            .await
+            .unwrap()
+            .first_message_materialized
+    );
+    assert_eq!(
+        queue.history(chat, 999, None).await.unwrap(),
+        NativeAuditHistory::default()
+    );
+    assert!(queue.history(chat - 1, 1, None).await.is_err());
+    assert!(queue.history(chat, 0, None).await.is_err());
+
+    // Invalid persisted fields must not turn into zero/absent evidence.
+    conn.execute(
+        "UPDATE new_user_audit_jobs SET input_json=?1 WHERE id=13",
+        (r#"{"audit_trigger_fingerprint":"latest-id","latest_link_message_id":"99999999999"}"#,),
+    )
+    .await
+    .unwrap();
+    assert!(queue.history(chat, 4, None).await.is_err());
+    conn.execute(
+        "UPDATE new_user_audit_jobs SET updated_at='invalid' WHERE id=4",
+        (),
+    )
+    .await
+    .unwrap();
+    assert!(queue.history(chat, 1, None).await.is_err());
+    conn.execute(
+        "UPDATE new_user_audit_jobs SET input_json=?1 WHERE id=14",
+        (r#"{"audit_trigger_fingerprint":true}"#,),
+    )
+    .await
+    .unwrap();
+    assert!(queue.history(chat, 5, None).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG16 archive_mock_fixture"]
+async fn native_audit_history_actual_pg_differential() {
+    let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = dsn.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&dsn).await.unwrap();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version / 10000, 16);
+    crate::db::migrate(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM new_user_audit_jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let (_temp, db) = db_fixture().await;
+    let conn = db.connect().unwrap();
+    let cfg = config();
+    let chat = cfg.discussion_chat_id;
+    for fixture in history_fixtures(chat).iter().rev() {
+        insert_history_native(&conn, fixture).await;
+        insert_history_pg(&pool, fixture).await;
+    }
+    let queue = NativeAuditQueue::from_database(db, &cfg, 15).await.unwrap();
+    for user in [1, 2, 3, 4, 5, 6, 999] {
+        for preview in [None, Some(""), Some("alpha"), Some("beta"), Some("foreign")] {
+            assert_eq!(
+                queue.history(chat, user, preview).await.unwrap(),
+                NativeAuditHistory {
+                    previous_trigger: latest_audit_trigger_fingerprint(&pool, chat, user)
+                        .await
+                        .unwrap(),
+                    previous_link_message_id: latest_audit_link_message_id(&pool, chat, user)
+                        .await
+                        .unwrap(),
+                    first_message_materialized: has_materialized_audit_for_first_message(
+                        &pool, chat, user, preview
+                    )
+                    .await
+                    .unwrap(),
+                },
+                "user {user} preview {preview:?}"
+            );
+        }
+    }
+}
