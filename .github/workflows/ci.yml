@@ -56,6 +56,12 @@ jobs:
           python3 tests/require_ci_checks.py
           python3 tests/reviewed_spam_training.py
           python3 tests/test_cargo_test_checked.py
+          python3 scripts/test-turso-cutover-receipt.py -v
+          python3 scripts/test-turso-cutover-receipt.py -v \
+            ReceiptTests.test_every_required_field_missing_refused \
+            ReceiptTests.test_all_gate_types_distinguish_synthetic_from_actual \
+            ReceiptTests.test_cli_malformed_and_incomplete_receipts_fail_closed \
+            ReceiptTests.test_historical_v1_cannot_certify_native79
 
       - name: Prepare PostgreSQL integration databases and read-only role
         env:
@@ -72,6 +78,29 @@ jobs:
 
       - name: Run tests
         run: python3 scripts/run_cargo_test_checked.py cargo test --workspace --all-targets --locked
+
+      - name: Require exact process stop regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in stop_during_dispatch_setup_never_begins_polling stop_during_webhook_setup_never_begins_polling already_requested_stop_does_not_poll_dispatch stop_after_polling_drains_the_accepted_handler live_process_signals_stop_pending_dispatch_setup; do
+            test_name="app::shutdown::tests::$name"
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$test_name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --lib "$test_name" -- --exact
+          done
+
+      - name: Require exact template parser and matcher regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in tests::word_class_ast_suggestions_keep_nonempty_semantics tests::word_template_limits_use_normalized_character_count; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:anatase_commands QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-commands --lib "$name" -- --exact
+          done
+          for name in class_ast_hints_preserve_nonempty_matches_and_do_not_search parser_and_direct_template_matcher_share_limits short_regex_marker_matches_long_form_through_telegram_parser; do
+            QUALITY_EXPECTED_TARGET=tests/topword_parser_regressions.rs:topword_parser_regressions QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --workspace --locked --test topword_parser_regressions "$name" -- --exact
+          done
 
       - name: Verify RC1 to RC2 stored-message rollback compatibility
         run: cargo test --manifest-path testing/rc1-compat/Cargo.toml --locked
@@ -181,6 +210,14 @@ jobs:
       - name: Check Ask with public MCP without auto-comment
         run: cargo check --locked --no-default-features --features ask,public-mcp
 
+      - name: Check Ask without public MCP transports
+        run: |
+          cargo check --locked --no-default-features --features ask --lib
+          cargo check --locked --no-default-features --features ask,turso-ops --lib
+
+      - name: Check moderation without manual command feature
+        run: cargo check --locked --no-default-features --features moderation --lib
+
       - name: Check opt-in flood shadow build
         run: cargo check --no-default-features --features flood --all-targets --locked
 
@@ -251,7 +288,9 @@ jobs:
         run: |
           psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
             -c 'CREATE DATABASE anatase_stats_probe'
-          python3 scripts/run_cargo_test_checked.py cargo test --locked --test stats_rankings_postgres -- --ignored --test-threads=1
+          name=pg_words_and_rolling_rankings_follow_archive_boundaries
+          QUALITY_EXPECTED_TARGET=tests/stats_rankings_postgres.rs:stats_rankings_postgres QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --test stats_rankings_postgres "$name" -- --ignored --exact --test-threads=1
 
       - name: Run URL evidence PostgreSQL integration test
         env:
@@ -378,12 +417,587 @@ jobs:
           E2E_PSQL=psql \
           python3 scripts/e2e_mock_gate.py
 
+  rules-opt-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
+        env:
+          POSTGRES_DB: anatase_rules_synthetic
+          POSTGRES_USER: postgres
+          # Disposable service only; the Rust test requires a local trust URL.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d anatase_rules_synthetic"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # Explicit immutable pre-V2 fixture migrator.
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Verify the pinned DJS guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          guest_dir="$(mktemp -d "$RUNNER_TEMP/anatase-djs.XXXXXX")"
+          npm pack --ignore-scripts --json --pack-destination "$guest_dir" @earendil-works/djs@0.3.1 > "$guest_dir/pack.json"
+          python3 - "$guest_dir" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+          import tarfile
+
+          root = pathlib.Path(sys.argv[1])
+          metadata = json.loads((root / "pack.json").read_text())
+          # npm 12 returns an object keyed by package name; older npm returns a list.
+          if isinstance(metadata, dict) and set(metadata) == {"@earendil-works/djs"}:
+              package = metadata["@earendil-works/djs"]
+          elif isinstance(metadata, list) and len(metadata) == 1:
+              package = metadata[0]
+          else:
+              raise SystemExit("unexpected DJS package metadata")
+          if package.get("name") != "@earendil-works/djs" or package.get("version") != "0.3.1":
+              raise SystemExit("unexpected DJS package identity")
+          filename = package["filename"]
+          if pathlib.Path(filename).name != filename:
+              raise SystemExit("unexpected DJS package filename")
+          with tarfile.open(root / filename, "r:gz") as archive:
+              member, = [
+                  member for member in archive.getmembers()
+                  if member.isfile() and pathlib.PurePosixPath(member.name).name == "djs.wasm"
+              ]
+              if member.size != 1_168_286:
+                  raise SystemExit("unexpected DJS guest size")
+              guest = archive.extractfile(member).read(1_168_287)
+          if len(guest) != 1_168_286 or hashlib.sha256(guest).hexdigest() != (
+              "92f779fe54042d253f8557600ce5838038f39b426c0c99a30fbd0b1e9960664e"
+          ):
+              raise SystemExit("unexpected DJS guest contents")
+          (root / "djs.wasm").write_bytes(guest)
+          PY
+          printf 'ANATASE_DJS_WASM=%s/djs.wasm\n' "$guest_dir" >> "$GITHUB_ENV"
+
+      - name: Check independent opt-in feature builds
+        run: |
+          cargo check --locked --no-default-features --features rules --lib --bin rulesctl
+          cargo check --locked --no-default-features --features rules-djs --lib --bin rulesctl
+          cargo check --locked --no-default-features --features rules-turso --lib --bin rulesctl
+          cargo check --locked --no-default-features --features moderation,turso-ops --lib
+
+      - name: Materialize exact generated native79 rules fixture
+        id: native79_fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.test_prepare_native79_fixture
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/anatase-native79.XXXXXX")"
+          python3 scripts/prepare_native79_fixture.py rules "$fixture_dir"
+          printf 'ANATASE_TEST_NATIVE79_FIXTURE_DIR=%s\n' "$fixture_dir" >> "$GITHUB_ENV"
+          reverse_root="$(mktemp -d "$RUNNER_TEMP/anatase-native79-reverse.XXXXXX")"
+          reverse_dir="$reverse_root/native79-reverse-fixture"
+          python3 scripts/prepare_native79_fixture.py reverse "$reverse_dir"
+          printf 'ANATASE_SYNTHETIC_REVERSE79_DIR=%s\n' "$reverse_dir" >> "$GITHUB_ENV"
+          delete_root="$(mktemp -d "$RUNNER_TEMP/anatase-native79-delete.XXXXXX")"
+          delete_dir="$delete_root/native79-reverse-fixture"
+          python3 scripts/prepare_native79_fixture.py reverse-deletes "$delete_dir"
+          printf 'ANATASE_SYNTHETIC_REVERSE79_DELETE_DIR=%s\n' "$delete_dir" >> "$GITHUB_ENV"
+          dense_dir="$(mktemp -d "$RUNNER_TEMP/anatase-native79-runtime-dense.XXXXXX")"
+          python3 scripts/prepare_native79_fixture.py dense-runtime "$dense_dir"
+          printf 'ANATASE_TEST_NATIVE79_DENSE_RUNTIME_DIR=%s\n' "$dense_dir" >> "$GITHUB_ENV"
+
+      - name: Execute every opt-in rules test, including isolated database and VM tests
+        env:
+          RULES_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/anatase_rules_synthetic
+        shell: bash
+        run: |
+          set -euo pipefail
+          inventory="$RUNNER_TEMP/anatase-rules-test-list.txt"
+          cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib features::rules:: -- --list --include-ignored > "$inventory"
+          expected_names="$(python3 - "$inventory" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+          names = [
+              match.group(1) for line in lines
+              if (match := re.fullmatch(r"(features::rules::\S+): test", line))
+          ]
+          required = {
+              "features::rules::tests::sqlite_transactions",
+              "features::rules::tests::pg_transactions",
+              "features::rules::tests::turso_transactions_and_reopen",
+              "features::rules::tests::review_vm_capacity_redelivery",
+              "features::rules::tests::review_flow_stop_conflict_retries_same_revision_before_tail",
+              "features::rules::tests::atomic_reload_recovery_redelivery_and_rollback",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_drains_active_and_buffered_events",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_with_idle_queue_and_live_sender",
+              "features::rules::ingress::scope_worker_tests::graceful_shutdown_stalled_head_remains_supervisor_bounded",
+              "features::rules::tests::scripts::three_pairs_match_plans_state_and_transport",
+              "features::rules::tests::scripts::wire_replay_keeps_pinned_djs_revision_after_turso_reopen",
+              "features::rules::tests::legacy_turso_inbox_retains_unfinished_rules",
+              "features::rules::tests::legacy_turso_inbox_partial_rules_schema_refuses_prune",
+              "features::rules::tests::imported_native79_rules_storage_lifecycle_preserves_source_clocks",
+              "features::rules::tests::imported_native79_rules_reaction_and_flood_deletions",
+              "features::rules::tests::imported_native79_generic_inbox_refuses_before_mutation",
+              "features::rules::tests::synthetic_future_receipt_immutable_guard_preserves_lifecycle",
+              "features::rules::tests::scripts::imported_native79_atomic_receipt_pin_and_rule_recovery",
+              "features::rules::tests::sqlite_complete_and_legacy_clock_contract",
+              "features::rules::tests::turso_complete_and_legacy_clock_contract",
+              "features::rules::store_turso::embedded_connection_tests::clocked_reward_reference_is_enforced_on_each_connection",
+              "features::rules::store_turso::embedded_connection_tests::supplied_connection_rule_reads_share_uncommitted_state_and_rollback",
+              "features::rules::store_turso::embedded_connection_tests::supplied_connection_rule_reads_match_standalone_after_caller_commit",
+              "features::rules::store_turso::embedded_connection_tests::supplied_connection_rule_reads_reject_malformed_legacy_json",
+              "features::rules::tests::imported_native79_receipt_reader_storage_error_branches",
+          }
+          if len(names) != len(set(names)) or not required.issubset(names):
+              raise SystemExit(f"missing or duplicate rules inventory: {sorted(required - set(names))}")
+          summary = [
+              (int(match.group(1)), int(match.group(2))) for line in lines
+              if (match := re.fullmatch(r"(\d+) tests?, (\d+) benchmarks?", line))
+          ]
+          if summary != [(len(names), 0)]:
+              raise SystemExit(f"unexpected rules inventory summary: {summary}")
+          print(" ".join(sorted(names)))
+          PY
+          )"
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide \
+          QUALITY_EXPECTED_NAMES="$expected_names" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib features::rules:: -- --include-ignored --test-threads=1
+
+      - name: Exercise the exact generated canonical reaction ranking
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=db::telegram::archive_row::embedded::tests::reaction_archive::ordered_native_fixture_rank_pair_generated_reference
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+
+      - name: Exercise native archive, membership, polls, reactions and worker recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix=db::telegram::archive_row::embedded::tests
+          for suffix in \
+            archive_row_native_reopen_sequence_floors_and_history \
+            archive_row_preserves_imported_id_and_rolls_back_history_failure \
+            archive_row_identity_activity_and_intents_are_insert_only_and_restart_safe \
+            archive_row_identity_activity_overflow_rolls_back_coupled_writes \
+            archive_row_preserves_enriched_identity_and_references \
+            membership_archive::membership_archive_native_history_snapshot_and_reopen \
+            membership_archive::membership_archive_imported_invalid_time_rolls_back_coupled_event \
+            poll_archive::archive_poll_actual_parent_replay_edits_and_maintenance_survive_reopen \
+            poll_archive::archive_poll_parent_failure_rolls_back_replay_and_inbox_consumption \
+            poll_archive::archive_poll_confirmed_own_bot_acknowledgment_replays_and_keeps_delivery_metadata \
+            reaction_archive::reaction_archive_native_restart_dedup_profiles_and_stale_snapshot \
+            reaction_archive::ordered_native_fixture_import_current_state_and_personal_deltas \
+            gemma_worker_lifecycle::native_gemma2_legacy_ready_zero_clock_first_claim_reopen \
+            derived_worker_lifecycle::native_shadow_queue_scope_order_failure_reclaim_rollback_and_reopen; do
+            name="$prefix::$suffix"
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+
+      - name: Exercise native comment delivery, history retries and reaction reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in \
+            features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_loopback_runtime \
+            features::first_comment::pipeline::runtime_tests::native::native_derived_actual_first_comment_photo_ingress_and_worker_loopback \
+            features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_research_storage_worker \
+            features::first_comment::pipeline::runtime_tests::native::native_prepared_research_context_scoped_attempt \
+            features::sticker_embeddings::native::tests::native_sticker_runs_shared_periodic_worker \
+            app::worker_plan::tests::disabled_optional_lanes_do_not_require_worker_stores \
+            app::worker_plan::tests::ordinary_plan_stable_order_and_feature_gates \
+            features::qr_url::tests::qr_common_lifecycle_preserves_terminal_and_failure_contract \
+            features::stats::turso::offline_stats::offline_input_guards_refuse_nonlocal_or_unpinned_artifacts \
+            features::stats::turso::tests::native_topword_batched_metadata_matches_reference_and_validates_losers \
+            db::telegram::linked_refresh_native::linked_refresh_shared_native_worker_scope_and_responses \
+            db::telegram::archive_row::embedded::tests::native_profile_freshness_scoped_matrix \
+            db::telegram::archive_row::embedded::tests::native_shadow_context_kinds_matrix \
+            db::telegram::archive_row::embedded::tests::membership_archive::ordinary_native_startup_membership_uses_shared_loop \
+            db::telegram::archive_row::embedded::tests::gemma_worker_lifecycle::ordinary_native_document_worker_uses_common_loop \
+            db::telegram::archive_row::embedded::tests::gemma_worker_lifecycle::ordinary_native_semantic_shadow_reads_ready_scoped_vectors \
+            features::user_profiles::service::tests::ordinary_profile_fetch_requires_matching_private_identity \
+            features::jobs::worker::tests::terminal_signal_prevents_all_periodic_workers_starting \
+            features::user_profiles::enrichment::tests::terminal_profile_queue_closes_intake_before_draining \
+            features::url_relations::tests::qr_batch_classification_native_exact_order_and_freshness \
+            features::sticker_embeddings::native::tests::native_sticker_processed_then_idle_and_bounded_shutdown \
+            features::spammer_avatar_embeddings::native::tests::native_avatar_queue_scope_reclaim_and_shared_processor \
+            features::spammer_avatar_embeddings::native::tests::native_avatar_selected_worker_backfills_processes_and_drains \
+            features::memory::service::tests::history_query_preparation_preserves_backend_outcomes \
+            db::telegram::archive_row::embedded::tests::native_exact_shadow_literal_candidates \
+            features::sticker_embeddings::tests::sticker_worker_honors_error_idle_and_shutdown \
+            features::first_comment::pipeline::runtime_tests::native::native_actual_first_comment_uncertain_sending_recovery_without_replay \
+            features::memory::service::native_history::tests::native_rag_history_worker_keeps_empty_profile_and_preserves_summary_retry \
+            features::stats::turso::tests::native_activity_sparse_reaction_sum_matches_old_and_falls_back \
+            features::stats::turso::tests::native_reaction_rank_pair_preserves_legacy_source \
+            telegram::command_handler::tests::bound_ask_route_precedes_native_stats_without_admitting_a_stage \
+            features::search_turso::projection::offline_projection_audit::tests::exact_offline_norm_diagnostic_matches_oracle_for_extreme_norm \
+            features::search_turso::projection::semantic_numeric_audit::finite_small_norm_cosine_must_not_escape_mathematical_range; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+
+      - name: Compare native workers and Ask storage against fresh PostgreSQL fixtures
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Dedicated CI postgres service. Each existing test requires a fresh
+          # named synthetic database; no source or deployment database is used.
+          admin=(psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1)
+          prefix=db::telegram::archive_row::embedded::tests
+          run_case() {
+            local database=$1 key=$2 name=$3
+            case "$database" in
+              archive_mock_fixture|ask_memory_fixture|ask_gateway_fixture|ask_notes_fixture|ask_audit_fixture|poll_contract|synthetic_comment_links|history_worker_loopback_fixture) ;;
+              *) return 2 ;;
+            esac
+            "${admin[@]}" -c "DROP DATABASE IF EXISTS $database WITH (FORCE)"
+            "${admin[@]}" -c "CREATE DATABASE $database TEMPLATE template0"
+            env "$key=postgres://postgres@127.0.0.1:$PGPORT/$database" \
+              QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+          }
+          for suffix in \
+            derived_archive::native_qr_gemma2_archive_revision_actual_pg_differential \
+            derived_worker_lifecycle::native_qr_worker_actual_pg_lifecycle_differential \
+            derived_worker_lifecycle::native_qr_common_scan_and_media_freshness_actual_pg_differential \
+            derived_worker_lifecycle::native_shadow_queue_actual_pg_failure_lifecycle_differential \
+            derived_worker_lifecycle::staged_latest_shadow_link_source_pg_differential \
+            derived_worker_lifecycle::ordinary_audit_authored_activity_actual_pg_differential \
+            derived_worker_lifecycle::staged_native_shadow_relationship_source_pg_differential \
+            derived_worker_lifecycle::staged_native_shadow_promotional_source_pg_differential \
+            derived_worker_lifecycle::staged_native_shadow_atomic_observation_owner_pg_differential \
+            derived_worker_lifecycle::staged_native_shadow_mutable_observation_owner_pg_differential \
+            gemma_worker_lifecycle::native_gemma2_generation_worker_actual_pg_lifecycle_differential \
+            gemma_worker_lifecycle::ordinary_document_worker_actual_pg_native_differential \
+            gemma_worker_lifecycle::native_gemma2_qr_shadow_one_owner_actual_pg_differential; do
+            run_case archive_mock_fixture TEST_DATABASE_URL "$prefix::$suffix"
+          done
+          run_case archive_mock_fixture TEST_DATABASE_URL features::sticker_embeddings::native::tests::native_sticker_worker_actual_pg_lifecycle_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::spam_reputation::native_snapshot_tests::native_reputation_shared_worker_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::decision_audit::repo::embedded::tests::native_decision_shadow_worker_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::new_user_audit::repo::native::baseline::tests::native_ordinary_baseline_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::new_user_audit::repo::native::review_sync::tests::native_ordinary_review_sync_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::health::native::tests::native_runtime_health_actual_pg_differential
+          run_case history_worker_loopback_fixture TEST_HISTORY_WORKER_DATABASE_URL features::memory::service::native_history::tests::native_rag_history_worker_loopback_pg_lifecycle_parity
+          run_case archive_mock_fixture TEST_DATABASE_URL features::new_user_audit::repo::native::tests::native_audit_queue_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::new_user_audit::repo::native::tests::native_audit_history_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::new_user_audit::repo::native::enqueue::tests::native_prepared_audit_enqueue_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::new_user_audit::repo::native::enqueue::tests::native_prepared_job_plan_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_exact_shadow_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL app::worker_plan::tests::ordinary_pg_registry_matches_enabled_plan_without_external_io
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::linked_refresh_native::linked_refresh_shared_worker_actual_pg_native_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::first_comment::pipeline::runtime_tests::native::native_prepared_research_context_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_shadow_context_kinds_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::membership_archive::ordinary_startup_membership_actual_pg_native_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::ordinary_profile::ordinary_native_profile_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::ordinary_profile::ordinary_native_profile_wire_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::gemma_worker_lifecycle::ordinary_semantic_shadow_actual_pg_native_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_profile_freshness_actual_pg_differential
+          # The preceding fixture test migrates the fresh database. Exercise the
+          # existing actual two-chat refresh worker against that same isolated DB.
+          name=features::user_profiles::enrichment::tests::two_chats_share_profile_fetch_but_keep_both_audits
+          TEST_DATABASE_URL="postgres://postgres@127.0.0.1:$PGPORT/archive_mock_fixture" \
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+          run_case archive_mock_fixture TEST_DATABASE_URL features::url_relations::tests::qr_batch_classification_actual_pg_native_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::spammer_avatar_embeddings::native::tests::native_avatar_queue_actual_pg_lifecycle_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL features::spammer_avatar_embeddings::native::tests::avatar_enqueue_revocation_actual_pg_native_interleavings
+          run_case archive_mock_fixture TEST_DATABASE_URL db::inbox::embedded::tests::postgres_inbox_same_lifecycle
+          for suffix in \
+            archive_row_pg_turso_differential \
+            membership_archive::membership_archive_actual_pg_turso_differential \
+            poll_archive::archive_poll_pg_turso_actual_message_differential \
+            poll_archive::archive_poll_pg_turso_confirmed_poll_differential \
+            reaction_archive::ordered_pg_ingress_preserves_same_second_replacements_and_aggregate_zero \
+            reaction_archive::reaction_archive_actual_pg_turso_differential; do
+            run_case archive_mock_fixture TEST_DATABASE_URL "$prefix::$suffix"
+          done
+          run_case ask_memory_fixture TEST_ASK_MEMORY_DATABASE_URL features::ask::conversation_memory::embedded::tests::postgres_turso_memory_differential
+          run_case ask_memory_fixture TEST_ASK_MEMORY_DATABASE_URL features::ask::conversation_memory::embedded::tests::postgres_turso_owner_expiry_exact_utc_boundary
+          run_case ask_memory_fixture TEST_ASK_MEMORY_DATABASE_URL features::ask::conversation_memory::embedded::tests::postgres_turso_owner_expiry_dst_boundary
+          run_case ask_gateway_fixture TEST_ASK_GATEWAY_DATABASE_URL features::ask::gateway::embedded::tests::postgres_gateway_fencing_oracle
+          run_case ask_notes_fixture TEST_ASK_NOTES_DATABASE_URL features::ask::notes::embedded::tests::postgres_notes_write_and_page_oracle
+          run_case ask_audit_fixture TEST_ASK_AUDIT_DATABASE_URL features::ask::repo::embedded::tests::postgres_ask_audit_lifecycle_oracle
+          run_case poll_contract TEST_DATABASE_URL features::first_comment::pipeline::runtime_tests::postgres_actual_first_comment_loopback_runtime
+          run_case synthetic_comment_links ANATASE_TEST_COMMENT_LINK_PG_URL features::first_comment::repo::chat_link_tests::native79_chat_link_targets_postgres_differential
+          for suffix in postgres_actual_gemini_video_groq_fallback postgres_actual_voice_full_transcript_document_fence postgres_actual_voice_loopback_runtime; do
+            run_case poll_contract TEST_DATABASE_URL "features::voice::pipeline::runtime_tests::$suffix"
+          done
+
+      - name: Exercise scoped native history ranking and reopen
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=features::memory::service::native_history::tests::native_history_relevant_notes_scope_rank_and_reopen
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+
+      - name: Exercise ordinary stats on the exact imported dense native79 pair
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in features::stats::turso::dense_fixture::dense_import_stats_ordinary_readers features::stats::turso::dense_fixture::dense_import_canonical_activity_sources features::stats::turso::dense_fixture::dense_import_canonical_rank_ties_after_reopen features::first_comment::repo::chat_link_tests::dense_native79_chat_link_targets; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+          done
+
+      - name: Build pre-avatar-UUID migrator for historical synthetic fixtures
+        run: bash scripts/build_historical_avatar_v1_migrator.sh "$RUNNER_TEMP/anatase-avatar-v1-migrator"
+
+      - name: Qualify exact avatar claim V2 schema and historical PG upgrade
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          name=turso::avatar_claim_v2_tests::avatar_claim_v2_schema_import_and_reverse_storage
+          QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+            QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --exact
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE avatar_schema_v2_fixture TEMPLATE template0'
+          url="postgres://postgres@127.0.0.1:$PGPORT/avatar_schema_v2_fixture"
+          ENV_FILE=/dev/null DATABASE_URL="$url" ANATASE_EXPECTED_DATABASE_NAME=avatar_schema_v2_fixture \
+            "$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate"
+          name=turso::avatar_claim_v2_tests::avatar_claim_v2_actual_pg_additive_catalogue
+          ANATASE_TEST_AVATAR_V2_PG="$url" \
+            QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+            QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE avatar_schema_v2_fixture'
+          # Docker's service port mapping reaches a bridge address inside the
+          # server, not its loopback interface. The actual reverse fixture
+          # deliberately requires both a loopback DSN and server identity.
+          # Reuse the pinned service image, but isolate this one fixture on a
+          # separate loopback-only host-network port.
+          reverse_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+          [[ "$reverse_port" =~ ^[0-9]+$ && "$reverse_port" != "$PGPORT" ]]
+          reverse_container="$(docker run --pull=never --rm --detach --network host \
+            --env POSTGRES_USER=postgres --env POSTGRES_HOST_AUTH_METHOD=trust \
+            pgvector/pgvector@sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc \
+            -c listen_addresses=127.0.0.1 -c "port=$reverse_port")"
+          trap 'docker rm -f "$reverse_container" >/dev/null 2>&1 || true' EXIT
+          reverse_ready=false
+          for _ in {1..60}; do
+            if ! docker inspect --format '{{.State.Running}}' "$reverse_container" | grep -Fxq true; then
+              echo 'Dedicated avatar reverse fixture exited before readiness' >&2
+              exit 1
+            fi
+            # The initialization server is Unix-socket only. Query our own
+            # container socket to require the final server, not just any
+            # listener on the selected TCP port.
+            if docker exec "$reverse_container" psql -h /var/run/postgresql -p "$reverse_port" -U postgres -d postgres -v ON_ERROR_STOP=1 -At \
+              -c 'SHOW listen_addresses' 2>/dev/null | grep -Fxq 127.0.0.1; then
+              reverse_ready=true
+              break
+            fi
+            sleep 1
+          done
+          [[ "$reverse_ready" == true ]]
+          reverse_identity="$(PGCONNECT_TIMEOUT=5 psql -h 127.0.0.1 -p "$reverse_port" -U postgres -d postgres -v ON_ERROR_STOP=1 -At \
+            -c "SELECT COALESCE(inet_server_addr()='127.0.0.1'::inet,false),current_setting('server_version_num')")"
+          [[ "$reverse_identity" == 't|160014' ]]
+          psql -h 127.0.0.1 -p "$reverse_port" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE avatar_schema_v2_reverse_fixture TEMPLATE template0'
+          reverse_url="postgres://postgres@127.0.0.1:$reverse_port/avatar_schema_v2_reverse_fixture"
+          ENV_FILE=/dev/null DATABASE_URL="$reverse_url" ANATASE_EXPECTED_DATABASE_NAME=avatar_schema_v2_reverse_fixture \
+            "$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate"
+          name=turso::avatar_claim_v2_tests::avatar_claim_v2_actual_pg_reverse_roundtrip
+          ANATASE_TEST_AVATAR_V2_REVERSE_PG="$reverse_url" \
+            QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+            QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
+          psql -h 127.0.0.1 -p "$reverse_port" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE avatar_schema_v2_reverse_fixture'
+
+      - name: Run both exact native79 reverse reconciliations on separate disposable databases
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          original_dir="$ANATASE_SYNTHETIC_REVERSE79_DIR"
+          for variant in original deletes; do
+            case "$variant" in
+              original)
+                database=synthetic_catalogue79
+                fixture_dir="$original_dir"
+                name=turso::reverse_rehearsal::reverse_native79_rules::synthetic_native79_rules_reverse_reconciliation
+                ;;
+              deletes)
+                database=synthetic_catalogue79_deletes
+                fixture_dir="$ANATASE_SYNTHETIC_REVERSE79_DELETE_DIR"
+                name=turso::reverse_rehearsal::reverse_native79_rules::synthetic_native79_rule_deletions_reverse
+                ;;
+            esac
+            psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+              -c "CREATE DATABASE $database"
+            url="postgres://postgres@127.0.0.1:$PGPORT/$database"
+            ENV_FILE=/dev/null DATABASE_URL="$url" ANATASE_EXPECTED_DATABASE_NAME="$database" \
+              "$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate"
+            # Reuse the already migrated idle source schema before any
+            # reverse fixture seed. Separate synthetic clone keeps every
+            # fence mutation/rollback control out of the reverse database;
+            # no second migrations, scope provisioner or source fixture.
+            if [[ "$variant" == original ]]; then
+              psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+                -c 'CREATE DATABASE synthetic_source_fence79 TEMPLATE synthetic_catalogue79'
+              fence_name=pg::rules79_source_fence::tests::rules79_physical_source_fence_blocks_data_writes_preserves_rr_export
+              ANATASE_SYNTHETIC_SOURCE_FENCE_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_source_fence79" \
+                QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+                QUALITY_EXPECTED_NAMES="$fence_name" \
+                  python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$fence_name" -- --ignored --exact
+              psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 \
+                -c 'DROP DATABASE synthetic_source_fence79'
+            fi
+            psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d "$database" -v ON_ERROR_STOP=1 \
+              -c "CREATE SCHEMA reverse79_fixture; CREATE TABLE reverse79_fixture.provenance(marker text primary key); INSERT INTO reverse79_fixture.provenance VALUES('synthetic-native79-rules-fixture-dec30')"
+            QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core \
+            QUALITY_EXPECTED_NAMES="$name" ANATASE_SYNTHETIC_REVERSE79_SEED_FROM_EMPTY=1 \
+            ANATASE_SYNTHETIC_REVERSE79_DIR="$fixture_dir" ANATASE_SYNTHETIC_REVERSE79_PG_URL="$url" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked -p anatase-turso-migration-core --lib "$name" -- --ignored --exact
+          done
+
+      - name: Exercise URL evidence reader on the exact dense native79 copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=db::telegram::archive_row::embedded::derived_workers::native79_source_fixture::native79_latest_link_evidence_read_only
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+
+      - name: Exercise canonical search record projection and ordered reaction reader
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in features::search::repo::tests::search_run_storage_projection_preserves_json_shape_and_order features::search::repo::tests::search_run_storage_projection_preserves_null_and_latency_boundaries db::telegram::archive_row::embedded::reaction::ordered_fixture::ordered_state_reader_live_metadata_and_canonical_errors; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+          name=db::telegram::archive_row::embedded::reaction::native79_source_fixture::native79_ordered_reaction_row_read_only
+          QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+
+      - name: Exercise actual search run persistence on disposable PostgreSQL
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_search_run'
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d synthetic_search_run -v ON_ERROR_STOP=1 \
+            -c "CREATE SCHEMA search_run_fixture; CREATE TABLE search_run_fixture.provenance(marker text primary key); INSERT INTO search_run_fixture.provenance VALUES('synthetic-search-run-v1')"
+          name=features::search::repo::tests::search_run_actual_pg_persistence_contract
+          ANATASE_SYNTHETIC_SEARCH_RUN_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_search_run" \
+            ANATASE_EXPECTED_DATABASE_NAME=synthetic_search_run QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact
+
+      - name: Exercise exact full-history word counts on Turso
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in features::stats::turso_word::tests::template_scan_over_turso_rows_matches_spec_and_tracks_edits features::stats::turso_word::tests::template_scan_exact_full_history_boundaries; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+
+      - name: Run Clippy on the combined rules profile
+        run: cargo clippy --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets -- -D warnings
+
+      - name: Exercise exact pgvector distance rounding on native history
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in features::memory::service::native_history::tests::native_history_cosine_preserves_pg_distance_rounding features::memory::service::native_history::tests::native_history_ordered_f64_reference_boundaries features::memory::service::native_history::tests::native_history_pinned_pgvector_fma_profile_exact_bits; do
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+              python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --exact
+          done
+
+      - name: Compare native history ranking with actual disposable PostgreSQL
+        if: ${{ !cancelled() && steps.native79_fixture.outcome == 'success' }}
+        env:
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PGPORT" =~ ^[0-9]+$ ]]
+          # Diagnostic provenance only: never substitute it for the strict
+          # actual differential; do not dump service environment variables.
+          if [[ "$PG_CONTAINER" =~ ^[0-9a-f]{12,64}$ ]]; then
+            if image="$(docker inspect --type container --format '{{.Image}}' "$PG_CONTAINER")"; then
+              docker image inspect --format 'history-rank image={{.Id}} digests={{json .RepoDigests}} arch={{.Architecture}} os={{.Os}}' "$image" || echo 'history-rank image provenance unavailable'
+            else
+              echo 'history-rank image provenance unavailable'
+            fi
+            docker exec "$PG_CONTAINER" sh -c 'sha256sum /usr/lib/postgresql/16/lib/vector.so && uname -m' || echo 'history-rank extension binary provenance unavailable'
+          else
+            echo 'history-rank container provenance unavailable'
+          fi
+          echo "history-rank runner arch=$(uname -m)"
+          if [[ -r /proc/cpuinfo ]]; then
+            awk '/^flags[[:space:]]*:/ { for(i=1;i<=NF;i++) if($i ~ /^(fma|avx|avx2|avx512f|sse2)$/) print "history-rank numeric cpu flag=" $i; exit }' /proc/cpuinfo || echo 'history-rank cpu flags unavailable'
+          fi
+          # Scope-specific numeric qualification: require the actual image,
+          # extension bytes and PG container CPU profile before the test can
+          # select alternative arithmetic. Never use these as owner evidence.
+          [[ "$PG_CONTAINER" =~ ^[0-9a-f]{12,64}$ ]]
+          rank_image="$(docker inspect --type container --format '{{.Image}}' "$PG_CONTAINER")"
+          rank_digest=sha256:00ba258a66dac104fd5171074a0084462a64a1369d8513f3d0a634e2f24d15bc
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$rank_image" | grep -Fx -e "pgvector/pgvector@$rank_digest" -e "docker.io/pgvector/pgvector@$rank_digest"
+          rank_vector_sha="$(docker exec "$PG_CONTAINER" sha256sum /usr/lib/postgresql/16/lib/vector.so | awk '{print $1}')"
+          [[ "$rank_vector_sha" == 45ca564ea2edd74995be69b775c3355b2b6c461d5fdba7af9b827faf6dd479a2 ]]
+          rank_arch="$(docker exec "$PG_CONTAINER" uname -m)"
+          [[ "$rank_arch" == x86_64 ]]
+          docker exec "$PG_CONTAINER" awk '/^flags[[:space:]]*:/ { for(i=1;i<=NF;i++) { if($i=="fma") f=1; if($i=="avx") a=1 }; exit !(f&&a) } END { if(!(f&&a)) exit 1 }' /proc/cpuinfo
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_history_rank'
+          psql -h 127.0.0.1 -p "$PGPORT" -U postgres -d synthetic_history_rank -v ON_ERROR_STOP=1 \
+            -c "CREATE SCHEMA history_rank_fixture; CREATE TABLE history_rank_fixture.provenance(marker text primary key); INSERT INTO history_rank_fixture.provenance VALUES('synthetic-history-rank-v1')"
+          name=features::memory::service::native_history::tests::native_history_relevant_notes_actual_pg_differential
+          ANATASE_SYNTHETIC_HISTORY_RANK_IMAGE_DIGEST="$rank_digest" ANATASE_SYNTHETIC_HISTORY_RANK_VECTOR_SHA256="$rank_vector_sha" \
+            ANATASE_SYNTHETIC_HISTORY_RANK_PG_ARCH="$rank_arch" ANATASE_SYNTHETIC_HISTORY_RANK_PG_FMA=fma+avx \
+          ANATASE_SYNTHETIC_HISTORY_RANK_PG_URL="postgres://postgres@127.0.0.1:$PGPORT/synthetic_history_rank" \
+            QUALITY_EXPECTED_TARGET=src/lib.rs:tg_ai_bot_teloxide QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib "$name" -- --ignored --exact --show-output
+
   # Keep the existing required "rust" check name; a skipped or cancelled
   # lane must not be reported as a successful aggregate.
   rust:
     name: rust
     runs-on: ubuntu-latest
-    needs: [unit, fuzz, features, postgres, embedded-turso]
+    needs: [unit, fuzz, features, postgres, embedded-turso, rules-opt-in]
     if: ${{ always() }}
     steps:
       - name: Require every parallel CI job to succeed
@@ -393,15 +1007,17 @@ jobs:
           FEATURES_RESULT: ${{ needs.features.result }}
           POSTGRES_RESULT: ${{ needs.postgres.result }}
           TURSO_RESULT: ${{ needs.embedded-turso.result }}
+          RULES_RESULT: ${{ needs.rules-opt-in.result }}
         run: |
           set -euo pipefail
-          printf 'unit=%s fuzz=%s features=%s postgres=%s turso=%s\n' \
-            "$UNIT_RESULT" "$FUZZ_RESULT" "$FEATURES_RESULT" "$POSTGRES_RESULT" "$TURSO_RESULT"
+          printf 'unit=%s fuzz=%s features=%s postgres=%s turso=%s rules=%s\n' \
+            "$UNIT_RESULT" "$FUZZ_RESULT" "$FEATURES_RESULT" "$POSTGRES_RESULT" "$TURSO_RESULT" "$RULES_RESULT"
           test "$UNIT_RESULT" = success
           test "$FUZZ_RESULT" = success
           test "$FEATURES_RESULT" = success
           test "$POSTGRES_RESULT" = success
           test "$TURSO_RESULT" = success
+          test "$RULES_RESULT" = success
 
   embedded-turso:
     runs-on: ubuntu-latest
@@ -415,6 +1031,10 @@ jobs:
           POSTGRES_PASSWORD: tg_ai_bot_dev
         ports:
           - 5432:5432
+        # Dedicated local Unix socket for the historical fallback fixture.
+        # TCP port mapping can make inet_server_addr() a container IP.
+        volumes:
+          - /tmp/anaspreflight-ci-runner/socket:/var/run/postgresql
         options: >-
           --health-cmd "pg_isready -U tg_ai_bot_dev -d postgres"
           --health-interval 10s
@@ -429,6 +1049,8 @@ jobs:
         working-directory: testing/turso
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Explicit immutable pre-V2 fixture migrator.
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
@@ -443,6 +1065,29 @@ jobs:
       - run: cargo test --locked --all-targets
       - run: cargo check --locked --features lab --example vectors
 
+      - name: Check minimal Turso and native audit test targets
+        working-directory: .
+        run: |
+          cargo check --offline --locked --no-default-features --features turso-ops,search-turso --tests
+          cargo check --offline --locked --no-default-features --features turso-origin-audit --tests
+      - name: Check production defaults combined with Turso and DJS
+        working-directory: .
+        run: |
+          cargo check --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --all-targets
+          cargo check --offline --locked --features turso-origin-audit,rules-djs,rules-turso --tests
+
+      - name: Exercise the existing queue lifecycle report on Turso
+        working-directory: .
+        run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib features::jobs::observability::native::tests::report_preserves_queue_populations_and_microsecond_boundaries -- --exact
+
+      - name: Exercise native background without the Ask feature
+        working-directory: .
+        run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,moderation,search-turso --lib db::telegram::archive_row::embedded::tests::ordinary_profile::ordinary_native_background_workers_bind_current_schema_and_drain -- --exact
+
+      - name: Exercise auto-comment on embedded Turso
+        working-directory: .
+        run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,auto-comment --test turso_comment_queue
+
       - name: Exercise the application Turso ops vertical
         working-directory: .
         run: |
@@ -451,6 +1096,104 @@ jobs:
       - name: Build the locked A snapshot and replay CLI
         working-directory: .
         run: cargo build --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration"
+
+      - name: Qualify dense native79 import and resume on pinned synthetic data
+        working-directory: .
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest scripts.test_prepare_native79_fixture
+          root="$(mktemp -d "$RUNNER_TEMP/anatase-native79-dense.XXXXXX")"
+          python3 scripts/run_native79_dense.py "$RUNNER_TEMP/anatase-turso-migration/debug/anatase-turso-migration" "$root/fixture"
+          name=exact_rules79_readonly_origin_and_mismatched_catalogue
+          fixture="$(realpath "$root/fixture")"
+          pins_sha="$(sha256sum "$fixture/pins.json" | cut -d ' ' -f1)"
+          ANATASE_TEST_RULES79_DENSE_DIR="$fixture" ANATASE_TEST_RULES79_DENSE_PINS_SHA256="$pins_sha" \
+          QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
+
+          # Same CLI/gate target, two new empty databases on this disposable PG service.
+          # The full source catalogue and scope are built by the real application binaries.
+          bash scripts/build_historical_avatar_v1_migrator.sh "$RUNNER_TEMP/anatase-avatar-v1-migrator"
+          socket=/tmp/anaspreflight-ci-runner/socket
+          [[ -S "$socket/.s.PGSQL.5432" ]]
+          [[ "$(psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -Atc 'SELECT inet_server_addr() IS NULL')" == t ]]
+          psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE synthetic_scope79_ci_source TEMPLATE template0' \
+            -c 'CREATE DATABASE synthetic_scope79_ci_fallback TEMPLATE template0'
+          handoff="$(mktemp -d "$RUNNER_TEMP/anatase-native79-reverse-handoff.XXXXXX")"
+          name=fallback_preflight::actual_rules79_fallback_preflight_reconstructed_pg_cli
+          ANATASE_TEST_FALLBACK_REVERSE_HANDOFF_DIR="$handoff" \
+          ANATASE_TEST_FALLBACK_SOURCE_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_scope79_ci_source?host=$socket&sslmode=disable" \
+          ANATASE_TEST_FALLBACK_PG_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_scope79_ci_fallback?host=$socket&sslmode=disable" \
+          ANATASE_TEST_FALLBACK_MIGRATE_BIN="$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate" \
+          ANATASE_TEST_FALLBACK_PROVISION_BIN="$RUNNER_TEMP/anatase-avatar-v1-migrator/provision_mcp_instance_scope" \
+          QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
+
+          # A new dedicated source, with the actual Avatar Claim V2 additive
+          # migration. Historical V1 source/fallback and their handoff remain untouched.
+          psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE synthetic_avatar_v2_storage_ci TEMPLATE template0' \
+            -c 'CREATE DATABASE synthetic_avatar_v2_fallback_ci TEMPLATE template0'
+          name=fallback_preflight::avatar_v2_operator::actual_avatar_v2_storage_cli
+          ANATASE_TEST_AVATAR_V2_CLI_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_avatar_v2_storage_ci?host=$socket&sslmode=disable" \
+          ANATASE_TEST_AVATAR_V2_CLI_FALLBACK_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_avatar_v2_fallback_ci?host=$socket&sslmode=disable" \
+          ANATASE_TEST_FALLBACK_MIGRATE_BIN="$RUNNER_TEMP/anatase-avatar-v1-migrator/migrate" \
+          ANATASE_TEST_FALLBACK_PROVISION_BIN="$RUNNER_TEMP/anatase-avatar-v1-migrator/provision_mcp_instance_scope" \
+          QUALITY_EXPECTED_TARGET=tests/rules79_readonly_origin.rs:rules79_readonly_origin QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test rules79_readonly_origin "$name" -- --ignored --exact --test-threads=1
+          psql -h "$socket" -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE synthetic_avatar_v2_storage_ci' \
+            -c 'DROP DATABASE synthetic_avatar_v2_fallback_ci'
+
+          # Use the exact original independent pins handed off by the same
+          # actual test; no fresh/reconstructed pins, no second PG fixture.
+          name=turso::reverse_data::reverse_after_image::tests::actual_rules79_ci_handoff_reverse_apply_no_authority
+          handoff_sha="$(sha256sum "$handoff/expected.json" | cut -d ' ' -f1)"
+          ANATASE_SYNTHETIC_CI_REVERSE_DIR="$handoff" ANATASE_SYNTHETIC_CI_REVERSE_HANDOFF_SHA256="$handoff_sha" \
+          ANATASE_SYNTHETIC_CI_REVERSE_PG_URL="postgres://tg_ai_bot_dev:tg_ai_bot_dev@localhost/synthetic_scope79_ci_fallback?host=$socket&sslmode=disable" \
+          QUALITY_EXPECTED_TARGET=../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core QUALITY_EXPECTED_NAMES="$name" \
+            python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --target-dir "$RUNNER_TEMP/anatase-turso-migration" -p anatase-turso-migration-core --lib "$name" -- --ignored --exact --test-threads=1
+
+      - name: Verify capture and replay on a fresh synthetic database
+        working-directory: tools/turso-migration
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+          ANATASE_TURSO_A_TEST_DATABASE_URL: postgres://tg_ai_bot_dev@127.0.0.1:5432/review22_synthetic
+          QUALITY_EXPECTED_TARGET: tests/review_replay.rs
+          QUALITY_EXPECTED_NAMES: >-
+            json_null bytea_format live_checkpoint source_column_added
+            native_json_null_and_sql_null legacy_ambiguous_capture_refuses_without_advancing_checkpoint
+        run: |
+          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE review22_synthetic'
+          python3 ../../scripts/run_cargo_test_checked.py cargo test --offline --locked --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test review_replay -- --ignored --test-threads=1
+
+      - name: Verify source scope in the same captured PostgreSQL snapshot
+        working-directory: .
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+          ANATASE_SYNTHETIC_SCOPE_PG_URL: postgres://tg_ai_bot_dev@127.0.0.1:5432/synthetic_scope_capture
+          QUALITY_EXPECTED_TARGET: ../../tools/turso-migration/src/shared_lib.rs:anatase_turso_migration_core
+          QUALITY_EXPECTED_NAMES: pg::source_scope_capture_tests::captured_source_scope_exact_snapshot_and_rejection
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_scope_capture TEMPLATE template0'
+          python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --target-dir "$RUNNER_TEMP/anatase-turso-migration" -p anatase-turso-migration-core --lib "$QUALITY_EXPECTED_NAMES" -- --ignored --exact --test-threads=1
+
+      - name: Verify usable private historical scope export CLI
+        working-directory: .
+        env:
+          PGPASSWORD: tg_ai_bot_dev
+          ANATASE_SYNTHETIC_SCOPE_CLI_PG_URL: postgres://tg_ai_bot_dev@127.0.0.1:5432/synthetic_scope_cli
+          QUALITY_EXPECTED_TARGET: tests/scope_cli.rs:scope_cli
+          QUALITY_EXPECTED_NAMES: source_scope_capture_cli_private_outputs_and_rejections
+        run: |
+          set -euo pipefail
+          psql -h 127.0.0.1 -U tg_ai_bot_dev -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE synthetic_scope_cli TEMPLATE template0'
+          python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --manifest-path tools/turso-migration/Cargo.toml --target-dir "$RUNNER_TEMP/anatase-turso-migration" --test scope_cli "$QUALITY_EXPECTED_NAMES" -- --ignored --exact --test-threads=1
 
       - name: Exercise A to C lexical and vector projections
         working-directory: .

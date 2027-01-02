@@ -1,0 +1,155 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "tables": [
+    {
+      "name": "spam_label_events",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('spam_label_events_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "label",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "subtype",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "source",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "reason",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 8,
+          "attname": "evidence",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'[]'::jsonb"
+        },
+        {
+          "type": "bigint",
+          "attnum": 9,
+          "attname": "operator_telegram_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "spam_label_events_label_idx",
+          "definition": "CREATE INDEX spam_label_events_label_idx ON public.spam_label_events USING btree (chat_id, label, subtype, created_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "spam_label_events_pkey",
+          "definition": "CREATE UNIQUE INDEX spam_label_events_pkey ON public.spam_label_events USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "spam_label_events_subject_idx",
+          "definition": "CREATE INDEX spam_label_events_subject_idx ON public.spam_label_events USING btree (chat_id, telegram_user_id, created_at DESC, id DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "spam_label_events_label_check",
+          "contype": "c",
+          "definition": "CHECK ((label = ANY (ARRAY['spam'::text, 'not_spam'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "spam_label_events_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "spam_label_events_source_check",
+          "contype": "c",
+          "definition": "CHECK ((source = ANY (ARRAY['owner_review'::text, 'owner_manual'::text, 'legacy_backfill'::text, 'system'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    }
+  ]
+}

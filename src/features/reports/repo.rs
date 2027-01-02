@@ -19,7 +19,7 @@ impl ReportResolution {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReportCard {
     pub id: i64,
     pub chat_id: i64,
@@ -73,11 +73,10 @@ pub struct ReportCard {
     pub audit_risk_reasons: Option<Value>,
 }
 
-pub async fn load_report(pool: &PgPool, report_id: i64) -> anyhow::Result<ReportCard> {
-    let row = sqlx::query(
-        r#"
-        select
-            report.id, report.chat_id, report.message_id,
+// One source column order for PG and the native read projection. The
+// native exact audit relation has one row per chat/user; PG retains its
+// lateral read semantics.
+pub(super) const REPORT_CARD_COLUMNS: &str = r#"report.id, report.chat_id, report.message_id,
             report.reporter_user_id, report.reported_user_id, report.reason,
             report.target_text, report.target_media,
             report.target_reply_to_message_id, report.target_created_at,
@@ -114,7 +113,12 @@ pub async fn load_report(pool: &PgPool, report_id: i64) -> anyhow::Result<Report
             audit.risk_level as audit_risk_level,
             audit.primary_risk_class as audit_primary_risk_class,
             audit.risk_labels as audit_risk_labels,
-            audit.risk_reasons as audit_risk_reasons
+            audit.risk_reasons as audit_risk_reasons"#;
+
+pub async fn load_report(pool: &PgPool, report_id: i64) -> anyhow::Result<ReportCard> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"
+        select {REPORT_CARD_COLUMNS}
         from telegram_reports report
         left join telegram_user_profiles profile
           on profile.telegram_user_id = report.reported_user_id
@@ -132,7 +136,7 @@ pub async fn load_report(pool: &PgPool, report_id: i64) -> anyhow::Result<Report
         ) audit on true
         where report.id = $1
         "#,
-    )
+    )))
     .bind(report_id)
     .fetch_one(pool)
     .await?;

@@ -5,6 +5,9 @@ use teloxide::drafter::DeliveryCertainty;
 
 use crate::features::ask::types::{AskRunStatus, ToolCallAudit};
 
+#[cfg(feature = "turso-ops")]
+pub mod embedded;
+
 pub struct CreateAskRunParams<'a> {
     pub chat_id: i64,
     pub command_message_id: i32,
@@ -25,6 +28,98 @@ pub struct RenderAudit {
     pub version: Option<String>,
     pub delivery_certainty: Option<DeliveryCertainty>,
     pub delivery_outcome: Option<String>,
+}
+
+/// Route the existing worker lifecycle to its audit backend. Native variant
+/// is reachable only through explicit native staging or isolated tests;
+/// the ordinary process configuration remains PostgreSQL.
+#[derive(Clone, Copy)]
+pub(crate) enum AuditStore<'a> {
+    Postgres(&'a PgPool),
+    #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
+    Turso(&'a embedded::TursoAskAudit),
+}
+
+impl AuditStore<'_> {
+    pub(crate) async fn create_run(self, input: CreateAskRunParams<'_>) -> anyhow::Result<i64> {
+        match self {
+            Self::Postgres(pool) => create_run(pool, input).await,
+            #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
+            Self::Turso(repo) => repo.observe_worker(repo.create_run(input).await),
+        }
+    }
+    pub(crate) async fn record_tool_call(self, audit: ToolCallAudit<'_>) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(pool) => record_tool_call(pool, audit).await,
+            #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
+            Self::Turso(repo) => repo.observe_worker(repo.record_tool_call(audit).await),
+        }
+    }
+    pub(crate) async fn record_model_turn(
+        self,
+        id: i64,
+        turn: usize,
+        provider: &str,
+        model: &str,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(pool) => record_model_turn(pool, id, turn, provider, model).await,
+            #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
+            Self::Turso(repo) => {
+                repo.observe_worker(repo.record_model_turn(id, turn, provider, model).await)
+            }
+        }
+    }
+    pub(crate) async fn finish_run(
+        self,
+        id: i64,
+        status: AskRunStatus,
+        answer: Option<&str>,
+        render: RenderAudit,
+        error_kind: Option<&str>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(pool) => finish_run(pool, id, status, answer, render, error_kind).await,
+            #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
+            Self::Turso(repo) => repo.observe_worker(
+                repo.finish_run(id, status, answer, render, error_kind)
+                    .await,
+            ),
+        }
+    }
+    pub(crate) async fn finish_delivery(
+        self,
+        id: i64,
+        status: AskRunStatus,
+        outcome: &str,
+        certainty: Option<DeliveryCertainty>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(pool) => finish_delivery(pool, id, status, outcome, certainty).await,
+            #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
+            Self::Turso(repo) => repo.finish_delivery(id, status, outcome, certainty).await,
+        }
+    }
+    pub(crate) async fn require_delivery_ready(
+        self,
+        id: Option<i64>,
+        status: AskRunStatus,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(_) => {
+                let _ = (id, status);
+                Ok(())
+            }
+            #[cfg(all(feature = "turso-ops", any(test, feature = "search-turso")))]
+            Self::Turso(repo) => {
+                repo.require_delivery_ready(
+                    id.ok_or_else(|| anyhow::anyhow!("native Ask audit run missing"))?,
+                    status,
+                )
+                .await
+            }
+        }
+    }
 }
 
 pub async fn create_run(pool: &PgPool, input: CreateAskRunParams<'_>) -> anyhow::Result<i64> {

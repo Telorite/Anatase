@@ -1,0 +1,17 @@
+BEGIN;
+INSERT INTO rule_revisions VALUES(11,-22,101,'digest','{"x":[null,true,7]}','2026-01-02 03:04:05.123456+00:00',false,true);
+INSERT INTO rule_scope_state VALUES(11,-22,'r','k',NULL,1,'2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_scope_state VALUES(11,-22,'r','literal','null',1,'2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_event_progress VALUES(11,-22,'e',101,NULL,'running','2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_event_dedup VALUES(11,-22,'e','r',101,'done','2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_rewards VALUES(10,11,-22,'r','u',7,'b1','award',NULL,'2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_rewards VALUES(20,11,-22,'r','u',-7,'b2','reverse',10,'2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_timers VALUES(11,-22,'r','job',1,101,123,'{"x":[null,true,7]}','pending','2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_outbox VALUES(30,11,-22,'r',101,'e',0,'idempotent','send','{"x":[null,true,7]}',NULL,NULL,'pending',0,0,NULL,'2026-01-02 03:04:05.123456+00:00','2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_message_likes VALUES(11,-22,42,'u','2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_flood_events VALUES(11,-22,'u',42,123);
+INSERT INTO rule_first_text_claims VALUES(11,-22,'u',42,123);
+INSERT INTO rule_audit_log VALUES(40,11,-22,'e','r',101,'ok',NULL,'{"x":[null,true,7]}',8,9,'2026-01-02 03:04:05.123456+00:00');
+INSERT INTO rule_reaction_events VALUES(11,-22,'e');
+INSERT INTO telegram_update_inbox(bot_id,update_id,kind,payload,received_at) VALUES (11,123,'message','{}','2026-01-02 03:04:05+00:00');
+COMMIT;

@@ -1,4 +1,4 @@
-use anatase_engine_api::Cohorts;
+use anatase_engine_api::{Cohorts, WordQuery};
 use std::future::Future;
 use std::time::Instant;
 
@@ -18,7 +18,7 @@ use crate::features::stats::types::{
 use crate::features::user_profiles::avatar::cache_profile_avatar;
 use crate::features::user_profiles::service::refresh_profile;
 
-const PERIOD_TOP_USERS_LIMIT: i64 = 8;
+pub(super) const PERIOD_TOP_USERS_LIMIT: i64 = 8;
 const BOT_COMMENTS_LIMIT: i64 = 5;
 pub const STATS_TOP_LIMIT: i64 = 20;
 pub const USER_TOP_WORDS_LIMIT: i64 = 10;
@@ -30,6 +30,18 @@ pub async fn chat_stats_report_data(
     comments: bool,
 ) -> anyhow::Result<ChatStatsReportData> {
     let window = repo::report_window(pool, period).await?;
+    chat_stats_report_data_at(pool, chat_id, period, comments, window).await
+}
+
+/// The same PG query path with a caller-provided sampled window for exact
+/// differential tests; ordinary production still resolves its own PG now.
+pub(crate) async fn chat_stats_report_data_at(
+    pool: &PgPool,
+    chat_id: i64,
+    period: crate::features::stats::types::StatsPeriod,
+    comments: bool,
+    window: super::types::ReportWindow,
+) -> anyhow::Result<ChatStatsReportData> {
     let summary = repo::scoped_summary(pool, chat_id, window, comments).await?;
     let attraction = if comments {
         Some(repo::chat_attraction_metrics(pool, chat_id, window).await?)
@@ -56,19 +68,9 @@ pub async fn chat_stats_report_data(
     } else {
         Vec::new()
     };
-    let mut reaction_sentiment = teloxide_statistics::sentiment::SentimentCounts::default();
-    {
-        use teloxide_statistics::sentiment::ReactionSentiment;
-        for (emoji, count) in repo::period_reaction_emoji_counts(pool, chat_id, window).await? {
-            let count = count as u64;
-            match teloxide_statistics::sentiment::classify(&emoji) {
-                ReactionSentiment::Positive => reaction_sentiment.positive += count,
-                ReactionSentiment::Negative => reaction_sentiment.negative += count,
-                ReactionSentiment::Undefined => reaction_sentiment.undefined += count,
-                ReactionSentiment::Unknown => reaction_sentiment.unknown += count,
-            }
-        }
-    }
+    let reaction_sentiment = classify_period_reactions(
+        repo::period_reaction_emoji_counts(pool, chat_id, window).await?,
+    )?;
 
     let daily_active: Vec<DailyActive> = repo::daily_active_users(pool, chat_id, window)
         .await?
@@ -94,14 +96,7 @@ pub async fn chat_stats_report_data(
         // editorial day starts at 05:00 Moscow (02:00 UTC).
         retention: super::returns::summary(
             &repo::PgCohorts(pool, chat_id)
-                .human_days(
-                    chrono::DateTime::from_timestamp(
-                        (window.chat_day_index - 60) * 86400 + 2 * 3600,
-                        0,
-                    )
-                    .ok_or_else(|| anyhow::anyhow!("invalid Moscow cohort boundary"))?,
-                    window.end_at,
-                )
+                .human_days(cohort_since(window.chat_day_index)?, window.end_at)
                 .await?,
             window.chat_day_index,
         ),
@@ -109,20 +104,47 @@ pub async fn chat_stats_report_data(
     })
 }
 
+pub(super) fn cohort_since(chat_day_index: i64) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    // Preserve the established PG report admission offset exactly (not a
+    // new timezone-derived historical cohort policy).
+    let seconds = chat_day_index
+        .checked_sub(60)
+        .and_then(|d| d.checked_mul(86400))
+        .and_then(|s| s.checked_add(7200))
+        .ok_or_else(|| anyhow::anyhow!("invalid Moscow cohort boundary"))?;
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .ok_or_else(|| anyhow::anyhow!("invalid Moscow cohort boundary"))
+}
+
+pub(super) fn classify_period_reactions(
+    counts: impl IntoIterator<Item = (String, i64)>,
+) -> anyhow::Result<teloxide_statistics::sentiment::SentimentCounts> {
+    use teloxide_statistics::sentiment::{ReactionSentiment, SentimentCounts};
+    let mut result = SentimentCounts::default();
+    for (emoji, count) in counts {
+        let count = u64::try_from(count)?;
+        let field = match teloxide_statistics::sentiment::classify(&emoji) {
+            ReactionSentiment::Positive => &mut result.positive,
+            ReactionSentiment::Negative => &mut result.negative,
+            ReactionSentiment::Undefined => &mut result.undefined,
+            ReactionSentiment::Unknown => &mut result.unknown,
+        };
+        *field = field
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("reaction sentiment aggregate overflow"))?;
+    }
+    Ok(result)
+}
+
 pub async fn top_messages_report_data(
     pool: &PgPool,
     chat_id: i64,
     limit: i64,
 ) -> anyhow::Result<TopMessagesReportData> {
-    let users = repo::top_message_users(pool, chat_id, limit)
-        .await?
-        .into_iter()
-        .map(top_message_user)
-        .collect();
-    Ok(TopMessagesReportData {
-        users,
-        lookback: None,
-    })
+    Ok(ranked_message_report(
+        repo::top_message_users(pool, chat_id, limit).await?,
+        None,
+    ))
 }
 
 pub async fn top_messages_since_report_data(
@@ -132,15 +154,10 @@ pub async fn top_messages_since_report_data(
     period: crate::features::stats::types::RankingLookback,
 ) -> anyhow::Result<TopMessagesReportData> {
     let window = repo::rolling_ranking_window(pool, period).await?;
-    let users = repo::top_message_users_in_window(pool, chat_id, limit, window)
-        .await?
-        .into_iter()
-        .map(top_message_user)
-        .collect();
-    Ok(TopMessagesReportData {
-        users,
-        lookback: Some(period),
-    })
+    Ok(ranked_message_report(
+        repo::top_message_users_in_window(pool, chat_id, limit, window).await?,
+        Some(period),
+    ))
 }
 
 pub async fn bottom_messages_report_data(
@@ -148,15 +165,10 @@ pub async fn bottom_messages_report_data(
     chat_id: i64,
     limit: i64,
 ) -> anyhow::Result<TopMessagesReportData> {
-    let users = repo::bottom_message_users(pool, chat_id, limit)
-        .await?
-        .into_iter()
-        .map(top_message_user)
-        .collect();
-    Ok(TopMessagesReportData {
-        users,
-        lookback: None,
-    })
+    Ok(ranked_message_report(
+        repo::bottom_message_users(pool, chat_id, limit).await?,
+        None,
+    ))
 }
 
 pub async fn top_word_report_data(
@@ -165,8 +177,89 @@ pub async fn top_word_report_data(
     word: &str,
     limit: i64,
 ) -> anyhow::Result<TopWordReportData> {
-    let users = repo::top_word_users(pool, chat_id, word, limit)
-        .await?
+    Ok(top_word_report(
+        repo::top_word_users(pool, chat_id, word, limit).await?,
+        word,
+    ))
+}
+
+pub async fn top_word_template_report_data(
+    pool: &PgPool,
+    chat_id: i64,
+    query: &WordQuery<'_>,
+    limit: i64,
+    deadline: std::time::Instant,
+) -> anyhow::Result<TopWordReportData> {
+    let pattern = compile_pg_pattern(pool, query).await?;
+    Ok(top_word_report_with_kind(
+        repo::top_word_users_template(pool, chat_id, &pattern, limit, deadline).await?,
+        pattern.display().to_string(),
+        pattern.kind(),
+    ))
+}
+
+/// Compile mask literals with PostgreSQL's own `lower()`, the same
+/// function the scan applies to archive text in SQL. Rust lowering
+/// disagrees with some collations (Greek final sigma, `İ`), which made
+/// such masks miss their tokens entirely.
+async fn compile_pg_pattern(
+    pool: &PgPool,
+    query: &WordQuery<'_>,
+) -> anyhow::Result<super::word_pattern::WordPattern> {
+    use std::collections::HashMap;
+    let literals = super::word_pattern::WordPattern::literal_parts(query);
+    let lowered = pg_lower_literals(pool, &literals).await?;
+    let by_literal: HashMap<&str, &str> = literals
+        .iter()
+        .zip(lowered.iter())
+        .map(|(source, lowered)| (source.as_str(), lowered.as_str()))
+        .collect();
+    Ok(super::word_pattern::WordPattern::compile_with_lower(
+        query,
+        &|text| {
+            by_literal
+                .get(text)
+                .map(|lowered| lowered.to_string())
+                .unwrap_or_else(|| text.to_lowercase())
+        },
+    )?)
+}
+
+async fn pg_lower_literals(pool: &PgPool, literals: &[String]) -> anyhow::Result<Vec<String>> {
+    use sqlx::Row as _;
+    if literals.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only the placeholder count is generated; every literal is bound.
+    let placeholders = (1..=literals.len())
+        .map(|index| format!("lower(${index})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("select {placeholders}");
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for literal in literals {
+        query = query.bind(literal);
+    }
+    let row = query.fetch_one(pool).await?;
+    Ok((0..literals.len())
+        .map(|index| row.try_get::<String, _>(index))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn top_word_report(rows: Vec<repo::TopWordUserRow>, word: &str) -> TopWordReportData {
+    top_word_report_with_kind(
+        rows,
+        word.to_string(),
+        crate::features::stats::types::TopWordKind::Phrase,
+    )
+}
+
+pub(crate) fn top_word_report_with_kind(
+    rows: Vec<repo::TopWordUserRow>,
+    word: String,
+    kind: crate::features::stats::types::TopWordKind,
+) -> TopWordReportData {
+    let users = rows
         .into_iter()
         .map(|row| TopWordUser {
             user: UserPresentation {
@@ -187,10 +280,17 @@ pub async fn top_word_report_data(
             messages: row.messages,
         })
         .collect();
-    Ok(TopWordReportData {
-        word: word.to_string(),
-        users,
-    })
+    TopWordReportData { word, kind, users }
+}
+
+pub(crate) fn ranked_message_report(
+    rows: Vec<repo::TopMessage>,
+    lookback: Option<crate::features::stats::types::RankingLookback>,
+) -> TopMessagesReportData {
+    TopMessagesReportData {
+        users: rows.into_iter().map(top_message_user).collect(),
+        lookback,
+    }
 }
 
 fn top_message_user(row: repo::TopMessage) -> TopMessageUser {
@@ -225,8 +325,13 @@ pub async fn top_reacted_report_data(
     chat_id: i64,
     limit: i64,
 ) -> anyhow::Result<TopReactedReportData> {
-    let messages = repo::top_reacted_messages(pool, chat_id, limit)
-        .await?
+    Ok(top_reacted_report(
+        repo::top_reacted_messages(pool, chat_id, limit).await?,
+    ))
+}
+
+pub(crate) fn top_reacted_report(rows: Vec<repo::TopReactedMessage>) -> TopReactedReportData {
+    let messages = rows
         .into_iter()
         .map(|row| TopReactedMessage {
             message_id: row.message_id,
@@ -257,7 +362,7 @@ pub async fn top_reacted_report_data(
             total_count: row.total_count,
         })
         .collect();
-    Ok(TopReactedReportData { messages })
+    TopReactedReportData { messages }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -329,14 +434,6 @@ pub async fn user_stats_report_data(
             repo::user_top_words(pool, chat_id, user_id, &stop_words, USER_TOP_WORDS_LIMIT),
         ),
     )?;
-    let activity = summary.activity;
-    let mut activity_extras = UserActivityExtras {
-        active_days: summary.extras.active_days,
-        reactions_given: summary.extras.reactions_given,
-        replies_to_bot: metrics.comments.then_some(summary.extras.replies_to_bot),
-        post_comments: summary.extras.post_comments,
-    };
-
     let user = user_presentation(user_id, profile.as_ref(), member.as_ref());
     let membership_context = timed_user_stats_query(
         trace_id,
@@ -350,22 +447,82 @@ pub async fn user_stats_report_data(
         ),
     )
     .await?;
+    let fallback = if needs_post_comment_fallback(&summary.activity, cached.as_ref()) {
+        Some(
+            timed_user_stats_query(
+                trace_id,
+                "sql_user_post_comments_fallback",
+                repo::user_post_comment_count(pool, chat_id, user_id),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    Ok(Some(assemble_user_report(UserReportFacts {
+        user_id,
+        profile,
+        member,
+        moderation,
+        cached,
+        membership_context,
+        summary,
+        top_words,
+        comments: metrics.comments,
+        post_comments_fallback: fallback,
+    })))
+}
+
+pub(super) fn needs_post_comment_fallback(
+    activity: &UserActivity,
+    cached: Option<&repo::ChatUserStats>,
+) -> bool {
+    activity.messages > 0 && !cached.is_some_and(|stats| stats.messages >= activity.messages)
+}
+pub(super) struct UserReportFacts {
+    pub user_id: i64,
+    pub profile: Option<repo::UserProfile>,
+    pub member: Option<repo::ChatMemberSnapshot>,
+    pub moderation: Option<crate::features::stats::types::UserModerationSummary>,
+    pub cached: Option<repo::ChatUserStats>,
+    pub membership_context: crate::db::membership::MembershipContext,
+    pub summary: repo::UserActivitySummary,
+    pub top_words: Vec<(String, i64)>,
+    pub comments: bool,
+    pub post_comments_fallback: Option<i64>,
+}
+/// Pure shared PG/native report assembly; same renderer inputs and coverage
+/// semantics. Callers compute the recursive fallback on their own storage.
+pub(super) fn assemble_user_report(facts: UserReportFacts) -> UserStatsReportData {
+    let UserReportFacts {
+        user_id,
+        profile,
+        member,
+        moderation,
+        cached,
+        membership_context,
+        summary,
+        top_words,
+        comments,
+        post_comments_fallback,
+    } = facts;
+    let activity = summary.activity;
+    let mut activity_extras = UserActivityExtras {
+        active_days: summary.extras.active_days,
+        reactions_given: summary.extras.reactions_given,
+        replies_to_bot: comments.then_some(summary.extras.replies_to_bot),
+        post_comments: summary.extras.post_comments,
+    };
+
+    let user = user_presentation(user_id, profile.as_ref(), member.as_ref());
     let has_human_activity = activity.messages > 0;
     if has_human_activity && let Some(stats) = cached.as_ref() {
         activity_extras.post_comments = activity_extras
             .post_comments
             .max(stats.replies_to_channel_posts);
     }
-    let cached_message_count_covers_history = cached
-        .as_ref()
-        .is_some_and(|stats| stats.messages >= activity.messages);
-    if has_human_activity && !cached_message_count_covers_history {
-        activity_extras.post_comments = timed_user_stats_query(
-            trace_id,
-            "sql_user_post_comments_fallback",
-            repo::user_post_comment_count(pool, chat_id, user_id),
-        )
-        .await?;
+    if let Some(count) = post_comments_fallback {
+        activity_extras.post_comments = count;
     }
     let (
         first_seen_at,
@@ -403,7 +560,7 @@ pub async fn user_stats_report_data(
         },
     );
 
-    Ok(Some(UserStatsReportData {
+    UserStatsReportData {
         membership_context,
         username: profile.as_ref().and_then(|value| value.username.clone()),
         bio: profile.as_ref().and_then(|value| value.bio.clone()),
@@ -427,7 +584,7 @@ pub async fn user_stats_report_data(
         activity,
         activity_extras,
         top_words,
-    }))
+    }
 }
 
 async fn timed_user_stats_query<T>(
@@ -553,6 +710,21 @@ async fn refresh_ranked_users(
     chat_id: i64,
     user_ids: anyhow::Result<Vec<i64>>,
 ) {
+    refresh_ranked_users_with(user_ids, |user_id| {
+        refresh_chat_member_snapshot(bot, pool, chat_id, user_id)
+    })
+    .await;
+}
+
+/// Shared best-effort refresh ordering and failure policy. Native and PG
+/// supply their own verified storage path, not separate ranking behavior.
+pub(super) async fn refresh_ranked_users_with<F, Fut>(
+    user_ids: anyhow::Result<Vec<i64>>,
+    mut refresh: F,
+) where
+    F: FnMut(i64) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
     let user_ids = match user_ids {
         Ok(user_ids) => user_ids,
         Err(err) => {
@@ -561,7 +733,7 @@ async fn refresh_ranked_users(
         }
     };
     for user_id in user_ids {
-        if let Err(err) = refresh_chat_member_snapshot(bot, pool, chat_id, user_id).await {
+        if let Err(err) = refresh(user_id).await {
             tracing::debug!(%err, user_id, "failed to refresh ranked user from Telegram");
         }
     }
@@ -601,7 +773,7 @@ async fn cached_profile_photo_url(
     ))
 }
 
-fn period_top_user(row: repo::PeriodTopUserRow) -> PeriodTopUser {
+pub(super) fn period_top_user(row: repo::PeriodTopUserRow) -> PeriodTopUser {
     PeriodTopUser {
         user: UserPresentation {
             user_id: row.user_id,

@@ -269,33 +269,72 @@ pub fn spawn_worker(
         {
             Ok(client) => client,
             Err(_) => {
-                tracing::error!(error_kind = "client_configuration", "failed to create URL feed HTTP client");
+                tracing::error!(
+                    error_kind = "client_configuration",
+                    "failed to create URL feed HTTP client"
+                );
                 return;
             }
         };
         let refresh_seconds = config.community.moderation.url_feed_refresh_seconds;
         let max_age_seconds = config.community.moderation.url_feed_max_age_seconds;
-        run_interval_worker(
-            WorkerId::UrlFeedRefresh,
-            shutdown,
-            Duration::from_secs(refresh_seconds),
-            true,
-            false,
-            || async {
-                match download_snapshot(&client, max_age_seconds).await {
-                Ok(candidate) => {
-                    let entry_count = candidate.entry_count();
-                    let fresh = candidate.is_fresh(unix_now());
-                    let revision = candidate.revision.clone();
-                    *snapshot.write().await = Some(Arc::new(candidate));
-                    tracing::info!(entry_count, %revision, fresh, "replaced local phishing URL feed snapshot");
-                    None
-                }
-                Err(_) => Some("snapshot_refresh_failed"),
-                }
-            },
-        )
+        run_feed_snapshot_refresher(shutdown, snapshot, refresh_seconds, move || {
+            let client = client.clone();
+            async move { download_snapshot(&client, max_age_seconds).await }
+        })
         .await;
+    });
+}
+
+// Production and synthetic callers use exactly this loop; the injected
+// downloader is confined to tests and does not change the fixed origin.
+async fn run_feed_snapshot_refresher<F, Fut>(
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    snapshot: Arc<RwLock<Option<Arc<FeedSnapshot>>>>,
+    refresh_seconds: u64,
+    mut download: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<FeedSnapshot>>,
+{
+    run_interval_worker(
+        WorkerId::UrlFeedRefresh, shutdown, Duration::from_secs(refresh_seconds), true, false,
+        || {
+            let pending = download();
+            let snapshot = snapshot.clone();
+            async move {
+                match pending.await {
+                    Ok(candidate) => {
+                        let entry_count = candidate.entry_count();
+                        let fresh = candidate.is_fresh(unix_now());
+                        let revision = candidate.revision.clone();
+                        *snapshot.write().await = Some(Arc::new(candidate));
+                        tracing::info!(entry_count, %revision, fresh, "replaced local phishing URL feed snapshot");
+                        None
+                    }
+                    Err(_) => Some("snapshot_refresh_failed"),
+                }
+            }
+        },
+    ).await;
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_worker_with_downloader<F, Fut>(
+    supervisor: &mut WorkerSupervisor,
+    snapshot: Arc<RwLock<Option<Arc<FeedSnapshot>>>>,
+    config: Arc<Config>,
+    download: F,
+) where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<FeedSnapshot>> + Send + 'static,
+{
+    if !config.community.moderation.url_feed_enabled {
+        return;
+    }
+    let refresh_seconds = config.community.moderation.url_feed_refresh_seconds;
+    supervisor.spawn(WorkerId::UrlFeedRefresh, move |shutdown| async move {
+        run_feed_snapshot_refresher(shutdown, snapshot, refresh_seconds, download).await;
     });
 }
 
@@ -373,6 +412,55 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn injected_feed_failure_keeps_last_good_snapshot_and_disabled_never_fetches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let old = Arc::new(
+            FeedSnapshot::from_lines(
+                "fixture",
+                "MIT",
+                "old",
+                100,
+                3600,
+                MatchScope::ExactUrl,
+                "https://bad.example/path",
+            )
+            .unwrap(),
+        );
+        let snapshot = Arc::new(RwLock::new(Some(old.clone())));
+        let calls = Arc::new(AtomicUsize::new(0));
+        for enabled in [false, true] {
+            let mut config = crate::config::test_config();
+            config.community.moderation.url_feed_enabled = enabled;
+            config.community.moderation.url_feed_refresh_seconds = 3600;
+            let count = calls.clone();
+            let mut supervisor = WorkerSupervisor::new();
+            spawn_worker_with_downloader(
+                &mut supervisor,
+                snapshot.clone(),
+                Arc::new(config),
+                move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err(anyhow::anyhow!("synthetic failure")))
+                },
+            );
+            if enabled {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while calls.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                tokio::task::yield_now().await;
+            }
+            supervisor.shutdown_and_drain().await;
+            assert_eq!(calls.load(Ordering::SeqCst), usize::from(enabled));
+            assert!(Arc::ptr_eq(snapshot.read().await.as_ref().unwrap(), &old));
+        }
+    }
+
     #[test]
     fn preserves_exact_url_and_query() {
         let snap = FeedSnapshot::from_lines(

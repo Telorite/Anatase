@@ -1,0 +1,476 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "runtime_revision": "ef6d681e832ed74c95ad4c6975863b6cd6d8145c",
+  "runtime_verified": false,
+  "native_scope": "staged memory/gateway/notes DDL and already verified profile; tool calls authored storage-only. Await exact runtime proof.",
+  "tables": {
+    "telegram_user_profiles": {
+      "defaults": [
+        {
+          "column": "is_bot",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "last_seen_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "personal_channel_has_adult_links",
+          "postgres": "false",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "profile_refresh_failure_count",
+          "postgres": "0",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_user_profiles_pkey",
+          "postgres": "PRIMARY KEY (telegram_user_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_user_profiles_personal_channel_adult_idx",
+          "postgres": "CREATE INDEX telegram_user_profiles_personal_channel_adult_idx ON public.telegram_user_profiles USING btree (personal_channel_has_adult_links, personal_channel_refreshed_at DESC) WHERE personal_channel_has_adult_links",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_user_profiles_personal_channel_idx",
+          "postgres": "CREATE INDEX telegram_user_profiles_personal_channel_idx ON public.telegram_user_profiles USING btree (personal_channel_chat_id) WHERE (personal_channel_chat_id IS NOT NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_user_profiles_photo_unique_idx",
+          "postgres": "CREATE INDEX telegram_user_profiles_photo_unique_idx ON public.telegram_user_profiles USING btree (profile_photo_file_unique_id) WHERE (profile_photo_file_unique_id IS NOT NULL)",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "telegram_user_profiles_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_user_profiles_pkey ON public.telegram_user_profiles USING btree (telegram_user_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_user_profiles_profile_refreshed_idx",
+          "postgres": "CREATE INDEX telegram_user_profiles_profile_refreshed_idx ON public.telegram_user_profiles USING btree (profile_refreshed_at NULLS FIRST)",
+          "disposition": "unported_query_performance_index"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "ask_conversation_memory": {
+      "defaults": [
+        {
+          "column": "source_message_ids",
+          "postgres": "'[]'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'[]'"
+        },
+        {
+          "column": "source_urls",
+          "postgres": "'[]'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'[]'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ask_conversation_memory_assistant_text_check",
+          "postgres": "CHECK ((length(assistant_text) > 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(length(assistant_text)>0)"
+        },
+        {
+          "name": "ask_conversation_memory_chat_id_check",
+          "postgres": "CHECK ((chat_id <> 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(typeof(chat_id)='integer' AND chat_id<>0)"
+        },
+        {
+          "name": "ask_conversation_memory_command_message_id_check",
+          "postgres": "CHECK ((command_message_id > 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(typeof(command_message_id)='integer' AND command_message_id BETWEEN 1 AND 2147483647)"
+        },
+        {
+          "name": "ask_conversation_memory_instance_id_check",
+          "postgres": "CHECK ((length(btrim(instance_id)) > 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(length(trim(instance_id))>0)"
+        },
+        {
+          "name": "ask_conversation_memory_participant_user_id_check",
+          "postgres": "CHECK ((participant_user_id > 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(typeof(participant_user_id)='integer' AND participant_user_id>0)"
+        },
+        {
+          "name": "ask_conversation_memory_pkey",
+          "postgres": "PRIMARY KEY (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id, command_message_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "ask_conversation_memory_profile_key_check",
+          "postgres": "CHECK ((length(btrim(profile_key)) > 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(length(trim(profile_key))>0)"
+        },
+        {
+          "name": "ask_conversation_memory_source_message_ids_check",
+          "postgres": "CHECK ((jsonb_typeof(source_message_ids) = 'array'::text))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(json_valid(source_message_ids) AND json_type(source_message_ids)='array')"
+        },
+        {
+          "name": "ask_conversation_memory_source_urls_check",
+          "postgres": "CHECK ((jsonb_typeof(source_urls) = 'array'::text))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(json_valid(source_urls) AND json_type(source_urls)='array')"
+        },
+        {
+          "name": "ask_conversation_memory_thread_root_message_id_check",
+          "postgres": "CHECK ((thread_root_message_id >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(typeof(thread_root_message_id)='integer' AND thread_root_message_id BETWEEN 0 AND 2147483647)"
+        },
+        {
+          "name": "ask_conversation_memory_user_text_check",
+          "postgres": "CHECK ((length(user_text) > 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(length(user_text)>0)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ask_conversation_memory_expiry_idx",
+          "postgres": "CREATE INDEX ask_conversation_memory_expiry_idx ON public.ask_conversation_memory USING btree (expires_at)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX ask_conversation_memory_expiry_idx ON ask_conversation_memory(expires_at)"
+        },
+        {
+          "name": "ask_conversation_memory_pkey",
+          "postgres": "CREATE UNIQUE INDEX ask_conversation_memory_pkey ON public.ask_conversation_memory USING btree (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id, command_message_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "ask_conversation_memory_recent_idx",
+          "postgres": "CREATE INDEX ask_conversation_memory_recent_idx ON public.ask_conversation_memory USING btree (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id, created_at DESC, command_message_id DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX ask_conversation_memory_recent_idx ON ask_conversation_memory(instance_id,profile_key,chat_id,thread_root_message_id,participant_user_id,created_at DESC,command_message_id DESC)"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(reply_to_message_id IS NULL OR (typeof(reply_to_message_id)='integer' AND reply_to_message_id BETWEEN -2147483648 AND 2147483647))"
+      ]
+    },
+    "ask_conversation_memory_epochs": {
+      "defaults": [
+        {
+          "column": "epoch",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ask_conversation_memory_epochs_epoch_check",
+          "postgres": "CHECK ((epoch >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(typeof(epoch)='integer' AND epoch>=0)"
+        },
+        {
+          "name": "ask_conversation_memory_epochs_pkey",
+          "postgres": "PRIMARY KEY (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ask_conversation_memory_epochs_pkey",
+          "postgres": "CREATE UNIQUE INDEX ask_conversation_memory_epochs_pkey ON public.ask_conversation_memory_epochs USING btree (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "ask_conversation_memory_epochs_updated_idx",
+          "postgres": "CREATE INDEX ask_conversation_memory_epochs_updated_idx ON public.ask_conversation_memory_epochs USING btree (updated_at)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX ask_conversation_memory_epochs_updated_idx ON ask_conversation_memory_epochs(updated_at)"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(typeof(chat_id)='integer')",
+        "CHECK(typeof(thread_root_message_id)='integer' AND thread_root_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(typeof(participant_user_id)='integer')"
+      ]
+    },
+    "ask_gateway_invocations": {
+      "defaults": [
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ask_gateway_invocations_pkey",
+          "postgres": "PRIMARY KEY (instance_id, chat_id, message_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ask_gateway_invocations_expired_lease_idx",
+          "postgres": "CREATE INDEX ask_gateway_invocations_expired_lease_idx ON public.ask_gateway_invocations USING btree (lease_until) WHERE (completed_at IS NULL)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX ask_gateway_invocations_expired_lease_idx ON ask_gateway_invocations(lease_until) WHERE completed_at IS NULL"
+        },
+        {
+          "name": "ask_gateway_invocations_pkey",
+          "postgres": "CREATE UNIQUE INDEX ask_gateway_invocations_pkey ON public.ask_gateway_invocations USING btree (instance_id, chat_id, message_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(typeof(chat_id)='integer')",
+        "CHECK(typeof(message_id)='integer' AND message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(length(claim_token)=36)"
+      ]
+    },
+    "ask_runs": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('ask_runs_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "step_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "tool_call_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ask_runs_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ask_runs_chat_created_idx",
+          "postgres": "CREATE INDEX ask_runs_chat_created_idx ON public.ask_runs USING btree (chat_id, created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX ask_runs_chat_created_idx ON ask_runs(chat_id,created_at DESC)"
+        },
+        {
+          "name": "ask_runs_pkey",
+          "postgres": "CREATE UNIQUE INDEX ask_runs_pkey ON public.ask_runs USING btree (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "ask_tool_calls": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('ask_tool_calls_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "arguments",
+          "postgres": "'{}'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'{}'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "ask_tool_calls_ask_run_id_fkey",
+          "postgres": "FOREIGN KEY (ask_run_id) REFERENCES ask_runs(id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "ask_tool_calls_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "ask_tool_calls_pkey",
+          "postgres": "CREATE UNIQUE INDEX ask_tool_calls_pkey ON public.ask_tool_calls USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "ask_tool_calls_run_idx",
+          "postgres": "CREATE INDEX ask_tool_calls_run_idx ON public.ask_tool_calls USING btree (ask_run_id, step_number)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX ask_tool_calls_run_idx ON ask_tool_calls(ask_run_id,step_number)"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(step_number BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(json_valid(arguments))",
+        "CHECK(result_count BETWEEN -2147483648 AND 2147483647)"
+      ]
+    },
+    "telegram_chat_notes": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('telegram_chat_notes_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "status",
+          "postgres": "'active'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'active'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_chat_notes_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_chat_notes_source_ask_run_id_fkey",
+          "postgres": "FOREIGN KEY (source_ask_run_id) REFERENCES ask_runs(id) ON DELETE SET NULL",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_chat_notes_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['active'::text, 'retracted'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('active','retracted'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_chat_notes_active_idx",
+          "postgres": "CREATE INDEX telegram_chat_notes_active_idx ON public.telegram_chat_notes USING btree (chat_id, created_at DESC) WHERE (status = 'active'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_chat_notes_active_idx ON telegram_chat_notes(chat_id,created_at DESC) WHERE status='active'"
+        },
+        {
+          "name": "telegram_chat_notes_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_chat_notes_pkey ON public.telegram_chat_notes USING btree (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "telegram_user_notes": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('telegram_user_notes_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "status",
+          "postgres": "'active'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'active'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "source_message_ids",
+          "postgres": "'[]'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'[]'"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_user_notes_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_user_notes_source_ask_run_id_fkey",
+          "postgres": "FOREIGN KEY (source_ask_run_id) REFERENCES ask_runs(id) ON DELETE SET NULL",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_user_notes_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['active'::text, 'retracted'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('active','retracted'))"
+        },
+        {
+          "name": "telegram_user_notes_telegram_user_id_fkey",
+          "postgres": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_user_notes_active_idx",
+          "postgres": "CREATE INDEX telegram_user_notes_active_idx ON public.telegram_user_notes USING btree (chat_id, telegram_user_id, created_at DESC) WHERE (status = 'active'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_user_notes_active_idx ON telegram_user_notes(chat_id,telegram_user_id,created_at DESC) WHERE status='active'"
+        },
+        {
+          "name": "telegram_user_notes_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_user_notes_pkey ON public.telegram_user_notes USING btree (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(json_valid(source_message_ids))"
+      ]
+    }
+  }
+}

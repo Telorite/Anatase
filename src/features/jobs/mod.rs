@@ -5,3 +5,6 @@ pub mod claim;
 pub mod observability;
 pub mod policy;
 pub mod worker;
+
+#[cfg(feature = "turso-ops")]
+pub(crate) mod native_background;

@@ -27,6 +27,12 @@ impl RankingLookback {
 pub enum Failure {
     Denied,
     Unavailable,
+    /// The word query is a template the caller can fix (syntax, a pattern
+    /// accepting the empty word, compile size, field count). No search ran.
+    InvalidQuery,
+    /// A template scan exceeded its deadline or another heavy scan for the
+    /// same chat is already running. No partial ranking was produced.
+    TimedOut,
 }
 
 pub trait Statistics {
@@ -82,13 +88,39 @@ pub fn first_chars(text: &str, limit: usize) -> String {
     }
 }
 
+/// Word query handed to the ranking service. `Phrase` is the historical
+/// normalized phrase (tokens separated by single spaces). `Mask` keeps the
+/// typed fields joined by single spaces; `*` is zero or more characters
+/// inside one word, and a field of only `*`s is exactly one arbitrary word.
+/// `Regex` carries one anchored, case-insensitive pattern per field,
+/// joined by single spaces (fields never contain whitespace).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordQuery<'a> {
+    Phrase(&'a str),
+    Mask(&'a str),
+    Regex(&'a str),
+}
+
+impl<'a> WordQuery<'a> {
+    /// Display text for the report heading, identical to the carried text.
+    pub fn display(self) -> String {
+        match self {
+            Self::Phrase(word) | Self::Mask(word) | Self::Regex(word) => word.to_string(),
+        }
+    }
+
+    pub const fn is_template(self) -> bool {
+        !matches!(self, Self::Phrase(_))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ranking<'a> {
     TopMessages,
     TopMessagesSince(RankingLookback),
     BottomMessages,
     Reactions,
-    Word(&'a str),
+    Word(WordQuery<'a>),
 }
 
 pub trait Rankings {

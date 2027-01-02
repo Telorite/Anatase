@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 
 pub mod catalog;
 pub mod policy;
+pub mod poll_projection;
 mod polls;
 pub mod query;
 pub mod semantic;
@@ -27,6 +28,10 @@ pub struct ChatReadApi {
     catalog: PublicCatalog,
     semantic_search: Option<SemanticSearchConfig>,
     scope_lease: Mutex<Option<PgConnection>>,
+    #[cfg(feature = "search-turso")]
+    turso_comparison: Option<Mutex<crate::features::search_turso::TursoSearchReadModel>>,
+    #[cfg(all(test, feature = "search-turso"))]
+    test_prepared_semantic: Option<service::PreparedSemantic>,
 }
 
 impl ChatReadApi {
@@ -49,7 +54,33 @@ impl ChatReadApi {
             catalog,
             semantic_search,
             scope_lease: Mutex::new(None),
+            #[cfg(feature = "search-turso")]
+            turso_comparison: None,
+            #[cfg(all(test, feature = "search-turso"))]
+            test_prepared_semantic: None,
         })
+    }
+
+    /// Explicit staging opt-in, after the reviewed catalog and DB validate.
+    #[cfg(feature = "search-turso")]
+    pub(crate) async fn with_turso_comparison(
+        mut self,
+        manifest: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        let model = crate::features::search_turso::readiness::open_manifest(
+            manifest,
+            self.scope.instance_id(),
+            self.scope.discussion_chat_id(),
+        )
+        .await?;
+        self.turso_comparison = Some(Mutex::new(model));
+        Ok(self)
+    }
+
+    #[cfg(all(test, feature = "search-turso"))]
+    pub(crate) fn with_test_prepared_semantic(mut self, query: service::PreparedSemantic) -> Self {
+        self.test_prepared_semantic = Some(query);
+        self
     }
 
     pub async fn validate(&self) -> anyhow::Result<()> {
@@ -95,14 +126,100 @@ impl ChatReadApi {
         &self,
         request: &MessageSearchRequest,
     ) -> anyhow::Result<MessageSearchPage> {
-        let mut page = service::search_messages_with_semantic(
-            &self.pool,
-            self.scope.discussion_chat_id,
-            request,
-            self.semantic_search.as_ref(),
-        )
-        .await?;
+        #[cfg(feature = "search-turso")]
+        let capture =
+            self.turso_comparison.is_some() && request.match_mode == types::MessageMatch::Hybrid;
+        #[cfg(not(feature = "search-turso"))]
+        let capture = false;
+        #[cfg(all(test, feature = "search-turso"))]
+        let prepared_fixture = self
+            .test_prepared_semantic
+            .clone()
+            .filter(|_| request.match_mode == types::MessageMatch::Hybrid);
+        #[cfg(not(all(test, feature = "search-turso")))]
+        let prepared_fixture = None;
+        let captured = if let Some(prepared) = prepared_fixture {
+            service::search_messages_prepared(
+                &self.pool,
+                self.scope.discussion_chat_id,
+                request,
+                Some(prepared),
+                capture,
+            )
+            .await?
+        } else {
+            service::search_messages_with_semantic_capture(
+                &self.pool,
+                self.scope.discussion_chat_id,
+                request,
+                self.semantic_search.as_ref(),
+                capture,
+            )
+            .await?
+        };
+        let mut page = captured.page;
         self.enrich_messages(&mut page.messages).await?;
+        #[cfg(feature = "search-turso")]
+        if let Some(model) = &self.turso_comparison {
+            if request.match_mode == types::MessageMatch::Hybrid {
+                // The exact PG query vector and actual CTE candidate IDs are
+                // reused only for this staging diagnostic. No extra inference,
+                // no arbitrary score substitution, no shadow result exposure.
+                let comparison = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    let model = model.lock().await;
+                    if !model.semantic_capable() {
+                        return Ok::<_, anyhow::Error>(None);
+                    }
+                    let Some(trace) = captured.semantic.as_ref() else {
+                        return Ok(None);
+                    };
+                    crate::features::search_turso::compare::compare_hybrid(
+                        &model, request, &page, trace,
+                    )
+                    .await
+                    .map(Some)
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("Turso staging hybrid comparison timed out"))?
+                .map_err(|_| anyhow::anyhow!("Turso staging hybrid comparison failed"))?;
+                if let Some(metric) = comparison {
+                    tracing::info!(pg_vector_candidates=metric.pg_vector_candidates,turso_vector_candidates=metric.turso_vector_candidates,
+                        overlapping_candidates=metric.overlapping_candidates,recall_against_pg=?metric.recall_against_pg,max_score_delta=?metric.max_score_delta,
+                        same_candidate_order=metric.same_candidate_order,pg_hybrid_page_len=metric.pg_hybrid_page_len,native_lexical_page_len=metric.native_lexical_page_len,
+                        pg_hybrid_vs_native_lexical_overlap=metric.pg_hybrid_vs_native_lexical_overlap,"Turso staging semantic candidate comparison (not hybrid ranking parity)");
+                } else {
+                    tracing::info!(
+                        query_vector_available = captured.semantic.is_some(),
+                        "Turso staging hybrid comparison skipped: no exact vector or generation capability"
+                    );
+                }
+            } else {
+                let comparison = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    let model = model.lock().await;
+                    crate::features::search_turso::compare::compare(&model, request, &page).await
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("Turso staging comparison timed out"))?
+                .map_err(|_| anyhow::anyhow!("Turso staging comparison failed"))?;
+                if let Some(metric) = comparison {
+                    tracing::info!(
+                        primary_count = metric.primary_count,
+                        shadow_count = metric.shadow_count,
+                        primary_page = metric.primary_page,
+                        shadow_page = metric.shadow_page,
+                        matching_ids = metric.matching_ids,
+                        same_order = metric.same_order,
+                        same_pagination = metric.same_pagination,
+                        exact_locale_verified = ?metric.exact_locale_verified,
+                        "Turso staging search comparison"
+                    );
+                } else {
+                    tracing::info!(
+                        "Turso staging comparison skipped: unsupported mode or page size"
+                    );
+                }
+            }
+        }
         Ok(page)
     }
 

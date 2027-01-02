@@ -1,0 +1,18 @@
+[
+  {
+    "table": "chat_research_runs",
+    "conname": "chat_research_runs_post_comment_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "search_runs",
+    "conname": "search_runs_post_comment_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  }
+]

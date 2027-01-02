@@ -8,7 +8,7 @@ pub(super) struct ToolResult {
 
 pub(super) struct ToolCallContext<'a> {
     pub(super) config: &'a Config,
-    pub(super) pool: &'a PgPool,
+    pub(super) store: AskStore<'a>,
     pub(super) scope_chat_id: i64,
     pub(super) conversation_chat_id: i64,
     pub(super) requester_user_id: i64,
@@ -181,7 +181,7 @@ pub(super) fn canonical_native_tool(
 }
 
 pub(super) async fn audit_tool_call(
-    pool: &PgPool,
+    audit: repo::AuditStore<'_>,
     ask_run_id: Option<i64>,
     pending: PendingToolCallAudit<'_>,
 ) {
@@ -189,7 +189,7 @@ pub(super) async fn audit_tool_call(
         return;
     };
     let tool_name = pending.tool_name();
-    if let Err(err) = repo::record_tool_call(pool, pending.into_audit(ask_run_id)).await {
+    if let Err(err) = audit.record_tool_call(pending.into_audit(ask_run_id)).await {
         tracing::warn!(%err, ask_run_id, tool_name, "failed to audit ask tool call");
     }
 }
@@ -400,26 +400,28 @@ pub(super) async fn call_tool(
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             if source_message_ids.is_empty() {
-                add_user_note_from_explicit_request(
-                    context.pool,
-                    &note_scope,
-                    user_id,
-                    context.requester_user_id,
-                    note,
-                    context.question,
-                    context.command_message_id,
-                )
-                .await?;
+                context
+                    .store
+                    .note_from_explicit_request(
+                        &note_scope,
+                        user_id,
+                        context.requester_user_id,
+                        note,
+                        context.question,
+                        context.command_message_id,
+                    )
+                    .await?;
             } else {
-                add_user_note_from_search(
-                    context.pool,
-                    &note_scope,
-                    user_id,
-                    context.requester_user_id,
-                    note,
-                    source_message_ids,
-                )
-                .await?;
+                context
+                    .store
+                    .note_from_search(
+                        &note_scope,
+                        user_id,
+                        context.requester_user_id,
+                        note,
+                        source_message_ids,
+                    )
+                    .await?;
             }
             ToolResult::from_value(json!({"saved": true}))
         }

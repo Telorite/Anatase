@@ -36,6 +36,20 @@ impl Html {
         ))
     }
 
+    /// One user-provided display label is an independent directional field.
+    /// Keep the trusted surrounding text and the link target outside its scope.
+    pub fn user_link(label: impl AsRef<str>, url: impl AsRef<str>) -> Self {
+        Self::isolate(Self::link(user_label_text(label.as_ref()), url))
+    }
+
+    pub fn user_label(label: impl AsRef<str>) -> Self {
+        Self::isolate(Self::text(user_label_text(label.as_ref())))
+    }
+
+    fn isolate(value: Self) -> Self {
+        Self(format!("\u{2068}{}\u{2069}", value.0))
+    }
+
     pub fn custom_emoji(emoji_id: impl AsRef<str>, fallback: &str) -> Self {
         Self(format!(
             r#"<tg-emoji emoji-id="{}">{}</tg-emoji>"#,
@@ -71,6 +85,36 @@ impl Html {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+// Unicode UAX #9: directional isolates are paragraph-local. User labels
+// must not supply their own directional controls or paragraph boundaries.
+// Preserve the actual letters (including RTL), combining marks and emoji.
+fn user_label_text(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .filter_map(|ch| match ch {
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => None,
+            '\u{2028}' | '\u{2029}' => Some(' '),
+            ch if ch.is_control() => {
+                if ch.is_whitespace() {
+                    Some(' ')
+                } else {
+                    None
+                }
+            }
+            ch => Some(ch),
+        })
+        .collect();
+    if cleaned.trim().is_empty() {
+        "пользователь".to_owned()
+    } else {
+        cleaned.trim().to_owned()
     }
 }
 
@@ -143,6 +187,34 @@ mod tests {
             Html::text(r#"<b>"x" & y</b>"#).into_string(),
             "&lt;b&gt;&quot;x&quot; &amp; y&lt;/b&gt;"
         );
+    }
+
+    #[test]
+    fn user_label_isolates_mixed_script_text_without_altering_letters() {
+        assert_eq!(
+            Html::user_label("שלום Alex & Б").into_string(),
+            "\u{2068}שלום Alex &amp; Б\u{2069}"
+        );
+        assert_eq!(
+            Html::user_link("שלום Alex", "tg://user?id=42").into_string(),
+            "\u{2068}<a href=\"tg://user?id=42\">שלום Alex</a>\u{2069}"
+        );
+        assert_eq!(
+            Html::user_label(" ").into_string(),
+            "\u{2068}пользователь\u{2069}"
+        );
+    }
+
+    #[test]
+    fn user_label_sanitizes_directional_metadata_and_keeps_one_line() {
+        assert_eq!(user_label_text("A\nБ\u{2029}שלום"), "A Б שלום");
+        for ch in [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            assert_eq!(user_label_text(&ch.to_string()), "пользователь");
+        }
+        assert_eq!(user_label_text("👩\u{200d}💻"), "👩\u{200d}💻");
     }
 
     #[test]

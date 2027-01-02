@@ -1,0 +1,18 @@
+[
+  {
+    "table": "telegram_profile_identity_observations",
+    "conname": "telegram_profile_identity_observations_telegram_user_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "telegram_user_notes",
+    "conname": "telegram_user_notes_telegram_user_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+    "condeferred": false,
+    "condeferrable": false
+  }
+]

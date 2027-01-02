@@ -7,6 +7,14 @@ existing release workflow with the reviewed ref, **package_oci=true** and
 release bundle; it uploads an OCI archive and provenance only. It never pushes
 to a registry, logs into a server, creates a deployment tag, or switches a bot.
 
+For an explicit compiled-native **build-only candidate**, additionally set
+`native_candidate=true`. This requires the `rules-opt-in` CI lane; the workflow
+refuses `deploy=true`. The OCI archive, image tag and provenance carry the
+`native-candidate` profile (image `localhost/anatase-native-candidate:<commit>`),
+separate from the ordinary PG artifact for the same source. This does **not**
+qualify a native runtime owner, configure a live Turso database, or permit a
+production rollout. The existing startup safeguards remain unchanged.
+
 ## GitOps without a new controller
 
 1. Keep the approved source SHA, OCI manifest digest and image ID from

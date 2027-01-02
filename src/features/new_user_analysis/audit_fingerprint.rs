@@ -38,7 +38,7 @@ impl FingerprintCalculator {
     }
 }
 
-pub(super) async fn load_latest_link_evidence(
+pub(crate) async fn load_latest_link_evidence(
     pool: &PgPool,
     chat_id: i64,
     telegram_user_id: i64,
@@ -73,7 +73,7 @@ pub(super) async fn load_latest_link_evidence(
     Ok(None)
 }
 
-pub(super) fn link_target_fingerprint(
+pub(crate) fn link_target_fingerprint(
     text: Option<&str>,
     mut target_hashes: Vec<String>,
 ) -> String {

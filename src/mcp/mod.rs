@@ -4,7 +4,9 @@
 //! remains transport-neutral.
 
 pub mod bootstrap;
+#[cfg(feature = "public-mcp")]
 pub mod rmcp_http;
+#[cfg(feature = "public-mcp")]
 pub mod rmcp_stdio;
 pub mod server;
 pub mod tools;

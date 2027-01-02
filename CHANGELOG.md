@@ -19,6 +19,8 @@ All notable changes to NedoBot are documented here.
 
 ### Fixed
 
+- Audit text texture uses one deterministic Rust projection in PostgreSQL and Turso. Corrects the double-escaped SQL whitespace pattern that matched literal backslash+s; now collapses Unicode whitespace (including NBSP), lowercases Unicode scalar values, preserves literal backslashes and one leading/trailing whitespace run, and excludes only empty or absent normalized text. Duplicate counts can intentionally differ from the faulty legacy query; no scoring thresholds or delivery rules changed.
+
 - bounded URL-aware time scanning no longer treats ordinary dates, URI paths or code fragments as malformed markers;
 - final and segment delivery errors retain conservative certainty instead of triggering unsafe retries or duplicate fallback messages;
 - temporary progress previews are cleaned best-effort after confirmed final rejection;
@@ -30,6 +32,8 @@ All notable changes to NedoBot are documented here.
 - terminal Drafter deadlines clean confirmed non-deliveries under a fresh cleanup timeout without touching ambiguous previews.
 
 ### Changed
+
+- Current-profile reuse counts use one shared Unicode scalar-lowercase comparison for both databases, trim only outer U+0020 spaces and preserve inner spacing and the existing four-character target channel-title gate. The PostgreSQL read uses a read-only repeatable snapshot with one streamed profile scan instead of three locale-dependent SQL lower() scans. Rare locale-specific case mappings may differ from the old PostgreSQL collation; no new homograph rules, labels or scoring thresholds.
 
 - NedoBot pins the exact teloxide implementation used by the semantic Rich Text renderer (`ce840d82daf47c3e9b9ee16fb05d62fbe0c24727`, `0.21.0-rc.2` / teloxide-core `0.17.0-rc.2`, Bot API 10.5);
 - `teloxide-antispam` and `teloxide-url` are pinned to the matching Bot API 10.5 compatibility revision so all crates share one `teloxide-core::Message` type;

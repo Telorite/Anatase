@@ -1,3 +1,5 @@
+#[cfg(feature = "turso-ops")]
+pub(crate) mod embedded;
 mod identity;
 mod store;
 

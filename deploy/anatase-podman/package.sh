@@ -13,6 +13,18 @@ recipe=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
     echo 'Release artifact commit does not match the requested OCI revision' >&2
     exit 1
 }
+# Historical bundles without a profile are the original PG-default build.
+mapfile -t profiles < <(sed -n 's/^build_profile=//p' "$bundle/BUILD_INFO.txt")
+case "${#profiles[@]}" in
+    0) profile=postgres-default ;;
+    1) profile=${profiles[0]} ;;
+    *) echo 'Ambiguous build profile' >&2; exit 1 ;;
+esac
+case "$profile" in
+    postgres-default) image_name=anatase ;;
+    native-candidate) image_name=anatase-native-candidate ;;
+    *) echo 'Unrecognized build profile' >&2; exit 1 ;;
+esac
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 cp -a -- "$bundle" "$stage/dist"
@@ -20,31 +32,32 @@ cp -a -- "$bundle" "$stage/dist"
 bash "$stage/dist/release_bundle.sh" verify "$stage/dist"
 install -m 0644 "$recipe/Containerfile" "$stage/Containerfile"
 install -m 0755 "$recipe/start-anatase" "$stage/start-anatase"
-tag="localhost/anatase:$commit"
+tag="localhost/$image_name:$commit"
 if ! podman image exists "$base"; then
     podman pull "$base"
 fi
 base_id=$(podman image inspect --format '{{.Id}}' "$base")
 base_digest=$(podman image inspect --format '{{.Digest}}' "$base")
 podman build --format oci --pull=never -t "$tag" \
-    --build-arg "RUNTIME_IMAGE=$base_id" --build-arg "SOURCE_COMMIT=$commit" "$stage"
+    --build-arg "RUNTIME_IMAGE=$base_id" --build-arg "SOURCE_COMMIT=$commit" \
+    --build-arg "BUILD_PROFILE=$profile" "$stage"
 image_id=$(podman image inspect --format '{{.Id}}' "$tag")
 mkdir -- "$output"
-archive="$output/anatase-$commit.oci.tar"
+archive="$output/$image_name-$commit.oci.tar"
 podman save --format oci-archive -o "$archive" "$tag"
 # The standard OCI importer verifies the archive format before making it usable.
 podman load -i "$archive" >/dev/null
 test "$(podman image inspect --format '{{.Id}}' "$tag")" = "$image_id"
-python3 - "$output" "$commit" "$base" "$base_digest" "$base_id" "$image_id" <<'OCDATA'
+python3 - "$output" "$commit" "$base" "$base_digest" "$base_id" "$image_id" "$profile" "$image_name" <<'OCDATA'
 import hashlib
 import json
 import pathlib
 import sys
 import tarfile
 
-output, commit, base, base_digest, base_id, image_id = sys.argv[1:]
+output, commit, base, base_digest, base_id, image_id, profile, image_name = sys.argv[1:]
 output = pathlib.Path(output)
-archive = output / f"anatase-{commit}.oci.tar"
+archive = output / f"{image_name}-{commit}.oci.tar"
 
 
 def canonical(digest):
@@ -61,6 +74,8 @@ with archive.open("rb") as stream:
     archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
 (output / "oci-provenance.json").write_text(json.dumps({
     "source_commit": commit,
+    "build_profile": profile,
+    "image_tag": f"localhost/{image_name}:{commit}",
     "archive_sha256": archive_sha,
     "oci_manifest_digest": manifest_desc["digest"],
     "image_id": canonical(image_id),

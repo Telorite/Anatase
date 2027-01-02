@@ -12,6 +12,14 @@ mod commands;
 mod members;
 mod messages;
 mod reactions;
+#[cfg(all(
+    test,
+    feature = "ask",
+    feature = "voice",
+    feature = "turso-ops",
+    feature = "search-turso"
+))]
+pub(crate) mod selected_plan;
 
 pub type Handler = UpdateHandler<RequestError>;
 
@@ -21,6 +29,18 @@ pub fn parse_bot_command(
     message: teloxide::types::Message,
     me: teloxide::types::Me,
 ) -> Option<super::commands::Command> {
+    parse_bot_command_with_usernames(
+        &message,
+        me.username_opt()
+            .into_iter()
+            .chain(me.active_usernames.iter().flatten().map(String::as_str)),
+    )
+}
+
+pub(crate) fn parse_bot_command_with_usernames<'a>(
+    message: &teloxide::types::Message,
+    usernames: impl IntoIterator<Item = &'a str>,
+) -> Option<super::commands::Command> {
     use teloxide::utils::command::BotCommands;
 
     let text = message.text().or_else(|| message.caption())?;
@@ -29,10 +49,8 @@ pub fn parse_bot_command(
         None => "",
         Some((_, addressed)) => {
             if addressed.is_empty()
-                || !me
-                    .username_opt()
+                || !usernames
                     .into_iter()
-                    .chain(me.active_usernames.iter().flatten().map(String::as_str))
                     .any(|name| name.eq_ignore_ascii_case(addressed))
             {
                 return None;

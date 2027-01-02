@@ -103,7 +103,7 @@ async fn persisted_a_shadow_gates_native_c_search_after_edit_and_delete() -> any
 
     let build = |at| build_shadow_generation(&shadow, temp.path(), CHAT, snapshot_id, at);
     let initial = build(seq).await?;
-    assert_eq!(initial.message_count, 7);
+    assert_eq!(initial.message_count, 6);
     assert_eq!(initial.capture_seq, seq);
     assert_eq!(initial.snapshot_id, snapshot_id);
     let open = |p: &Path, chat| {
@@ -130,8 +130,10 @@ async fn persisted_a_shadow_gates_native_c_search_after_edit_and_delete() -> any
     let outside_result = handle_mcp_search(&outside, "ёлка", None, None, None)
         .await?
         .messages;
-    assert_eq!(outside_result.len(), 1);
-    assert_eq!(outside_result[0].text, "Ёлку видели за рекой");
+    assert!(
+        outside_result.is_empty(),
+        "foreign rows must not be copied to the scoped generation"
+    );
     drop(outside);
 
     // Edit text and profile, physically delete another indexed message, and
@@ -168,7 +170,7 @@ async fn persisted_a_shadow_gates_native_c_search_after_edit_and_delete() -> any
     );
     assert_eq!(existing(), generations);
     let rebuilt = build(to).await?;
-    assert_eq!(rebuilt.message_count, 6);
+    assert_eq!(rebuilt.message_count, 5);
     let current = open(&rebuilt.index_path, CHAT).await?;
     assert!(
         handle_mcp_search(&current, "ёлка", None, None, None)

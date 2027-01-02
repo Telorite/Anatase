@@ -195,11 +195,11 @@ async fn pgvector_shadow_to_c_preserves_512d_bits_and_native_cosine() -> anyhow:
         if chat == CHAT {
             assert_eq!(&expected.0[8..12], &(-0.0_f32).to_be_bytes());
         }
-        for (src, dst) in expected.0[4..].chunks_exact(4).zip(turso.chunks_exact(4)) {
-            assert_eq!(
-                u32::from_be_bytes(src.try_into().unwrap()),
-                u32::from_le_bytes(dst.try_into().unwrap())
-            );
+        let (source_words, source_tail) = expected.0[4..].as_chunks::<4>();
+        let (native_words, native_tail) = turso.as_chunks::<4>();
+        assert!(source_tail.is_empty() && native_tail.is_empty());
+        for (src, dst) in source_words.iter().zip(native_words) {
+            assert_eq!(u32::from_be_bytes(*src), u32::from_le_bytes(*dst));
         }
         let distance: f64 = row.get(1)?;
         assert!((distance - expected.1).abs() < 2e-6);

@@ -1,5 +1,7 @@
 [workspace]
-members = ["crates/commands", "crates/engine-api", ".", "crates/agent-runtime", "crates/provider-access", "crates/nedobot-qr"]
+members = ["crates/commands", "crates/engine-api", ".", "crates/agent-runtime", "crates/provider-access", "crates/nedobot-qr", "crates/turso-migration-core"]
+# The unpublished migration tool retains its own independent workspace/lock.
+exclude = ["tools/turso-migration"]
 
 [package]
 name = "tg_ai_bot_teloxide"
@@ -26,7 +28,7 @@ ask = ["anatase-engine-api/ask", "anatase-commands/ask"]
 voice = []
 public-mcp = []
 mcp-http-fuzz = ["public-mcp"]
-moderation = []
+moderation = ["dep:futures-util"]
 spam-sync = []
 manual-moderation = ["dep:teloxide-moderation"]
 emoji = ["dep:emojis", "dep:icu_properties", "dep:icu_segmenter"]
@@ -35,6 +37,39 @@ flood = ["teloxide-antispam/flood"]
 # Embedded experiments only; the bot still uses PostgreSQL.
 turso-ops = ["dep:turso"]
 search-turso = ["dep:turso", "turso/fts"]
+# Explicit immutable origin evidence only; not a runtime backend choice.
+turso-origin-audit = ["turso-ops", "search-turso", "dep:anatase-turso-migration", "dep:futures-util"]
+
+rules = [
+    "dep:telorite_dptree",
+    "teloxide/event-ops",
+    "dep:notify",
+]
+rules-djs = [
+    "rules",
+    "dep:wasmi",
+    "dep:oxc_allocator",
+    "dep:oxc_ast",
+    "dep:oxc_parser",
+    "dep:oxc_semantic",
+    "dep:oxc_span",
+]
+# Embedded Turso RuleStore (same schema/contract as PostgreSQL/SQLite).
+# Pinned to the same revision as the testing/turso laboratory.
+rules-turso = [
+    "rules",
+    "dep:turso",
+    "turso/simd",
+]
+
+[[bin]]
+name = "rulesctl"
+path = "src/bin/rulesctl.rs"
+required-features = ["rules"]
+
+[[example]]
+name = "rules_bench"
+required-features = ["rules"]
 
 [[bin]]
 name = "chat_db_mcp"
@@ -121,7 +156,8 @@ name = "bench_emoji_analyzer"
 required-features = ["emoji"]
 
 [dependencies]
-turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "8e0e39645899bf6ab90de758d280c651f2b07e80", default-features = false, optional = true }
+anatase-turso-migration = { package = "anatase-turso-migration-core", path = "crates/turso-migration-core", optional = true }
+turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "5bfb7a138fff418258804e44560bb6986c2190dc", default-features = false, optional = true }
 anatase-engine-api = { path = "crates/engine-api" }
 anatase-commands = { path = "crates/commands" }
 agent-runtime = { path = "crates/agent-runtime" }
@@ -138,7 +174,7 @@ icu_properties = { version = "=2.4.0", optional = true, default-features = false
 icu_segmenter = { version = "=2.4.0", optional = true, default-features = false, features = ["compiled_data", "unstable"] }
 ipnet = "2"
 teloxide-moderation = { git = "https://github.com/Mar2ianen/teloxide-fork", rev = "04e326a6f21cc0d08bffcbcabb41377c8ee4f4a6", optional = true }
-teloxide-antispam = { git = "https://github.com/Mar2ianen/teloxide-antispam", rev = "ebbbe5d", default-features = false, features = ["scoring", "classifier", "embedding", "cas", "url"] }
+teloxide-antispam = { git = "https://github.com/Telorite/teloxide-antispam", rev = "8f249af6de9d033c0964c694998bf5dc704408b3", default-features = false, features = ["scoring", "classifier", "embedding", "cas", "url"] }
 teloxide-url = { version = "=0.1.0", package = "telorite-url", default-features = false }
 teloxide-statistics = { version = "=0.2.0", package = "telorite-statistics", default-features = false, features = ["sentiment", "engagement", "reputation"] }
 genai = { version = "=0.7.7", default-features = false, features = ["rustls-tls"] }
@@ -150,13 +186,14 @@ speechkit = { git = "https://github.com/Mar2ianen/speechkit", rev = "10c8016acf5
 # Pure-Rust Opus decoding for Telegram voice notes (Ogg/Opus), which
 # speechkit's symphonia decode does not cover.
 opus-pure = "0.2"
+regex = "1"
 reqwest = { version = "0.13", features = ["json", "multipart", "query", "socks"] }
 rmcp = { version = "=3.13.0", default-features = false, features = ["server", "client", "macros", "schemars", "transport-io", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "sqlite", "chrono", "uuid", "macros", "migrate", "json"] }
-teloxide = { version = "=0.21.0", package = "telorite", default-features = false, features = ["ctrlc_handler", "rustls-native-roots", "macros", "drafter", "rich-text", "time-rendering"] }
+teloxide = { version = "=0.21.2", package = "telorite", default-features = false, features = ["ctrlc_handler", "rustls-native-roots", "macros", "drafter", "rich-text", "time-rendering"] }
 tempfile = "3"
 unicode-segmentation = { version = "=1.14.0", optional = true, default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "io-std", "io-util", "process", "signal", "sync", "time", "test-util"] }
@@ -166,11 +203,35 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
+# Published declarative routing API; shared with Telorite runtime.
+telorite_dptree = { package = "telorite-dptree", version = "=0.6.1", default-features = false, features = ["hot-reload", "declarative"], optional = true }
+notify = { version = "9.0.0", optional = true }
+wasmi = { version = "2.0.6", optional = true }
+oxc_allocator = { version = "0.164.0", optional = true }
+oxc_ast = { version = "0.164.0", optional = true }
+oxc_parser = { version = "0.164.0", default-features = false, optional = true }
+oxc_span = { version = "0.164.0", optional = true }
+oxc_semantic = { version = "0.164.0", optional = true }
+
+# Shared read-stream and observed local synthetic audit listener; reuse exact locked identity.
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
+# Finite in-memory UpdateListener fixture; reuse already locked identity.
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 
 [[bin]]
 name = "turso_shadow_prepare"
 path = "src/bin/turso_shadow_prepare.rs"
 required-features = ["search-turso"]
+
+[[bin]]
+name = "turso_cutover_control"
+path = "src/bin/turso_cutover_control.rs"
+required-features = ["turso-origin-audit"]
+
+[[bin]]
+name = "turso_actual_prepare"
+path = "src/bin/turso_actual_prepare.rs"
+required-features = ["turso-origin-audit"]

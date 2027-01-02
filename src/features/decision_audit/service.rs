@@ -1,5 +1,5 @@
 use super::{
-    client::{DecisionClient, Failure, POLICY_VERSION, QUESTIONS},
+    client::{DecisionAssessment, DecisionClient, Failure, POLICY_VERSION, QUESTIONS},
     repeated_offer,
     repo::{self, DecisionJob},
 };
@@ -27,24 +27,24 @@ use teloxide_antispam::{
     signals::telegram_id_spam_probability,
 };
 
-#[derive(FromRow)]
-struct Source {
-    user_id: i64,
-    text: String,
-    edited_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    message_count: i64,
-    text_ordinal: i64,
-    entities: serde_json::Value,
-    age_seconds: Option<i64>,
-    label_id: i64,
-    normal_veto: bool,
-    trusted: bool,
-    sticker_obj: Option<serde_json::Value>,
-    parent_text: Option<String>,
-    first_name: Option<String>,
-    avatar_file_id: Option<String>,
-    avatar_unique_id: Option<String>,
+#[derive(Debug, Clone, PartialEq, FromRow)]
+pub struct DecisionObservationInputs {
+    pub user_id: i64,
+    pub text: String,
+    pub edited_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub message_count: i64,
+    pub text_ordinal: i64,
+    pub entities: serde_json::Value,
+    pub age_seconds: Option<i64>,
+    pub label_id: i64,
+    pub normal_veto: bool,
+    pub trusted: bool,
+    pub sticker_obj: Option<serde_json::Value>,
+    pub parent_text: Option<String>,
+    pub first_name: Option<String>,
+    pub avatar_file_id: Option<String>,
+    pub avatar_unique_id: Option<String>,
 }
 
 const SHORT_BAIT_MAX_CHARS: usize = 80;
@@ -115,24 +115,13 @@ fn short_bait_for_decision(
     priimu_bait || ((feminine_name_pattern || avatar_observable) && short_invitation)
 }
 
-/// SQL-only дешёвая стадия после ingest; не ждёт profile API, LLM или embedding.
-/// Родитель, биография и текст чужих сообщений в author_message не попадают.
-pub async fn observe_message(
+/// Actual PostgreSQL source projection shared with native staging comparison.
+/// No database writes or provider calls occur in this function.
+pub async fn load_observation_inputs_pg(
     pool: &PgPool,
-    config: &Config,
     chat_id: i64,
     message_id: i32,
-) -> anyhow::Result<()> {
-    if !config.community.moderation.enabled
-        || !config.chat_allows(chat_id, |chat| chat.ingest && chat.moderation)
-    {
-        return Ok(());
-    }
-    let local_enabled =
-        config.community.moderation.local_cascade.mode != LocalCascadeMode::Disabled;
-    if !local_enabled && !repo::enabled_for_chat(config, chat_id) {
-        return Ok(());
-    }
+) -> anyhow::Result<Option<DecisionObservationInputs>> {
     let source_sql = r#"
         select m.user_id,coalesce(m.text,'') as text,m.edited_at,m.created_at,activity.message_count,
           (select count(*)+1 from (select 1 from telegram_messages earlier
@@ -169,21 +158,40 @@ pub async fn observe_message(
             "AUTHORED_CONTENT_PREDICATE",
             crate::db::telegram::AUTHORED_CONTENT_SQL,
         );
-    let source: Option<Source> = sqlx::query_as(sqlx::AssertSqlSafe(source_sql))
+    let source: Option<DecisionObservationInputs> = sqlx::query_as(sqlx::AssertSqlSafe(source_sql))
         .bind(chat_id)
         .bind(message_id)
         .bind(deterministic::text_stream_limits().0)
         .fetch_optional(pool)
         .await?;
+    Ok(source)
+}
+
+/// SQL-only дешёвая стадия после ingest; не ждёт profile API, LLM или embedding.
+/// Родитель, биография и текст чужих сообщений в author_message не попадают.
+pub async fn observe_message(
+    pool: &PgPool,
+    config: &Config,
+    chat_id: i64,
+    message_id: i32,
+) -> anyhow::Result<()> {
+    if !config.community.moderation.enabled
+        || !config.chat_allows(chat_id, |chat| chat.ingest && chat.moderation)
+    {
+        return Ok(());
+    }
+    let local_enabled =
+        config.community.moderation.local_cascade.mode != LocalCascadeMode::Disabled;
+    if !local_enabled && !repo::enabled_for_chat(config, chat_id) {
+        return Ok(());
+    }
+    let source = load_observation_inputs_pg(pool, chat_id, message_id).await?;
     let Some(source) = source else {
         return Ok(());
     };
     if crate::telegram::identity::is_channel_sender_proxy(source.user_id) {
         return Ok(());
     }
-    let newcomer_eligible = source
-        .age_seconds
-        .is_some_and(|age| deterministic::text_stream_eligible(source.message_count, age));
     let allowed = !source.normal_veto && !source.trusted;
     let prior_offer_ids = if allowed
         && super::repo::enabled_for_chat(config, chat_id)
@@ -202,18 +210,7 @@ pub async fn observe_message(
     } else {
         Vec::new()
     };
-    let repeated_offer = prior_offer_ids.len() == 2;
-    let eligible = allowed && (newcomer_eligible || repeated_offer);
-    let campaign = eligible
-        .then(|| {
-            deterministic::classify(
-                Some(&source.text),
-                source.message_count,
-                source.age_seconds,
-                false,
-            )
-        })
-        .flatten();
+    let eligible = observation_eligible(&source, &prior_offer_ids);
     let contacts = if eligible {
         super::contacts::extract(
             pool,
@@ -226,58 +223,18 @@ pub async fn observe_message(
     } else {
         Default::default()
     };
-    // Местный hint не является диагнозом или санкцией: он только возвращает
-    // в очередь Decision короткий текст ПОСЛЕ первых initial_texts сообщений.
-    // ФИО и username не отправляем внешней модели; передаём только boolean.
-    let feminine_name_pattern = looks_like_feminine_first_name(source.first_name.as_deref());
-    let avatar_observable = config.community.moderation.decision.avatar_enabled
-        && source.avatar_file_id.is_some()
-        && source.avatar_unique_id.is_some();
-    // Один normalized_short_text на оба предиката вместо двух prepare_text.
-    let normalized_short = normalized_short_text(&source.text);
-    let short_invitation = normalized_short
-        .as_deref()
-        .is_some_and(short_invitation_normalized);
-    let priimu_bait = normalized_short.as_deref().is_some_and(is_priimu_bait);
-    let short_bait_candidate = short_bait_for_decision(
-        priimu_bait,
-        short_invitation,
-        feminine_name_pattern,
-        avatar_observable,
-    );
-    let local_candidate = campaign.is_some() || short_bait_candidate || repeated_offer;
-    let reason = if source.normal_veto {
-        "manual_not_spam"
-    } else if source.trusted {
-        "trusted"
-    } else if !eligible {
-        "not_eligible"
-    } else if repeated_offer {
-        "repeated_budget_offer"
-    } else if contacts.external_candidate() {
-        "external_contact"
-    } else if local_candidate {
-        "local_candidate"
-    } else {
-        "no_local_signal"
-    };
-    // Установившиеся участники не создают записи/внешнюю нагрузку на каждом сообщении.
-    if !eligible {
-        tracing::debug!(chat_id, message_id, reason, "cheap moderation skipped");
+    let Some(draft) = prepare_observation(config, &source, contacts, prior_offer_ids) else {
+        tracing::debug!(
+            chat_id,
+            message_id,
+            reason = observation_skip_reason(&source),
+            "cheap moderation skipped"
+        );
         return Ok(());
-    }
-    let features = structure::extract(&source.text);
-    let source_hash = hash_bytes(source.text.as_bytes());
-    let mut observation = json!({"structure":features,"normalization":prepare_text(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()).flags,
-        "external_contacts":contacts,"normalization_version":PREPROCESSING_VERSION,"rule":campaign.as_ref().map(|c|&c.rule),"rule_version":deterministic::RULE_VERSION,
-        "short_bait_candidate":short_bait_candidate});
-    if repeated_offer {
-        observation["repeated_offer"] =
-            json!({"version": repeated_offer::VERSION, "prior_ids": prior_offer_ids});
-    }
+    };
     sqlx::query("insert into moderation_text_observations (instance_id,chat_id,message_id,user_id,source_hash,eligible,reason,local_candidate,features) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) on conflict (instance_id,chat_id,message_id) do update set source_hash=excluded.source_hash,eligible=excluded.eligible,reason=excluded.reason,local_candidate=excluded.local_candidate,features=excluded.features,observed_at=now()")
-        .bind(&config.community.instance.id).bind(chat_id).bind(message_id).bind(source.user_id).bind(&source_hash)
-        .bind(eligible).bind(reason).bind(local_candidate).bind(&observation).execute(pool).await?;
+        .bind(&config.community.instance.id).bind(chat_id).bind(message_id).bind(source.user_id).bind(&draft.source_hash)
+        .bind(true).bind(draft.reason).bind(draft.local_candidate).bind(&draft.observation).execute(pool).await?;
     // Shadow-наблюдение статичного стикера eligible-автора: текстовый путь
     // ниже стикер-only сообщения отсекает, а картинка может быть самой
     // рекламой. Ошибка постановки не влияет на остальную модерацию.
@@ -306,20 +263,175 @@ pub async fn observe_message(
             "sticker embedding observation enqueue failed: {error:#}"
         );
     }
-    // Первые initial_texts авторских текстов проверяются без словарного сигнала;
-    // service/media updates не расходуют слоты. Дальше нужен дешёвый сигнал.
-    if !repo::enabled_for_chat(config, chat_id)
-        || source.text.trim().is_empty()
-        || (source.text_ordinal > config.community.moderation.decision.initial_texts
-            && !local_candidate
-            && !contacts.external_candidate()
-            && features.obfuscation_score < 40)
-    {
+    if !draft.requires_job(config, &source, chat_id) {
         return Ok(());
     }
-    let settings = &config.community.moderation.decision;
+    let local_candidate = draft.local_candidate;
     let post_topic = super::topics::load_post_topic(pool, config, chat_id, message_id).await?;
     let spam_examples = super::examples::load_for_message(pool, chat_id, source.user_id).await?;
+    let job = prepare_job(
+        config,
+        chat_id,
+        message_id,
+        source,
+        draft,
+        post_topic,
+        spam_examples,
+    )?;
+    let queued = repo::enqueue(pool, config, &job).await?;
+    sqlx::query("update moderation_text_observations set features=jsonb_set(features,'{decision_enqueue}',$4) where instance_id=$1 and chat_id=$2 and message_id=$3")
+        .bind(&config.community.instance.id).bind(chat_id).bind(message_id).bind(serde_json::to_value(queued)?).execute(pool).await?;
+    tracing::info!(
+        chat_id,
+        message_id,
+        local_candidate,
+        decision_enqueue = ?queued,
+        "cheap moderation observed"
+    );
+    Ok(())
+}
+
+/// Private shared policy. No runtime effects or source ownership separated
+/// from the actual backend snapshot are inferred here.
+pub(crate) fn observation_eligible(
+    source: &DecisionObservationInputs,
+    prior_offer_ids: &[i32],
+) -> bool {
+    !source.normal_veto
+        && !source.trusted
+        && (source
+            .age_seconds
+            .is_some_and(|age| deterministic::text_stream_eligible(source.message_count, age))
+            || prior_offer_ids.len() == 2)
+}
+fn observation_skip_reason(source: &DecisionObservationInputs) -> &'static str {
+    if source.normal_veto {
+        "manual_not_spam"
+    } else if source.trusted {
+        "trusted"
+    } else {
+        "not_eligible"
+    }
+}
+pub(crate) struct ObservationDraft {
+    pub source_hash: String,
+    pub reason: &'static str,
+    pub local_candidate: bool,
+    pub observation: serde_json::Value,
+    features: structure::StructuralFeatures,
+    contacts: super::contacts::ContactFeatures,
+    prior_offer_ids: Vec<i32>,
+    short_invitation: bool,
+    priimu_bait: bool,
+    feminine_name_pattern: bool,
+    avatar_observable: bool,
+}
+impl ObservationDraft {
+    pub(crate) fn requires_job(
+        &self,
+        config: &Config,
+        source: &DecisionObservationInputs,
+        chat_id: i64,
+    ) -> bool {
+        repo::enabled_for_chat(config, chat_id)
+            && !source.text.trim().is_empty()
+            && (source.text_ordinal <= config.community.moderation.decision.initial_texts
+                || self.local_candidate
+                || self.contacts.external_candidate()
+                || self.features.obfuscation_score >= 40)
+    }
+}
+pub(crate) fn prepare_observation(
+    config: &Config,
+    source: &DecisionObservationInputs,
+    contacts: super::contacts::ContactFeatures,
+    prior_offer_ids: Vec<i32>,
+) -> Option<ObservationDraft> {
+    if !observation_eligible(source, &prior_offer_ids) {
+        return None;
+    }
+    let repeated_offer = prior_offer_ids.len() == 2;
+    let campaign = deterministic::classify(
+        Some(&source.text),
+        source.message_count,
+        source.age_seconds,
+        false,
+    );
+    // Местный hint не является диагнозом или санкцией: он только возвращает
+    // в очередь Decision короткий текст ПОСЛЕ первых initial_texts сообщений.
+    // ФИО и username не отправляем внешней модели; передаём только boolean.
+    let feminine_name_pattern = looks_like_feminine_first_name(source.first_name.as_deref());
+    let avatar_observable = config.community.moderation.decision.avatar_enabled
+        && source.avatar_file_id.is_some()
+        && source.avatar_unique_id.is_some();
+    // Один normalized_short_text на оба предиката вместо двух prepare_text.
+    let normalized_short = normalized_short_text(&source.text);
+    let short_invitation = normalized_short
+        .as_deref()
+        .is_some_and(short_invitation_normalized);
+    let priimu_bait = normalized_short.as_deref().is_some_and(is_priimu_bait);
+    let short_bait_candidate = short_bait_for_decision(
+        priimu_bait,
+        short_invitation,
+        feminine_name_pattern,
+        avatar_observable,
+    );
+    let local_candidate = campaign.is_some() || short_bait_candidate || repeated_offer;
+    let reason = if repeated_offer {
+        "repeated_budget_offer"
+    } else if contacts.external_candidate() {
+        "external_contact"
+    } else if local_candidate {
+        "local_candidate"
+    } else {
+        "no_local_signal"
+    };
+    let features = structure::extract(&source.text);
+    let source_hash = hash_bytes(source.text.as_bytes());
+    let mut observation = json!({"structure":features,"normalization":prepare_text(&source.text.chars().take(structure::MAX_INPUT_CHARS).collect::<String>()).flags,
+        "external_contacts":contacts,"normalization_version":PREPROCESSING_VERSION,"rule":campaign.as_ref().map(|c|&c.rule),"rule_version":deterministic::RULE_VERSION,
+        "short_bait_candidate":short_bait_candidate});
+    if repeated_offer {
+        observation["repeated_offer"] =
+            json!({"version": repeated_offer::VERSION, "prior_ids": &prior_offer_ids});
+    }
+    Some(ObservationDraft {
+        source_hash,
+        reason,
+        local_candidate,
+        observation,
+        features,
+        contacts,
+        prior_offer_ids,
+        short_invitation,
+        priimu_bait,
+        feminine_name_pattern,
+        avatar_observable,
+    })
+}
+
+pub(crate) fn prepare_job(
+    config: &Config,
+    chat_id: i64,
+    message_id: i32,
+    source: DecisionObservationInputs,
+    draft: ObservationDraft,
+    post_topic: Option<(String, super::topics::PostSnapshot)>,
+    spam_examples: super::examples::Context,
+) -> anyhow::Result<DecisionJob> {
+    let ObservationDraft {
+        source_hash,
+        features,
+        contacts,
+        prior_offer_ids,
+        short_invitation,
+        priimu_bait,
+        feminine_name_pattern,
+        avatar_observable,
+        ..
+    } = draft;
+    let repeated_offer = prior_offer_ids.len() == 2;
+    let settings = &config.community.moderation.decision;
     let id_model = config
         .moderation_risk_profile()
         .and_then(|profile| telegram_id_model_for_date(profile, source.created_at.date_naive()));
@@ -367,42 +479,27 @@ pub async fn observe_message(
         "input":input,"label_id":source.label_id,"avatar_unique_id":avatar_unique_id,
         "model":settings.model,"questions":question_version,"normalization":PREPROCESSING_VERSION,"policy":POLICY_VERSION}),
     )?);
-    let queued = repo::enqueue(
-        pool,
-        config,
-        &DecisionJob {
-            id: 0,
-            instance_id: config.community.instance.id.clone(),
-            chat_id,
-            message_id,
-            user_id: source.user_id,
-            snapshot_hash,
-            source_hash,
-            source_edited_at: source.edited_at,
-            label_event_id: source.label_id,
-            question_version,
-            normalization_version: PREPROCESSING_VERSION.into(),
-            policy_version: POLICY_VERSION.into(),
-            model: settings.model.clone(),
-            status: repo::DecisionJobStatus::Pending,
-            input_json: input,
-            avatar_file_id,
-            avatar_unique_id,
-            attempts: 0,
-            fence: 0,
-        },
-    )
-    .await?;
-    sqlx::query("update moderation_text_observations set features=jsonb_set(features,'{decision_enqueue}',$4) where instance_id=$1 and chat_id=$2 and message_id=$3")
-        .bind(&config.community.instance.id).bind(chat_id).bind(message_id).bind(serde_json::to_value(queued)?).execute(pool).await?;
-    tracing::info!(
+    Ok(DecisionJob {
+        id: 0,
+        instance_id: config.community.instance.id.clone(),
         chat_id,
         message_id,
-        local_candidate,
-        decision_enqueue = ?queued,
-        "cheap moderation observed"
-    );
-    Ok(())
+        user_id: source.user_id,
+        snapshot_hash,
+        source_hash,
+        source_edited_at: source.edited_at,
+        label_event_id: source.label_id,
+        question_version,
+        normalization_version: PREPROCESSING_VERSION.into(),
+        policy_version: POLICY_VERSION.into(),
+        model: settings.model.clone(),
+        status: repo::DecisionJobStatus::Pending,
+        input_json: input,
+        avatar_file_id,
+        avatar_unique_id,
+        attempts: 0,
+        fence: 0,
+    })
 }
 
 /// Уже существующий bounded profile worker может добавить доступный аватар к
@@ -438,6 +535,99 @@ pub fn configuration_hash(config: &Config) -> String {
         .expect("validated serializable decision configuration"))
 }
 
+// Only the assessment lifecycle is shared. The existing PG action
+// executor remains unchanged and native shadow must never execute it.
+#[derive(Clone, Copy)]
+enum AssessmentStore<'a> {
+    Postgres(&'a PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(&'a repo::embedded::TursoDecisionRepository),
+}
+
+impl AssessmentStore<'_> {
+    async fn claim(self, config: &Config) -> anyhow::Result<Option<DecisionJob>> {
+        match self {
+            Self::Postgres(pool) => repo::claim(pool, config).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(native) => native.claim().await,
+        }
+    }
+
+    async fn complete(
+        self,
+        job: &DecisionJob,
+        assessment: &DecisionAssessment,
+        latency: u64,
+    ) -> anyhow::Result<bool> {
+        match self {
+            Self::Postgres(pool) => repo::complete(pool, job, assessment, latency).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(native) => native.complete(job, assessment, latency).await,
+        }
+    }
+
+    async fn fail(self, job: &DecisionJob, error: Failure) -> anyhow::Result<bool> {
+        match self {
+            Self::Postgres(pool) => repo::fail(pool, job, error).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(native) => native.fail(job, error).await,
+        }
+    }
+
+    fn accepts_job(self, job: &DecisionJob) -> bool {
+        #[cfg(not(feature = "turso-ops"))]
+        let _ = job;
+        match self {
+            Self::Postgres(_) => true,
+            // Imported or malformed jobs must not create orphaned action
+            // handoff or trigger vendor traffic under a shadow-only worker.
+            #[cfg(feature = "turso-ops")]
+            Self::Native(_) => {
+                job.input_json
+                    .get("score_captcha")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(false)
+            }
+        }
+    }
+}
+
+// One narrow transport boundary allows the real worker and durable stores to
+// be tested with a deterministic local assessor without any provider call.
+pub(super) trait DecisionAssessor: Send + Sync {
+    fn assess<'a>(
+        &'a self,
+        input: &'a serde_json::Value,
+        avatar: Option<&'a str>,
+    ) -> impl std::future::Future<Output = Result<(DecisionAssessment, u64), Failure>> + Send + 'a;
+}
+
+impl DecisionAssessor for DecisionClient {
+    async fn assess(
+        &self,
+        input: &serde_json::Value,
+        avatar: Option<&str>,
+    ) -> Result<(DecisionAssessment, u64), Failure> {
+        DecisionClient::assess(self, input, avatar).await
+    }
+}
+
+pub(super) enum DecisionWorkerStore {
+    Postgres(PgPool),
+    #[cfg(feature = "turso-ops")]
+    NativeShadow(std::sync::Arc<repo::embedded::TursoDecisionRepository>),
+}
+
+impl DecisionWorkerStore {
+    fn assessment(&self) -> AssessmentStore<'_> {
+        match self {
+            Self::Postgres(pool) => AssessmentStore::Postgres(pool),
+            #[cfg(feature = "turso-ops")]
+            Self::NativeShadow(native) => AssessmentStore::Native(native),
+        }
+    }
+}
+
 pub fn spawn_worker(
     supervisor: &mut WorkerSupervisor,
     bot: Bot,
@@ -448,17 +638,65 @@ pub fn spawn_worker(
         return Ok(());
     }
     let client = DecisionClient::new(&config.community.moderation.decision)?;
+    spawn_decision_worker(
+        supervisor,
+        bot,
+        DecisionWorkerStore::Postgres(pool),
+        config,
+        client,
+    )
+}
+
+// Explicit shadow-only worker for a separately qualified instance database.
+// The application does not yet select a native owner, and ScoreCaptcha
+// still requires a fully qualified action executor.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered by app::run until native runtime qualification.
+pub(crate) fn spawn_native_shadow_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    native: std::sync::Arc<repo::embedded::TursoDecisionRepository>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    native.require_shadow_worker_config(&config)?;
+    let client = DecisionClient::new(&config.community.moderation.decision)?;
+    spawn_decision_worker(
+        supervisor,
+        bot,
+        DecisionWorkerStore::NativeShadow(native),
+        config,
+        client,
+    )
+}
+
+pub(super) fn spawn_decision_worker<C: DecisionAssessor + 'static>(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    backend: DecisionWorkerStore,
+    config: std::sync::Arc<Config>,
+    client: C,
+) -> anyhow::Result<()> {
+    #[cfg(feature = "turso-ops")]
+    if let DecisionWorkerStore::NativeShadow(native) = &backend {
+        native.require_shadow_worker_config(&config)?;
+    }
     supervisor.spawn(WorkerId::DecisionAudit, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::DecisionAudit, EXTERNAL_ANALYSIS_POLL),
             shutdown,
             || async {
-                let action_failed = match super::actions::process_next(&bot, &pool, &config).await {
-                    Ok(true) => return PollOutcome::Processed,
-                    Ok(false) => false,
-                    Err(_) => true,
+                let action_failed = match &backend {
+                    DecisionWorkerStore::Postgres(pool) => {
+                        match super::actions::process_next(&bot, pool, &config).await {
+                            Ok(true) => return PollOutcome::Processed,
+                            Ok(false) => false,
+                            Err(_) => true,
+                        }
+                    }
+                    #[cfg(feature = "turso-ops")]
+                    DecisionWorkerStore::NativeShadow(_) => false,
                 };
-                match process_next(&bot, &pool, &config, &client).await {
+                match process_next_assessment(&bot, backend.assessment(), &config, &client).await {
                     Ok(true) => PollOutcome::Processed,
                     Ok(false) if action_failed => PollOutcome::Failed("action_operation_failed"),
                     Ok(false) => PollOutcome::Idle,
@@ -477,9 +715,22 @@ pub async fn process_next(
     config: &Config,
     client: &DecisionClient,
 ) -> anyhow::Result<bool> {
-    let Some(job) = repo::claim(pool, config).await? else {
+    process_next_assessment(bot, AssessmentStore::Postgres(pool), config, client).await
+}
+
+async fn process_next_assessment<C: DecisionAssessor>(
+    bot: &Bot,
+    store: AssessmentStore<'_>,
+    config: &Config,
+    client: &C,
+) -> anyhow::Result<bool> {
+    let Some(job) = store.claim(config).await? else {
         return Ok(false);
     };
+    if !store.accepts_job(&job) {
+        store.fail(&job, Failure::Configuration).await?;
+        return Ok(true);
+    }
     let avatar = if job.avatar_file_id.is_some() {
         match tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -500,16 +751,16 @@ pub async fn process_next(
         None
     };
     if job.avatar_file_id.is_some() && avatar.is_none() {
-        repo::fail(pool, &job, Failure::ImageUnavailable).await?;
+        store.fail(&job, Failure::ImageUnavailable).await?;
         return Ok(true);
     }
     match client.assess(&job.input_json, avatar.as_deref()).await {
         Ok((assessment, latency)) => {
-            let current = repo::complete(pool, &job, &assessment, latency).await?;
+            let current = store.complete(&job, &assessment, latency).await?;
             tracing::info!(job_id=job.id,current,latency_ms=latency,verdict=?assessment.verdict(),"decision shadow completed");
         }
         Err(error) => {
-            repo::fail(pool, &job, error).await?;
+            store.fail(&job, error).await?;
             tracing::warn!(
                 job_id = job.id,
                 error_kind = error.kind(),

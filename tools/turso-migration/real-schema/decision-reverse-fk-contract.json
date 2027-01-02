@@ -1,0 +1,18 @@
+[
+  {
+    "table": "telegram_new_user_profile_audits",
+    "conname": "telegram_new_user_profile_audits_risk_decision_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (risk_decision_job_id) REFERENCES moderation_decision_jobs(id) ON DELETE SET NULL",
+    "condeferred": false,
+    "condeferrable": false
+  },
+  {
+    "table": "telegram_risk_captcha_challenges",
+    "conname": "telegram_risk_captcha_challenges_decision_job_id_fkey",
+    "contype": "f",
+    "definition": "FOREIGN KEY (decision_job_id) REFERENCES moderation_decision_jobs(id)",
+    "condeferred": false,
+    "condeferrable": false
+  }
+]

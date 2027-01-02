@@ -1,0 +1,1505 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "tables": [
+    {
+      "name": "ask_conversation_memory",
+      "columns": [
+        {
+          "type": "text",
+          "attnum": 1,
+          "attname": "instance_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 2,
+          "attname": "profile_key",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 4,
+          "attname": "thread_root_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "participant_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 6,
+          "attname": "command_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 7,
+          "attname": "reply_to_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "user_text",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 9,
+          "attname": "assistant_text",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 10,
+          "attname": "source_message_ids",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'[]'::jsonb"
+        },
+        {
+          "type": "jsonb",
+          "attnum": 11,
+          "attname": "source_urls",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'[]'::jsonb"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 12,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 13,
+          "attname": "expires_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_conversation_memory_expiry_idx",
+          "definition": "CREATE INDEX ask_conversation_memory_expiry_idx ON public.ask_conversation_memory USING btree (expires_at)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_conversation_memory_pkey",
+          "definition": "CREATE UNIQUE INDEX ask_conversation_memory_pkey ON public.ask_conversation_memory USING btree (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id, command_message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_conversation_memory_recent_idx",
+          "definition": "CREATE INDEX ask_conversation_memory_recent_idx ON public.ask_conversation_memory USING btree (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id, created_at DESC, command_message_id DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "ask_conversation_memory_assistant_text_check",
+          "contype": "c",
+          "definition": "CHECK ((length(assistant_text) > 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_chat_id_check",
+          "contype": "c",
+          "definition": "CHECK ((chat_id <> 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_command_message_id_check",
+          "contype": "c",
+          "definition": "CHECK ((command_message_id > 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_instance_id_check",
+          "contype": "c",
+          "definition": "CHECK ((length(btrim(instance_id)) > 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_participant_user_id_check",
+          "contype": "c",
+          "definition": "CHECK ((participant_user_id > 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id, command_message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_profile_key_check",
+          "contype": "c",
+          "definition": "CHECK ((length(btrim(profile_key)) > 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_source_message_ids_check",
+          "contype": "c",
+          "definition": "CHECK ((jsonb_typeof(source_message_ids) = 'array'::text))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_source_urls_check",
+          "contype": "c",
+          "definition": "CHECK ((jsonb_typeof(source_urls) = 'array'::text))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_thread_root_message_id_check",
+          "contype": "c",
+          "definition": "CHECK ((thread_root_message_id >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_user_text_check",
+          "contype": "c",
+          "definition": "CHECK ((length(user_text) > 0))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "ask_conversation_memory_epochs",
+      "columns": [
+        {
+          "type": "text",
+          "attnum": 1,
+          "attname": "instance_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 2,
+          "attname": "profile_key",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 4,
+          "attname": "thread_root_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "participant_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 6,
+          "attname": "epoch",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 7,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_conversation_memory_epochs_pkey",
+          "definition": "CREATE UNIQUE INDEX ask_conversation_memory_epochs_pkey ON public.ask_conversation_memory_epochs USING btree (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_conversation_memory_epochs_updated_idx",
+          "definition": "CREATE INDEX ask_conversation_memory_epochs_updated_idx ON public.ask_conversation_memory_epochs USING btree (updated_at)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "ask_conversation_memory_epochs_epoch_check",
+          "contype": "c",
+          "definition": "CHECK ((epoch >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_conversation_memory_epochs_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (instance_id, profile_key, chat_id, thread_root_message_id, participant_user_id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "ask_gateway_invocations",
+      "columns": [
+        {
+          "type": "text",
+          "attnum": 1,
+          "attname": "instance_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "uuid",
+          "attnum": 4,
+          "attname": "claim_token",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 5,
+          "attname": "lease_until",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 6,
+          "attname": "completed_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 7,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "ask_gateway_invocations_expired_lease_idx",
+          "definition": "CREATE INDEX ask_gateway_invocations_expired_lease_idx ON public.ask_gateway_invocations USING btree (lease_until) WHERE (completed_at IS NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_gateway_invocations_pkey",
+          "definition": "CREATE UNIQUE INDEX ask_gateway_invocations_pkey ON public.ask_gateway_invocations USING btree (instance_id, chat_id, message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "ask_gateway_invocations_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (instance_id, chat_id, message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "ask_runs",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('ask_runs_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "command_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "requester_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "question",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 6,
+          "attname": "reply_to_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "provider",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "model",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 9,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 10,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 11,
+          "attname": "step_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "integer",
+          "attnum": 12,
+          "attname": "tool_call_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "text",
+          "attnum": 13,
+          "attname": "answer_markdown",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 14,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 15,
+          "attname": "completed_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 16,
+          "attname": "render_captured_now",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 17,
+          "attname": "render_dialect",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 18,
+          "attname": "render_version",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 19,
+          "attname": "render_timezone",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 20,
+          "attname": "renderer_revision",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 21,
+          "attname": "rendered_markdown",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 22,
+          "attname": "delivery_certainty",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 23,
+          "attname": "delivery_outcome",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_runs_chat_created_idx",
+          "definition": "CREATE INDEX ask_runs_chat_created_idx ON public.ask_runs USING btree (chat_id, created_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_runs_pkey",
+          "definition": "CREATE UNIQUE INDEX ask_runs_pkey ON public.ask_runs USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "ask_runs_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "ask_tool_calls",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('ask_tool_calls_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "ask_run_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "step_number",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "tool_name",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 5,
+          "attname": "arguments",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'{}'::jsonb"
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 7,
+          "attname": "result_count",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 8,
+          "attname": "latency_ms",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 9,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_tool_calls_pkey",
+          "definition": "CREATE UNIQUE INDEX ask_tool_calls_pkey ON public.ask_tool_calls USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "ask_tool_calls_run_idx",
+          "definition": "CREATE INDEX ask_tool_calls_run_idx ON public.ask_tool_calls USING btree (ask_run_id, step_number)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "ask_tool_calls_ask_run_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (ask_run_id) REFERENCES ask_runs(id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "ask_tool_calls_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_chat_notes",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('telegram_chat_notes_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 3,
+          "attname": "note",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "created_by_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "source_ask_run_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'active'::text"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 7,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "retracted_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 9,
+          "attname": "retracted_by_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_chat_notes_active_idx",
+          "definition": "CREATE INDEX telegram_chat_notes_active_idx ON public.telegram_chat_notes USING btree (chat_id, created_at DESC) WHERE (status = 'active'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_chat_notes_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_chat_notes_pkey ON public.telegram_chat_notes USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_chat_notes_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_chat_notes_source_ask_run_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (source_ask_run_id) REFERENCES ask_runs(id) ON DELETE SET NULL",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_chat_notes_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'retracted'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_user_notes",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('telegram_user_notes_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "note",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "created_by_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 6,
+          "attname": "source_ask_run_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'active'::text"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "retracted_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 10,
+          "attname": "retracted_by_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 11,
+          "attname": "source_message_ids",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'[]'::jsonb"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_user_notes_active_idx",
+          "definition": "CREATE INDEX telegram_user_notes_active_idx ON public.telegram_user_notes USING btree (chat_id, telegram_user_id, created_at DESC) WHERE (status = 'active'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_user_notes_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_user_notes_pkey ON public.telegram_user_notes USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_user_notes_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_user_notes_source_ask_run_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (source_ask_run_id) REFERENCES ask_runs(id) ON DELETE SET NULL",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_user_notes_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['active'::text, 'retracted'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_user_notes_telegram_user_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (telegram_user_id) REFERENCES telegram_user_profiles(telegram_user_id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_user_profiles",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 2,
+          "attname": "username",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 3,
+          "attname": "first_name",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "last_name",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 5,
+          "attname": "is_bot",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "boolean",
+          "attnum": 6,
+          "attname": "is_premium",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "language_code",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "last_seen_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "text",
+          "attnum": 10,
+          "attname": "bio",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 11,
+          "attname": "profile_photo_small_file_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 12,
+          "attname": "profile_photo_small_file_unique_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 13,
+          "attname": "profile_photo_big_file_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 14,
+          "attname": "profile_photo_big_file_unique_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 15,
+          "attname": "profile_photo_file_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 16,
+          "attname": "profile_photo_file_unique_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 17,
+          "attname": "profile_photo_width",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 18,
+          "attname": "profile_photo_height",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 19,
+          "attname": "profile_photo_count",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 20,
+          "attname": "emoji_status_custom_emoji_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "smallint",
+          "attnum": 21,
+          "attname": "profile_accent_color_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 22,
+          "attname": "profile_raw_json",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 23,
+          "attname": "profile_refreshed_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 24,
+          "attname": "profile_refresh_error",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 25,
+          "attname": "personal_channel_chat_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 26,
+          "attname": "personal_channel_title",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 27,
+          "attname": "personal_channel_username",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 28,
+          "attname": "personal_channel_message_count",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 29,
+          "attname": "personal_channel_last_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 30,
+          "attname": "personal_channel_last_message_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 31,
+          "attname": "personal_channel_last_text",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 32,
+          "attname": "personal_channel_has_adult_links",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "jsonb",
+          "attnum": 33,
+          "attname": "personal_channel_raw_json",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 34,
+          "attname": "personal_channel_refreshed_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 35,
+          "attname": "personal_channel_fetch_error",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 36,
+          "attname": "profile_refresh_failure_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 37,
+          "attname": "profile_refresh_retry_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_user_profiles_personal_channel_adult_idx",
+          "definition": "CREATE INDEX telegram_user_profiles_personal_channel_adult_idx ON public.telegram_user_profiles USING btree (personal_channel_has_adult_links, personal_channel_refreshed_at DESC) WHERE personal_channel_has_adult_links",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_user_profiles_personal_channel_idx",
+          "definition": "CREATE INDEX telegram_user_profiles_personal_channel_idx ON public.telegram_user_profiles USING btree (personal_channel_chat_id) WHERE (personal_channel_chat_id IS NOT NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "telegram_user_profiles_photo_unique_idx",
+          "definition": "CREATE INDEX telegram_user_profiles_photo_unique_idx ON public.telegram_user_profiles USING btree (profile_photo_file_unique_id) WHERE (profile_photo_file_unique_id IS NOT NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_user_profiles_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_user_profiles_pkey ON public.telegram_user_profiles USING btree (telegram_user_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_user_profiles_profile_refreshed_idx",
+          "definition": "CREATE INDEX telegram_user_profiles_profile_refreshed_idx ON public.telegram_user_profiles USING btree (profile_refreshed_at NULLS FIRST)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_user_profiles_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (telegram_user_id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    }
+  ]
+}

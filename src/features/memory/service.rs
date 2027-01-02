@@ -94,40 +94,18 @@ struct MemorySummaryOutput {
     skip_reason: Option<String>,
 }
 
-pub async fn load_relevant_memory_notes(
-    pool: &PgPool,
-    config: &Config,
-    discussion_chat_id: i64,
-    source_channel_id: i64,
-    post_text: &str,
-) -> anyhow::Result<Vec<MemoryNote>> {
-    if !config.rag_enabled {
-        return Ok(Vec::new());
-    }
-
-    let started = std::time::Instant::now();
-    let embedding = match embed_rag_query(config, post_text).await {
-        Ok(embedding) => embedding,
-        Err(err) => {
-            tracing::warn!(%err, "RAG query embedding failed; continue without history");
-            return Ok(Vec::new());
-        }
-    };
-    let embedding = pgvector_literal(&embedding)?;
-    let rows = sqlx::query_as::<
-        _,
-        (
-            i32,
-            String,
-            Vec<String>,
-            Option<String>,
-            Option<String>,
-            f64,
-            f64,
-            f64,
-        ),
-    >(
-        r#"
+// Shared by the actual PostgreSQL reader and the isolated differential fixture.
+type HistoryRankRow = (
+    i32,
+    String,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    f64,
+    f64,
+    f64,
+);
+const RELEVANT_HISTORY_SQL: &str = r#"
         with ranked as (
             select history.source_message_id,
                    history.summary,
@@ -160,50 +138,96 @@ pub async fn load_relevant_memory_notes(
         where similarity >= $6
         order by rank_score desc, source_message_id desc
         limit $7
-        "#,
+        "#;
+
+pub async fn load_relevant_memory_notes(
+    pool: &PgPool,
+    config: &Config,
+    discussion_chat_id: i64,
+    source_channel_id: i64,
+    post_text: &str,
+) -> anyhow::Result<Vec<MemoryNote>> {
+    load_relevant_history_with(
+        config.rag_enabled,
+        || embed_rag_query(config, post_text),
+        |embedding| async move {
+            let embedding = pgvector_literal(&embedding)?;
+            let rows = sqlx::query_as::<_, HistoryRankRow>(RELEVANT_HISTORY_SQL)
+                .bind(&embedding)
+                .bind(&config.rag_embedding_model)
+                .bind(discussion_chat_id)
+                .bind(source_channel_id)
+                .bind(f64::from(config.rag_temporal_half_life_days))
+                .bind(f64::from(config.rag_min_similarity))
+                .bind(i64::try_from(config.rag_top_k).unwrap_or(i64::MAX))
+                .fetch_all(pool)
+                .await;
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(%err, "RAG history query failed; continue without history");
+                    return Ok(None);
+                }
+            };
+
+            let notes = rows
+                .into_iter()
+                .map(
+                    |(
+                        source_message_id,
+                        summary,
+                        entities,
+                        used_angle,
+                        external_fact,
+                        similarity,
+                        temporal_coefficient,
+                        rank_score,
+                    )| MemoryNote {
+                        source_message_id,
+                        summary,
+                        entities,
+                        used_angle,
+                        external_fact,
+                        similarity,
+                        temporal_coefficient,
+                        rank_score,
+                    },
+                )
+                .collect::<Vec<_>>();
+            Ok(Some(notes))
+        },
     )
-    .bind(&embedding)
-    .bind(&config.rag_embedding_model)
-    .bind(discussion_chat_id)
-    .bind(source_channel_id)
-    .bind(f64::from(config.rag_temporal_half_life_days))
-    .bind(f64::from(config.rag_min_similarity))
-    .bind(i64::try_from(config.rag_top_k).unwrap_or(i64::MAX))
-    .fetch_all(pool)
-    .await;
-    let rows = match rows {
-        Ok(rows) => rows,
+    .await
+}
+
+/// Shared business-level provider preparation and result observation.
+/// The backend retains its own validation and failure policy: `None` is
+/// an explicit degraded retrieval, while `Err` is never swallowed here.
+async fn load_relevant_history_with<E, EF, R, RF>(
+    enabled: bool,
+    embed: E,
+    read: R,
+) -> anyhow::Result<Vec<MemoryNote>>
+where
+    E: FnOnce() -> EF,
+    EF: std::future::Future<Output = anyhow::Result<Vec<f32>>>,
+    R: FnOnce(Vec<f32>) -> RF,
+    RF: std::future::Future<Output = anyhow::Result<Option<Vec<MemoryNote>>>>,
+{
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    let started = std::time::Instant::now();
+    let embedding = match embed().await {
+        Ok(embedding) => embedding,
         Err(err) => {
-            tracing::warn!(%err, "RAG history query failed; continue without history");
+            tracing::warn!(%err, "RAG query embedding failed; continue without history");
             return Ok(Vec::new());
         }
     };
-
-    let notes = rows
-        .into_iter()
-        .map(
-            |(
-                source_message_id,
-                summary,
-                entities,
-                used_angle,
-                external_fact,
-                similarity,
-                temporal_coefficient,
-                rank_score,
-            )| MemoryNote {
-                source_message_id,
-                summary,
-                entities,
-                used_angle,
-                external_fact,
-                similarity,
-                temporal_coefficient,
-                rank_score,
-            },
-        )
-        .collect::<Vec<_>>();
-
+    let Some(notes) = read(embedding).await? else {
+        return Ok(Vec::new());
+    };
     tracing::info!(
         result_count = notes.len(),
         latency_ms = started.elapsed().as_millis(),
@@ -225,10 +249,76 @@ pub async fn load_relevant_memory_notes(
 }
 
 pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyhow::Result<bool> {
+    process_history_entry(HistoryStore::Pg(pool), config).await
+}
+
+#[derive(Clone, Copy)]
+enum HistoryStore<'a> {
+    Pg(&'a PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(&'a native_history::TursoHistoryRepository),
+}
+impl HistoryStore<'_> {
+    async fn claim(self) -> anyhow::Result<Option<HistoryEntryClaim>> {
+        match self {
+            Self::Pg(pool) => claim_next_history_entry(pool).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => repo.claim().await,
+        }
+    }
+    async fn ready(
+        self,
+        entry: &HistoryEntryClaim,
+        completion: HistoryEntryCompletion,
+    ) -> anyhow::Result<CasResult> {
+        match self {
+            Self::Pg(pool) => finalize_history_entry(pool, entry, completion).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => repo.ready(entry, completion).await,
+        }
+    }
+    async fn preserve(
+        self,
+        entry: &HistoryEntryClaim,
+        summary: &MemorySummaryOutput,
+        provider: &str,
+        model: &str,
+        error: &str,
+    ) -> anyhow::Result<CasResult> {
+        match self {
+            Self::Pg(pool) => {
+                finalize_history_preserve_summary(pool, entry, summary, provider, model, error)
+                    .await
+            }
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => repo.preserve(entry, summary, provider, model, error).await,
+        }
+    }
+    async fn failure(
+        self,
+        entry: &HistoryEntryClaim,
+        error: &str,
+        retry: bool,
+    ) -> anyhow::Result<CasResult> {
+        match self {
+            Self::Pg(pool) => {
+                if retry {
+                    finalize_history_retry(pool, entry, error).await
+                } else {
+                    finalize_history_failed(pool, entry, error).await
+                }
+            }
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => repo.failure(entry, error, retry).await,
+        }
+    }
+}
+
+async fn process_history_entry(store: HistoryStore<'_>, config: &Config) -> anyhow::Result<bool> {
     if !config.rag_enabled {
         return Ok(false);
     }
-    let Some(entry) = claim_next_history_entry(pool).await? else {
+    let Some(entry) = store.claim().await? else {
         return Ok(false);
     };
 
@@ -267,15 +357,9 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
                             .map(|g| g.model.clone())
                             .or_else(|| entry.stored_model.clone())
                             .unwrap_or_default();
-                        finalize_history_preserve_summary(
-                            pool,
-                            &entry,
-                            &summary,
-                            &provider,
-                            &model,
-                            &error_kind,
-                        )
-                        .await?;
+                        store
+                            .preserve(&entry, &summary, &provider, &model, &error_kind)
+                            .await?;
                         tracing::warn!(
                             %err,
                             history_entry_id = entry.id,
@@ -294,22 +378,22 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
                     entry.stored_model.clone().unwrap_or_default(),
                 ),
             };
-            let saved = finalize_history_entry(
-                pool,
-                &entry,
-                HistoryEntryCompletion {
-                    summary: summary.summary,
-                    entities: summary.entities,
-                    used_angle: summary.used_angle,
-                    external_fact: summary.external_fact,
-                    skip_reason: summary.skip_reason,
-                    provider,
-                    model,
-                    embedding,
-                    embedding_model: config.rag_embedding_model.clone(),
-                },
-            )
-            .await?;
+            let saved = store
+                .ready(
+                    &entry,
+                    HistoryEntryCompletion {
+                        summary: summary.summary,
+                        entities: summary.entities,
+                        used_angle: summary.used_angle,
+                        external_fact: summary.external_fact,
+                        skip_reason: summary.skip_reason,
+                        provider,
+                        model,
+                        embedding,
+                        embedding_model: config.rag_embedding_model.clone(),
+                    },
+                )
+                .await?;
             if saved == CasResult::LeaseLost {
                 tracing::info!(
                     history_entry_id = entry.id,
@@ -323,11 +407,9 @@ pub async fn process_next_history_entry(pool: &PgPool, config: &Config) -> anyho
             let error_kind = classify_error(&err);
             let updated = match history_retry_action(entry.attempts) {
                 HistoryRetryAction::Retry { .. } => {
-                    finalize_history_retry(pool, &entry, &error_kind).await?
+                    store.failure(&entry, &error_kind, true).await?
                 }
-                HistoryRetryAction::Fail => {
-                    finalize_history_failed(pool, &entry, &error_kind).await?
-                }
+                HistoryRetryAction::Fail => store.failure(&entry, &error_kind, false).await?,
             };
             if updated == CasResult::Applied {
                 match history_retry_action(entry.attempts) {
@@ -820,20 +902,80 @@ use crate::features::jobs::worker::{
     PollOutcome, WorkerId, WorkerSpec, WorkerSupervisor, run_poll_worker,
 };
 
+#[derive(Clone)]
+enum HistoryWorkerStore {
+    Pg(PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(std::sync::Arc<native_history::TursoHistoryRepository>),
+}
+impl HistoryWorkerStore {
+    fn borrow(&self) -> HistoryStore<'_> {
+        match self {
+            Self::Pg(pool) => HistoryStore::Pg(pool),
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => HistoryStore::Native(repo),
+        }
+    }
+}
+
 pub fn spawn_post_history_worker(
     supervisor: &mut WorkerSupervisor,
-    pool: sqlx::PgPool,
-    config: std::sync::Arc<crate::config::Config>,
+    pool: PgPool,
+    config: std::sync::Arc<Config>,
 ) {
     if !config.rag_enabled {
         return;
     }
+    spawn_history_worker(supervisor, HistoryWorkerStore::Pg(pool), config);
+}
+
+/// An already-bound ordinary native repository may use the same lifecycle.
+/// This is not application selection or authority to access another database.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered by app until native owner qualification.
+pub(crate) fn spawn_native_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    repo: std::sync::Arc<native_history::TursoHistoryRepository>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    repo.require_worker_config(&config)?;
+    spawn_history_worker(supervisor, HistoryWorkerStore::Native(repo), config);
+    Ok(())
+}
+
+/// Prepare the ordinary repository on the already selected database handle.
+/// The caller provides verified source floors, never a new file path.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered by app until native owner qualification.
+pub(crate) async fn bind_native_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    db: turso::Database,
+    jobs_floor: i64,
+    history_floor: i64,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    let repo = native_history::TursoHistoryRepository::from_database_with_clock(
+        db,
+        config.discussion_chat_id,
+        jobs_floor,
+        history_floor,
+        chrono::Utc::now,
+    )
+    .await?;
+    spawn_native_history_worker(supervisor, std::sync::Arc::new(repo), config)
+}
+
+fn spawn_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    store: HistoryWorkerStore,
+    config: std::sync::Arc<Config>,
+) {
     supervisor.spawn(WorkerId::PostHistory, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::PostHistory, POST_HISTORY_POLL),
             shutdown,
             || async {
-                match process_next_history_entry(&pool, &config).await {
+                match process_history_entry(store.borrow(), &config).await {
                     Ok(true) => PollOutcome::Processed,
                     Ok(false) => PollOutcome::Idle,
                     Err(_) => PollOutcome::Failed("claim_or_process_failed"),
@@ -844,8 +986,118 @@ pub fn spawn_post_history_worker(
     });
 }
 
+/// V8 registration selects the repository already bound into the one
+/// admitted AppState archive owner. Never creates another source handle.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn spawn_selected_staged_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    state: &crate::state::AppState,
+) -> anyhow::Result<()> {
+    let (repo, config) = state.archive_ingress.staged_rag_worker(
+        &state.inbox,
+        state.archive_bot_id,
+        &state.config,
+    )?;
+    spawn_staged_composed_history_worker(supervisor, repo, config)
+}
+
+/// Explicit local same-owner staged registration. No AppState/startup or
+/// public profile admission follows from this worker-only proof.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) fn spawn_staged_composed_history_worker(
+    supervisor: &mut WorkerSupervisor,
+    repo: std::sync::Arc<native_history::TursoHistoryRepository>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    repo.require_selected_config(&config)?;
+    spawn_history_worker(supervisor, HistoryWorkerStore::Native(repo), config);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn history_query_preparation_preserves_backend_outcomes() {
+        use std::{cell::Cell, future::ready};
+        let calls = Cell::new(0);
+        let disabled = load_relevant_history_with(
+            false,
+            || {
+                calls.set(calls.get() + 1);
+                ready(Ok(vec![1.0]))
+            },
+            |_| {
+                calls.set(calls.get() + 1);
+                ready(Ok(Some(Vec::new())))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(disabled.is_empty());
+        assert_eq!(calls.get(), 0);
+
+        let unavailable = load_relevant_history_with(
+            true,
+            || ready(Err(anyhow::anyhow!("synthetic provider unavailable"))),
+            |_| {
+                calls.set(calls.get() + 1);
+                ready(Ok(Some(Vec::new())))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(unavailable.is_empty());
+        assert_eq!(calls.get(), 0);
+
+        // The helper must never mask a strict backend error as no results.
+        let invalid = load_relevant_history_with(
+            true,
+            || ready(Ok(vec![1.0])),
+            |embedding| async move {
+                pgvector_literal(&embedding)?;
+                Ok(Some(Vec::new()))
+            },
+        )
+        .await;
+        assert!(invalid.is_err());
+        let failure = load_relevant_history_with(
+            true,
+            || ready(Ok(vec![])),
+            |_| ready(Err(anyhow::anyhow!("synthetic backend error"))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.to_string(), "synthetic backend error");
+
+        let degraded = load_relevant_history_with(true, || ready(Ok(vec![])), |_| ready(Ok(None)))
+            .await
+            .unwrap();
+        assert!(degraded.is_empty());
+        let note = MemoryNote {
+            source_message_id: 7,
+            summary: "fixture".into(),
+            entities: vec![],
+            used_angle: None,
+            external_fact: None,
+            similarity: 0.75,
+            temporal_coefficient: 0.8,
+            rank_score: 0.6,
+        };
+        let expected = serde_json::to_value(&note).unwrap();
+        let result = load_relevant_history_with(
+            true,
+            || ready(Ok(vec![0.25, 0.5])),
+            |embedding| {
+                assert_eq!(embedding, [0.25, 0.5]);
+                ready(Ok(Some(vec![note])))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(serde_json::to_value(&result[0]).unwrap(), expected);
+    }
+
     use proptest::{
         prelude::*,
         test_runner::{Config, RngSeed, TestRunner},
@@ -1106,3 +1358,7 @@ mod tests {
             });
     }
 }
+
+#[cfg(feature = "turso-ops")]
+#[path = "service/native_history.rs"]
+pub(crate) mod native_history;

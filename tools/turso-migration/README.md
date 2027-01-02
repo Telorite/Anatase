@@ -25,6 +25,14 @@ Capture is an explicit opt-in trigger change log in the source
 database schema `turso_migration_capture`. It is **not** presented as
 confirmed logical-decoding CDC.
 
+Capture v2 reserves the row field `__anatase_capture_v2_sql_nulls` in
+both row images. The field lists the SQL NULL columns, so a JSON value
+of `null` survives replay. The trigger forces hexadecimal bytea output.
+Before upgrading a local rehearsal, reinstall capture and take a fresh
+snapshot. Replay stops on ambiguous legacy nullable JSON or non-hex
+bytea. Do not advance the checkpoint manually. Live audit compares
+the selected tables' journal position as well as row contents.
+
 Snapshot protocol:
 
 1. Verify a capture trigger exists for every selected table.
@@ -111,6 +119,17 @@ cargo run --offline -- export --table telegram_users --table telegram_messages -
 cargo run --offline -- import --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db --batch-size 100
 # Local fault injection hooks (also resume-tested): --fail-after-batches N
 
+# Optional historical scope sidecar: both names must be new files in the
+# same existing owner-private directory. The authorized snapshot role must
+# already have SELECT on mcp_private.instance_scope.
+cargo run --offline -- export-native-ordered-with-scope --table telegram_messages \
+    --out private/snapshot.jsonl --scope-out private/scope.json
+# Use the full intended table selection, not just this illustrative single table.
+# Success reports approval=required: independently review and pin the sidecar
+# before verify-historical-scope-rules79; it is not a live scope or owner grant.
+# If the second publication races and fails, the valid snapshot may remain;
+# only successful completion attests to both outputs. Existing files are never replaced.
+
 # Replay captured changes after the snapshot watermark; PG stays writer.
 cargo run --offline -- replay --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db --batch-size 100
 # Local fault injection hook: --fail-after-changes N
@@ -121,6 +140,25 @@ cargo run --offline -- audit --snapshot /tmp/snapshot.jsonl --turso-path /tmp/an
 # After replay, audit Turso against a fresh PG snapshot at head.
 cargo run --offline -- audit-live --snapshot /tmp/snapshot.jsonl --turso-path /tmp/anatase.db
 ```
+
+## Avatar Claim V2 storage preparation
+
+The current 79-table catalogue has a distinct Avatar Claim V2 schema.
+Do not pass it off as the historical Rules V1 catalogue.
+
+- Initialize a new owner-private local pair with `init-unified-ordered-rules-avatar-claim-v2-schema`.
+- Use `--domain unified-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2` for both streamed native schema capture and streamed import.
+- After independently captured sequence evidence, run `seed-unified-ordered-rules-avatar-claim-v2-id-floors-streamed` on the quiesced local target (35 serial floors and the named observation allocator).
+- Pin the snapshot, manifest, sequence sidecar, seed output, main and WAL using format `anatase-composite-voice-v3-ordered-reactions-rules-avatar-claim-v2-post-floor-pins-v1`; use `audit-post-floor-ordered-rules-avatar-claim-v2` for the immutable storage audit.
+
+All these commands remain storage-only. Their receipts report
+`writable_target_supported=false`. The distinct read-only
+`diagnose-fallback-pg-rules79-avatar-claim-v2` and
+`diagnose-reverse-rules79-avatar-claim-v2` use the V2 baseline and independently
+pinned same-snapshot historical scope, exact local fallback identity or
+quiesced pinned after-image. They return historical/delta aggregates only.
+Neither V1 nor V2 diagnostics establish current authority, serving startup,
+production cutover, or permission to apply a rollback.
 
 ## Local integration proof
 

@@ -1886,7 +1886,7 @@ fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "turso-origin-audit", unix)))]
 pub(crate) fn test_community_config() -> (CommunityConfig, ChatRegistry) {
     use std::collections::BTreeMap;
 
@@ -1942,6 +1942,193 @@ pub(crate) fn test_community_config() -> (CommunityConfig, ChatRegistry) {
     };
     let registry = ChatRegistry::new(&community).expect("test community must be valid");
     (community, registry)
+}
+
+#[cfg(any(test, all(feature = "turso-origin-audit", unix)))]
+fn inert_fixture_config() -> Config {
+    Config {
+        community: test_community_config().0,
+        chat_registry: test_community_config().1,
+        flood_shadow_enabled: false,
+        source_channel_id: -1001,
+        discussion_chat_id: -1002,
+        render_timezone: "Europe/Moscow".to_string(),
+        stats_locale: "ru".to_string(),
+        chat_invite_url: "https://t.me/example".to_string(),
+        chat_invite_label: "чат".to_string(),
+        post_signature_marker: "marker".to_string(),
+        post_signature_aliases: Vec::new(),
+        llm_profiles_path: None,
+        llm_profiles: None,
+        #[cfg(feature = "ask")]
+        agent_profile: None,
+        llm_temperature: 0.35,
+        llm_max_tokens: 90,
+        llm_proxy_url: None,
+        memory_llm_temperature: 0.2,
+        memory_llm_max_tokens: 220,
+        rag_enabled: false,
+        rag_embedding_url: "http://127.0.0.1:8788".to_string(),
+        rag_embedding_model:
+            "onnx-community/embeddinggemma-2-ONNX@daa72c51243991dfcaf9f9137d2c573d8f7790c0:q4"
+                .to_string(),
+        rag_embedding_timeout_sec: 10,
+        embedding_spam_similarity_supporting_threshold: None,
+        embedding_spam_similarity_strong_threshold: None,
+        rag_top_k: 6,
+        rag_min_similarity: 0.55,
+        rag_temporal_half_life_days: 180.0,
+        chat_retrieval_embeddings_enabled: false,
+        chat_retrieval_embedding_url: "http://127.0.0.1:8788".to_string(),
+        chat_retrieval_embedding_model:
+            "onnx-community/embeddinggemma-2-ONNX@daa72c51243991dfcaf9f9137d2c573d8f7790c0:q4"
+                .to_string(),
+        chat_retrieval_embedding_timeout_sec: 30,
+        chat_retrieval_embedding_query_prefix: "task: search result | query: ".to_string(),
+        chat_retrieval_embedding_document_prefix: "title: none | text: ".to_string(),
+        chat_retrieval_embedding_batch_size: 16,
+        chat_retrieval_embedding_poll_sec: 5,
+        chat_retrieval_shadow_enabled: false,
+        chat_retrieval_evidence_enabled: false,
+        chat_retrieval_evidence_min_score: 2.0,
+        chat_retrieval_window_days: 30,
+        chat_retrieval_half_life_days: 7.0,
+        search_enabled: false,
+        search_extract_temperature: 0.1,
+        search_extract_max_tokens: 700,
+        search_mcp_command: None,
+        search_mcp_args: Vec::new(),
+        search_mcp_env: Vec::new(),
+        search_mcp_timeout_sec: 8,
+        search_query_timeout_sec: 8,
+        search_mcp_tools: SearchMcpTools {
+            web: "web_search".to_string(),
+            github: "github_search".to_string(),
+            reddit: "reddit_search".to_string(),
+        },
+        search_mcp_fetch_tool: Some("web_fetch_exa".to_string()),
+        search_fetch_top_n: 2,
+        search_fetch_max_chars: 6000,
+        youtube_subtitles_enabled: false,
+        youtube_subtitles_command: Some("yt-dlp".to_string()),
+        youtube_subtitles_languages: vec![
+            "ru".to_string(),
+            "ru.*".to_string(),
+            "en".to_string(),
+            "en.*".to_string(),
+        ],
+        youtube_subtitles_timeout_sec: 15,
+        youtube_subtitles_max_chars: 12_000,
+        youtube_subtitles_max_videos: 2,
+        comment_blocked_source_domains: vec![
+            "meduza.io".to_string(),
+            "theins.ru".to_string(),
+            "currenttime.tv".to_string(),
+        ],
+        comment_blocked_terms: Vec::new(),
+        search_github_mcp_command: None,
+        search_github_mcp_args: Vec::new(),
+        search_github_mcp_env: vec![
+            "PATH".to_string(),
+            "HOME".to_string(),
+            "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+        ],
+        search_github_mcp_tools: vec!["search_issues".to_string(), "search_code".to_string()],
+        groq_api_key: String::new(),
+        new_user_audit_enabled: false,
+        avatar_embeddings_enabled: false,
+        new_user_audit_max_tokens: 900,
+        linear_spam_model: None,
+        embedding_spam_model: None,
+        reputation_model: None,
+        gemini_thinking_budget: 1024,
+        owner_telegram_id: None,
+        send_owner_preview: false,
+        ask_enabled: false,
+        ask_allow_chat_admins: true,
+        ask_private_user_ids: Vec::new(),
+        ask_llm_temperature: 0.2,
+        ask_llm_max_tokens: 1800,
+        ask_max_steps: 5,
+        ask_action_timeout_sec: 45,
+        ask_total_timeout_sec: 180,
+        ask_max_concurrency: 1,
+        ask_db_mcp_command: None,
+        ask_db_mcp_args: Vec::new(),
+        ask_db_mcp_env: vec!["ASK_DATABASE_URL".to_string(), "MCP_MANIFEST".to_string()],
+        ask_db_mcp_timeout_sec: 8,
+        ask_python_sandbox_enabled: false,
+        ask_python_sandbox_image: None,
+        profile_refresh_concurrency: 4,
+        comment_custom_emoji_id: None,
+        first_comment_max_image_mb: 10,
+        tech_custom_emoji_id: None,
+        amd_custom_emoji_id: None,
+        radeon_custom_emoji_id: None,
+        ryzen_custom_emoji_id: None,
+        voice: VoiceConfig {
+            asr_shadow_enabled: true,
+            ..VoiceConfig::default()
+        },
+        public_base_url: None,
+        static_files_dir: "/tmp/tg-ai-bot-static".to_string(),
+    }
+}
+
+/// The independently approved authored *synthetic* archive-only effect
+/// fixture. No env/config/provider reads or boot of ordinary AppState.
+/// Other runtime domains remain deliberately unqualified and disabled.
+#[cfg(all(feature = "turso-origin-audit", unix))]
+pub(crate) fn mock_plain_archive_config() -> anyhow::Result<Config> {
+    let mut c = inert_fixture_config();
+    c.community.instance.id = "cursed".into();
+    c.community.instance.display_name = "Synthetic archive effect only".into();
+    c.community.instance.timezone = "UTC".into();
+    let chat = c
+        .community
+        .chats
+        .get_mut("main")
+        .ok_or_else(|| anyhow::anyhow!("missing authored fixture chat"))?;
+    chat.id = -1004242;
+    chat.ingest = true;
+    chat.moderation = false;
+    chat.manual_moderation = false;
+    chat.voice = false;
+    chat.ask = false;
+    chat.review_destination = false;
+    chat.invite_url_env = None;
+    chat.invite_label = None;
+    c.chat_registry = ChatRegistry::new(&c.community)?;
+    c.source_channel_id = 0;
+    c.discussion_chat_id = -1004242;
+    c.render_timezone = "UTC".into();
+    c.chat_invite_url.clear();
+    c.chat_invite_label.clear();
+    c.post_signature_marker.clear();
+    // Only the archive reducer's locally stored Gemma pending effect is
+    // enabled. No retrieval/embedding worker or outbound provider is started.
+    c.chat_retrieval_embeddings_enabled = true;
+    c.chat_retrieval_embedding_url = "http://127.0.0.1:0".into();
+    c.rag_embedding_url = "http://127.0.0.1:0".into();
+    c.search_mcp_fetch_tool = None;
+    c.youtube_subtitles_command = None;
+    c.search_github_mcp_env.clear();
+    c.search_github_mcp_tools.clear();
+    c.ask_db_mcp_env.clear();
+    c.voice.enabled = false;
+    c.voice.auto_transcribe = false;
+    c.voice.asr_shadow_enabled = false;
+    c.ask_allow_chat_admins = false;
+    c.static_files_dir.clear();
+    anyhow::ensure!(
+        c.managed_chat_ids().eq([-1004242])
+            && c.chat_allows(-1004242, |x| x.ingest && !x.moderation)
+            && !c.new_user_audit_enabled
+            && !c.community.moderation.qr_evidence_enabled
+            && c.chat_retrieval_embeddings_enabled,
+        "invalid mock archive profile"
+    );
+    Ok(c)
 }
 
 #[cfg(test)]
@@ -2204,133 +2391,7 @@ mod tests {
     }
 
     pub(super) fn config() -> Config {
-        Config {
-            community: test_community_config().0,
-            chat_registry: test_community_config().1,
-            flood_shadow_enabled: false,
-            source_channel_id: -1001,
-            discussion_chat_id: -1002,
-            render_timezone: "Europe/Moscow".to_string(),
-            stats_locale: "ru".to_string(),
-            chat_invite_url: "https://t.me/example".to_string(),
-            chat_invite_label: "чат".to_string(),
-            post_signature_marker: "marker".to_string(),
-            post_signature_aliases: Vec::new(),
-            llm_profiles_path: None,
-            llm_profiles: None,
-            #[cfg(feature = "ask")]
-            agent_profile: None,
-            llm_temperature: 0.35,
-            llm_max_tokens: 90,
-            llm_proxy_url: None,
-            memory_llm_temperature: 0.2,
-            memory_llm_max_tokens: 220,
-            rag_enabled: false,
-            rag_embedding_url: "http://127.0.0.1:8788".to_string(),
-            rag_embedding_model:
-                "onnx-community/embeddinggemma-2-ONNX@daa72c51243991dfcaf9f9137d2c573d8f7790c0:q4"
-                    .to_string(),
-            rag_embedding_timeout_sec: 10,
-            embedding_spam_similarity_supporting_threshold: None,
-            embedding_spam_similarity_strong_threshold: None,
-            rag_top_k: 6,
-            rag_min_similarity: 0.55,
-            rag_temporal_half_life_days: 180.0,
-            chat_retrieval_embeddings_enabled: false,
-            chat_retrieval_embedding_url: "http://127.0.0.1:8788".to_string(),
-            chat_retrieval_embedding_model:
-                "onnx-community/embeddinggemma-2-ONNX@daa72c51243991dfcaf9f9137d2c573d8f7790c0:q4"
-                    .to_string(),
-            chat_retrieval_embedding_timeout_sec: 30,
-            chat_retrieval_embedding_query_prefix: "task: search result | query: ".to_string(),
-            chat_retrieval_embedding_document_prefix: "title: none | text: ".to_string(),
-            chat_retrieval_embedding_batch_size: 16,
-            chat_retrieval_embedding_poll_sec: 5,
-            chat_retrieval_shadow_enabled: false,
-            chat_retrieval_evidence_enabled: false,
-            chat_retrieval_evidence_min_score: 2.0,
-            chat_retrieval_window_days: 30,
-            chat_retrieval_half_life_days: 7.0,
-            search_enabled: false,
-            search_extract_temperature: 0.1,
-            search_extract_max_tokens: 700,
-            search_mcp_command: None,
-            search_mcp_args: Vec::new(),
-            search_mcp_env: Vec::new(),
-            search_mcp_timeout_sec: 8,
-            search_query_timeout_sec: 8,
-            search_mcp_tools: SearchMcpTools {
-                web: "web_search".to_string(),
-                github: "github_search".to_string(),
-                reddit: "reddit_search".to_string(),
-            },
-            search_mcp_fetch_tool: Some("web_fetch_exa".to_string()),
-            search_fetch_top_n: 2,
-            search_fetch_max_chars: 6000,
-            youtube_subtitles_enabled: false,
-            youtube_subtitles_command: Some("yt-dlp".to_string()),
-            youtube_subtitles_languages: vec![
-                "ru".to_string(),
-                "ru.*".to_string(),
-                "en".to_string(),
-                "en.*".to_string(),
-            ],
-            youtube_subtitles_timeout_sec: 15,
-            youtube_subtitles_max_chars: 12_000,
-            youtube_subtitles_max_videos: 2,
-            comment_blocked_source_domains: vec![
-                "meduza.io".to_string(),
-                "theins.ru".to_string(),
-                "currenttime.tv".to_string(),
-            ],
-            comment_blocked_terms: Vec::new(),
-            search_github_mcp_command: None,
-            search_github_mcp_args: Vec::new(),
-            search_github_mcp_env: vec![
-                "PATH".to_string(),
-                "HOME".to_string(),
-                "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
-            ],
-            search_github_mcp_tools: vec!["search_issues".to_string(), "search_code".to_string()],
-            groq_api_key: String::new(),
-            new_user_audit_enabled: false,
-            avatar_embeddings_enabled: false,
-            new_user_audit_max_tokens: 900,
-            linear_spam_model: None,
-            embedding_spam_model: None,
-            reputation_model: None,
-            gemini_thinking_budget: 1024,
-            owner_telegram_id: None,
-            send_owner_preview: false,
-            ask_enabled: false,
-            ask_allow_chat_admins: true,
-            ask_private_user_ids: Vec::new(),
-            ask_llm_temperature: 0.2,
-            ask_llm_max_tokens: 1800,
-            ask_max_steps: 5,
-            ask_action_timeout_sec: 45,
-            ask_total_timeout_sec: 180,
-            ask_max_concurrency: 1,
-            ask_db_mcp_command: None,
-            ask_db_mcp_args: Vec::new(),
-            ask_db_mcp_env: vec!["ASK_DATABASE_URL".to_string(), "MCP_MANIFEST".to_string()],
-            ask_db_mcp_timeout_sec: 8,
-            ask_python_sandbox_enabled: false,
-            ask_python_sandbox_image: None,
-            profile_refresh_concurrency: 4,
-            comment_custom_emoji_id: None,
-            first_comment_max_image_mb: 10,
-            tech_custom_emoji_id: None,
-            amd_custom_emoji_id: None,
-            radeon_custom_emoji_id: None,
-            ryzen_custom_emoji_id: None,
-            voice: VoiceConfig {
-                asr_shadow_enabled: true,
-                ..VoiceConfig::default()
-            },
-            public_base_url: None,
-            static_files_dir: "/tmp/tg-ai-bot-static".to_string(),
-        }
+        inert_fixture_config()
     }
 
     #[tokio::test]

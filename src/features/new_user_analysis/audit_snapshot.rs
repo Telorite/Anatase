@@ -1,8 +1,18 @@
+use super::audit_profile_reuse::{ProfileReuseAccumulator, ProfileReuseCounts};
 use super::*;
+use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::TryStreamExt;
+
+pub(super) fn profile_channel_stale(refreshed: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    // Absolute 30-day observation horizon, as the previous Rust check.
+    now.checked_sub_signed(TimeDelta::days(30))
+        .is_none_or(|cutoff| refreshed.is_none_or(|at| at < cutoff))
+}
 
 pub(super) struct LoadedAnalysisSnapshot {
     pub(super) features: NewUserFeatures,
     pub(super) membership_context: MembershipContext,
+    pub(super) snapshot_now: chrono::DateTime<chrono::Utc>,
 }
 
 pub(super) struct SnapshotLoader;
@@ -28,25 +38,13 @@ impl SnapshotLoader {
             select message_id, text, reply_to_message_id
             from user_messages
             where nullif(btrim(text), '') is not null
-            order by created_at asc
+            order by created_at asc, message_id asc
             limit 1
         ), last_msg as (
             select message_id, text
             from user_messages
-            order by created_at desc
+            order by created_at desc, message_id desc
             limit 1
-        ), normalized_messages as (
-            select
-                message_id,
-                text,
-                created_at,
-                nullif(regexp_replace(lower(coalesce(text, '')), '\\s+', ' ', 'g'), '') as normalized_text
-            from user_messages
-        ), normalized_counts as (
-            select normalized_text, count(*)::bigint as reuse_count
-            from normalized_messages
-            where normalized_text is not null
-            group by normalized_text
         ), msg_stats as (
             select
                 count(*)::bigint as message_count,
@@ -66,16 +64,8 @@ impl SnapshotLoader {
                 )::bigint as reply_to_comment_count,
                 count(*) filter (where created_at >= now() - interval '24 hours')::bigint as message_count_24h,
                 count(*) filter (where has_links and created_at >= now() - interval '24 hours')::bigint as link_count_24h,
-                avg(char_length(coalesce(text, '')))::double precision as avg_message_len,
                 array_remove(array_agg(text order by created_at desc, message_id desc), null) as recent_message_texts
             from user_messages
-        ), texture_stats as (
-            select
-                coalesce(sum(reuse_count), 0)::bigint as normalized_message_count,
-                count(normalized_text)::bigint as distinct_normalized_message_count,
-                coalesce(sum(greatest(reuse_count - 1, 0)), 0)::bigint as duplicate_normalized_message_count,
-                coalesce(max(reuse_count), 0)::bigint as max_normalized_message_reuse_count
-            from normalized_counts
         ), id_rank as (
             select
                 case
@@ -99,6 +89,7 @@ impl SnapshotLoader {
             limit 1
         )
         select
+            now() as snapshot_now,
             cu.chat_id,
             cu.telegram_user_id,
             cu.first_seen_at,
@@ -118,26 +109,16 @@ impl SnapshotLoader {
             coalesce(ms.reply_to_comment_count, 0)::bigint as reply_to_comment_count,
             coalesce(ms.message_count_24h, 0)::bigint as message_count_24h,
             coalesce(ms.link_count_24h, 0)::bigint as link_count_24h,
-            case
-                when ms.first_content_at is null or ms.last_content_at is null then null
-                when extract(epoch from (ms.last_content_at - ms.first_content_at)) <= 0 then null
-                else (ms.message_count::double precision / greatest(extract(epoch from (ms.last_content_at - ms.first_content_at)) / 60.0, 1.0))
-            end as burst_messages_per_min,
+            ms.first_content_at,
+            ms.last_content_at,
             fm.message_id as first_message_id_from_messages,
             fm.text as first_message_text,
             reply_parent.text as first_message_reply_context,
             lm.message_id as last_message_id_from_messages,
             lm.text as last_message_text,
             coalesce(ms.recent_message_texts, array[]::text[]) as recent_message_texts,
-            coalesce(ts.normalized_message_count, 0)::bigint as normalized_message_count,
-            coalesce(ts.distinct_normalized_message_count, 0)::bigint as distinct_normalized_message_count,
-            coalesce(ts.duplicate_normalized_message_count, 0)::bigint as duplicate_normalized_message_count,
-            coalesce(ts.max_normalized_message_reuse_count, 0)::bigint as max_normalized_message_reuse_count,
-            ms.avg_message_len,
             ir.ratio as id_rank_ratio,
             p.username,
-            coalesce(uns.reuse_count, 0)::bigint as username_reuse_count,
-            coalesce(uns.reuse_spammer_count, 0)::bigint as username_reuse_spammer_count,
             coalesce(cu.is_spammer, false) as local_spammer_identity,
             exists (
                 select 1
@@ -148,8 +129,6 @@ impl SnapshotLoader {
             p.first_name,
             p.last_name,
             nullif(trim(concat_ws(' ', p.first_name, p.last_name)), '') as display_name,
-            coalesce(dns.reuse_count, 0)::bigint as display_name_reuse_count,
-            coalesce(dns.reuse_spammer_count, 0)::bigint as display_name_reuse_spammer_count,
             coalesce(p.is_bot, false) as is_bot,
             p.is_premium,
             p.language_code,
@@ -164,9 +143,6 @@ impl SnapshotLoader {
             p.profile_accent_color_id,
             p.personal_channel_chat_id,
             p.personal_channel_title,
-            coalesce(pctr.reuse_count, 0)::bigint as personal_channel_title_reuse_count,
-            coalesce(pctr.reuse_spammer_count, 0)::bigint
-                as personal_channel_title_reuse_spammer_count,
             coalesce(ident.snapshot_count, 0)::bigint as identity_snapshot_count,
             coalesce(ident.display_name_count, 0)::bigint as identity_display_name_count,
             coalesce(ident.username_count, 0)::bigint as identity_username_count,
@@ -190,50 +166,15 @@ impl SnapshotLoader {
         -- Stale member snapshots (bot missed leave/demote events) must not
         -- masquerade as current membership/admin state in risk scoring.
         left join telegram_chat_member_snapshots s on s.chat_id = cu.chat_id and s.telegram_user_id = cu.telegram_user_id
-          and s.observed_at >= now() - interval '30 days'
+          and s.observed_at >= now() - interval '720 hours'
         left join msg_stats ms on true
         left join first_msg fm on true
         left join telegram_messages reply_parent
           on reply_parent.chat_id = cu.chat_id
          and reply_parent.message_id = fm.reply_to_message_id
         left join last_msg lm on true
-        left join texture_stats ts on true
         left join id_rank ir on true
         left join latest_join_event lje on true
-        left join lateral (
-            select
-                count(*)::bigint as reuse_count,
-                count(*) filter (
-                    where coalesce(cu2.is_spammer, false)
-                       or exists (
-                            select 1 from shared_spam_reputation r
-                            where r.telegram_user_id = p2.telegram_user_id
-                       )
-                )::bigint as reuse_spammer_count
-            from telegram_user_profiles p2
-            left join telegram_chat_users cu2
-              on cu2.chat_id = $1 and cu2.telegram_user_id = p2.telegram_user_id
-            where nullif(lower(trim(p.username)), '') is not null
-              and lower(trim(p2.username)) = lower(trim(p.username))
-              and p2.telegram_user_id <> p.telegram_user_id
-        ) uns on true
-        left join lateral (
-            select
-                count(*)::bigint as reuse_count,
-                count(*) filter (
-                    where coalesce(cu2.is_spammer, false)
-                       or exists (
-                            select 1 from shared_spam_reputation r
-                            where r.telegram_user_id = p2.telegram_user_id
-                       )
-                )::bigint as reuse_spammer_count
-            from telegram_user_profiles p2
-            left join telegram_chat_users cu2
-              on cu2.chat_id = $1 and cu2.telegram_user_id = p2.telegram_user_id
-            where nullif(trim(concat_ws(' ', p.first_name, p.last_name)), '') is not null
-              and lower(nullif(trim(concat_ws(' ', p2.first_name, p2.last_name)), '')) = lower(nullif(trim(concat_ws(' ', p.first_name, p.last_name)), ''))
-              and p2.telegram_user_id <> p.telegram_user_id
-        ) dns on true
         left join lateral (
             select count(*)::bigint as reuse_count
             from telegram_user_profiles p2
@@ -241,24 +182,6 @@ impl SnapshotLoader {
               and p2.profile_photo_file_unique_id = p.profile_photo_file_unique_id
               and p2.telegram_user_id <> p.telegram_user_id
         ) pr on true
-        left join lateral (
-            select
-                count(*)::bigint as reuse_count,
-                count(*) filter (
-                    where coalesce(cu2.is_spammer, false)
-                       or exists (
-                            select 1 from shared_spam_reputation r
-                            where r.telegram_user_id = p2.telegram_user_id
-                       )
-                )::bigint as reuse_spammer_count
-            from telegram_user_profiles p2
-            left join telegram_chat_users cu2
-              on cu2.chat_id = $1 and cu2.telegram_user_id = p2.telegram_user_id
-            where nullif(lower(trim(p.personal_channel_title)), '') is not null
-              and char_length(trim(p.personal_channel_title)) >= 4
-              and lower(trim(p2.personal_channel_title)) = lower(trim(p.personal_channel_title))
-              and p2.telegram_user_id <> p.telegram_user_id
-        ) pctr on true
         left join lateral (
             select
                 count(*)::bigint as snapshot_count,
@@ -273,14 +196,56 @@ impl SnapshotLoader {
             "AUTHORED_CONTENT_PREDICATE",
             crate::db::telegram::AUTHORED_CONTENT_SQL,
         );
+        // The raw profile and its reuse counts share one MVCC snapshot.
+        // Streaming one pass avoids materializing all other profiles and
+        // removes three locale-dependent lower()/trim() scans.
+        let mut tx = pool
+            .begin_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(snapshot_sql))
             .bind(chat_id)
             .bind(telegram_user_id)
             .bind(instance_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?;
+        let reuse = if let Some(row) = &row {
+            let username: Option<String> = row.get("username");
+            let first: Option<String> = row.get("first_name");
+            let last: Option<String> = row.get("last_name");
+            let title: Option<String> = row.get("personal_channel_title");
+            let mut accumulator = ProfileReuseAccumulator::new(
+                username.as_deref(),
+                first.as_deref(),
+                last.as_deref(),
+                title.as_deref(),
+            );
+            if accumulator.has_keys() {
+                let mut candidates=sqlx::query("SELECT p.username,p.first_name,p.last_name,p.personal_channel_title,
+                    coalesce(cu.is_spammer,false) OR EXISTS(SELECT 1 FROM shared_spam_reputation r WHERE r.telegram_user_id=p.telegram_user_id) AS spammer
+                    FROM telegram_user_profiles p LEFT JOIN telegram_chat_users cu ON cu.chat_id=$1 AND cu.telegram_user_id=p.telegram_user_id
+                    WHERE p.telegram_user_id<>$2")
+                    .bind(chat_id).bind(telegram_user_id).fetch(&mut *tx);
+                while let Some(candidate) = candidates.try_next().await? {
+                    let username: Option<String> = candidate.try_get(0)?;
+                    let first: Option<String> = candidate.try_get(1)?;
+                    let last: Option<String> = candidate.try_get(2)?;
+                    let title: Option<String> = candidate.try_get(3)?;
+                    accumulator.observe(
+                        username.as_deref(),
+                        first.as_deref(),
+                        last.as_deref(),
+                        title.as_deref(),
+                        candidate.try_get(4)?,
+                    )?;
+                }
+            }
+            accumulator.finish()
+        } else {
+            ProfileReuseCounts::default()
+        };
+        tx.commit().await?;
 
-        Ok(row.map(|row| {
+        row.map(|row| -> anyhow::Result<LoadedAnalysisSnapshot> {
             let status: Option<String> = row.get("member_status");
             let membership_context = MembershipContext::from_snapshot(
                 status.as_deref(),
@@ -288,26 +253,21 @@ impl SnapshotLoader {
                 row.get("membership_confirmed"),
             );
             let recent_message_texts = row.get::<Vec<String>, _>("recent_message_texts");
-            let message_style = message_style(&recent_message_texts);
-            let max_pairwise_similarity = max_pairwise_message_similarity(&recent_message_texts);
-            let max_reuse_count = row.get("max_normalized_message_reuse_count");
-            let duplicate_normalized_message_count = row.get("duplicate_normalized_message_count");
-            let repetitive_pattern = duplicate_normalized_message_count > 0
-                || max_reuse_count > 1
-                || max_pairwise_similarity.is_some_and(|similarity| similarity >= 0.86);
+            let message_count = row.get("message_count");
+            let metrics = super::audit_text_metrics::calculate(
+                message_count,
+                &recent_message_texts,
+                row.get("first_content_at"),
+                row.get("last_content_at"),
+            )?;
 
             // Personal-channel data refreshed long ago (or never) is not
             // evidence about the current channel: consumers do not gate
             // on refreshed_at themselves.
-            let personal_channel_stale = row
-                .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(
-                    "personal_channel_refreshed_at",
-                )
-                .ok()
-                .flatten()
-                .is_none_or(|refreshed| {
-                    refreshed < chrono::Utc::now() - chrono::Duration::days(30)
-                });
+            let personal_channel_stale = profile_channel_stale(
+                row.try_get("personal_channel_refreshed_at").ok().flatten(),
+                row.get("snapshot_now"),
+            );
 
             let features = NewUserFeatures {
                 chat_id: row.get("chat_id"),
@@ -324,7 +284,7 @@ impl SnapshotLoader {
                     .try_get("last_message_id_from_messages")
                     .ok()
                     .or_else(|| row.try_get("last_message_id").ok()),
-                message_count: row.get("message_count"),
+                message_count,
                 reply_count: row.get("reply_count"),
                 link_count: row.get("link_count"),
                 media_count: row.get("media_count"),
@@ -335,25 +295,17 @@ impl SnapshotLoader {
                 reply_to_comment_count: row.get("reply_to_comment_count"),
                 message_count_24h: row.get("message_count_24h"),
                 link_count_24h: row.get("link_count_24h"),
-                burst_messages_per_min: row.get("burst_messages_per_min"),
+                burst_messages_per_min: metrics.burst_messages_per_min,
                 first_message_text: row.get("first_message_text"),
                 first_message_reply_context: row.get("first_message_reply_context"),
                 last_message_text: row.get("last_message_text"),
                 recent_message_texts,
-                text_texture: TextTexture {
-                    normalized_count: row.get("normalized_message_count"),
-                    distinct_normalized_count: row.get("distinct_normalized_message_count"),
-                    duplicate_normalized_count: duplicate_normalized_message_count,
-                    max_reuse_count,
-                    max_pairwise_similarity,
-                    avg_message_len: row.get("avg_message_len"),
-                    repetitive_pattern,
-                },
-                message_style,
+                text_texture: metrics.texture,
+                message_style: metrics.style,
                 id_rank_ratio: row.get("id_rank_ratio"),
                 username: row.get("username"),
-                username_reuse_count: row.get("username_reuse_count"),
-                username_reuse_spammer_count: row.get("username_reuse_spammer_count"),
+                username_reuse_count: reuse.username,
+                username_reuse_spammer_count: reuse.username_spammer,
                 local_spammer_identity: row.get("local_spammer_identity"),
                 shared_spammer_identity: row.get("shared_spammer_identity"),
                 // Поле внешнего scorer-крейта оставлено выключенным для этого consumer-а.
@@ -361,8 +313,8 @@ impl SnapshotLoader {
                 first_name: row.get("first_name"),
                 last_name: row.get("last_name"),
                 display_name: row.get("display_name"),
-                display_name_reuse_count: row.get("display_name_reuse_count"),
-                display_name_reuse_spammer_count: row.get("display_name_reuse_spammer_count"),
+                display_name_reuse_count: reuse.display_name,
+                display_name_reuse_spammer_count: reuse.display_name_spammer,
                 is_bot: row.get("is_bot"),
                 is_premium: row.get("is_premium"),
                 language_code: row.get("language_code"),
@@ -385,9 +337,8 @@ impl SnapshotLoader {
                 } else {
                     row.get("personal_channel_title")
                 },
-                personal_channel_title_reuse_count: row.get("personal_channel_title_reuse_count"),
-                personal_channel_title_reuse_spammer_count: row
-                    .get("personal_channel_title_reuse_spammer_count"),
+                personal_channel_title_reuse_count: reuse.personal_channel_title,
+                personal_channel_title_reuse_spammer_count: reuse.personal_channel_title_spammer,
                 identity_snapshot_count: row.get("identity_snapshot_count"),
                 identity_display_name_count: row.get("identity_display_name_count"),
                 identity_username_count: row.get("identity_username_count"),
@@ -430,11 +381,13 @@ impl SnapshotLoader {
                 invite_link: row.get("invite_link"),
                 via_chat_folder_invite_link: row.get("via_chat_folder_invite_link"),
             };
-            LoadedAnalysisSnapshot {
+            Ok(LoadedAnalysisSnapshot {
                 features,
                 membership_context,
-            }
-        }))
+                snapshot_now: row.get("snapshot_now"),
+            })
+        })
+        .transpose()
     }
 }
 
@@ -563,5 +516,28 @@ mod authored_content_snapshot_tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod profile_freshness_contract {
+    use super::*;
+    #[test]
+    fn channel_freshness_absolute_window_and_equality() {
+        let now = DateTime::parse_from_rfc3339("2027-03-29T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let boundary = now - TimeDelta::days(30);
+        assert!(profile_channel_stale(None, now));
+        assert!(profile_channel_stale(
+            Some(boundary - TimeDelta::microseconds(1)),
+            now
+        ));
+        assert!(!profile_channel_stale(Some(boundary), now));
+        assert!(!profile_channel_stale(
+            Some(boundary + TimeDelta::microseconds(1)),
+            now
+        ));
+        assert!(!profile_channel_stale(Some(now + TimeDelta::hours(1)), now));
     }
 }

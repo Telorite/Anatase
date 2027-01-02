@@ -1,0 +1,986 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "tables": [
+    {
+      "name": "admin_events",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('admin_events_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "telegram_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "telegram_chat_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "event_type",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 5,
+          "attname": "payload",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'{}'::jsonb"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 6,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "admin_events_pkey",
+          "definition": "CREATE UNIQUE INDEX admin_events_pkey ON public.admin_events USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "admin_events_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "first_message_spam_analysis_jobs",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('first_message_spam_analysis_jobs_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 5,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 6,
+          "attname": "next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 7,
+          "attname": "processing_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 9,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "first_message_spam_analysis_jobs_chat_id_telegram_user_id_key",
+          "definition": "CREATE UNIQUE INDEX first_message_spam_analysis_jobs_chat_id_telegram_user_id_key ON public.first_message_spam_analysis_jobs USING btree (chat_id, telegram_user_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "first_message_spam_analysis_jobs_pkey",
+          "definition": "CREATE UNIQUE INDEX first_message_spam_analysis_jobs_pkey ON public.first_message_spam_analysis_jobs USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "first_message_spam_analysis_jobs_ready_idx",
+          "definition": "CREATE INDEX first_message_spam_analysis_jobs_ready_idx ON public.first_message_spam_analysis_jobs USING btree (next_attempt_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "first_message_spam_analysis_jobs_chat_id_telegram_user_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (chat_id, telegram_user_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "first_message_spam_analysis_jobs_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "first_message_spam_analysis_jobs_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'retry_wait'::text, 'succeeded'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "shared_spam_reputation",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 2,
+          "attname": "source_instance_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 3,
+          "attname": "synced_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "shared_spam_reputation_pkey",
+          "definition": "CREATE UNIQUE INDEX shared_spam_reputation_pkey ON public.shared_spam_reputation USING btree (telegram_user_id, source_instance_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "shared_spam_reputation_source_idx",
+          "definition": "CREATE INDEX shared_spam_reputation_source_idx ON public.shared_spam_reputation USING btree (source_instance_id, telegram_user_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "shared_spam_reputation_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (telegram_user_id, source_instance_id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "spam_review_requests",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('spam_review_requests_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "telegram_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 4,
+          "attname": "risk_score",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 5,
+          "attname": "risk_signals",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'[]'::jsonb"
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 7,
+          "attname": "notified_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "reviewed_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 9,
+          "attname": "reviewed_by_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 10,
+          "attname": "notification_status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 11,
+          "attname": "notification_attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 12,
+          "attname": "notification_next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 13,
+          "attname": "notification_processing_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 14,
+          "attname": "notification_lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 15,
+          "attname": "notification_error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 16,
+          "attname": "notification_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 17,
+          "attname": "notified_risk_score",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 18,
+          "attname": "notified_risk_signals",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 19,
+          "attname": "notification_consecutive_failures",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "integer",
+          "attnum": 20,
+          "attname": "notification_lease_reclaim_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "integer",
+          "attnum": 21,
+          "attname": "notification_delivery_risk_score",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 22,
+          "attname": "notification_delivery_risk_signals",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 23,
+          "attname": "review_threshold",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "70"
+        },
+        {
+          "type": "integer",
+          "attnum": 24,
+          "attname": "notification_delivery_review_threshold",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "spam_review_requests_chat_id_telegram_user_id_key",
+          "definition": "CREATE UNIQUE INDEX spam_review_requests_chat_id_telegram_user_id_key ON public.spam_review_requests USING btree (chat_id, telegram_user_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "spam_review_requests_notification_ready_idx",
+          "definition": "CREATE INDEX spam_review_requests_notification_ready_idx ON public.spam_review_requests USING btree (notification_next_attempt_at, id) WHERE ((status = 'pending'::text) AND (risk_score >= review_threshold) AND (notification_status = ANY (ARRAY['pending'::text, 'retry_wait'::text])))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "spam_review_requests_pending_idx",
+          "definition": "CREATE INDEX spam_review_requests_pending_idx ON public.spam_review_requests USING btree (notified_at DESC) WHERE (status = 'pending'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "spam_review_requests_pkey",
+          "definition": "CREATE UNIQUE INDEX spam_review_requests_pkey ON public.spam_review_requests USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "spam_review_requests_chat_id_telegram_user_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (chat_id, telegram_user_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "spam_review_requests_notification_lease_reclaim_count_nonnegati",
+          "contype": "c",
+          "definition": "CHECK ((notification_lease_reclaim_count >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "spam_review_requests_notification_status_check",
+          "contype": "c",
+          "definition": "CHECK ((notification_status = ANY (ARRAY['pending'::text, 'processing'::text, 'retry_wait'::text, 'sent'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "spam_review_requests_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "spam_review_requests_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'confirmed_spam'::text, 'confirmed_not_spam'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_report_deliveries",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "report_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "admin_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 3,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 4,
+          "attname": "attempt_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 5,
+          "attname": "next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 6,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 7,
+          "attname": "telegram_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_report_deliveries_claim_idx",
+          "definition": "CREATE INDEX telegram_report_deliveries_claim_idx ON public.telegram_report_deliveries USING btree (status, next_attempt_at, report_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_report_deliveries_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_report_deliveries_pkey ON public.telegram_report_deliveries USING btree (report_id, admin_user_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_report_deliveries_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (report_id, admin_user_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_report_deliveries_report_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (report_id) REFERENCES telegram_reports(id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_report_deliveries_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'sent'::text, 'unreachable'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "telegram_reports",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('telegram_reports_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "reporter_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "reported_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "reason",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "''::text"
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "target_text",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "target_media",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'text'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 9,
+          "attname": "target_reply_to_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "target_created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 11,
+          "attname": "reporter_snapshot",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'{}'::jsonb"
+        },
+        {
+          "type": "jsonb",
+          "attnum": 12,
+          "attname": "target_snapshot",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'{}'::jsonb"
+        },
+        {
+          "type": "text",
+          "attnum": 13,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "text",
+          "attnum": 14,
+          "attname": "resolution",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "bigint",
+          "attnum": 15,
+          "attname": "resolved_by_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 16,
+          "attname": "resolved_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 17,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 18,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_reports_chat_id_message_id_key",
+          "definition": "CREATE UNIQUE INDEX telegram_reports_chat_id_message_id_key ON public.telegram_reports USING btree (chat_id, message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_reports_pkey",
+          "definition": "CREATE UNIQUE INDEX telegram_reports_pkey ON public.telegram_reports USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_reports_reporter_created_idx",
+          "definition": "CREATE INDEX telegram_reports_reporter_created_idx ON public.telegram_reports USING btree (reporter_user_id, created_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "telegram_reports_status_idx",
+          "definition": "CREATE INDEX telegram_reports_status_idx ON public.telegram_reports USING btree (status, created_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "telegram_reports_chat_id_message_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (chat_id, message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_reports_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_reports_resolution_check",
+          "contype": "c",
+          "definition": "CHECK ((resolution = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "telegram_reports_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'sent'::text, 'partial'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    }
+  ]
+}

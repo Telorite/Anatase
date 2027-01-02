@@ -1,0 +1,986 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "tables": [
+    {
+      "name": "manual_moderation_actions",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('manual_moderation_actions_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "batch_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "target_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "actor_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "action",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "reason",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "processing_lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 12,
+          "attname": "supersedes_action_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 13,
+          "attname": "automatic",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_moderation_actions_pkey",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_actions_pkey ON public.manual_moderation_actions USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_moderation_actions_target_idx",
+          "definition": "CREATE INDEX manual_moderation_actions_target_idx ON public.manual_moderation_actions USING btree (chat_id, target_user_id, created_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_moderation_active_warns_idx",
+          "definition": "CREATE INDEX manual_moderation_active_warns_idx ON public.manual_moderation_actions USING btree (chat_id, target_user_id, expires_at) WHERE ((action = 'warn'::text) AND (status = 'applied'::text))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_moderation_one_applied_restriction_idx",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_one_applied_restriction_idx ON public.manual_moderation_actions USING btree (chat_id, target_user_id) WHERE ((status = 'applied'::text) AND (action = ANY (ARRAY['mute'::text, 'ban'::text, 'auto_mute'::text])))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_moderation_one_inflight_action_idx",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_one_inflight_action_idx ON public.manual_moderation_actions USING btree (chat_id, target_user_id) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_moderation_one_restriction_per_batch_target_idx",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_one_restriction_per_batch_target_idx ON public.manual_moderation_actions USING btree (batch_id, target_user_id, action) WHERE (action = ANY (ARRAY['mute'::text, 'ban'::text, 'auto_mute'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_moderation_one_warning_per_batch_target_idx",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_one_warning_per_batch_target_idx ON public.manual_moderation_actions USING btree (batch_id, target_user_id) WHERE (action = 'warn'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "manual_moderation_actions_action_check",
+          "contype": "c",
+          "definition": "CHECK ((action = ANY (ARRAY['mute'::text, 'ban'::text, 'warn'::text, 'auto_mute'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_actions_batch_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (batch_id) REFERENCES manual_moderation_batches(id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_actions_check",
+          "contype": "c",
+          "definition": "CHECK (((expires_at IS NULL) OR (expires_at > created_at)))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_actions_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_actions_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'applied'::text, 'failed'::text, 'unknown'::text, 'revoked'::text, 'superseded'::text, 'expired'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_actions_supersedes_action_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (supersedes_action_id) REFERENCES manual_moderation_actions(id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "manual_moderation_batches",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('manual_moderation_batches_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "actor_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 4,
+          "attname": "source_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "command",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 6,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "jsonb",
+          "attnum": 7,
+          "attname": "request_json",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'{}'::jsonb"
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'completed'::text"
+        },
+        {
+          "type": "text",
+          "attnum": 9,
+          "attname": "result_text",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "processing_lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_moderation_batches_chat_id_source_message_id_key",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_batches_chat_id_source_message_id_key ON public.manual_moderation_batches USING btree (chat_id, source_message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_moderation_batches_pkey",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_batches_pkey ON public.manual_moderation_batches USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_moderation_batches_recovery_idx",
+          "definition": "CREATE INDEX manual_moderation_batches_recovery_idx ON public.manual_moderation_batches USING btree (status, processing_lease_expires_at) WHERE (status = ANY (ARRAY['accepted'::text, 'prepared'::text, 'running'::text, 'unknown'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "manual_moderation_batches_chat_id_source_message_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (chat_id, source_message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_batches_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_batches_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['accepted'::text, 'prepared'::text, 'running'::text, 'completed'::text, 'unknown'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "manual_moderation_events",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('manual_moderation_events_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "batch_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "action_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "target_user_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 6,
+          "attname": "actor_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "event",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "reason",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 9,
+          "attname": "details",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_moderation_events_pkey",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_events_pkey ON public.manual_moderation_events USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_moderation_events_target_idx",
+          "definition": "CREATE INDEX manual_moderation_events_target_idx ON public.manual_moderation_events USING btree (chat_id, target_user_id, created_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "manual_moderation_events_action_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (action_id) REFERENCES manual_moderation_actions(id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_events_batch_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (batch_id) REFERENCES manual_moderation_batches(id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_events_event_check",
+          "contype": "c",
+          "definition": "CHECK ((event = ANY (ARRAY['requested'::text, 'applied'::text, 'failed'::text, 'unknown'::text, 'revoked'::text, 'superseded'::text, 'undo_skipped'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_events_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "manual_moderation_operations",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('manual_moderation_operations_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "batch_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "action_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "target_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 6,
+          "attname": "actor_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "operation_kind",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 10,
+          "attname": "details",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 12,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_moderation_one_inflight_operation_idx",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_one_inflight_operation_idx ON public.manual_moderation_operations USING btree (chat_id, target_user_id) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_moderation_operations_batch_id_action_id_operation_k_key",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_operations_batch_id_action_id_operation_k_key ON public.manual_moderation_operations USING btree (batch_id, action_id, operation_kind)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_moderation_operations_pkey",
+          "definition": "CREATE UNIQUE INDEX manual_moderation_operations_pkey ON public.manual_moderation_operations USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_moderation_operations_recovery_idx",
+          "definition": "CREATE INDEX manual_moderation_operations_recovery_idx ON public.manual_moderation_operations USING btree (batch_id, status, lease_expires_at) WHERE (status = ANY (ARRAY['pending'::text, 'processing'::text, 'unknown'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "manual_moderation_operations_action_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (action_id) REFERENCES manual_moderation_actions(id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_operations_batch_id_action_id_operation_k_key",
+          "contype": "u",
+          "definition": "UNIQUE (batch_id, action_id, operation_kind)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_operations_batch_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (batch_id) REFERENCES manual_moderation_batches(id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_operations_operation_kind_check",
+          "contype": "c",
+          "definition": "CHECK ((operation_kind = ANY (ARRAY['apply'::text, 'revoke'::text, 'undo'::text, 'restore'::text, 'legacy'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_operations_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_moderation_operations_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'succeeded'::text, 'failed'::text, 'unknown'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "manual_sender_chat_operations",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('manual_sender_chat_operations_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "command_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "sender_chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 5,
+          "attname": "actor_user_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "action",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "reason",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "completed_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "reconciled_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 12,
+          "attname": "reconciled_by",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 13,
+          "attname": "resolution",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 14,
+          "attname": "reconciliation_note",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_sender_chat_operations_chat_id_command_message_id_key",
+          "definition": "CREATE UNIQUE INDEX manual_sender_chat_operations_chat_id_command_message_id_key ON public.manual_sender_chat_operations USING btree (chat_id, command_message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_sender_chat_operations_chat_id_sender_chat_id_idx",
+          "definition": "CREATE INDEX manual_sender_chat_operations_chat_id_sender_chat_id_idx ON public.manual_sender_chat_operations USING btree (chat_id, sender_chat_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "manual_sender_chat_operations_pending_idx",
+          "definition": "CREATE INDEX manual_sender_chat_operations_pending_idx ON public.manual_sender_chat_operations USING btree (chat_id, id) WHERE (status = ANY (ARRAY['started'::text, 'unknown'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "manual_sender_chat_operations_pkey",
+          "definition": "CREATE UNIQUE INDEX manual_sender_chat_operations_pkey ON public.manual_sender_chat_operations USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "manual_sender_chat_operations_action_check",
+          "contype": "c",
+          "definition": "CHECK ((action = ANY (ARRAY['ban'::text, 'unban'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_sender_chat_operations_actor_user_id_check",
+          "contype": "c",
+          "definition": "CHECK ((actor_user_id > 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_sender_chat_operations_chat_id_command_message_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (chat_id, command_message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_sender_chat_operations_check",
+          "contype": "c",
+          "definition": "CHECK (((sender_chat_id < 0) AND (sender_chat_id <> chat_id)))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_sender_chat_operations_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_sender_chat_operations_reconciled_by_check",
+          "contype": "c",
+          "definition": "CHECK ((reconciled_by > 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_sender_chat_operations_reconciliation_check",
+          "contype": "c",
+          "definition": "CHECK ((((reconciled_at IS NULL) = (reconciled_by IS NULL)) AND ((reconciled_at IS NULL) = (resolution IS NULL)) AND ((reconciled_at IS NOT NULL) OR (reconciliation_note IS NULL)) AND ((reconciled_at IS NULL) OR ((status = 'succeeded'::text) AND (resolution = 'applied'::text)) OR ((status = 'failed'::text) AND (resolution = 'not_applied'::text)))))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_sender_chat_operations_resolution_check",
+          "contype": "c",
+          "definition": "CHECK ((resolution = ANY (ARRAY['applied'::text, 'not_applied'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "manual_sender_chat_operations_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['started'::text, 'succeeded'::text, 'unknown'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    }
+  ]
+}

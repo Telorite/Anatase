@@ -717,13 +717,12 @@ async fn finish_captcha_solution(
     challenge: &CaptchaChallenge,
 ) -> anyhow::Result<CaptchaCallbackOutcome> {
     let mut tx = pool.begin().await?;
-    let has_other_restriction =
-        crate::features::manual_moderation::lock_automatic_restriction_restore(
-            &mut tx,
-            challenge.chat_id,
-            challenge.user_id,
-        )
-        .await?;
+    let has_other_restriction = crate::db::restriction_guard::lock_automatic_restriction_restore(
+        &mut tx,
+        challenge.chat_id,
+        challenge.user_id,
+    )
+    .await?;
 
     let status: Option<String> = sqlx::query_scalar(
         "select status from telegram_risk_captcha_challenges where id = $1 for update",
@@ -906,7 +905,7 @@ async fn ensure_verification_state(
     // Hold the same target lock through Telegram's effect and the durable marker
     // so a manual sanction can never be overwritten by captcha setup.
     let mut tx = pool.begin().await?;
-    if crate::features::manual_moderation::lock_automatic_restriction_restore(
+    if crate::db::restriction_guard::lock_automatic_restriction_restore(
         &mut tx,
         challenge.chat_id,
         challenge.user_id,
@@ -1008,7 +1007,7 @@ async fn restore_after_failed_delivery(
     challenge: &CaptchaChallenge,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
-    if crate::features::manual_moderation::lock_automatic_restriction_restore(
+    if crate::db::restriction_guard::lock_automatic_restriction_restore(
         &mut tx,
         challenge.chat_id,
         challenge.user_id,
@@ -1325,7 +1324,7 @@ async fn expire_claimed_challenge(
         return Ok(());
     }
     let mut tx = pool.begin().await?;
-    if crate::features::manual_moderation::lock_automatic_restriction_restore(
+    if crate::db::restriction_guard::lock_automatic_restriction_restore(
         &mut tx,
         challenge.chat_id,
         challenge.user_id,

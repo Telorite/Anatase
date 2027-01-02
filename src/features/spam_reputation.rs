@@ -156,20 +156,23 @@ impl SpamReputationStore {
         })
         .collect::<Vec<_>>();
 
-        self.reconcile_instance_decisions(instance_id, &local_decisions)
+        let active_decisions = self
+            .sync_shared_decisions(instance_id, &local_decisions)
             .await?;
-        let active_decisions = self.active_decisions().await?;
         replace_postgres_snapshot(pg, &active_decisions).await?;
+        Ok(summarize(&active_decisions))
+    }
 
-        let spammer_count = active_decisions
-            .iter()
-            .map(|(telegram_user_id, _)| telegram_user_id)
-            .collect::<HashSet<_>>()
-            .len();
-        Ok(SyncSummary {
-            spammer_count,
-            source_decision_count: active_decisions.len(),
-        })
+    // Shared local-source reconciliation, independent of the instance's
+    // storage engine. The shared SQLite file remains the union authority.
+    async fn sync_shared_decisions(
+        &self,
+        instance_id: &str,
+        local_decisions: &[(i64, bool)],
+    ) -> anyhow::Result<Vec<(i64, String)>> {
+        self.reconcile_instance_decisions(instance_id, local_decisions)
+            .await?;
+        self.active_decisions().await
     }
 
     async fn reconcile_instance_decisions(
@@ -255,6 +258,17 @@ impl SpamReputationStore {
     }
 }
 
+fn summarize(active: &[(i64, String)]) -> SyncSummary {
+    SyncSummary {
+        spammer_count: active
+            .iter()
+            .map(|(id, _)| id)
+            .collect::<HashSet<_>>()
+            .len(),
+        source_decision_count: active.len(),
+    }
+}
+
 async fn replace_postgres_snapshot(
     pg: &PgPool,
     active_decisions: &[(i64, String)],
@@ -307,6 +321,40 @@ pub fn reputation_chat_ids(config: &crate::config::Config) -> Vec<i64> {
         .collect()
 }
 
+// The shared worker loop and the union reconciliation are identical for
+// both engines. Runtime admission remains the responsibility of the owner
+// that supplies the already bound instance repository.
+#[cfg(feature = "turso-ops")]
+pub(crate) mod native;
+
+enum SyncBackend {
+    Postgres {
+        pool: PgPool,
+        instance_id: String,
+        chat_ids: Vec<i64>,
+    },
+    #[cfg(feature = "turso-ops")]
+    Native(std::sync::Arc<native::NativeReputationSnapshot>),
+}
+
+impl SyncBackend {
+    async fn synchronize(&self, store: &SpamReputationStore) -> anyhow::Result<SyncSummary> {
+        match self {
+            Self::Postgres {
+                pool,
+                instance_id,
+                chat_ids,
+            } => {
+                store
+                    .synchronize_instance(pool, instance_id, chat_ids)
+                    .await
+            }
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => repo.synchronize(store).await,
+        }
+    }
+}
+
 pub fn spawn_sync_worker(
     supervisor: &mut WorkerSupervisor,
     store: Option<std::sync::Arc<SpamReputationStore>>,
@@ -316,18 +364,41 @@ pub fn spawn_sync_worker(
     let Some(store) = store else {
         return;
     };
-    let chat_ids = reputation_chat_ids(&config);
-    let instance_id = config.community.instance.id.clone();
+    spawn_sync_worker_with_backend(
+        supervisor,
+        store,
+        SyncBackend::Postgres {
+            pool,
+            chat_ids: reputation_chat_ids(&config),
+            instance_id: config.community.instance.id.clone(),
+        },
+    );
+}
+
+// No process backend is selected here. The future full runtime owner must
+// independently qualify its database and config before binding this worker.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered by app::run until native owner qualification.
+pub(crate) fn spawn_native_sync_worker(
+    supervisor: &mut WorkerSupervisor,
+    store: std::sync::Arc<SpamReputationStore>,
+    repo: std::sync::Arc<native::NativeReputationSnapshot>,
+) {
+    spawn_sync_worker_with_backend(supervisor, store, SyncBackend::Native(repo));
+}
+
+fn spawn_sync_worker_with_backend(
+    supervisor: &mut WorkerSupervisor,
+    store: std::sync::Arc<SpamReputationStore>,
+    backend: SyncBackend,
+) {
     supervisor.spawn(WorkerId::SpamReputationSync, move |shutdown| async move {
         run_fixed_delay_worker(
             WorkerId::SpamReputationSync,
             shutdown,
             std::time::Duration::from_secs(30),
             || async {
-                match store
-                    .synchronize_instance(&pool, &instance_id, &chat_ids)
-                    .await
-                {
+                match backend.synchronize(&store).await {
                     Ok(summary) => {
                         tracing::debug!(
                             spammer_count = summary.spammer_count,
@@ -526,3 +597,6 @@ mod operator_managed_tests {
         assert!(std::fs::symlink_metadata(sidecar).unwrap().is_symlink());
     }
 }
+
+#[cfg(all(test, feature = "turso-ops"))]
+mod native_snapshot_tests;

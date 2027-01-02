@@ -13,9 +13,10 @@ use crate::{
         deterministic,
         prompt::PROMPT_VERSION,
         repo::{
-            NewUserAuditJobParams, NewUserAuditStatus, enqueue_new_user_audit_job_in_transaction,
-            has_materialized_audit_for_first_message, latest_audit_link_message_id,
-            latest_audit_trigger_fingerprint, record_new_user_audit_snapshot_in_transaction,
+            NewUserAuditJobParams, NewUserAuditStatus, PreparedJobPlan,
+            enqueue_new_user_audit_job_in_transaction, has_materialized_audit_for_first_message,
+            latest_audit_link_message_id, latest_audit_trigger_fingerprint,
+            record_new_user_audit_snapshot_in_transaction,
             refresh_in_flight_audit_snapshot_in_transaction,
             reopen_obsolete_materialization_in_transaction,
             supersede_unneeded_new_user_audit_jobs_in_transaction,
@@ -30,23 +31,36 @@ use teloxide_antispam::signals::{
     personal_channel_has_external_link, personal_channel_has_invite_link,
     telegram_id_risk_coefficient, telegram_id_spam_probability, username_stats,
 };
+#[cfg(feature = "turso-ops")]
+pub(crate) mod audit_activity_native;
 mod audit_fingerprint;
-mod audit_materializer;
+pub(crate) mod audit_materializer;
 mod audit_planner;
+pub(crate) mod audit_preparation;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod audit_profile_native;
+mod audit_profile_reuse;
 mod audit_snapshot;
+mod audit_text_metrics;
 pub(crate) mod profile_context;
+#[cfg(feature = "turso-ops")]
+pub(crate) mod shadow_context_native;
 use profile_context::looks_like_feminine_first_name;
 
+// Shared digest of already materialized URL evidence, not an admission or action.
+#[cfg(any(test, feature = "turso-ops"))]
+pub(crate) use audit_fingerprint::link_target_fingerprint;
 use audit_fingerprint::{
-    FingerprintCalculator, has_long_first_comment, load_latest_link_evidence,
-    load_latest_long_message_evidence,
+    FingerprintCalculator, has_long_first_comment, load_latest_long_message_evidence,
 };
 #[cfg(test)]
 use audit_fingerprint::{
-    audit_trigger_fingerprint, hex_digest, link_target_fingerprint,
-    project_unified_user_audit_material_revision, project_unified_user_audit_snapshot,
+    audit_trigger_fingerprint, hex_digest, project_unified_user_audit_material_revision,
+    project_unified_user_audit_snapshot,
 };
-pub(crate) use audit_fingerprint::{bounded_audit_text, bounded_audit_text_with_limit};
+pub(crate) use audit_fingerprint::{
+    bounded_audit_text, bounded_audit_text_with_limit, load_latest_link_evidence,
+};
 #[cfg(test)]
 use audit_materializer::best_effort_profile_photo_dc;
 use audit_materializer::save_audit_in_transaction;
@@ -54,10 +68,7 @@ use audit_materializer::save_audit_in_transaction;
 use audit_planner::should_enqueue_new_user_audit_job;
 #[cfg(test)]
 use audit_planner::should_enqueue_new_user_audit_job_with_link;
-use audit_planner::{
-    AuditPlanner, analysis_config_from_runtime, deterministic_campaign_from_features,
-    record_campaign_snapshot,
-};
+use audit_planner::{AuditPlanner, deterministic_campaign_from_features, record_campaign_snapshot};
 use audit_snapshot::SnapshotLoader;
 
 /// Сохраняет baseline, ревизию снимка и unified-audit job одной транзакцией.
@@ -104,6 +115,26 @@ pub(crate) async fn materialize_profile_refresh_audit(
     telegram_user_id: i64,
     url_feed: Option<std::sync::Arc<crate::features::url_feeds::FeedSnapshot>>,
 ) -> anyhow::Result<ProfileAuditOutcome> {
+    materialize_profile_refresh_audit_observed(
+        pool,
+        runtime_config,
+        chat_id,
+        telegram_user_id,
+        url_feed,
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+/// Same live PostgreSQL materialization, returning the actual source clock
+/// for differential checks; no test-only alternate query or write path.
+pub(crate) async fn materialize_profile_refresh_audit_observed(
+    pool: &PgPool,
+    runtime_config: &Config,
+    chat_id: i64,
+    telegram_user_id: i64,
+    url_feed: Option<std::sync::Arc<crate::features::url_feeds::FeedSnapshot>>,
+) -> anyhow::Result<(ProfileAuditOutcome, Option<chrono::DateTime<chrono::Utc>>)> {
     with_url_shadow_advisory_lock(
         pool,
         &runtime_config.community.instance.id,
@@ -126,7 +157,7 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
     chat_id: i64,
     telegram_user_id: i64,
     url_feed: Option<std::sync::Arc<crate::features::url_feeds::FeedSnapshot>>,
-) -> anyhow::Result<ProfileAuditOutcome> {
+) -> anyhow::Result<(ProfileAuditOutcome, Option<chrono::DateTime<chrono::Utc>>)> {
     let Some(snapshot) = SnapshotLoader::load(
         pool,
         chat_id,
@@ -135,17 +166,11 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
     )
     .await?
     else {
-        return Ok(ProfileAuditOutcome::NoSnapshot);
+        return Ok((ProfileAuditOutcome::NoSnapshot, None));
     };
+    let snapshot_now = snapshot.snapshot_now;
     let features = snapshot.features;
     let membership_context = snapshot.membership_context;
-    let analysis_config = analysis_config_from_runtime(runtime_config);
-    let is_old_active_user = features.message_count >= analysis_config.old_user_message_threshold;
-    let risk = analyze_risk(
-        &profile_context::features_for_baseline(&features),
-        &analysis_config,
-        is_old_active_user,
-    );
     let previous_avatar_file_unique_id: Option<String> = sqlx::query_scalar(
         "select profile_photo_file_unique_id from telegram_new_user_profile_audits where chat_id = $1 and telegram_user_id = $2",
     )
@@ -154,32 +179,13 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
     .fetch_optional(pool)
     .await?
     .flatten();
-    let avatar_changed = previous_avatar_file_unique_id.as_deref()
-        != features.profile_photo_file_unique_id.as_deref();
     let latest_link_evidence = load_latest_link_evidence(pool, chat_id, telegram_user_id).await?;
     let latest_long_message_evidence =
         load_latest_long_message_evidence(pool, chat_id, telegram_user_id).await?;
-    let trigger_fingerprint = FingerprintCalculator::trigger(
-        &features,
-        latest_link_evidence.as_ref(),
-        latest_long_message_evidence.as_ref(),
-    );
     let previous_trigger_fingerprint =
         latest_audit_trigger_fingerprint(pool, chat_id, telegram_user_id).await?;
     let previous_link_message_id =
         latest_audit_link_message_id(pool, chat_id, telegram_user_id).await?;
-    let link_evidence_changed = latest_link_evidence
-        .as_ref()
-        .is_some_and(|(message_id, _)| Some(*message_id) != previous_link_message_id);
-    let fresh_content_changed =
-        trigger_fingerprint
-            .as_ref()
-            .is_some_and(|fingerprint| match previous_trigger_fingerprint.as_ref() {
-                Some((previous, status, has_assessment)) if previous == fingerprint => {
-                    *status == NewUserAuditStatus::Succeeded && !has_assessment
-                }
-                _ => true,
-            });
     let first_message_preview = bounded_audit_text(features.first_message_text.as_deref());
     let has_completed_first_message_audit = has_materialized_audit_for_first_message(
         pool,
@@ -188,21 +194,32 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
         first_message_preview.as_deref(),
     )
     .await?;
-    let plan = AuditPlanner::plan(
-        &features,
-        &risk,
-        is_old_active_user,
+    let prior = audit_preparation::AuditPriorFacts {
+        previous_avatar_file_unique_id,
+        previous_trigger: previous_trigger_fingerprint,
+        previous_link_message_id,
+        first_message_materialized: has_completed_first_message_audit,
+    };
+    let audit_preparation::PreparedProfileAudit {
+        features,
+        risk,
+        analysis_config,
         avatar_changed,
-        fresh_content_changed,
-        link_evidence_changed,
-        !has_completed_first_message_audit && !is_old_active_user,
-        trigger_fingerprint.as_deref(),
-        previous_trigger_fingerprint.as_ref(),
-    );
-    let run_audit_job = plan.run_audit_job;
-    let same_fingerprint_in_flight = plan.same_fingerprint_in_flight;
-    let mut input_json = FingerprintCalculator::snapshot(&features, &risk, &analysis_config);
-    input_json["membership"]["context"] = serde_json::to_value(membership_context)?;
+        run_audit_job,
+        job_plan,
+        trigger_fingerprint,
+        input_json,
+        snapshot_hash,
+        campaign_present,
+    } = audit_preparation::prepare_profile_audit(
+        &features,
+        membership_context,
+        runtime_config,
+        snapshot_now,
+        latest_link_evidence.as_ref(),
+        latest_long_message_evidence.as_ref(),
+        &prior,
+    )?;
     let url_relationship_observation =
         crate::features::url_relations::recent_link_relationship_summary(
             pool,
@@ -212,45 +229,13 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
             url_feed.as_deref(),
         )
         .await?;
-    let url_shadow = crate::features::url_shadow_projection::UrlShadowProjection::project(
+    // Always retain a current observation, including empty/zero state.
+    let url_shadow = audit_preparation::project_profile_audit_url_observation(
+        trigger_fingerprint.as_deref(),
+        latest_link_evidence.as_ref(),
         &url_relationship_observation,
-        deterministic_campaign_from_features(&features).is_some()
-            || features.personal_channel_has_adult_links,
-    );
-    // Always materialize the current URL state, including an empty/zero result.
-    // Otherwise a previously positive observation would survive after a user
-    // edits or removes their only link.
-    let url_shadow_fingerprint = {
-        let material = serde_json::to_vec(&(
-            trigger_fingerprint.as_deref(),
-            latest_link_evidence.as_ref(),
-            url_relationship_observation["feed_snapshot"]["revision"].clone(),
-            url_relationship_observation.clone(),
-        ))
-        .unwrap_or_default();
-        FingerprintCalculator::digest(&material)
-    };
-    input_json["audit_trigger_fingerprint"] = trigger_fingerprint
-        .map(Value::String)
-        .unwrap_or(Value::Null);
-    input_json["latest_link_message_id"] = latest_link_evidence
-        .as_ref()
-        .map(|(message_id, _)| Value::from(*message_id))
-        .unwrap_or(Value::Null);
-    input_json["latest_long_message_id"] = latest_long_message_evidence
-        .as_ref()
-        .map(|(message_id, _)| Value::from(*message_id))
-        .unwrap_or(Value::Null);
-    let deterministic_campaign = deterministic_campaign_from_features(&features);
-    record_campaign_snapshot(&mut input_json, deterministic_campaign.as_ref());
-    let mut material_revision =
-        FingerprintCalculator::material_revision(&features, &analysis_config);
-    material_revision["membership"]["context"] = serde_json::to_value(membership_context)?;
-    let snapshot_hash = Sha256::digest(serde_json::to_vec(&material_revision)?)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-
+        campaign_present || features.personal_channel_has_adult_links,
+    )?;
     let params = NewUserAuditJobParams {
         chat_id,
         telegram_user_id,
@@ -266,27 +251,34 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
         &mut tx,
         chat_id,
         telegram_user_id,
-        &url_shadow_fingerprint,
-        url_shadow.suggested_delta,
+        &url_shadow.source_fingerprint,
+        url_shadow.shadow_score,
         &url_relationship_observation,
-        &serde_json::to_value(&url_shadow)?,
+        &url_shadow.analysis,
     )
     .await?;
     // Authoritative transactions consistently lock job, then audit, then review.
-    let preserved_in_flight = if run_audit_job || same_fingerprint_in_flight {
-        let reused_in_flight =
-            refresh_in_flight_audit_snapshot_in_transaction(&mut tx, params).await?;
-        if run_audit_job && !reused_in_flight {
-            enqueue_new_user_audit_job_in_transaction(&mut tx, params).await?;
+    let preserved_in_flight = match job_plan {
+        PreparedJobPlan::Generate | PreparedJobPlan::ReuseOnly => {
+            let reused_in_flight =
+                refresh_in_flight_audit_snapshot_in_transaction(&mut tx, params).await?;
+            if job_plan == PreparedJobPlan::Generate && !reused_in_flight {
+                enqueue_new_user_audit_job_in_transaction(&mut tx, params).await?;
+            }
+            reused_in_flight
         }
-        reused_in_flight
-    } else {
-        reopen_obsolete_materialization_in_transaction(&mut tx, params).await?;
-        supersede_unneeded_new_user_audit_jobs_in_transaction(&mut tx, chat_id, telegram_user_id)
+        PreparedJobPlan::LocalOnly => {
+            reopen_obsolete_materialization_in_transaction(&mut tx, params).await?;
+            supersede_unneeded_new_user_audit_jobs_in_transaction(
+                &mut tx,
+                chat_id,
+                telegram_user_id,
+            )
             .await?;
-        false
+            false
+        }
     };
-    save_audit_in_transaction(&mut tx, &features, &risk, &analysis_config, avatar_changed).await?;
+    save_audit_in_transaction(&mut tx, features, &risk, &analysis_config, avatar_changed).await?;
     if !run_audit_job || avatar_changed {
         sync_spam_review_from_audit_in_transaction(
             &mut tx,
@@ -307,7 +299,7 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
         audit_job_queued = run_audit_job && !preserved_in_flight,
         "unified new user audit baseline and job saved"
     );
-    Ok(ProfileAuditOutcome::Materialized)
+    Ok((ProfileAuditOutcome::Materialized, Some(snapshot_now)))
 }
 
 const UNIFIED_AUDIT_TEXT_LIMIT: usize = 280;
@@ -319,7 +311,7 @@ const LONG_FIRST_COMMENT_MIN_CHARS: usize = 220;
 // users to refresh concurrently.
 static URL_SHADOW_LOCK_SLOTS: Semaphore = Semaphore::const_new(4);
 
-async fn record_url_shadow_observation_in_transaction(
+pub(crate) async fn record_url_shadow_observation_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
     chat_id: i64,
     telegram_user_id: i64,
@@ -454,30 +446,56 @@ async fn refresh_url_shadow_observation_from_links_locked(
         deterministic_campaign_from_features(&features).is_some()
             || features.personal_channel_has_adult_links
     });
-    let analysis = crate::features::url_shadow_projection::UrlShadowProjection::project(
+    let observation = project_link_shadow_observation(
+        &latest_link_evidence,
         &relationships,
         promotional_content,
-    );
-    let source_fingerprint = FingerprintCalculator::digest(&serde_json::to_vec(&(
-        "url-shadow-links-v2",
-        latest_link_evidence,
-        relationships["feed_snapshot"]["revision"].clone(),
-        relationships.clone(),
-        promotional_content,
-    ))?);
+    )?;
     let mut tx = pool.begin().await?;
     record_url_shadow_observation_in_transaction(
         &mut tx,
         chat_id,
         telegram_user_id,
-        &source_fingerprint,
-        analysis.suggested_delta,
+        &observation.source_fingerprint,
+        observation.shadow_score,
         &relationships,
-        &serde_json::to_value(&analysis)?,
+        &observation.analysis,
     )
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Exact output half of the URL-link refresh. Inputs must come from the
+/// real per-user source loaders; this function is not a completion receipt
+/// and cannot authorize a native worker to acknowledge an incomplete job.
+pub(crate) struct LinkShadowObservation {
+    pub(crate) source_fingerprint: String,
+    pub(crate) shadow_score: i16,
+    pub(crate) analysis: Value,
+}
+
+pub(crate) fn project_link_shadow_observation(
+    latest_link_evidence: &Option<(i32, Option<String>)>,
+    relationships: &Value,
+    promotional_content: bool,
+) -> anyhow::Result<LinkShadowObservation> {
+    let analysis = crate::features::url_shadow_projection::UrlShadowProjection::project(
+        relationships,
+        promotional_content,
+    );
+    let source_fingerprint = FingerprintCalculator::digest(&serde_json::to_vec(&(
+        "url-shadow-links-v2",
+        latest_link_evidence,
+        &relationships["feed_snapshot"]["revision"],
+        relationships,
+        promotional_content,
+    ))?);
+    Ok(LinkShadowObservation {
+        source_fingerprint,
+        shadow_score: analysis.suggested_delta,
+        analysis: serde_json::to_value(&analysis)?,
+    })
 }
 
 #[cfg(test)]
@@ -488,6 +506,52 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use teloxide_antispam::signals::analyze_new_or_low_activity_user;
+
+    #[test]
+    fn link_shadow_output_preserves_exact_refresh_fingerprint_and_zero_projection() {
+        let link = Some((
+            71,
+            Some(link_target_fingerprint(
+                Some("fixture"),
+                vec!["a".repeat(64)],
+            )),
+        ));
+        let empty = None;
+        let positive = json!({"unique_external_url_count": 1,"verified_threat_feed_hit": true,"feed_snapshot":{"revision":"synthetic-a"}});
+        let changed = json!({"unique_external_url_count": 1,"verified_threat_feed_hit": true,"feed_snapshot":{"revision":"synthetic-b"}});
+        let zero = json!({"unique_external_url_count": 0,"verified_threat_feed_hit": false,"feed_snapshot": null});
+        let mut digests = std::collections::BTreeSet::new();
+        for (latest, relationships, promo) in [
+            (&link, &positive, false),
+            (&link, &positive, true),
+            (&link, &changed, false),
+            (&empty, &positive, false),
+            (&empty, &zero, false),
+        ] {
+            let old = FingerprintCalculator::digest(
+                &serde_json::to_vec(&(
+                    "url-shadow-links-v2",
+                    latest.clone(),
+                    relationships["feed_snapshot"]["revision"].clone(),
+                    relationships.clone(),
+                    promo,
+                ))
+                .unwrap(),
+            );
+            let output = project_link_shadow_observation(latest, relationships, promo).unwrap();
+            let expected = crate::features::url_shadow_projection::UrlShadowProjection::project(
+                relationships,
+                promo,
+            );
+            assert_eq!(output.source_fingerprint, old);
+            assert_eq!(output.shadow_score, expected.suggested_delta);
+            assert_eq!(output.analysis, serde_json::to_value(expected).unwrap());
+            assert!(digests.insert(output.source_fingerprint));
+        }
+        let cleared = project_link_shadow_observation(&empty, &zero, false).unwrap();
+        assert_eq!(cleared.shadow_score, 0);
+        assert!(cleared.analysis["signals"].as_array().unwrap().is_empty());
+    }
 
     #[tokio::test]
     #[ignore = "requires a disposable migrated PostgreSQL database"]

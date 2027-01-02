@@ -1,0 +1,166 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "tables": [
+    {
+      "name": "_anatase_poll_migrations",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "version",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 2,
+          "attname": "description",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 3,
+          "attname": "installed_on",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "boolean",
+          "attnum": 4,
+          "attname": "success",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bytea",
+          "attnum": 5,
+          "attname": "checksum",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 6,
+          "attname": "execution_time",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "_anatase_poll_migrations_pkey",
+          "definition": "CREATE UNIQUE INDEX _anatase_poll_migrations_pkey ON public._anatase_poll_migrations USING btree (version)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "_anatase_poll_migrations_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (version)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "_sqlx_migrations",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "version",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 2,
+          "attname": "description",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 3,
+          "attname": "installed_on",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "boolean",
+          "attnum": 4,
+          "attname": "success",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bytea",
+          "attnum": 5,
+          "attname": "checksum",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 6,
+          "attname": "execution_time",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "_sqlx_migrations_pkey",
+          "definition": "CREATE UNIQUE INDEX _sqlx_migrations_pkey ON public._sqlx_migrations USING btree (version)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "_sqlx_migrations_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (version)",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    }
+  ],
+  "disposition": "source-only provenance; never native runtime ledger"
+}

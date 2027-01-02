@@ -572,7 +572,7 @@ ssh vps-153 'systemctl restart nedonews-mcp && systemctl is-active nedonews-mcp'
 - `adult_personal_channel_promo` - личный/personal channel пользователя ведёт на adult-промо, инвайт-ссылки или схожий funnel.
 - Для первого текстового сообщения сохраняются LLM-маркеры кампании, 512d EmbeddingGemma 2 vector и сходство с вручную подтверждённым спамом. Эти сигналы лишь повышают review-риск; автоматической пометки спамером нет.
 - Эмбеддинг первого сообщения персистится в `telegram_new_user_profile_audits.first_message_embedding_gemma2` при материализации аудита и пополняет корпус для будущих `spam_similarity`-проверок; история скоринга при этом не пересчитывается. Backfill запускается бинарём `backfill_audit_embeddings` с deployment-конфигурацией выбранной базы.
-- `spammer_avatar_embeddings` содержит 512d image vectors и Telegram file identifiers только для пользователей с явной ручной spam-меткой. Рабочий `avatar_file_id` очищается после векторизации; отдельный `dataset_avatar_file_id` сохраняется для будущего curated-экспорта аватаров, сами байты изображения в БД не хранятся. Снятие метки удаляет строки набора. Эти примеры пока не участвуют в автоматическом image-классификаторе.
+- `spammer_avatar_embeddings` содержит 512d image vectors и Telegram file identifiers только для пользователей с явной ручной spam-меткой. Рабочий `avatar_file_id` очищается после векторизации; отдельный `dataset_avatar_file_id` сохраняется для будущего curated-экспорта аватаров, сами байты изображения в БД не хранятся. Снятие метки удаляет все строки набора этого пользователя в чате. PostgreSQL enqueue/backfill берёт блокировку той же строки `telegram_chat_users`, что и отзыв метки; native backfill выполняется в IMMEDIATE-транзакции. Исторический file/unique ID, ошибочно составленный из разных источников, не пересчитывается и не удаляется миграцией: корректный новый ключ может существовать рядом со старым до обычного отзыва метки. Отдельная сверка/дедупликация исторических данных не входит в эту миграцию. Эти примеры пока не участвуют в автоматическом image-классификаторе.
 - Template-матчинг (`template_match_count`) сравнивает первое сообщение с текстами из `telegram_messages`, у которых выставлен `spam_marked_at` и последнее событие разметки не является системным авто-решением. Ручная разметка штампуется `spam_source='manual_owner_confirmation'`; сообщения из системных детерминированных правил в шаблонный корпус не попадают. `is_spammer` на пользователе само по себе недостаточно.
 - Повтор title личного канала на размеченных спамерах — сильный сигнал reuse (`personal_channel_title_reused_by_spammers`, +24): операторы клонируют фуннель-каналы под каждый аккаунт, chat_id различается, а нормализованный title совпадает. Реюз считается и через `shared_spam_reputation` соседнего инстанса.
 - Ротация identity (`identity_display_name_rotation` +12, `identity_username_rotation` +8): смена имён/юзернеймов между profile refresh фиксируется в `telegram_profile_identity_observations`, ротация — маркер операторов.
@@ -655,7 +655,8 @@ ssh vps-153 "podman exec tg-ai-bot-postgres psql -U tg_ai_bot -d tg_ai_bot -P pa
 /stats_week [-r|-p] [-e]
 /stats_month [-r|-p] [-e]
 /topmsg [-r|-p] [-e]
-/topword <слово> [-r|-p] [-e]
+/topword <слово|фраза|маска кот*|*> [-r|-p] [-e]
+/topword [-r|-p] [-e] -re шаблон (или --re)
 /topreact [-r|-p] [-e]
 /bottommsg [-r|-p] [-e]
 /userstats <id|username> [-r|-p] [-e]
@@ -976,7 +977,13 @@ ssh vps-153 "podman cp tg-ai-bot-postgres:/tmp/tg_ai_bot_before_export_import.du
 cargo run --bin job_lifecycle_report
 ```
 
-Команде требуется только `DATABASE_URL`; она не создаёт `Config`, не проверяет LLM/Telegram secrets и не запускает миграции. Все запросы определены в typed read-model `features::jobs::observability` и выполняются внутри `SET TRANSACTION READ ONLY`.
+Для PostgreSQL требуется только `DATABASE_URL`. Для существующего локального файла Turso:
+
+```bash
+cargo run --features turso-ops --bin job_lifecycle_report -- --turso /path/to/target.db
+```
+
+Команда не создаёт `Config`, не проверяет LLM/Telegram secrets и не запускает миграции. Запросы используют общий статический read-model `features::jobs::observability`. PostgreSQL читает в `SET TRANSACTION READ ONLY`; Turso открывается read-only, с одним снимком и фиксированным временем расчёта. Режим `--turso` не загружает `.env` и не переключает backend бота.
 
 Отчёт охватывает `first-comments`, `embeddings`, `post-history` и `reviews`: число jobs и суммарные attempts по статусу, `oldest_ready_age` для старейшей due initial/retry job, безопасные группы `error_kind` с attempts и terminal failures, а также суммарный `lease_reclaim_count`. Expired processing leases не входят в ready-age. Для reviews predicate совпадает с ready-частью production claim: `status = pending`, `risk_score >= review_threshold`, notification `pending/retry_wait` и due time. Неизвестный persisted error kind не выводится: он агрегируется как `other`. Для embeddings отдельно показан текущий счётчик rows с `embedding_batch_cardinality`.
 

@@ -9,6 +9,7 @@ pub enum VoiceJobStatus {
     Pending,
     RetryWait,
     Processing,
+    PreviewSending,
     Downloading,
     Transcribing,
     Cleaning,
@@ -25,6 +26,7 @@ impl VoiceJobStatus {
             Self::Pending => "pending",
             Self::RetryWait => "retry_wait",
             Self::Processing => "processing",
+            Self::PreviewSending => "preview_sending",
             Self::Downloading => "downloading",
             Self::Transcribing => "transcribing",
             Self::Cleaning => "cleaning",
@@ -45,6 +47,7 @@ impl std::str::FromStr for VoiceJobStatus {
             "pending" => Ok(Self::Pending),
             "retry_wait" => Ok(Self::RetryWait),
             "processing" => Ok(Self::Processing),
+            "preview_sending" => Ok(Self::PreviewSending),
             "downloading" => Ok(Self::Downloading),
             "transcribing" => Ok(Self::Transcribing),
             "cleaning" => Ok(Self::Cleaning),
@@ -110,6 +113,83 @@ pub enum VoiceTransition {
     TerminalFailed,
     DeliveryUnknown,
     LeaseLost,
+}
+
+/// Preview failure certainty is separate from final transcript delivery.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum VoicePreviewFailure {
+    KnownRejected { retry_after_seconds: Option<i64> },
+    Unknown,
+}
+
+impl VoicePreviewFailure {
+    fn transition(
+        self,
+        failure_count: i32,
+    ) -> (
+        VoiceTransition,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<i64>,
+    ) {
+        match self {
+            Self::Unknown => (
+                VoiceTransition::DeliveryUnknown,
+                "delivery_unknown",
+                "preview_delivery_unknown",
+                "Telegram preview delivery is unknown",
+                None,
+            ),
+            Self::KnownRejected {
+                retry_after_seconds,
+            } => match VOICE_TRANSCRIPTION_RETRY
+                .delay_seconds(failure_count.saturating_add(1), retry_after_seconds)
+            {
+                Some(delay) => (
+                    VoiceTransition::RetryScheduled,
+                    "retry_wait",
+                    "preview_rejected",
+                    "Telegram rejected preview delivery",
+                    Some(delay),
+                ),
+                None => (
+                    VoiceTransition::TerminalFailed,
+                    "failed",
+                    "preview_rejected",
+                    "Telegram rejected preview delivery",
+                    None,
+                ),
+            },
+        }
+    }
+}
+
+/// Independent outcome of the irreversible transcript document send. The
+/// broad delivery phase still quarantines partial sends and lease loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceFileOutcome<'a> {
+    Confirmed { message_id: i32, file_id: &'a str },
+    Rejected,
+    Unknown,
+}
+impl<'a> VoiceFileOutcome<'a> {
+    fn fields(self) -> anyhow::Result<(&'static str, Option<i32>, Option<&'a str>)> {
+        Ok(match self {
+            Self::Confirmed {
+                message_id,
+                file_id,
+            } => {
+                anyhow::ensure!(
+                    message_id > 0 && !file_id.is_empty(),
+                    "invalid document receipt"
+                );
+                ("confirmed", Some(message_id), Some(file_id))
+            }
+            Self::Rejected => ("rejected", None, None),
+            Self::Unknown => ("unknown", None, None),
+        })
+    }
 }
 
 impl VoiceJob {
@@ -190,7 +270,283 @@ fn row_to_job(row: VoiceJobRow) -> anyhow::Result<VoiceJob> {
 const JOB_COLUMNS: &str = "id, chat_id, message_id, user_id, file_id, file_unique_id, media_kind, duration_sec, file_size, mime_type, attempts, progress_message_id, status, created_at, failure_count";
 const JOB_COLUMNS_QUALIFIED: &str = "job.id, job.chat_id, job.message_id, job.user_id, job.file_id, job.file_unique_id, job.media_kind, job.duration_sec, job.file_size, job.mime_type, job.attempts, job.progress_message_id, job.status, job.created_at, job.failure_count";
 
-pub async fn enqueue_voice_job(pool: &PgPool, media: &VoiceMedia) -> anyhow::Result<Option<i64>> {
+// Live PostgreSQL callers use these generic repository entry points. The
+// embedded implementation is staged; no AppState backend selection here.
+#[cfg(feature = "turso-ops")]
+pub mod embedded;
+pub trait VoiceJobRepository: Sync {
+    fn enqueue_voice_job(
+        &self,
+        media: &VoiceMedia,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<i64>>> + Send;
+    fn claim_voice_job(
+        &self,
+        job_id: i64,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<VoiceJob>>> + Send;
+    fn claim_next_voice_job(
+        &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<VoiceJob>>> + Send;
+    fn recover_expired_voice_deliveries(
+        &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<u64>> + Send;
+    fn begin_voice_preview(
+        &self,
+        job: &VoiceJob,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn resolve_voice_preview_failure(
+        &self,
+        job: &VoiceJob,
+        failure: VoicePreviewFailure,
+    ) -> impl std::future::Future<Output = anyhow::Result<VoiceTransition>> + Send;
+    fn save_progress_message(
+        &self,
+        job: &VoiceJob,
+        progress_message_id: i32,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn mark_voice_job_phase(
+        &self,
+        job: &VoiceJob,
+        phase: VoiceJobPhase,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn mark_voice_job_failed(
+        &self,
+        job: &VoiceJob,
+        error_kind: &str,
+        error: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<VoiceTransition>> + Send;
+    fn mark_voice_job_retry_or_failed(
+        &self,
+        job: &VoiceJob,
+        error_kind: &str,
+        error: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<VoiceTransition>> + Send;
+    fn mark_voice_job_delivery_unknown(
+        &self,
+        job: &VoiceJob,
+        error: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<VoiceTransition>> + Send;
+    fn mark_voice_job_skipped(
+        &self,
+        job: &VoiceJob,
+        error: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn save_asr_result(
+        &self,
+        job: &VoiceJob,
+        transcript: &AsrTranscript,
+        alternatives: &[AsrTranscript],
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn begin_voice_file(
+        &self,
+        job: &VoiceJob,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn resolve_voice_file(
+        &self,
+        job: &VoiceJob,
+        outcome: VoiceFileOutcome<'_>,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn save_voice_result(
+        &self,
+        job: &VoiceJob,
+        result: &CleanupResult,
+        final_html: &str,
+        full_text_file_id: Option<&str>,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+}
+
+impl VoiceJobRepository for PgPool {
+    async fn enqueue_voice_job(&self, media: &VoiceMedia) -> anyhow::Result<Option<i64>> {
+        pg_enqueue_voice_job(self, media).await
+    }
+    async fn claim_voice_job(&self, job_id: i64) -> anyhow::Result<Option<VoiceJob>> {
+        pg_claim_voice_job(self, job_id).await
+    }
+    async fn claim_next_voice_job(&self) -> anyhow::Result<Option<VoiceJob>> {
+        pg_claim_next_voice_job(self).await
+    }
+    async fn recover_expired_voice_deliveries(&self) -> anyhow::Result<u64> {
+        pg_recover_expired_voice_deliveries(self).await
+    }
+    async fn begin_voice_preview(&self, job: &VoiceJob) -> anyhow::Result<bool> {
+        pg_begin_voice_preview(self, job).await
+    }
+    async fn resolve_voice_preview_failure(
+        &self,
+        job: &VoiceJob,
+        failure: VoicePreviewFailure,
+    ) -> anyhow::Result<VoiceTransition> {
+        pg_resolve_voice_preview_failure(self, job, failure).await
+    }
+    async fn save_progress_message(
+        &self,
+        job: &VoiceJob,
+        progress_message_id: i32,
+    ) -> anyhow::Result<bool> {
+        pg_save_progress_message(self, job, progress_message_id).await
+    }
+    async fn mark_voice_job_phase(
+        &self,
+        job: &VoiceJob,
+        phase: VoiceJobPhase,
+    ) -> anyhow::Result<bool> {
+        pg_mark_voice_job_phase(self, job, phase).await
+    }
+    async fn mark_voice_job_failed(
+        &self,
+        job: &VoiceJob,
+        error_kind: &str,
+        error: &str,
+    ) -> anyhow::Result<VoiceTransition> {
+        pg_mark_voice_job_failed(self, job, error_kind, error).await
+    }
+    async fn mark_voice_job_retry_or_failed(
+        &self,
+        job: &VoiceJob,
+        error_kind: &str,
+        error: &str,
+    ) -> anyhow::Result<VoiceTransition> {
+        pg_mark_voice_job_retry_or_failed(self, job, error_kind, error).await
+    }
+    async fn mark_voice_job_delivery_unknown(
+        &self,
+        job: &VoiceJob,
+        error: &str,
+    ) -> anyhow::Result<VoiceTransition> {
+        pg_mark_voice_job_delivery_unknown(self, job, error).await
+    }
+    async fn mark_voice_job_skipped(&self, job: &VoiceJob, error: &str) -> anyhow::Result<bool> {
+        pg_mark_voice_job_skipped(self, job, error).await
+    }
+    async fn save_asr_result(
+        &self,
+        job: &VoiceJob,
+        transcript: &AsrTranscript,
+        alternatives: &[AsrTranscript],
+    ) -> anyhow::Result<bool> {
+        pg_save_asr_result(self, job, transcript, alternatives).await
+    }
+    async fn begin_voice_file(&self, job: &VoiceJob) -> anyhow::Result<bool> {
+        Ok(sqlx::query("UPDATE voice_transcription_jobs SET full_text_delivery_state='sending',lease_expires_at=now()+($5*interval '1 second'),updated_at=now() WHERE id=$1 AND chat_id=$2 AND message_id=$3 AND attempts=$4 AND status='delivering' AND progress_message_id>0 AND lease_expires_at>now() AND full_text_delivery_state IS NULL AND full_text_message_id IS NULL AND full_text_file_id IS NULL")
+            .bind(job.id).bind(job.chat_id).bind(job.message_id).bind(job.attempts).bind(VOICE_TRANSCRIPTION_LEASE.seconds()).execute(self).await?.rows_affected()==1)
+    }
+    async fn resolve_voice_file(
+        &self,
+        job: &VoiceJob,
+        outcome: VoiceFileOutcome<'_>,
+    ) -> anyhow::Result<bool> {
+        let (state, id, file) = outcome.fields()?;
+        Ok(sqlx::query("UPDATE voice_transcription_jobs SET full_text_delivery_state=$5,full_text_message_id=$6,full_text_file_id=$7,updated_at=now() WHERE id=$1 AND chat_id=$2 AND message_id=$3 AND attempts=$4 AND status='delivering' AND lease_expires_at>now() AND full_text_delivery_state='sending'")
+            .bind(job.id).bind(job.chat_id).bind(job.message_id).bind(job.attempts).bind(state).bind(id).bind(file).execute(self).await?.rows_affected()==1)
+    }
+    async fn save_voice_result(
+        &self,
+        job: &VoiceJob,
+        result: &CleanupResult,
+        final_html: &str,
+        full_text_file_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        pg_save_voice_result(self, job, result, final_html, full_text_file_id).await
+    }
+}
+
+pub async fn enqueue_voice_job(
+    repo: &impl VoiceJobRepository,
+    media: &VoiceMedia,
+) -> anyhow::Result<Option<i64>> {
+    repo.enqueue_voice_job(media).await
+}
+
+pub async fn claim_voice_job(
+    repo: &impl VoiceJobRepository,
+    job_id: i64,
+) -> anyhow::Result<Option<VoiceJob>> {
+    repo.claim_voice_job(job_id).await
+}
+
+pub async fn claim_next_voice_job(
+    repo: &impl VoiceJobRepository,
+) -> anyhow::Result<Option<VoiceJob>> {
+    repo.claim_next_voice_job().await
+}
+
+pub async fn recover_expired_voice_deliveries(
+    repo: &impl VoiceJobRepository,
+) -> anyhow::Result<u64> {
+    repo.recover_expired_voice_deliveries().await
+}
+
+pub async fn save_progress_message(
+    repo: &impl VoiceJobRepository,
+    job: &VoiceJob,
+    progress_message_id: i32,
+) -> anyhow::Result<bool> {
+    repo.save_progress_message(job, progress_message_id).await
+}
+
+pub async fn mark_voice_job_phase(
+    repo: &impl VoiceJobRepository,
+    job: &VoiceJob,
+    phase: VoiceJobPhase,
+) -> anyhow::Result<bool> {
+    repo.mark_voice_job_phase(job, phase).await
+}
+
+pub async fn mark_voice_job_failed(
+    repo: &impl VoiceJobRepository,
+    job: &VoiceJob,
+    error_kind: &str,
+    error: &str,
+) -> anyhow::Result<VoiceTransition> {
+    repo.mark_voice_job_failed(job, error_kind, error).await
+}
+
+pub async fn mark_voice_job_retry_or_failed(
+    repo: &impl VoiceJobRepository,
+    job: &VoiceJob,
+    error_kind: &str,
+    error: &str,
+) -> anyhow::Result<VoiceTransition> {
+    repo.mark_voice_job_retry_or_failed(job, error_kind, error)
+        .await
+}
+
+pub async fn mark_voice_job_delivery_unknown(
+    repo: &impl VoiceJobRepository,
+    job: &VoiceJob,
+    error: &str,
+) -> anyhow::Result<VoiceTransition> {
+    repo.mark_voice_job_delivery_unknown(job, error).await
+}
+
+pub async fn mark_voice_job_skipped(
+    repo: &impl VoiceJobRepository,
+    job: &VoiceJob,
+    error: &str,
+) -> anyhow::Result<bool> {
+    repo.mark_voice_job_skipped(job, error).await
+}
+
+pub async fn save_asr_result(
+    repo: &impl VoiceJobRepository,
+    job: &VoiceJob,
+    transcript: &AsrTranscript,
+    alternatives: &[AsrTranscript],
+) -> anyhow::Result<bool> {
+    repo.save_asr_result(job, transcript, alternatives).await
+}
+
+pub async fn save_voice_result(
+    repo: &impl VoiceJobRepository,
+    job: &VoiceJob,
+    result: &CleanupResult,
+    final_html: &str,
+    full_text_file_id: Option<&str>,
+) -> anyhow::Result<bool> {
+    repo.save_voice_result(job, result, final_html, full_text_file_id)
+        .await
+}
+
+async fn pg_enqueue_voice_job(pool: &PgPool, media: &VoiceMedia) -> anyhow::Result<Option<i64>> {
     let row = sqlx::query_as::<_, (i64,)>(
         r#"
         insert into voice_transcription_jobs
@@ -218,7 +574,7 @@ pub async fn enqueue_voice_job(pool: &PgPool, media: &VoiceMedia) -> anyhow::Res
     Ok(row.map(|(id,)| id))
 }
 
-pub async fn claim_voice_job(pool: &PgPool, job_id: i64) -> anyhow::Result<Option<VoiceJob>> {
+async fn pg_claim_voice_job(pool: &PgPool, job_id: i64) -> anyhow::Result<Option<VoiceJob>> {
     let row = sqlx::query_as::<_, VoiceJobRow>(sqlx::AssertSqlSafe(format!(
         r#"
         update voice_transcription_jobs
@@ -247,7 +603,7 @@ pub async fn claim_voice_job(pool: &PgPool, job_id: i64) -> anyhow::Result<Optio
     row.map(row_to_job).transpose()
 }
 
-pub async fn claim_next_voice_job(pool: &PgPool) -> anyhow::Result<Option<VoiceJob>> {
+async fn pg_claim_next_voice_job(pool: &PgPool) -> anyhow::Result<Option<VoiceJob>> {
     let row = sqlx::query_as::<_, VoiceJobRow>(sqlx::AssertSqlSafe(format!(
         r#"
         with candidate as (
@@ -283,17 +639,18 @@ pub async fn claim_next_voice_job(pool: &PgPool) -> anyhow::Result<Option<VoiceJ
     row.map(row_to_job).transpose()
 }
 
-pub async fn recover_expired_voice_deliveries(pool: &PgPool) -> anyhow::Result<u64> {
+async fn pg_recover_expired_voice_deliveries(pool: &PgPool) -> anyhow::Result<u64> {
     let result = sqlx::query(
         r#"
         update voice_transcription_jobs
         set status = 'delivery_unknown',
-            error_kind = 'delivery_unknown',
-            error = 'delivery lease expired after Telegram send started',
+            full_text_delivery_state=case when full_text_delivery_state='sending' then 'unknown' else full_text_delivery_state end,
+            error_kind = case when status = 'preview_sending' then 'preview_delivery_unknown' else 'delivery_unknown' end,
+            error = case when status = 'preview_sending' then 'preview lease expired after Telegram send started' else 'delivery lease expired after Telegram send started' end,
             processing_started_at = null,
             lease_expires_at = null,
             updated_at = now()
-        where status = 'delivering'
+        where status in ('delivering','preview_sending')
           and lease_expires_at <= now()
         "#,
     )
@@ -302,29 +659,63 @@ pub async fn recover_expired_voice_deliveries(pool: &PgPool) -> anyhow::Result<u
     Ok(result.rows_affected())
 }
 
-pub async fn save_progress_message(
+async fn pg_begin_voice_preview(pool: &PgPool, job: &VoiceJob) -> anyhow::Result<bool> {
+    let count = sqlx::query("UPDATE voice_transcription_jobs SET status='preview_sending', lease_expires_at=now()+($5*interval '1 second'), updated_at=now()
+        WHERE id=$1 AND chat_id=$2 AND message_id=$3 AND attempts=$4 AND status='processing' AND progress_message_id IS NULL AND lease_expires_at>now()")
+        .bind(job.id).bind(job.chat_id).bind(job.message_id).bind(job.attempts).bind(VOICE_TRANSCRIPTION_LEASE.seconds())
+        .execute(pool).await?.rows_affected();
+    Ok(count == 1)
+}
+
+async fn pg_resolve_voice_preview_failure(
+    pool: &PgPool,
+    job: &VoiceJob,
+    failure: VoicePreviewFailure,
+) -> anyhow::Result<VoiceTransition> {
+    let (transition, status, kind, message, delay) = failure.transition(job.failure_count);
+    let count = sqlx::query("UPDATE voice_transcription_jobs SET status=$5,error_kind=$6,error=$7,
+        failure_count=failure_count+$8, next_attempt_at=CASE WHEN $9::bigint IS NULL THEN next_attempt_at ELSE now()+($9*interval '1 second') END,
+        processing_started_at=NULL,lease_expires_at=NULL,updated_at=now()
+        WHERE id=$1 AND chat_id=$2 AND message_id=$3 AND attempts=$4 AND status='preview_sending' AND progress_message_id IS NULL")
+        .bind(job.id).bind(job.chat_id).bind(job.message_id).bind(job.attempts).bind(status).bind(kind).bind(message)
+        .bind(i32::from(matches!(failure, VoicePreviewFailure::KnownRejected { .. }))).bind(delay)
+        .execute(pool).await?.rows_affected();
+    match count {
+        0 => Ok(VoiceTransition::LeaseLost),
+        1 => Ok(transition),
+        n => anyhow::bail!("preview resolution changed {n} rows"),
+    }
+}
+
+async fn pg_save_progress_message(
     pool: &PgPool,
     job: &VoiceJob,
     progress_message_id: i32,
 ) -> anyhow::Result<bool> {
+    if progress_message_id <= 0 {
+        return Ok(false);
+    }
     let query_result = sqlx::query(
         r#"
         update voice_transcription_jobs
-        set progress_message_id = $2,
-            updated_at = now()
-        where id = $1 and attempts = $3 and status = 'processing'
-          and lease_expires_at > now()
+        set progress_message_id = $2, status = 'processing',
+            lease_expires_at=now()+($6*interval '1 second'), updated_at = now()
+        where id = $1 and attempts = $3 and status = 'preview_sending'
+          and chat_id = $4 and message_id = $5 and progress_message_id IS NULL
         "#,
     )
     .bind(job.id)
     .bind(progress_message_id)
     .bind(job.attempts)
+    .bind(job.chat_id)
+    .bind(job.message_id)
+    .bind(VOICE_TRANSCRIPTION_LEASE.seconds())
     .execute(pool)
     .await?;
     Ok(query_result.rows_affected() == 1)
 }
 
-pub async fn mark_voice_job_phase(
+async fn pg_mark_voice_job_phase(
     pool: &PgPool,
     job: &VoiceJob,
     phase: VoiceJobPhase,
@@ -339,6 +730,7 @@ pub async fn mark_voice_job_phase(
           and status in (
               'processing', 'downloading', 'transcribing', 'cleaning', 'delivering'
           )
+          and (status <> 'delivering' or $2 = 'delivering')
           and lease_expires_at > now()
         "#,
     )
@@ -351,7 +743,7 @@ pub async fn mark_voice_job_phase(
     Ok(result.rows_affected() == 1)
 }
 
-pub async fn mark_voice_job_failed(
+async fn pg_mark_voice_job_failed(
     pool: &PgPool,
     job: &VoiceJob,
     error_kind: &str,
@@ -364,7 +756,8 @@ pub async fn mark_voice_job_failed(
             failure_count = failure_count + 1,
             processing_started_at = null, lease_expires_at = null, updated_at = now()
         where id = $1 and attempts = $4
-          and status not in ('sent', 'delivery_unknown')
+          and status in ('processing', 'downloading', 'transcribing', 'cleaning', 'delivering')
+          and full_text_delivery_state IS NULL
         "#,
     )
     .bind(job.id)
@@ -380,7 +773,7 @@ pub async fn mark_voice_job_failed(
     }
 }
 
-pub async fn mark_voice_job_retry_or_failed(
+async fn pg_mark_voice_job_retry_or_failed(
     pool: &PgPool,
     job: &VoiceJob,
     error_kind: &str,
@@ -400,7 +793,8 @@ pub async fn mark_voice_job_retry_or_failed(
                 next_attempt_at = now() + ($4 * interval '1 second'),
                 processing_started_at = null, lease_expires_at = null, updated_at = now()
             where id = $1 and attempts = $5
-              and status not in ('sent', 'delivery_unknown')
+              and status in ('processing', 'downloading', 'transcribing', 'cleaning', 'delivering')
+          and full_text_delivery_state IS NULL
             "#,
         )
         .bind(job.id)
@@ -416,11 +810,11 @@ pub async fn mark_voice_job_retry_or_failed(
             count => anyhow::bail!("voice retry transition unexpectedly affected {count} rows"),
         }
     } else {
-        mark_voice_job_failed(pool, job, error_kind, error).await
+        pg_mark_voice_job_failed(pool, job, error_kind, error).await
     }
 }
 
-pub async fn mark_voice_job_delivery_unknown(
+async fn pg_mark_voice_job_delivery_unknown(
     pool: &PgPool,
     job: &VoiceJob,
     error: &str,
@@ -429,6 +823,7 @@ pub async fn mark_voice_job_delivery_unknown(
         r#"
         update voice_transcription_jobs
         set status = 'delivery_unknown',
+            full_text_delivery_state=case when full_text_delivery_state='sending' then 'unknown' else full_text_delivery_state end,
             error_kind = 'delivery_unknown',
             error = $2,
             processing_started_at = null,
@@ -451,7 +846,7 @@ pub async fn mark_voice_job_delivery_unknown(
     }
 }
 
-pub async fn mark_voice_job_skipped(
+async fn pg_mark_voice_job_skipped(
     pool: &PgPool,
     job: &VoiceJob,
     error: &str,
@@ -462,6 +857,7 @@ pub async fn mark_voice_job_skipped(
         set status = 'skipped', error_kind = 'no_speech', error = $2,
             processing_started_at = null, lease_expires_at = null, updated_at = now()
         where id = $1 and attempts = $3
+          and status in ('processing', 'downloading', 'transcribing', 'cleaning')
         "#,
     )
     .bind(job.id)
@@ -472,7 +868,7 @@ pub async fn mark_voice_job_skipped(
     Ok(result.rows_affected() == 1)
 }
 
-pub async fn save_asr_result(
+async fn pg_save_asr_result(
     pool: &PgPool,
     job: &VoiceJob,
     transcript: &AsrTranscript,
@@ -507,7 +903,7 @@ pub async fn save_asr_result(
     Ok(result.rows_affected() == 1)
 }
 
-pub async fn save_voice_result(
+async fn pg_save_voice_result(
     pool: &PgPool,
     job: &VoiceJob,
     result: &CleanupResult,
@@ -530,6 +926,7 @@ pub async fn save_voice_result(
             updated_at = now()
         where id = $1 and attempts = $9 and status = 'delivering'
           and lease_expires_at > now()
+          and (($8::text is null and full_text_delivery_state is null) or (full_text_delivery_state='confirmed' and full_text_file_id=$8 and full_text_message_id>0))
         "#,
     )
     .bind(job.id)
@@ -556,6 +953,7 @@ mod tests {
             VoiceJobStatus::Pending,
             VoiceJobStatus::RetryWait,
             VoiceJobStatus::Processing,
+            VoiceJobStatus::PreviewSending,
             VoiceJobStatus::Downloading,
             VoiceJobStatus::Transcribing,
             VoiceJobStatus::Cleaning,

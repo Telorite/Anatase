@@ -1,0 +1,41 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "triggers": [
+    {
+      "table_name": "telegram_messages",
+      "trigger_name": "invalidate_decision_message_source",
+      "function_name": "invalidate_decision_message_source",
+      "tgtype": 25,
+      "tgenabled": "O",
+      "update_columns": [
+        "text",
+        "edited_at"
+      ],
+      "function_body": "\nbegin\n    if TG_OP='UPDATE' and old.text is not distinct from new.text\n       and old.edited_at is not distinct from new.edited_at then return new; end if;\n    update telegram_new_user_profile_audits a set risk_decision_job_id=null,\n        risk_decision_message_id=null,risk_decision_score=0,risk_decision_signals='[]',\n        risk_contact_score=0,risk_contact_signals='[]'\n    where a.chat_id=old.chat_id and a.telegram_user_id=old.user_id\n      and a.risk_decision_message_id=old.message_id;\n    update telegram_risk_captcha_challenges c set\n        status=case when status='failed' then 'pending' else status end,\n        setup_next_attempt_at=now(),setup_error_kind='decision_recheck'\n    where c.chat_id=old.chat_id and c.telegram_user_id=old.user_id\n      and c.decision_job_id in (select id from moderation_decision_jobs\n          where chat_id=old.chat_id and user_id=old.user_id and message_id=old.message_id)\n      and c.status in ('pending','failed','preparing');\n    if TG_OP='DELETE' then return old; end if;\n    return new;\nend ",
+      "source_migration": "20261113131500_decision_source_revocation.sql",
+      "source_sha256": "83590d00d738132aa0ea1bc6e8d91dc228ed73640b6893f5679cb76e69f9edbf"
+    },
+    {
+      "table_name": "spam_label_events",
+      "trigger_name": "revoke_decision_metrics_on_normal",
+      "function_name": "revoke_decision_metrics_on_normal",
+      "tgtype": 5,
+      "tgenabled": "O",
+      "update_columns": [],
+      "function_body": "\nbegin\n    if new.label='not_spam' then\n        update telegram_new_user_profile_audits set risk_decision_job_id=null,\n            risk_decision_message_id=null,risk_decision_score=0,risk_decision_signals='[]',\n            risk_contact_score=0,risk_contact_signals='[]'\n        where chat_id=new.chat_id and telegram_user_id=new.telegram_user_id;\n        update telegram_risk_captcha_challenges set setup_next_attempt_at=now(),\n            status=case when status='failed' then 'pending' else status end,\n            setup_error_kind='decision_recheck'\n        where chat_id=new.chat_id and telegram_user_id=new.telegram_user_id\n          and decision_job_id is not null and status in ('pending','failed','preparing');\n    end if;\n    return new;\nend ",
+      "source_migration": "20261113131500_decision_source_revocation.sql",
+      "source_sha256": "83590d00d738132aa0ea1bc6e8d91dc228ed73640b6893f5679cb76e69f9edbf"
+    },
+    {
+      "table_name": "telegram_new_user_profile_audits",
+      "trigger_name": "merge_decision_risk_metrics",
+      "function_name": "merge_decision_risk_metrics",
+      "tgtype": 23,
+      "tgenabled": "O",
+      "update_columns": [],
+      "function_body": "\nbegin\n    if new.risk_decision_score>0 or new.risk_contact_score>0\n       or (TG_OP='UPDATE' and (old.risk_decision_score>0 or old.risk_contact_score>0)) then\n        new.risk_score := least(100, greatest(0,new.risk_baseline_score)\n            + greatest(new.risk_first_message_score,new.risk_decision_score)\n            + new.risk_avatar_score + new.risk_personal_channel_score\n            + new.risk_external_score + new.risk_contact_score);\n        new.risk_level := case when new.risk_score>=70 then 'high'\n            when new.risk_score>=40 then 'medium' else 'low' end;\n        new.risk_signal_breakdown := new.risk_baseline_signals || new.risk_first_message_signals\n            || new.risk_avatar_signals || new.risk_personal_channel_signals || new.risk_external_signals\n            || case when new.risk_decision_score>0 then jsonb_set(new.risk_decision_signals,\n                '{0,coefficient}',to_jsonb(greatest(0,new.risk_decision_score-new.risk_first_message_score)),true)\n                else '[]'::jsonb end || new.risk_contact_signals;\n    end if;\n    return new;\nend ",
+      "source_migration": "20261113130000_decision_captcha_metrics.sql",
+      "source_sha256": "1d2b50192bbca67c1b3c0660b101bd673c73164453623b1ed905fca10de18183"
+    }
+  ]
+}

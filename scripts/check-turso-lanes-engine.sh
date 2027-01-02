@@ -2,7 +2,7 @@
 # Validate resolved dependencies, not matching version strings alone.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-pin=8e0e39645899bf6ab90de758d280c651f2b07e80
+pin=5bfb7a138fff418258804e44560bb6986c2190dc
 check_graph() {
     cargo metadata --format-version 1 --offline --locked "$@" |
         python3 -c '

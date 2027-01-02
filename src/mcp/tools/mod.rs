@@ -11,6 +11,15 @@ pub mod catalog;
 pub mod chat;
 pub mod db;
 pub mod media;
+#[cfg(all(feature = "ask", feature = "turso-ops", feature = "search-turso"))]
+pub(crate) mod native_ask;
+#[cfg(all(
+    test,
+    feature = "turso-ops",
+    feature = "search-turso",
+    feature = "public-mcp"
+))]
+pub(crate) mod native_public;
 pub mod semantic;
 pub mod youtube_subtitles;
 
@@ -19,7 +28,7 @@ use std::sync::Arc;
 use rmcp::ErrorData;
 use serde_json::Value;
 
-use crate::features::chat_read_api::{ChatReadApi, query};
+use crate::features::chat_read_api::ChatReadApi;
 
 use self::youtube_subtitles::YoutubeSubtitlesService;
 
@@ -219,19 +228,7 @@ impl ChatTools {
             }
             "moderation.list_spammers" => {
                 let _input: semantic::EmptyInput = deserialize(arguments)?;
-                semantic::list_view(
-                    &self.api,
-                    "telegram_chat_users",
-                    "spam_score",
-                    vec![query::Filter {
-                        column: "is_spammer".into(),
-                        op: query::FilterOp::Eq,
-                        value: Some(Value::Bool(true)),
-                        values: vec![],
-                        case_sensitive: false,
-                    }],
-                )
-                .await
+                semantic::list_spammers(&self.api).await
             }
             "ask.list_runs" => {
                 let _input: semantic::EmptyInput = deserialize(arguments)?;

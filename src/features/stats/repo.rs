@@ -1,7 +1,7 @@
 use sqlx::PgPool;
 
 use crate::features::stats::types::{
-    ChatStatsSummary, RankingLookback, ReportWindow, StatsPeriod, UserActivity,
+    ChatStatsSummary, PersonalWordOrder, RankingLookback, ReportWindow, StatsPeriod, UserActivity,
     UserModerationSummary,
 };
 
@@ -23,9 +23,33 @@ const USER_ACTIVITY_MESSAGE_AGGREGATES: &str = r#"
 const USER_ACTIVITY_REACTIONS_RECEIVED_AGGREGATE: &str =
     "coalesce(sum(rc.total_count), 0)::bigint as reactions_received";
 
-fn with_human_message_filter(sql: &str, service_user_id_param: &str) -> String {
+pub(super) fn with_human_message_filter(sql: &str, service_user_id_param: &str) -> String {
     sql.replace("{human_message_filter}", HUMAN_DISCUSSION_MESSAGE_FILTER)
         .replace("{service_user_id}", service_user_id_param)
+}
+
+/// The period metric counts latest aggregate snapshot timestamps, not
+/// actor-only current totals, journal events, or positive reaction counts.
+/// Both SQL backends use this closed source vocabulary. The existing legacy
+/// native reader keeps its compatibility relation; this does not select a
+/// storage epoch or qualify a connection for serving.
+#[derive(Clone, Copy)]
+pub(super) enum AggregateSnapshotSource {
+    Canonical,
+    #[cfg(feature = "turso-ops")]
+    Legacy,
+}
+
+impl AggregateSnapshotSource {
+    pub(super) fn query(self, sql: &str) -> String {
+        let (table, filter) = match self {
+            Self::Canonical => ("telegram_message_reaction_state", "rc.actor_kind = 0 and "),
+            #[cfg(feature = "turso-ops")]
+            Self::Legacy => ("telegram_message_reaction_counts", ""),
+        };
+        sql.replace("{aggregate_snapshot_table}", table)
+            .replace("{aggregate_snapshot_filter}", filter)
+    }
 }
 
 fn with_user_activity_aggregates(sql: &str) -> String {
@@ -110,7 +134,7 @@ pub struct BotCommentStatsRow {
     pub reactions: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct TopMessage {
     pub user_id: i64,
     pub username: Option<String>,
@@ -128,7 +152,7 @@ pub struct TopMessage {
     pub reactions_received: i64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct TopWordUserRow {
     pub user_id: i64,
     pub username: Option<String>,
@@ -200,7 +224,7 @@ pub struct ChatUserStats {
     pub voices: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserActivityExtras {
     pub active_days: i64,
     pub reactions_given: i64,
@@ -208,7 +232,7 @@ pub struct UserActivityExtras {
     pub post_comments: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserActivitySummary {
     pub activity: UserActivity,
     pub extras: UserActivityExtras,
@@ -290,6 +314,15 @@ pub async fn rolling_ranking_window(
     )
     .fetch_one(pool)
     .await?;
+    rolling_ranking_window_at(end_at, chat_day_index, lookback)
+}
+
+/// Shared rolling ranking bounds from one sampled backend clock.
+pub(super) fn rolling_ranking_window_at(
+    end_at: chrono::DateTime<chrono::Utc>,
+    chat_day_index: i64,
+    lookback: RankingLookback,
+) -> anyhow::Result<ReportWindow> {
     let start_at = end_at
         .checked_sub_days(chrono::Days::new(u64::from(lookback.days())))
         .ok_or_else(|| anyhow::anyhow!("ranking lookback outside representable timestamps"))?;
@@ -342,7 +375,7 @@ fn summary_sql(comments: bool) -> String {
         bot_comment_reactions as (
             select coalesce(sum(rc.total_count), 0)::bigint as total
             from bot_comments j
-            left join telegram_message_reaction_counts rc
+            left join (select * from telegram_message_reaction_totals where chat_id = $1) rc
               on rc.chat_id = j.discussion_chat_id
              and rc.message_id = j.bot_comment_message_id
         ),
@@ -378,8 +411,8 @@ fn summary_sql(comments: bool) -> String {
             where r.chat_id = $1 and r.event_at >= b.start_at and r.event_at < b.end_at
         ),
         reaction_counts as (
-            select rc.* from telegram_message_reaction_counts rc, bounds b
-            where rc.chat_id = $1 and rc.event_at >= b.start_at and rc.event_at < b.end_at
+            select rc.* from {aggregate_snapshot_table} rc, bounds b
+            where {aggregate_snapshot_filter}rc.chat_id = $1 and rc.event_at >= b.start_at and rc.event_at < b.end_at
         ),
 
         member_events as (
@@ -417,6 +450,7 @@ fn summary_sql(comments: bool) -> String {
     let sql = sql
         .replace("{comment_ctes}", ctes)
         .replace("{comment_columns}", columns);
+    let sql = AggregateSnapshotSource::Canonical.query(&sql);
     with_user_activity_aggregates(&with_human_message_filter(&sql, "$2"))
 }
 
@@ -553,7 +587,7 @@ pub async fn bot_comments_for_period(
         left join human_messages m on m.chat_id = j.discussion_chat_id
           and m.created_at > j.sent_at and m.created_at <= j.sent_at + interval '30 minutes'
             and m.message_id <> j.bot_comment_message_id
-        left join telegram_message_reaction_counts rc on rc.chat_id = j.discussion_chat_id and rc.message_id = j.bot_comment_message_id
+        left join (select * from telegram_message_reaction_totals where chat_id = $1) rc on rc.chat_id = j.discussion_chat_id and rc.message_id = j.bot_comment_message_id
         where j.discussion_chat_id = $1 and j.status = 'sent'
           and j.sent_at >= (select start_at from bounds) and j.sent_at < (select end_at from bounds)
         group by j.source_message_id, g.response, j.sent_at
@@ -601,8 +635,19 @@ const STATS_COMMAND_PREFIX: &str = "'^[[:space:]]*/[a-z0-9_]+(@[a-z0-9_]+)?([[:s
 // behavior, and the archive itself is unchanged.
 const STATS_WORD_SEARCH_COMMAND: &str = "'^[[:space:]]*/topword(@[a-z0-9_]+)?([[:space:]]+|$)'";
 
-fn stats_word_sql(sql: &str) -> String {
-    sql.replace("{word_url}", STATS_WORD_URL)
+/// Shared word extraction for `/topword` phrases, template scans and the
+/// personal `/me` report: strip one leading command, split the remainder
+/// into URL-separated segments, then split each segment into tokens.
+/// Early author/first-word filters stay at each call site; this fragment
+/// is the single definition of fragment boundaries and token splitting.
+const STATS_WORD_SEGMENTS: &str = "regexp_split_to_table(\
+    regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''), {word_url})";
+const STATS_WORD_TOKEN_SPLIT: &str = "'[^[:alnum:]а-яё]+'";
+
+pub(super) fn stats_word_sql(sql: &str) -> String {
+    sql.replace("{word_segments}", STATS_WORD_SEGMENTS)
+        .replace("{word_token_split}", STATS_WORD_TOKEN_SPLIT)
+        .replace("{word_url}", STATS_WORD_URL)
         .replace("{command_prefix}", STATS_COMMAND_PREFIX)
         .replace("{word_search_command}", STATS_WORD_SEARCH_COMMAND)
 }
@@ -623,23 +668,18 @@ pub async fn top_word_users(
             where m.chat_id = $1 and {human_message_filter}
               and lower(coalesce(m.text, '')) !~ {word_search_command}
               and lower(coalesce(m.text, '')) like '%' || split_part(lower($3), ' ', 1) || '%'
+              {phrase_prefilter}
         ), matches_per_message as (
             select m.user_id, m.message_id, count(*)::bigint as occurrences
             from eligible_messages m
             cross join needle n
-            cross join lateral regexp_split_to_table(
-                regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''),
-                {word_url}
-            ) as segments(segment)
-            cross join lateral (
-                select regexp_split_to_array(segment, '[^[:alnum:]а-яё]+') as tokens
-            ) as haystack
-            cross join lateral generate_subscripts(haystack.tokens, 1) as positions(i)
-            where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens
+            cross join lateral {word_segments} as segments(segment)
+            {word_matches}
             group by m.user_id, m.message_id
         ), word_counts as (
             select user_id, sum(occurrences)::bigint as occurrences, count(*)::bigint as messages
             from matches_per_message group by user_id
+            order by occurrences desc, user_id asc limit $4
         )
         select counts.user_id, p.username,
                coalesce(nullif(case when p.first_name = 'пользователь' then '' else p.first_name end, ''), raw_name.display_name, 'скрытый пользователь') as first_name,
@@ -659,7 +699,47 @@ pub async fn top_word_users(
         order by counts.occurrences desc, counts.user_id asc
         limit $4
         "#;
-    let sql = with_human_message_filter(&stats_word_sql(sql), "$2");
+    // A one-token needle needs no per-position array allocation or slice.
+    // Keep the exact same fragment and token boundaries as the phrase path.
+    // Rank before resolving metadata; profile and member rows are unique by
+    // their keys, so this cannot change the selected authors.
+    let normalized_phrase = word.contains(' ')
+        && word
+            .split(' ')
+            .all(|token| !token.is_empty() && token.chars().all(char::is_alphanumeric));
+    let word_matches = if !word.is_empty() && !word.contains(' ') {
+        r#"cross join lateral regexp_split_to_table(segment, {word_token_split}) as haystack(token)
+            where haystack.token = lower($3)"#
+    } else if normalized_phrase {
+        // Only positions with the first token can match. Preserve overlapping
+        // matches by checking the same complete token slice at every position.
+        r#"cross join lateral (
+                select regexp_split_to_array(segment, {word_token_split}) as tokens
+            ) as haystack
+            cross join lateral unnest(array_positions(haystack.tokens, n.tokens[1])) as positions(i)
+            where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens"#
+    } else {
+        r#"cross join lateral (
+                select regexp_split_to_array(segment, {word_token_split}) as tokens
+            ) as haystack
+            cross join lateral generate_subscripts(haystack.tokens, 1) as positions(i)
+            where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens"#
+    };
+    // If even the final literal is absent from the source, there can be no
+    // exact phrase. This only rejects impossible candidates; token, URL,
+    // message and chat boundaries are still checked by the existing matcher.
+    let phrase_prefilter = if normalized_phrase {
+        "and strpos(lower(coalesce(m.text,'')), (string_to_array(lower($3),' '))[cardinality(string_to_array(lower($3),' '))]) > 0"
+    } else {
+        ""
+    };
+    let sql = with_human_message_filter(
+        &stats_word_sql(
+            &sql.replace("{word_matches}", word_matches)
+                .replace("{phrase_prefilter}", phrase_prefilter),
+        ),
+        "$2",
+    );
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
@@ -669,6 +749,253 @@ pub async fn top_word_users(
         .fetch_all(pool)
         .await
         .map_err(Into::into)
+}
+
+/// Template (`*` mask / `--re`) scan: the database only tokenizes with
+/// the shared lexical rules and streams fragments in bounded batches;
+/// the compiled pattern counts per message in Rust. No first-word LIKE
+/// filter applies here. Winner profiles are read in the same
+/// repeatable-read snapshot as the scan, so a ranking never mixes two
+/// archive states. Exceeding `deadline` aborts with
+/// `WordPattern`'s timed-out marker and publishes nothing.
+pub async fn top_word_users_template(
+    pool: &PgPool,
+    discussion_chat_id: i64,
+    pattern: &super::word_pattern::WordPattern,
+    limit: i64,
+    deadline: std::time::Instant,
+) -> anyhow::Result<Vec<TopWordUserRow>> {
+    use anyhow::Context as _;
+    if std::time::Instant::now() >= deadline {
+        return Err(anyhow::Error::new(super::word_pattern::TemplateTimedOut));
+    }
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    const BATCH_ROWS: i64 = 1000;
+    let mut tx = pool
+        .begin_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    let sql = r#"
+        select m.user_id, m.message_id, seg.ordinality, toks.tokens
+        from telegram_messages m
+        left join telegram_user_profiles p on p.telegram_user_id = m.user_id
+        cross join lateral (
+            select seg0.segment, seg0.ordinality
+            from {word_segments} with ordinality as seg0(segment, ordinality)
+        ) seg
+        cross join lateral (
+            select regexp_split_to_array(seg.segment, {word_token_split}) as tokens
+        ) as toks
+        where m.chat_id = $1 and {human_message_filter}
+          and lower(coalesce(m.text, '')) !~ {word_search_command}
+          and coalesce(m.text, '') <> ''
+          and m.message_id >= $3
+          and (m.message_id, seg.ordinality) > ($3, $4)
+        order by m.message_id, seg.ordinality
+        limit $5
+        "#;
+    let sql = with_human_message_filter(&stats_word_sql(sql), "$2");
+    #[derive(sqlx::FromRow)]
+    struct FragmentRow {
+        user_id: i64,
+        message_id: i32,
+        ordinality: i64,
+        tokens: Vec<String>,
+    }
+    let mut counts: std::collections::HashMap<i64, (i64, i64)> = std::collections::HashMap::new();
+    let mut current: Option<(i64, i32, Vec<Vec<String>>)> = None;
+    // Keyset order follows the unique (chat_id, message_id) index, so
+    // later batches resume instead of re-sorting the eligible archive.
+    let mut cursor = (i32::MIN, i64::MIN);
+    let mut rows_seen = 0usize;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow::Error::new(super::word_pattern::TemplateTimedOut));
+        }
+        apply_template_statement_timeout(&mut tx, deadline).await?;
+        let rows: Vec<FragmentRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(discussion_chat_id)
+            .bind(TELEGRAM_SERVICE_USER_ID)
+            .bind(cursor.0)
+            .bind(cursor.1)
+            .bind(BATCH_ROWS)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(template_sql_error)?;
+        let batch_done = rows.len() < BATCH_ROWS as usize;
+        for row in rows {
+            cursor = (row.message_id, row.ordinality);
+            rows_seen += 1;
+            if rows_seen.is_multiple_of(256) && std::time::Instant::now() >= deadline {
+                return Err(anyhow::Error::new(super::word_pattern::TemplateTimedOut));
+            }
+            let tokens: Vec<String> = row
+                .tokens
+                .into_iter()
+                .filter(|token| !token.is_empty())
+                .collect();
+            match current.as_mut() {
+                Some((user_id, message_id, fragments))
+                    if *user_id == row.user_id && *message_id == row.message_id =>
+                {
+                    if !tokens.is_empty() {
+                        fragments.push(tokens);
+                    }
+                }
+                _ => {
+                    if let Some((user_id, _, fragments)) = current.take() {
+                        add_template_counts(&mut counts, user_id, pattern, &fragments, deadline)?;
+                    }
+                    current = Some((row.user_id, row.message_id, vec![tokens]));
+                }
+            }
+        }
+        if batch_done {
+            break;
+        }
+    }
+    if let Some((user_id, _, fragments)) = current.take() {
+        add_template_counts(&mut counts, user_id, pattern, &fragments, deadline)?;
+    }
+    let mut ranked: Vec<(i64, i64, i64)> = counts
+        .into_iter()
+        .map(|(user_id, (occurrences, messages))| (user_id, occurrences, messages))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(usize::try_from(limit).context("invalid ranking limit")?);
+    if ranked.is_empty() {
+        tx.commit().await?;
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = ranked.iter().map(|(user_id, _, _)| *user_id).collect();
+    let profile_sql = r#"
+        select w.user_id, p.username,
+               coalesce(nullif(case when p.first_name = 'пользователь' then '' else p.first_name end, ''), raw_name.display_name, 'скрытый пользователь') as first_name,
+               p.last_name, coalesce(p.is_bot, false) as is_bot, coalesce(s.status, 'unknown') as status,
+               coalesce(s.is_admin, false) as is_admin, coalesce(s.is_present, false) as is_present
+        from unnest($2::bigint[]) with ordinality as w(user_id, ord)
+        left join telegram_user_profiles p on p.telegram_user_id = w.user_id
+        left join telegram_chat_member_snapshots s on s.chat_id = $1 and s.telegram_user_id = w.user_id
+        left join lateral (
+            select coalesce(nullif(tm.raw_json #>> '{from,first_name}', ''), nullif(tm.raw_json ->> 'from', '')) as display_name
+            from telegram_messages tm
+            where tm.chat_id = $1 and tm.user_id = w.user_id
+              and coalesce(nullif(tm.raw_json #>> '{from,first_name}', ''), nullif(tm.raw_json ->> 'from', '')) is not null
+            order by tm.created_at desc limit 1
+        ) raw_name on true
+        order by w.ord
+        "#;
+    #[derive(sqlx::FromRow)]
+    struct ProfileRow {
+        user_id: i64,
+        username: Option<String>,
+        first_name: Option<String>,
+        last_name: Option<String>,
+        is_bot: bool,
+        status: String,
+        is_admin: bool,
+        is_present: bool,
+    }
+    apply_template_statement_timeout(&mut tx, deadline).await?;
+    let profiles: Vec<ProfileRow> = sqlx::query_as(sqlx::AssertSqlSafe(profile_sql))
+        .bind(discussion_chat_id)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(template_sql_error)?;
+    tx.commit().await?;
+    let by_user: std::collections::HashMap<i64, ProfileRow> =
+        profiles.into_iter().map(|row| (row.user_id, row)).collect();
+    let mut out = Vec::with_capacity(ranked.len());
+    for (user_id, occurrences, messages) in ranked {
+        let profile = by_user
+            .get(&user_id)
+            .context("template winner profile missing in snapshot")?;
+        out.push(TopWordUserRow {
+            user_id,
+            username: profile.username.clone(),
+            first_name: profile.first_name.clone(),
+            last_name: profile.last_name.clone(),
+            is_bot: profile.is_bot,
+            status: profile.status.clone(),
+            is_admin: profile.is_admin,
+            is_present: profile.is_present,
+            occurrences,
+            messages,
+        });
+    }
+    Ok(out)
+}
+
+/// Milliseconds for `statement_timeout`, or `None` when the remaining
+/// budget is below one millisecond. PostgreSQL treats a timeout of `0`
+/// as "disabled", so a sub-millisecond remainder must abort as timed
+/// out instead of silently uncapping the next statement.
+fn statement_timeout_millis(remaining: std::time::Duration) -> Option<u128> {
+    match remaining.as_millis() {
+        0 => None,
+        millis => Some(millis),
+    }
+}
+
+/// Cap every statement in the template transaction at the remaining
+/// budget: the application-side timeout only drops the future, while
+/// this makes PostgreSQL itself stop a statement that would overrun
+/// the shared deadline (reported back as `57014`, see below).
+async fn apply_template_statement_timeout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    let remaining = deadline
+        .checked_duration_since(std::time::Instant::now())
+        .ok_or_else(|| anyhow::Error::new(super::word_pattern::TemplateTimedOut))?;
+    let millis = statement_timeout_millis(remaining)
+        .ok_or_else(|| anyhow::Error::new(super::word_pattern::TemplateTimedOut))?;
+    sqlx::query("select set_config('statement_timeout', $1, true)")
+        .bind(millis.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(template_sql_error)?;
+    Ok(())
+}
+
+/// `57014` is PostgreSQL `query_canceled` (here: our statement_timeout),
+/// which the engine reports as the retry-later template outcome.
+fn template_sql_error(error: sqlx::Error) -> anyhow::Error {
+    if error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .as_deref()
+        == Some("57014")
+    {
+        anyhow::Error::new(super::word_pattern::TemplateTimedOut)
+    } else {
+        error.into()
+    }
+}
+
+fn add_template_counts(
+    counts: &mut std::collections::HashMap<i64, (i64, i64)>,
+    user_id: i64,
+    pattern: &super::word_pattern::WordPattern,
+    fragments: &[Vec<String>],
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let occurrences = pattern.count_message(fragments, deadline)?;
+    if occurrences > 0 {
+        let entry = counts.entry(user_id).or_insert((0, 0));
+        entry.0 = entry
+            .0
+            .checked_add(occurrences)
+            .context("topword occurrence overflow")?;
+        entry.1 = entry
+            .1
+            .checked_add(1)
+            .context("topword occurrence overflow")?;
+    }
+    Ok(())
 }
 
 pub async fn top_message_users_in_window(
@@ -710,7 +1037,7 @@ async fn ranked_message_users(
         from telegram_messages m
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
         left join telegram_chat_member_snapshots s on s.chat_id = m.chat_id and s.telegram_user_id = m.user_id
-        left join telegram_message_reaction_counts rc on rc.chat_id = m.chat_id and rc.message_id = m.message_id
+        left join (select * from telegram_message_reaction_totals where chat_id = $1) rc on rc.chat_id = m.chat_id and rc.message_id = m.message_id
         left join lateral (
             select coalesce(nullif(tm.raw_json #>> '{{from,first_name}}', ''), nullif(tm.raw_json ->> 'from', '')) as display_name
             from telegram_messages tm
@@ -890,7 +1217,7 @@ pub async fn top_reacted_messages(
                p.last_name, coalesce(p.is_bot, false) as is_bot, coalesce(s.status, 'unknown') as status,
                coalesce(s.is_admin, false) as is_admin, coalesce(s.is_present, false) as is_present,
                m.text, m.has_photo, m.has_video, m.has_document, m.has_audio, m.has_voice, m.has_sticker, m.has_animation, rc.total_count
-        from telegram_message_reaction_counts rc
+        from (select * from telegram_message_reaction_totals where chat_id = $1) rc
         join telegram_messages m on m.chat_id = rc.chat_id and m.message_id = rc.message_id
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
         left join telegram_chat_member_snapshots s on s.chat_id = m.chat_id and s.telegram_user_id = m.user_id
@@ -944,7 +1271,7 @@ pub async fn top_reacted_user_ids(
     limit: i64,
 ) -> anyhow::Result<Vec<i64>> {
     let sql = r#"
-        select m.user_id from telegram_message_reaction_counts rc
+        select m.user_id from (select * from telegram_message_reaction_totals where chat_id = $1) rc
         join telegram_messages m on m.chat_id = rc.chat_id and m.message_id = rc.message_id
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
         where rc.chat_id = $1 and rc.total_count > 0 and {human_message_filter}
@@ -1065,7 +1392,7 @@ pub async fn user_activity(
                    {replies} as replies_to_bot,
                    {user_activity_reactions_received_aggregate}
             from human_messages m
-            left join telegram_message_reaction_counts rc
+            left join (select * from telegram_message_reaction_totals where chat_id = $1) rc
               on rc.chat_id = m.chat_id and rc.message_id = m.message_id
         )
         select mc.messages, mc.replies, mc.links, mc.media, mc.voices, mc.active_days,
@@ -1154,21 +1481,39 @@ pub async fn user_top_words(
     stop_words: &[String],
     limit: i64,
 ) -> anyhow::Result<Vec<(String, i64)>> {
+    user_top_words_with_order(
+        pool,
+        discussion_chat_id,
+        user_id,
+        stop_words,
+        limit,
+        PersonalWordOrder::SourceLocale,
+    )
+    .await
+}
+
+pub(crate) async fn user_top_words_with_order(
+    pool: &PgPool,
+    discussion_chat_id: i64,
+    user_id: i64,
+    stop_words: &[String],
+    limit: i64,
+    order: PersonalWordOrder,
+) -> anyhow::Result<Vec<(String, i64)>> {
     let sql = r#"
         select word, count(*)::bigint as usage_count
         from telegram_messages m
         left join telegram_user_profiles p on p.telegram_user_id = m.user_id
-        cross join lateral regexp_split_to_table(
-            regexp_replace(lower(coalesce(m.text, '')), {command_prefix}, ''), {word_url}
-        ) as segments(segment)
-        cross join lateral regexp_split_to_table(segments.segment, '[^[:alnum:]а-яё]+') as word
+        cross join lateral {word_segments} as segments(segment)
+        cross join lateral regexp_split_to_table(segments.segment, {word_token_split}) as word
         where m.chat_id = $1 and m.user_id = $2 and {human_message_filter}
           and lower(coalesce(m.text, '')) !~ {word_search_command}
           and char_length(word) >= 3 and word !~ '^[0-9]+$'
           and not (word = any($3::text[]))
-        group by word order by usage_count desc, word asc limit $4
+        group by word order by usage_count desc, {word_order} asc limit $4
         "#;
-    let sql = with_human_message_filter(&stats_word_sql(sql), "$5");
+    let sql = with_human_message_filter(&stats_word_sql(sql), "$5")
+        .replace("{word_order}", order.pg_word_expression());
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
@@ -1237,6 +1582,114 @@ fn period_start_sql(period: StatsPeriod) -> &'static str {
     }
 }
 
-fn clean_target_arg(target: &str) -> &str {
+pub(super) fn clean_target_arg(target: &str) -> &str {
     target.trim().trim_start_matches('@')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::statement_timeout_millis;
+    use std::time::Duration;
+
+    /// Optional read-only timing on a dedicated, prepopulated local synthetic
+    /// fixture. The elapsed total is command parsing through card rendering,
+    /// not Telegram client/network delivery.
+    #[tokio::test]
+    #[ignore = "requires dedicated 350k-message loopback synthetic fixture"]
+    async fn pg_topword_phrase_parse_to_card_timing() -> anyhow::Result<()> {
+        use super::{TELEGRAM_SERVICE_USER_ID, TopWordUserRow, top_word_users};
+        use crate::features::stats::{render_html, service, strings::StatsStrings};
+        use crate::telegram::commands::Command;
+        use std::time::Instant;
+        use teloxide::utils::command::BotCommands;
+
+        let url = std::env::var("ANATASE_TEST_STATS_PG_URL")?;
+        let parsed = url::Url::parse(&url)?;
+        anyhow::ensure!(
+            parsed.scheme() == "postgres"
+                && parsed.host_str() == Some("127.0.0.1")
+                && parsed.path() == "/anatase_stats_probe"
+                && parsed.query().is_none()
+                && parsed.port().is_some(),
+            "dedicated loopback fixture required"
+        );
+        let pool = sqlx::PgPool::connect(&url).await?;
+        let identity: (String, i64) =
+            sqlx::query_as("SELECT current_database(), (SELECT count(*) FROM telegram_messages)")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(identity, ("anatase_stats_probe".into(), 350000));
+        let strings = StatsStrings::russian();
+        let baseline = include_str!("../../../tests/support/topword_phrase_pg_baseline.sql");
+
+        for command in [
+            "/topword обычное сообщение",
+            "/topword обычное несуществующее",
+            "/topword обычное поиска",
+            "/topword сообщение для проверки",
+            "/topword обычное сообщение",
+        ] {
+            let mut rows_by_variant = Vec::new();
+            for old in [true, false] {
+                let started = Instant::now();
+                let Command::TopWord(args) = Command::parse(command, "fixture")? else {
+                    panic!("wrong command")
+                };
+                let word = args
+                    .query
+                    .as_ref()
+                    .and_then(anatase_commands::WordQuery::phrase)
+                    .expect("exact phrase");
+                let sql_start = Instant::now();
+                let rows = if old {
+                    sqlx::query_as::<_, TopWordUserRow>(baseline)
+                        .bind(42_i64)
+                        .bind(TELEGRAM_SERVICE_USER_ID)
+                        .bind(word)
+                        .bind(20_i64)
+                        .fetch_all(&pool)
+                        .await?
+                } else {
+                    top_word_users(&pool, 42, word, 20).await?
+                };
+                let sql = sql_start.elapsed();
+                let count = rows.len();
+                let card =
+                    render_html::top_word(&service::top_word_report(rows.clone(), word), &strings);
+                eprintln!(
+                    "PHRASE_LATENCY old={old} rows={count} sql_ms={:.3} parse_card_ms={:.3} term={word:?}",
+                    sql.as_secs_f64() * 1000.0,
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                rows_by_variant.push((rows, card));
+            }
+            assert_eq!(rows_by_variant[0], rows_by_variant[1]);
+        }
+        let started = Instant::now();
+        let Command::TopWord(args) = Command::parse("/topword", "fixture")? else {
+            panic!("wrong command")
+        };
+        assert!(args.query.is_none() && args.hint == Some(anatase_commands::WordHint::Usage));
+        eprintln!(
+            "PHRASE_HELP no_sql=true parse_us={:.3}",
+            started.elapsed().as_secs_f64() * 1_000_000.0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sub_millisecond_remainder_never_becomes_zero_timeout() {
+        // `statement_timeout = 0` disables the limit in PostgreSQL.
+        assert_eq!(statement_timeout_millis(Duration::ZERO), None);
+        assert_eq!(statement_timeout_millis(Duration::from_micros(999)), None);
+        assert_eq!(statement_timeout_millis(Duration::from_millis(1)), Some(1));
+        assert_eq!(
+            statement_timeout_millis(Duration::from_micros(1500)),
+            Some(1)
+        );
+        assert_eq!(
+            statement_timeout_millis(Duration::from_secs(10)),
+            Some(10_000)
+        );
+    }
 }

@@ -19,16 +19,18 @@ impl AuditPlanner {
         needs_initial_audit: bool,
         trigger_fingerprint: Option<&str>,
         previous_trigger_fingerprint: Option<&(String, NewUserAuditStatus, bool)>,
+        has_deterministic_campaign: bool,
     ) -> AuditPlan {
-        let run_audit_job = should_enqueue_new_user_audit_job_with_link(
-            features,
-            risk,
-            is_old_active_user,
-            avatar_changed,
-            fresh_content_changed,
-            link_evidence_changed,
-            needs_initial_audit,
-        );
+        let run_audit_job = has_deterministic_campaign
+            || should_run_new_user_llm_audit(
+                features,
+                risk,
+                is_old_active_user,
+                avatar_changed,
+                fresh_content_changed,
+                link_evidence_changed,
+                needs_initial_audit,
+            );
         let same_fingerprint_in_flight = match (trigger_fingerprint, previous_trigger_fingerprint) {
             (Some(current), Some((previous, status, _))) => {
                 current == previous
@@ -48,13 +50,15 @@ impl AuditPlanner {
     }
 }
 
-pub(super) fn analysis_config_from_runtime(config: &Config) -> NewUserAnalysisConfig {
+pub(super) fn analysis_config_from_runtime_at(
+    config: &Config,
+    date: chrono::NaiveDate,
+) -> NewUserAnalysisConfig {
     let Some(profile) = config.moderation_risk_profile() else {
         return NewUserAnalysisConfig::default();
     };
     let profile_name = config.community.moderation.risk_profile.trim();
-    let id_model =
-        profile_context::telegram_id_model_for_date(profile, chrono::Utc::now().date_naive());
+    let id_model = profile_context::telegram_id_model_for_date(profile, date);
     NewUserAnalysisConfig {
         old_user_message_threshold: profile.old_user_message_threshold,
         review_threshold: profile.review_threshold,
@@ -110,29 +114,40 @@ pub(super) fn record_campaign_snapshot(
 pub(super) fn deterministic_campaign_from_features(
     features: &NewUserFeatures,
 ) -> Option<deterministic::CampaignMatch> {
-    deterministic::classify(
+    deterministic_campaign_for_input(
         features.first_message_text.as_deref(),
         features.message_count,
         features.chat_age_sec,
         features.personal_channel_has_adult_links,
+        &features.recent_message_texts,
+    )
+}
+
+/// Shared exact campaign selection. Native shadow context uses the same
+/// classifier and review-only rule for later messages; no scoring authority
+/// is added by extracting these existing typed inputs.
+pub(super) fn deterministic_campaign_for_input(
+    first_message_text: Option<&str>,
+    message_count: i64,
+    chat_age_sec: Option<i64>,
+    personal_channel_has_adult_links: bool,
+    recent_message_texts: &[String],
+) -> Option<deterministic::CampaignMatch> {
+    deterministic::classify(
+        first_message_text,
+        message_count,
+        chat_age_sec,
+        personal_channel_has_adult_links,
     )
     .or_else(|| {
-        features
-            .recent_message_texts
-            .iter()
-            .take(5)
-            .find_map(|text| {
-                deterministic::classify(
-                    Some(text),
-                    features.message_count,
-                    features.chat_age_sec,
-                    false,
-                )
+        recent_message_texts.iter().take(5).find_map(|text| {
+            deterministic::classify(Some(text), message_count, chat_age_sec, false)
                 .filter(|campaign| !campaign.can_short_circuit_audit())
-            })
+        })
     })
 }
 
+#[cfg(test)]
 pub(super) fn should_enqueue_new_user_audit_job_with_link(
     features: &NewUserFeatures,
     risk: &RiskAnalysis,

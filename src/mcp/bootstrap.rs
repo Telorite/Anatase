@@ -240,6 +240,7 @@ pub async fn build_chat_mcp_server(config: RmcpStdioConfig) -> anyhow::Result<Ch
 
 /// Staging sidecar: same verified read model, but requires the intended database
 /// and a genuine restricted login on every connection. It has no provider tools.
+#[cfg(feature = "public-mcp")]
 pub(crate) async fn build_staging_sidecar(
     database_url: String,
     manifest_path: String,
@@ -250,6 +251,20 @@ pub(crate) async fn build_staging_sidecar(
     let pool = build_readonly_pool_with_identity(&database_url, Some(expected_database)).await?;
     let api = ChatReadApi::new(pool, scope, catalog)?;
     api.validate().await?;
+    let shadow = std::env::var_os("ANATASE_TURSO_COMPARE_MANIFEST");
+    #[cfg(not(feature = "search-turso"))]
+    anyhow::ensure!(
+        shadow.is_none(),
+        "Turso staging comparison requires search-turso"
+    );
+    #[cfg(feature = "search-turso")]
+    let api = match shadow {
+        Some(path) => {
+            api.with_turso_comparison(std::path::Path::new(&path))
+                .await?
+        }
+        None => api,
+    };
     Ok(ChatMcpServer::new(Arc::new(api)))
 }
 

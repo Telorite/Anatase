@@ -70,6 +70,11 @@ pub async fn handle_callback_query(
     query: CallbackQuery,
     state: AppState,
 ) -> ResponseResult<()> {
+    if state.archive_ingress.is_native() {
+        return Err(teloxide::RequestError::Io(
+            std::io::Error::other("unsupported staged archive route").into(),
+        ));
+    }
     crate::telegram::archive::scope(
         &state.clone(),
         handle_callback_query_scoped(bot, query, state),
@@ -103,6 +108,15 @@ async fn answer_unsupported_callback(
     Ok(())
 }
 
+// These callbacks mutate existing report/review/CAPTCHA state. Selected
+// native admission has no corresponding qualified receipt owner yet.
+#[cfg(feature = "moderation")]
+fn callback_postgres_pool(state: &AppState) -> Result<&sqlx::PgPool, teloxide::RequestError> {
+    state.require_postgres_pool().map_err(|_| {
+        teloxide::RequestError::Io(std::io::Error::other("unsupported staged archive route").into())
+    })
+}
+
 #[cfg(feature = "moderation")]
 async fn handle_spam_review_callback(
     bot: &teloxide::adaptors::DefaultParseMode<Bot>,
@@ -111,6 +125,7 @@ async fn handle_spam_review_callback(
     request_id: i64,
     decision: &str,
 ) -> ResponseResult<()> {
+    let pool = callback_postgres_pool(state)?;
     let reviewer_id = query.from.id.0 as i64;
     let subject = crate::features::permissions::AuthenticatedSubject::TelegramUser {
         user_id: reviewer_id,
@@ -169,7 +184,7 @@ async fn handle_spam_review_callback(
         return Ok(());
     }
     match apply_callback(
-        &state.pool,
+        pool,
         request_id,
         decision,
         reviewer_id,
@@ -186,7 +201,7 @@ async fn handle_spam_review_callback(
                 let retry = result.is_none()
                     && matches!(decision, "spam" | "normal")
                     && crate::features::spam_review::decided_card(
-                        &state.pool,
+                        pool,
                         &state.config,
                         request_id,
                         message.chat.id.0,
@@ -217,7 +232,7 @@ async fn handle_spam_review_callback(
                         Err(error) => return Err(error),
                     }
                     if let Err(error) = crate::db::telegram::mark_message_deleted_by_bot(
-                        &state.pool,
+                        pool,
                         message.chat.id.0,
                         message.id.0,
                         Some(reviewer_id),
@@ -252,10 +267,11 @@ async fn handle_risk_captcha_callback(
     query: &CallbackQuery,
     state: &AppState,
 ) -> ResponseResult<()> {
+    let pool = callback_postgres_pool(state)?;
     let callback_chat_id = query.regular_message().map(|message| message.chat.id.0);
     let outcome = match features::risk_captcha::handle_callback(
         bot.inner(),
-        &state.pool,
+        pool,
         callback_chat_id,
         query.from.id.0 as i64,
         query.data.as_deref().unwrap_or_default(),
@@ -311,6 +327,7 @@ async fn handle_report_callback(
     report_id: i64,
     action: reports::ReportAction,
 ) -> ResponseResult<()> {
+    let pool = callback_postgres_pool(state)?;
     let actor_id = query.from.id.0 as i64;
     let subject = crate::features::permissions::AuthenticatedSubject::TelegramUser {
         user_id: actor_id,
@@ -351,7 +368,7 @@ async fn handle_report_callback(
     }
 
     match reports::apply_action(
-        &state.pool,
+        pool,
         report_id,
         action,
         actor_id,
@@ -369,7 +386,7 @@ async fn handle_report_callback(
                 .text(text)
                 .await?;
             if let Some(message) = query.regular_message() {
-                match reports::load_report(&state.pool, report_id).await {
+                match reports::load_report(pool, report_id).await {
                     Ok(card) => {
                         if let Err(err) = crate::telegram::archive::public(message.chat.id, async {
                             bot.inner()

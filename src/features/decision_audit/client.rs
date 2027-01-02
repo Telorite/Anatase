@@ -66,7 +66,7 @@ fn external_input(input: &Value) -> Value {
     out
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Answer {
     Noul {
@@ -85,6 +85,107 @@ pub enum Answer {
         confidence: f64,
     },
 }
+// Serde's internally tagged enum buffers content through deserialize_any.
+// With serde_json arbitrary_precision (enabled by the migration core), raw
+// decimal/exponent tokens are represented by private maps in that buffer.
+// Decode the JSON tag, then deserialize the selected variant's typed fields
+// directly. RawValue also supports the existing serde_json::from_value path
+// and prevents actual wire objects masquerading as number sentinel maps.
+impl<'de> Deserialize<'de> for Answer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        decode_answer(raw.get()).map_err(serde::de::Error::custom)
+    }
+}
+
+fn decode_answer(json: &str) -> serde_json::Result<Answer> {
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize)]
+    struct Tag {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    #[derive(Deserialize)]
+    struct Noul {
+        #[serde(rename = "type")]
+        _kind: String,
+        noul: f64,
+        confidence: f64,
+    }
+    #[derive(Deserialize)]
+    struct Choice {
+        #[serde(rename = "type")]
+        _kind: String,
+        choice: String,
+        probabilities: BTreeMap<String, f64>,
+        confidence: f64,
+    }
+    #[derive(Deserialize)]
+    struct Score {
+        #[serde(rename = "type")]
+        _kind: String,
+        score: f64,
+        probabilities: BTreeMap<String, f64>,
+        legend: BTreeMap<String, String>,
+        confidence: f64,
+    }
+
+    // Internally tagged Serde also accepts a sequence with the tag first.
+    // Keep that existing decoding behavior, while serialization remains a map.
+    let kind = if json.starts_with('[') {
+        let values: Vec<&RawValue> = serde_json::from_str(json)?;
+        serde_json::from_str::<String>(
+            values
+                .first()
+                .ok_or_else(|| <serde_json::Error as serde::de::Error>::missing_field("type"))?
+                .get(),
+        )?
+    } else {
+        serde_json::from_str::<Tag>(json)?.kind
+    };
+    match kind.as_str() {
+        "noul" => {
+            let Noul {
+                noul, confidence, ..
+            } = serde_json::from_str(json)?;
+            Ok(Answer::Noul { noul, confidence })
+        }
+        "choice" => {
+            let Choice {
+                choice,
+                probabilities,
+                confidence,
+                ..
+            } = serde_json::from_str(json)?;
+            Ok(Answer::Choice {
+                choice,
+                probabilities,
+                confidence,
+            })
+        }
+        "score" => {
+            let Score {
+                score,
+                probabilities,
+                legend,
+                confidence,
+                ..
+            } = serde_json::from_str(json)?;
+            Ok(Answer::Score {
+                score,
+                probabilities,
+                legend,
+                confidence,
+            })
+        }
+        _ => Err(<serde_json::Error as serde::de::Error>::unknown_variant(
+            &kind,
+            &["noul", "choice", "score"],
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DecisionAssessment {
     pub answers: BTreeMap<String, Answer>,
@@ -569,6 +670,105 @@ mod tests {
         ))
         .unwrap()
     }
+    #[test]
+    fn answer_json_numbers_are_typed_without_buffering() {
+        let cases = [
+            (
+                r#"{"noul":1.25e-1,"confidence":1,"type":"noul"}"#,
+                r#"{"type":"noul","noul":0.125,"confidence":1.0}"#,
+            ),
+            (
+                r#"{"choice":"a","type":"choice","probabilities":{"a":7.5e-1,"b":0.25},"confidence":0.75}"#,
+                r#"{"type":"choice","choice":"a","probabilities":{"a":0.75,"b":0.25},"confidence":0.75}"#,
+            ),
+            (
+                r#"{"score":0.25,"probabilities":{"0":0.75,"1":2.5e-1},"legend":{"0":"a","1":"b"},"confidence":1,"type":"score"}"#,
+                r#"{"type":"score","score":0.25,"probabilities":{"0":0.75,"1":0.25},"legend":{"0":"a","1":"b"},"confidence":1.0}"#,
+            ),
+        ];
+        for (wire, expected) in cases {
+            let expected: Value = serde_json::from_str(expected).unwrap();
+            let from_wire: Answer = serde_json::from_str(wire).unwrap();
+            assert_eq!(serde_json::to_value(from_wire).unwrap(), expected);
+            let input: Value = serde_json::from_str(wire).unwrap();
+            let from_value: Answer = serde_json::from_value(input).unwrap();
+            assert_eq!(serde_json::to_value(from_value).unwrap(), expected);
+        }
+        let raw = r#"{"type":"noul","noul":-0,"confidence":0.12345678901234567}"#;
+        let expected = 0.12345678901234567_f64.to_bits();
+        for answer in [
+            serde_json::from_str(raw).unwrap(),
+            serde_json::from_value(serde_json::from_str(raw).unwrap()).unwrap(),
+        ] {
+            let Answer::Noul { noul, confidence } = answer else {
+                panic!("expected noul");
+            };
+            assert_eq!(noul.to_bits(), (-0.0_f64).to_bits());
+            assert_eq!(confidence.to_bits(), expected);
+        }
+        let assessment: DecisionAssessment = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/decision_response.json"
+        ))
+        .unwrap();
+        assert!(assessment.validate().is_ok());
+        assert_eq!(assessment.verdict(), ShadowVerdict::NoSignal);
+    }
+
+    #[test]
+    fn answer_json_tagged_sequences_and_unknown_fields_preserve_wire_contract() {
+        let cases = [
+            (
+                r#"["noul",0.125,1]"#,
+                r#"{"noul":0.125,"type":"noul","confidence":1,"extra":{"anything":true},"score":null}"#,
+            ),
+            (
+                r#"["choice","a",{"a":0.75,"b":0.25},0.75]"#,
+                r#"{"confidence":0.75,"choice":"a","probabilities":{"a":0.75,"b":0.25},"type":"choice","noul":"ignored"}"#,
+            ),
+            (
+                r#"["score",0.25,{"0":0.75,"1":0.25},{"0":"a","1":"b"},1]"#,
+                r#"{"type":"score","score":0.25,"probabilities":{"0":0.75,"1":0.25},"legend":{"0":"a","1":"b"},"confidence":1,"choice":null}"#,
+            ),
+        ];
+        for (sequence, map) in cases {
+            let a: Answer = serde_json::from_str(sequence).unwrap();
+            let b: Answer = serde_json::from_str(map).unwrap();
+            assert_eq!(
+                serde_json::to_value(a).unwrap(),
+                serde_json::to_value(b).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn answer_json_rejects_malformed_numbers_tags_and_duplicate_fields() {
+        for wire in [
+            r#"{"type":"noul","noul":"0.1","confidence":1}"#,
+            r#"{"type":"noul","noul":null,"confidence":1}"#,
+            r#"{"type":"noul","noul":true,"confidence":1}"#,
+            r#"{"type":"noul","noul":[],"confidence":1}"#,
+            r#"{"type":"noul","noul":{"$serde_json::private::Number":"0.1"},"confidence":1}"#,
+            r#"{"type":"choice","choice":"a","probabilities":{"a":{"$serde_json::private::Number":"1"}},"confidence":1}"#,
+            r#"{"type":"score","score":1e999,"probabilities":{"0":1},"legend":{"0":"a"},"confidence":1}"#,
+            r#"{"type":"noul","noul":0.1}"#,
+            r#"{"type":"noul","type":"noul","noul":0.1,"confidence":1}"#,
+            r#"{"type":"noul","noul":0.1,"noul":0.2,"confidence":1}"#,
+            r#"{"type":"unknown","noul":0.1,"confidence":1}"#,
+            r#"{"type":{"noul":null},"noul":0.1,"confidence":1}"#,
+            r#"{"noul":0.1,"confidence":1}"#,
+            r#"["noul",0.1]"#,
+            r#"[]"#,
+        ] {
+            assert!(serde_json::from_str::<Answer>(wire).is_err(), "{wire}");
+        }
+        let value = json!({
+            "type": "noul",
+            "noul": {"$serde_json::private::Number": "0.1"},
+            "confidence": 1,
+        });
+        assert!(serde_json::from_value::<Answer>(value).is_err());
+    }
+
     #[test]
     fn validates_types_distributions_and_atomic_targets() {
         let base = sample();

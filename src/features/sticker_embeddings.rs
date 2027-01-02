@@ -26,6 +26,9 @@ use crate::{
     },
 };
 
+#[cfg(feature = "turso-ops")]
+pub(crate) mod native;
+
 const MAX_STICKER_BYTES: usize = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_FILE_ID_CHARS: usize = 512;
@@ -183,38 +186,112 @@ enum StickerDownloadFailure {
     Failed,
 }
 
-pub async fn process_next_sticker_embedding(
+// One worker policy/orchestration for PG and the explicitly staged native
+// repository. Startup continues to select only PG. The independent provider
+// closure permits deterministic fixture IO without any Telegram/model calls.
+enum StickerStore<'a> {
+    Postgres(&'a PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(&'a native::NativeStickerStore),
+}
+impl StickerStore<'_> {
+    async fn claim(&self) -> anyhow::Result<Option<StickerEmbeddingJob>> {
+        match self {
+            Self::Postgres(pool) => claim_next_job(pool).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(store) => store.claim().await,
+        }
+    }
+    async fn ready(
+        &self,
+        config: &Config,
+        job: &StickerEmbeddingJob,
+        embedding: &str,
+    ) -> anyhow::Result<CasResult> {
+        match self {
+            Self::Postgres(pool) => mark_ready(pool, config, job, embedding).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(store) => store.ready(config, job, embedding).await,
+        }
+    }
+    async fn failed(&self, job: &StickerEmbeddingJob, error: &str) -> anyhow::Result<CasResult> {
+        match self {
+            Self::Postgres(pool) => mark_failed(pool, job, error).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(store) => store.failed(job, error).await,
+        }
+    }
+    async fn peers(
+        &self,
+        embedding: &str,
+        model: &str,
+        exclude: i64,
+    ) -> anyhow::Result<ClusterPeers> {
+        match self {
+            Self::Postgres(pool) => cluster_peers(pool, embedding, model, exclude).await,
+            #[cfg(feature = "turso-ops")]
+            Self::Native(store) => store.peers(embedding, model, exclude).await,
+        }
+    }
+}
+
+async fn fetch_sticker_embedding(
     bot: &Bot,
-    pool: &PgPool,
     config: &Config,
-) -> anyhow::Result<bool> {
-    let Some(job) = claim_next_job(pool).await? else {
-        return Ok(false);
-    };
-    let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let image_base64 = download_sticker_base64(bot, &job.file_id)
+    file_id: String,
+) -> Result<Vec<f32>, StickerEmbeddingFailureKind> {
+    let image_base64 =
+        download_sticker_base64(bot, &file_id)
             .await
             .map_err(|error| match error {
                 StickerDownloadFailure::TooLarge => StickerEmbeddingFailureKind::StickerTooLarge,
                 StickerDownloadFailure::Failed => StickerEmbeddingFailureKind::DownloadFailed,
             })?;
-        let embedding = embed_profile_image(config, &image_base64)
-            .await
-            .map_err(|_| StickerEmbeddingFailureKind::EmbeddingFailed)?;
+    embed_profile_image(config, &image_base64)
+        .await
+        .map_err(|_| StickerEmbeddingFailureKind::EmbeddingFailed)
+}
+
+pub async fn process_next_sticker_embedding(
+    bot: &Bot,
+    pool: &PgPool,
+    config: &Config,
+) -> anyhow::Result<bool> {
+    process_next_sticker_embedding_with(StickerStore::Postgres(pool), config, |file_id| {
+        fetch_sticker_embedding(bot, config, file_id)
+    })
+    .await
+}
+
+async fn process_next_sticker_embedding_with<F, Fut>(
+    store: StickerStore<'_>,
+    config: &Config,
+    provider: F,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<f32>, StickerEmbeddingFailureKind>>,
+{
+    let Some(job) = store.claim().await? else {
+        return Ok(false);
+    };
+    let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let embedding = provider(job.file_id.clone()).await?;
         pgvector_literal(&embedding).map_err(|_| StickerEmbeddingFailureKind::EmbeddingFailed)
     })
     .await;
     match result {
         Ok(Ok(embedding)) => {
-            let finalized = mark_ready(pool, config, &job, &embedding).await?;
+            let finalized = store.ready(config, &job, &embedding).await?;
             if finalized == CasResult::LeaseLost {
                 tracing::debug!(
                     chat_id = job.chat_id,
                     message_id = job.message_id,
                     "sticker embedding finalization lost lease"
                 );
-            } else if let Ok(peers) =
-                cluster_peers(pool, &embedding, &config.rag_embedding_model, job.user_id).await
+            } else if let Ok(peers) = store
+                .peers(&embedding, &config.rag_embedding_model, job.user_id)
+                .await
                 && peers.distinct_authors > 0
             {
                 tracing::info!(
@@ -227,7 +304,7 @@ pub async fn process_next_sticker_embedding(
             }
         }
         Ok(Err(error)) => {
-            mark_failed(pool, &job, error.as_str()).await?;
+            store.failed(&job, error.as_str()).await?;
             tracing::warn!(
                 chat_id = job.chat_id,
                 message_id = job.message_id,
@@ -236,7 +313,7 @@ pub async fn process_next_sticker_embedding(
             );
         }
         Err(_) => {
-            mark_failed(pool, &job, "request_timeout").await?;
+            store.failed(&job, "request_timeout").await?;
             tracing::warn!(
                 chat_id = job.chat_id,
                 message_id = job.message_id,
@@ -321,19 +398,23 @@ async fn mark_ready(
     CasResult::from_rows_affected(update.rows_affected())
 }
 
+fn sticker_failure_policy(attempts: i32, error_kind: &str) -> (&'static str, i64) {
+    if error_kind == "sticker_too_large" {
+        ("failed", 0)
+    } else {
+        STICKER_EMBEDDING_RETRY
+            .delay_seconds(attempts, None)
+            .map(|delay| ("retry_wait", delay))
+            .unwrap_or(("failed", 0))
+    }
+}
+
 async fn mark_failed(
     pool: &PgPool,
     job: &StickerEmbeddingJob,
     error_kind: &str,
 ) -> anyhow::Result<CasResult> {
-    let (status, delay) = if error_kind == "sticker_too_large" {
-        ("failed", 0)
-    } else {
-        STICKER_EMBEDDING_RETRY
-            .delay_seconds(job.attempts, None)
-            .map(|delay| ("retry_wait", delay))
-            .unwrap_or(("failed", 0))
-    };
+    let (status, delay) = sticker_failure_policy(job.attempts, error_kind);
     let update = sqlx::query(
         r#"
         update sticker_message_embeddings
@@ -380,10 +461,87 @@ async fn download_sticker_base64(
     Ok(BASE64.encode(bytes))
 }
 
-pub fn spawn_worker(
+// The store-specific operation is borrowed by the caller. Both backends
+// can run the exact same policy without cloning the bot/pool per poll.
+async fn run_sticker_poll_worker<F, Fut>(
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    mut process: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    run_poll_worker(
+        WorkerSpec::new(WorkerId::StickerEmbedding, STICKER_EMBEDDING_POLL),
+        shutdown,
+        || {
+            let iteration = process();
+            async move {
+                match iteration.await {
+                    Ok(true) => PollOutcome::Processed,
+                    Ok(false) => PollOutcome::Idle,
+                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
+                }
+            }
+        },
+    )
+    .await;
+}
+
+/// An already constructed worker repository, owned for the worker lifetime.
+/// Native construction still requires the existing layout/identity checks;
+/// selecting a repository here is not startup or observer admission.
+pub(crate) enum StickerWorkerStore {
+    Postgres(PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(native::NativeStickerStore),
+}
+
+impl From<PgPool> for StickerWorkerStore {
+    fn from(pool: PgPool) -> Self {
+        Self::Postgres(pool)
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+impl From<native::NativeStickerStore> for StickerWorkerStore {
+    fn from(store: native::NativeStickerStore) -> Self {
+        Self::Native(store)
+    }
+}
+
+impl StickerWorkerStore {
+    fn borrowed(&self) -> StickerStore<'_> {
+        match self {
+            Self::Postgres(pool) => StickerStore::Postgres(pool),
+            #[cfg(feature = "turso-ops")]
+            Self::Native(store) => StickerStore::Native(store),
+        }
+    }
+}
+
+trait StickerProvider: Send + Sync + 'static {
+    fn embed<'a>(
+        &'a self,
+        config: &'a Config,
+        file_id: String,
+    ) -> impl std::future::Future<Output = Result<Vec<f32>, StickerEmbeddingFailureKind>> + Send + 'a;
+}
+
+impl StickerProvider for Bot {
+    fn embed<'a>(
+        &'a self,
+        config: &'a Config,
+        file_id: String,
+    ) -> impl std::future::Future<Output = Result<Vec<f32>, StickerEmbeddingFailureKind>> + Send + 'a
+    {
+        fetch_sticker_embedding(self, config, file_id)
+    }
+}
+
+fn spawn_worker_with(
     supervisor: &mut WorkerSupervisor,
-    bot: Bot,
-    pool: PgPool,
+    provider: impl StickerProvider,
+    store: StickerWorkerStore,
     config: std::sync::Arc<Config>,
 ) {
     if !config
@@ -395,25 +553,76 @@ pub fn spawn_worker(
         return;
     }
     supervisor.spawn(WorkerId::StickerEmbedding, move |shutdown| async move {
-        run_poll_worker(
-            WorkerSpec::new(WorkerId::StickerEmbedding, STICKER_EMBEDDING_POLL),
-            shutdown,
-            || async {
-                match process_next_sticker_embedding(&bot, &pool, &config).await {
-                    Ok(true) => PollOutcome::Processed,
-                    Ok(false) => PollOutcome::Idle,
-                    Err(_) => PollOutcome::Failed("claim_or_process_failed"),
-                }
-            },
-        )
+        run_sticker_poll_worker(shutdown, || {
+            process_next_sticker_embedding_with(store.borrowed(), &config, |file_id| {
+                provider.embed(&config, file_id)
+            })
+        })
         .await;
     });
+}
+
+pub(crate) fn spawn_selected_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    store: impl Into<StickerWorkerStore>,
+    config: std::sync::Arc<Config>,
+) {
+    spawn_worker_with(supervisor, bot, store.into(), config);
+}
+
+pub fn spawn_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    pool: PgPool,
+    config: std::sync::Arc<Config>,
+) {
+    spawn_selected_worker(supervisor, bot, pool, config);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn sticker_worker_honors_error_idle_and_shutdown() {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (events, mut observed) = tokio::sync::mpsc::channel(8);
+        let start = tokio::time::Instant::now();
+        let mut n = 0;
+        let ((), ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                run_sticker_poll_worker(shutdown, || {
+                    let result = match n {
+                        0 => Err(anyhow::anyhow!("synthetic iteration error")),
+                        1 => Ok(true),
+                        _ => Ok(false),
+                    };
+                    n += 1;
+                    events
+                        .try_send(tokio::time::Instant::now() - start)
+                        .unwrap();
+                    std::future::ready(result)
+                }),
+                async {
+                    assert_eq!(observed.recv().await, Some(Duration::ZERO));
+                    // Error waits ten seconds, processed work is immediately
+                    // followed by another iteration, then idle waits five seconds.
+                    let error_delay = Duration::from_secs(10);
+                    let idle_delay = Duration::from_secs(5);
+                    assert_eq!(observed.recv().await, Some(error_delay));
+                    assert_eq!(observed.recv().await, Some(error_delay));
+                    assert_eq!(observed.recv().await, Some(error_delay + idle_delay));
+                    stop.send(true).unwrap();
+                }
+            )
+        })
+        .await
+        .expect("sticker worker must make progress and stop");
+        assert_eq!(n, 4);
+        assert!(observed.try_recv().is_err());
+    }
 
     fn sticker(overrides: Value) -> Value {
         let mut base = json!({

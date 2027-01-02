@@ -83,6 +83,8 @@ pub struct McpToolResult {
 enum ToolSource {
     Stdio(RunningService<RoleClient, ()>),
     InProcess(Arc<crate::mcp::tools::ChatTools>),
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    Native(crate::mcp::tools::native_ask::NativeAskTools),
 }
 
 /// RMCP client facade for the scoped chat read-model.
@@ -96,6 +98,42 @@ pub struct McpClient {
 }
 
 impl McpClient {
+    #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+    pub(crate) async fn start_native(
+        config: &Config,
+        chat: i64,
+        native: &super::native_stage::NativeAskRequest,
+    ) -> anyhow::Result<Self> {
+        use crate::mcp::tools::native_ask::{NATIVE_ASK_TOOLS, NativeAskTools};
+        let scope = config.mcp_read_scope_for_chat(chat)?;
+        let tools = NativeAskTools::for_request(native);
+        anyhow::ensure!(
+            tools.scope() == &scope && native.stage.catalog.scope() == scope,
+            "native Ask canonical MCP scope mismatch"
+        );
+        native.stage.verify_freshness().await?;
+        // Use the canonical server's advertised types and the existing Ask
+        // capability whitelist/collision checks. Filter unsupported native
+        // routes rather than inventing a tool schema or falling back to PG.
+        let advertised=crate::mcp::server::ChatMcpServer::advertised_tools().into_iter().filter(|tool|NATIVE_ASK_TOOLS.contains(&tool.name.as_ref())).map(|mut tool|{
+            if matches!(tool.name.as_ref(),"chat.search_messages"|"chat.count_messages") {
+                tool.description=Some(format!("{} Native staged retrieval requires an explicit match_mode: literal, whole_word, full_text or any_terms. Hybrid and counts without a text query are unavailable. Native lexical relevance is not PG hybrid relevance.",tool.description.as_deref().unwrap_or("Scoped text retrieval.")).into());
+            }
+            tool
+        }).collect::<Vec<_>>();
+        reject_local_tool_collisions(&advertised)?;
+        let catalog = format_tool_catalog(&advertised)?;
+        ensure_required_ask_tools(&catalog)?;
+        let timeout = Duration::from_secs(config.ask_db_mcp_timeout_sec);
+        Ok(Self {
+            source: ToolSource::Native(tools),
+            tool_names: catalog.tool_names,
+            genai_tools: catalog.genai_tools,
+            wire_to_canonical: catalog.wire_to_canonical,
+            timeout,
+            subtitle_timeout: timeout,
+        })
+    }
     pub async fn start(config: &Config) -> anyhow::Result<Self> {
         Self::start_for_scope(config, config.discussion_chat_id).await
     }
@@ -298,6 +336,8 @@ impl McpClient {
                 }
             }
             ToolSource::InProcess(_) => {}
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            ToolSource::Native(_) => {}
         }
     }
 
@@ -336,6 +376,24 @@ impl McpClient {
                 parse_tool_result(result)
             }
             ToolSource::InProcess(chat_tools) => {
+                let result = timeout(
+                    call_timeout,
+                    chat_tools.call(tool, &Value::Object(arguments)),
+                )
+                .await
+                .map_err(|_| {
+                    AskFailureTag::wrap(
+                        AskFailureKind::Timeout,
+                        anyhow::anyhow!("chat DB MCP tool call timed out"),
+                    )
+                })?;
+                match result {
+                    Ok(value) => finish_value(value),
+                    Err(error) => Err(anyhow::anyhow!("{}", error.message())),
+                }
+            }
+            #[cfg(all(feature = "turso-ops", feature = "search-turso"))]
+            ToolSource::Native(chat_tools) => {
                 let result = timeout(
                     call_timeout,
                     chat_tools.call(tool, &Value::Object(arguments)),

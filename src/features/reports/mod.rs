@@ -1,3 +1,5 @@
+#[cfg(feature = "turso-ops")]
+pub mod embedded;
 mod render;
 mod repo;
 
@@ -192,6 +194,13 @@ pub async fn create_report(
     target: &ReportTarget,
     admin_ids: &[i64],
 ) -> anyhow::Result<ReportCreation> {
+    pool.create(target, admin_ids).await
+}
+async fn pg_create_report(
+    pool: &PgPool,
+    target: &ReportTarget,
+    admin_ids: &[i64],
+) -> anyhow::Result<ReportCreation> {
     let mut tx = pool.begin().await?;
     sqlx::query("select pg_advisory_xact_lock($1::bigint)")
         .bind(target.reporter_user_id)
@@ -285,6 +294,7 @@ pub async fn create_report(
 }
 
 async fn claim_next_delivery(pool: &PgPool) -> anyhow::Result<Option<ReportDelivery>> {
+    recover_one_report_delivery(pool).await?;
     let row = sqlx::query(
         r#"
         with candidate as (
@@ -323,19 +333,102 @@ async fn claim_next_delivery(pool: &PgPool) -> anyhow::Result<Option<ReportDeliv
     }))
 }
 
+/// Same actual report creation, claim, rendering, delivery and aggregate
+/// source path with an explicit repository. Native selection is staged
+/// only; existing PG dispatcher/worker wrappers remain the default.
+trait ReportDeliveryRepository: Sync {
+    fn create(
+        &self,
+        target: &ReportTarget,
+        admin_ids: &[i64],
+    ) -> impl std::future::Future<Output = anyhow::Result<ReportCreation>> + Send;
+    fn claim(
+        &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<ReportDelivery>>> + Send;
+    fn load(
+        &self,
+        report_id: i64,
+    ) -> impl std::future::Future<Output = anyhow::Result<ReportCard>> + Send;
+    fn begin_sending(
+        &self,
+        delivery: &ReportDelivery,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send;
+    fn mark_sent(
+        &self,
+        delivery: &ReportDelivery,
+        message_id: i32,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+    fn mark_failed(
+        &self,
+        delivery: &ReportDelivery,
+        failure: DeliveryFailure,
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
+}
+impl ReportDeliveryRepository for PgPool {
+    async fn create(
+        &self,
+        target: &ReportTarget,
+        admin_ids: &[i64],
+    ) -> anyhow::Result<ReportCreation> {
+        pg_create_report(self, target, admin_ids).await
+    }
+    async fn claim(&self) -> anyhow::Result<Option<ReportDelivery>> {
+        claim_next_delivery(self).await
+    }
+    async fn load(&self, report_id: i64) -> anyhow::Result<ReportCard> {
+        repo::load_report(self, report_id).await
+    }
+    async fn begin_sending(&self, delivery: &ReportDelivery) -> anyhow::Result<bool> {
+        begin_report_sending(self, delivery).await
+    }
+    async fn mark_sent(&self, delivery: &ReportDelivery, message_id: i32) -> anyhow::Result<()> {
+        mark_delivery_sent(self, delivery, message_id).await
+    }
+    async fn mark_failed(
+        &self,
+        delivery: &ReportDelivery,
+        failure: DeliveryFailure,
+    ) -> anyhow::Result<()> {
+        mark_delivery_failed(self, delivery, failure).await
+    }
+}
+
 pub async fn process_next_delivery(bot: &Bot, pool: &PgPool) -> anyhow::Result<bool> {
-    let Some(delivery) = claim_next_delivery(pool).await? else {
+    process_next_delivery_with_repo(bot, pool).await
+}
+async fn process_next_delivery_with_repo(
+    bot: &Bot,
+    repo: &impl ReportDeliveryRepository,
+) -> anyhow::Result<bool> {
+    let Some(delivery) = repo.claim().await? else {
         return Ok(false);
     };
-    let report = repo::load_report(pool, delivery.report_id).await?;
+    let report = repo.load(delivery.report_id).await?;
+    if !repo.begin_sending(&delivery).await? {
+        return Ok(true);
+    }
     let message = send_report_notification(bot, delivery.admin_user_id, &report).await;
     match message {
         Ok(message) => {
-            mark_delivery_sent(pool, &delivery, message.id.0).await?;
+            if message.chat.id.0 != delivery.admin_user_id || message.id.0 < 0 {
+                repo.mark_failed(
+                    &delivery,
+                    DeliveryFailure {
+                        error_kind: "telegram_delivery_unknown",
+                        retryable: false,
+                        delay_seconds: 0,
+                    },
+                )
+                .await?;
+            } else {
+                // ID zero can be a genuine accepted/deferred response, but
+                // it is not an addressable confirmed notification.
+                repo.mark_sent(&delivery, message.id.0).await?;
+            }
         }
         Err(err) => {
             let failure = classify_delivery_error(&err, delivery.attempt_count);
-            mark_delivery_failed(pool, &delivery, failure).await?;
+            repo.mark_failed(&delivery, failure).await?;
             if failure.retryable() {
                 tracing::warn!(
                     %err,
@@ -354,7 +447,6 @@ pub async fn process_next_delivery(bot: &Bot, pool: &PgPool) -> anyhow::Result<b
             }
         }
     }
-    update_report_status(pool, delivery.report_id).await?;
     Ok(true)
 }
 
@@ -427,12 +519,21 @@ impl DeliveryFailure {
 fn classify_delivery_error(error: &teloxide::RequestError, attempt: i32) -> DeliveryFailure {
     if let teloxide::RequestError::RetryAfter(seconds) = error {
         return DeliveryFailure {
-            error_kind: "telegram_retry_after",
-            retryable: true,
+            error_kind: if attempt >= MAX_DELIVERY_ATTEMPTS {
+                "telegram_retry_exhausted"
+            } else {
+                "telegram_retry_after"
+            },
+            retryable: attempt < MAX_DELIVERY_ATTEMPTS,
             delay_seconds: i64::from(seconds.seconds()),
         };
     }
-    if crate::telegram::service_messages::delivery_outcome_is_unknown(error) {
+    if crate::telegram::service_messages::delivery_outcome_is_unknown(error)
+        || matches!(
+            error,
+            teloxide::RequestError::Api(teloxide::errors::ApiError::Unknown(_))
+        )
+    {
         return DeliveryFailure {
             error_kind: "telegram_delivery_unknown",
             retryable: false,
@@ -468,100 +569,94 @@ fn classify_delivery_error(error: &teloxide::RequestError, attempt: i32) -> Deli
     }
 }
 
+async fn begin_report_sending(pool: &PgPool, delivery: &ReportDelivery) -> anyhow::Result<bool> {
+    let changed = sqlx::query("UPDATE telegram_report_deliveries d SET status='sending',lease_expires_at=now()+($4*interval '1 second'),updated_at=now() WHERE d.report_id=$1 AND d.admin_user_id=$2 AND d.attempt_count=$3 AND d.status='processing' AND d.lease_expires_at>now() AND EXISTS(SELECT 1 FROM telegram_reports r WHERE r.id=d.report_id AND r.resolution='pending')")
+        .bind(delivery.report_id).bind(delivery.admin_user_id).bind(delivery.attempt_count).bind(DELIVERY_LEASE_SECONDS).execute(pool).await?;
+    Ok(changed.rows_affected() == 1)
+}
+
+async fn recover_one_report_delivery(pool: &PgPool) -> anyhow::Result<()> {
+    // Recover at most one candidate per polling iteration. Expired sending
+    // is never retryable: external acceptance might already have occurred.
+    let mut tx = pool.begin().await?;
+    let id:Option<i64>=sqlx::query_scalar("WITH candidate AS (SELECT report_id,admin_user_id FROM telegram_report_deliveries WHERE lease_expires_at<=now() AND (status='sending' OR (status='processing' AND attempt_count >= $1)) ORDER BY lease_expires_at,report_id,admin_user_id FOR UPDATE SKIP LOCKED LIMIT 1) UPDATE telegram_report_deliveries d SET status=CASE WHEN d.status='sending' THEN 'delivery_unknown' ELSE 'unreachable' END,error_kind=CASE WHEN d.status='sending' THEN 'telegram_delivery_unknown' ELSE 'telegram_retry_exhausted' END,lease_expires_at=NULL,updated_at=now() FROM candidate c WHERE d.report_id=c.report_id AND d.admin_user_id=c.admin_user_id RETURNING d.report_id")
+        .bind(MAX_DELIVERY_ATTEMPTS).fetch_optional(&mut *tx).await?;
+    if let Some(id) = id {
+        update_report_status(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+fn terminal_failure_status(failure: DeliveryFailure) -> &'static str {
+    if failure.retryable {
+        "failed"
+    } else if failure.error_kind == "telegram_delivery_unknown" {
+        "delivery_unknown"
+    } else {
+        "unreachable"
+    }
+}
+
 async fn mark_delivery_sent(
     pool: &PgPool,
     delivery: &ReportDelivery,
     message_id: i32,
 ) -> anyhow::Result<()> {
-    // attempt_count is the claim generation: a worker whose lease was
-    // reclaimed (attempt incremented) must not overwrite the winner's
-    // sent marker or telegram_message_id.
-    let updated = sqlx::query(
-        r#"
-        update telegram_report_deliveries
-        set status = 'sent', telegram_message_id = $3, lease_expires_at = null,
-            error_kind = null, updated_at = now()
-        where report_id = $1 and admin_user_id = $2 and status = 'processing'
-          and attempt_count = $4
-        "#,
-    )
-    .bind(delivery.report_id)
-    .bind(delivery.admin_user_id)
-    .bind(message_id)
-    .bind(delivery.attempt_count)
-    .execute(pool)
-    .await?;
+    anyhow::ensure!(message_id >= 0, "invalid report receipt ID");
+    let mut tx = pool.begin().await?;
+    let (status, address, error) = if message_id == 0 {
+        (
+            "accepted_unaddressable",
+            None,
+            Some("telegram_report_address_missing"),
+        )
+    } else {
+        ("sent", Some(message_id), None)
+    };
+    let updated=sqlx::query("UPDATE telegram_report_deliveries SET status=$5,telegram_message_id=$3,lease_expires_at=NULL,error_kind=$6,updated_at=now() WHERE report_id=$1 AND admin_user_id=$2 AND status='sending' AND attempt_count=$4")
+       .bind(delivery.report_id).bind(delivery.admin_user_id).bind(address).bind(delivery.attempt_count).bind(status).bind(error).execute(&mut *tx).await?;
     anyhow::ensure!(
         updated.rows_affected() == 1,
         "report delivery lease lost before sent was recorded"
     );
+    update_report_status(&mut tx, delivery.report_id).await?;
+    tx.commit().await?;
     Ok(())
 }
-
 async fn mark_delivery_failed(
     pool: &PgPool,
     delivery: &ReportDelivery,
     failure: DeliveryFailure,
 ) -> anyhow::Result<()> {
-    let status = if failure.retryable {
-        "failed"
+    let mut tx = pool.begin().await?;
+    let updated=sqlx::query("UPDATE telegram_report_deliveries SET status=$3,next_attempt_at=now()+($4*interval '1 second'),lease_expires_at=NULL,error_kind=$5,updated_at=now() WHERE report_id=$1 AND admin_user_id=$2 AND status='sending' AND attempt_count=$6")
+        .bind(delivery.report_id).bind(delivery.admin_user_id).bind(terminal_failure_status(failure)).bind(failure.delay_seconds).bind(failure.error_kind).bind(delivery.attempt_count).execute(&mut *tx).await?;
+    if updated.rows_affected() == 1 {
+        update_report_status(&mut tx, delivery.report_id).await?;
     } else {
-        "unreachable"
-    };
-    let updated = sqlx::query(
-        r#"
-        update telegram_report_deliveries
-        set status = $3, next_attempt_at = now() + ($4 * interval '1 second'),
-            lease_expires_at = null, error_kind = $5, updated_at = now()
-        where report_id = $1 and admin_user_id = $2 and status = 'processing'
-          and attempt_count = $6
-        "#,
-    )
-    .bind(delivery.report_id)
-    .bind(delivery.admin_user_id)
-    .bind(status)
-    .bind(failure.delay_seconds)
-    .bind(failure.error_kind)
-    .bind(delivery.attempt_count)
-    .execute(pool)
-    .await?;
-    if updated.rows_affected() == 0 {
         tracing::warn!(
             report_id = delivery.report_id,
             admin_user_id = delivery.admin_user_id,
-            attempt_count = delivery.attempt_count,
             "report delivery mark-failed lost its lease fence"
         );
     }
+    tx.commit().await?;
     Ok(())
 }
-
-async fn update_report_status(pool: &PgPool, report_id: i64) -> anyhow::Result<()> {
-    sqlx::query(
-        r#"
-        update telegram_reports report
-        set status = case
-            when totals.total = totals.sent then 'sent'
-            when totals.sent > 0 then 'partial'
-            when totals.active > 0 then 'pending'
-            else 'failed'
-        end,
-        updated_at = now()
-        from (
-            select report_id,
-                   count(*) as total,
-                   count(*) filter (where status = 'sent') as sent,
-                   count(*) filter (where status in ('pending', 'processing', 'failed')) as active
-            from telegram_report_deliveries
-            where report_id = $1
-            group by report_id
-        ) totals
-        where report.id = totals.report_id
-        "#,
-    )
-    .bind(report_id)
-    .execute(pool)
-    .await?;
+async fn update_report_status(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    report_id: i64,
+) -> anyhow::Result<()> {
+    // Acquire the report lock before reading sibling delivery states in a
+    // separate statement, preventing concurrent recipient completions from
+    // overwriting each other's aggregate under READ COMMITTED.
+    sqlx::query("SELECT id FROM telegram_reports WHERE id=$1 FOR UPDATE")
+        .bind(report_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE telegram_reports report SET status=CASE WHEN totals.total=totals.sent THEN 'sent' WHEN totals.sent>0 THEN 'partial' WHEN totals.active>0 THEN 'pending' ELSE 'failed' END,updated_at=now() FROM (SELECT report_id,count(*) AS total,count(*) FILTER(WHERE status='sent') AS sent,count(*) FILTER(WHERE status IN('pending','processing','sending','failed')) AS active FROM telegram_report_deliveries WHERE report_id=$1 GROUP BY report_id) totals WHERE report.id=totals.report_id")
+        .bind(report_id).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -755,12 +850,22 @@ pub fn spawn_delivery_worker(
     bot: teloxide::prelude::Bot,
     pool: sqlx::PgPool,
 ) {
+    spawn_delivery_worker_with_repo(supervisor, bot, std::sync::Arc::new(pool));
+}
+
+/// The ordinary PG worker and explicit native staged worker use the exact
+/// same lifecycle, shutdown/drain, health identity and polling policy.
+fn spawn_delivery_worker_with_repo<R: ReportDeliveryRepository + Send + 'static>(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    repo: std::sync::Arc<R>,
+) {
     supervisor.spawn(WorkerId::ReportDelivery, move |shutdown| async move {
         run_poll_worker(
             WorkerSpec::new(WorkerId::ReportDelivery, EXTERNAL_ANALYSIS_POLL),
             shutdown,
             || async {
-                match process_next_delivery(&bot, &pool).await {
+                match process_next_delivery_with_repo(&bot, repo.as_ref()).await {
                     Ok(true) => PollOutcome::Processed,
                     Ok(false) => PollOutcome::Idle,
                     Err(_) => PollOutcome::Failed("delivery_operation_failed"),

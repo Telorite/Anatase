@@ -285,11 +285,26 @@ pub fn bottom_messages(data: &TopMessagesReportData, strings: &StatsStrings) -> 
 }
 
 pub fn top_word(data: &TopWordReportData, strings: &StatsStrings) -> String {
-    let heading = format!(
-        "<h1>{} «{}»</h1>",
-        strings.top_word_usage,
-        escape_html(&data.word)
-    );
+    let heading = match data.kind {
+        crate::features::stats::types::TopWordKind::Phrase => format!(
+            "<h1>{} «{}»</h1>",
+            strings.top_word_usage,
+            escape_html(&data.word)
+        ),
+        crate::features::stats::types::TopWordKind::Mask => format!(
+            "<h1>{} «{}»</h1>",
+            strings.top_word_mask,
+            escape_html(&data.word)
+        ),
+        crate::features::stats::types::TopWordKind::Regex => format!(
+            "<h1>{} «{}»</h1>",
+            strings.top_word_template,
+            escape_html(&data.word)
+        ),
+        crate::features::stats::types::TopWordKind::AllWords => {
+            format!("<h1>{}</h1>", strings.top_word_all_words)
+        }
+    };
     if data.users.is_empty() {
         return format!("{heading}<p>{}</p>", strings.no_data);
     }
@@ -500,7 +515,7 @@ pub fn user_stats(
         .unwrap_or_default();
     format!(
         "<h1>{}</h1><details open><summary>{}</summary>{}</details>{}<details open><summary>{}</summary>{}</details><details><summary>{}</summary>{}</details>",
-        escape_html(&data.user.display_name),
+        Html::user_label(&data.user.display_name).into_string(),
         strings.details_main,
         table_no_header(&profile_rows),
         bio,
@@ -546,6 +561,7 @@ pub fn user_stats(
                 )
             ],
         ]),
+        strings.details_extra,
         table_no_header(&[
             vec![
                 strings.first_message.into(),
@@ -571,7 +587,6 @@ pub fn user_stats(
             ],
             vec![strings.frequent_words.into(), top_words],
         ]),
-        strings.details_extra,
     )
 }
 
@@ -616,7 +631,7 @@ fn user_link(username: &Option<String>, user_id: i64, display_name: &str) -> Str
     let url = username
         .map(|username| format!("https://t.me/{username}"))
         .unwrap_or_else(|| format!("tg://user?id={user_id}"));
-    Html::link(display_name, url).into_string()
+    Html::user_link(display_name, url).into_string()
 }
 
 #[cfg(test)]
@@ -684,6 +699,7 @@ mod tests {
     fn rich_top_word_uses_unranked_lines_and_only_shows_distinct_counts() {
         let mut data = TopWordReportData {
             word: "<слово>".to_string(),
+            kind: crate::features::stats::types::TopWordKind::Phrase,
             users: vec![TopWordUser {
                 user: UserPresentation {
                     user_id: 7,
@@ -720,13 +736,72 @@ mod tests {
         let plain = crate::telegram::service_messages::html_to_plain_text(&report);
         assert_eq!(
             plain,
-            "Кто писал «<слово>»\nА & Б · 5 раз в 2 сообщениях\nДругой · 1 сообщение"
+            "Кто писал «<слово>»\n\u{2068}А & Б\u{2069} · 5 раз в 2 сообщениях\n\u{2068}Другой\u{2069} · 1 сообщение"
+        );
+
+        // A normally mixed-script display name must remain a separate
+        // directional field in both Telegram HTML and rich report text.
+        data.users[0].user.display_name = "שלום Alex".to_string();
+        let mixed =
+            crate::telegram::service_messages::html_to_plain_text(&top_word(&data, &strings));
+        assert_eq!(
+            mixed.lines().nth(1),
+            Some("\u{2068}שלום Alex\u{2069} · 5 раз в 2 сообщениях")
         );
 
         data.users.clear();
         let empty = top_word(&data, &strings);
         assert!(empty.contains(strings.no_data));
         assert!(!empty.contains(" · "));
+    }
+
+    #[test]
+    fn rich_top_word_template_and_all_words_headings_escape_the_query() {
+        use crate::features::stats::types::TopWordKind;
+        let mut data = TopWordReportData {
+            word: "<кот>*".to_string(),
+            kind: TopWordKind::Mask,
+            users: vec![TopWordUser {
+                user: UserPresentation {
+                    user_id: 7,
+                    display_name: "А & Б".to_string(),
+                    is_bot: false,
+                    status: None,
+                    is_admin: false,
+                    is_present: None,
+                },
+                username: None,
+                occurrences: 3,
+                messages: 2,
+            }],
+        };
+        let strings = StatsStrings::russian();
+        let report = top_word(&data, &strings);
+        assert!(
+            report.contains("<h1>Кто писал по маске «&lt;кот&gt;*»</h1>"),
+            "{report}"
+        );
+        // Rich and HTML carry the same counts for the same rows.
+        assert!(report.contains(" · 3 раза в 2 сообщениях"));
+        assert!(!report.contains("<кот>"));
+
+        data.kind = TopWordKind::Regex;
+        let report = top_word(&data, &strings);
+        assert!(report.contains("<h1>Кто писал по шаблону «&lt;кот&gt;*»</h1>"));
+
+        data.kind = TopWordKind::AllWords;
+        data.word = "*".to_string();
+        let report = top_word(&data, &strings);
+        assert!(
+            report.starts_with("<h1>Кто написал больше слов</h1>"),
+            "{report}"
+        );
+        assert!(!report.contains("«*»"));
+
+        data.kind = TopWordKind::Mask;
+        data.word = "<кот>*".to_string();
+        let report = top_word(&data, &StatsStrings::english());
+        assert!(report.contains("<h1>Who wrote by mask «&lt;кот&gt;*»</h1>"));
     }
 
     #[test]
@@ -776,6 +851,12 @@ mod tests {
 
         assert!(report.contains("Артём"));
         assert!(!report.contains("<img"));
+        assert!(report.contains(&format!(
+            "<details><summary>{}</summary><table bordered striped>",
+            StatsStrings::russian().details_extra
+        )));
+        assert!(!report.contains("<summary><table"));
+
         data.observed_at = chrono::DateTime::from_timestamp(1795523640, 0);
         data.first_seen_at = chrono::DateTime::from_timestamp(1795523601, 0);
         data.last_seen_at = chrono::DateTime::from_timestamp(1795523650, 0);

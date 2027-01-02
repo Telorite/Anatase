@@ -1,0 +1,418 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "native_scope": "authored storage-only reference; vectors stored as source TEXT, no runtime parity",
+  "tables": {
+    "llm_generations": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('llm_generations_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "image_used",
+          "postgres": "false",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "attempts",
+          "postgres": "'[]'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'[]'"
+        },
+        {
+          "column": "used_chat_message_ids",
+          "postgres": "'{}'::integer[]",
+          "disposition": "native_constant_default",
+          "native_default": "'[]'"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "llm_generations_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "llm_generations_post_comment_job_id_fkey",
+          "postgres": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "llm_generations_pkey",
+          "postgres": "CREATE UNIQUE INDEX llm_generations_pkey ON public.llm_generations USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "llm_generations_post_comment_job_id_unique",
+          "postgres": "CREATE UNIQUE INDEX llm_generations_post_comment_job_id_unique ON public.llm_generations USING btree (post_comment_job_id) WHERE (post_comment_job_id IS NOT NULL)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE UNIQUE INDEX llm_generations_post_comment_job_id_unique ON llm_generations(post_comment_job_id) WHERE post_comment_job_id IS NOT NULL"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(image_used IN (0,1))",
+        "CHECK(json_valid(attempts))",
+        "CHECK(used_search_result_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(json_valid(used_chat_message_ids) AND json_type(used_chat_message_ids)='array')"
+      ]
+    },
+    "post_comment_job_operator_audit": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('post_comment_job_operator_audit_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "post_comment_job_operator_audit_action_check",
+          "postgres": "CHECK ((action = ANY (ARRAY['mark_delivered'::text, 'mark_failed'::text, 'retry'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(action IN ('mark_delivered','mark_failed','retry'))"
+        },
+        {
+          "name": "post_comment_job_operator_audit_actor_check",
+          "postgres": "CHECK (((char_length(actor) >= 1) AND (char_length(actor) <= 128)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(length(actor) >= 1 AND length(actor) <= 128)"
+        },
+        {
+          "name": "post_comment_job_operator_audit_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "post_comment_job_operator_audit_post_comment_job_id_fkey",
+          "postgres": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE RESTRICT",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "post_comment_job_operator_audit_reason_check",
+          "postgres": "CHECK (((char_length(reason) >= 1) AND (char_length(reason) <= 1000)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(length(reason) >= 1 AND length(reason) <= 1000)"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "post_comment_job_operator_audit_job_created_idx",
+          "postgres": "CREATE INDEX post_comment_job_operator_audit_job_created_idx ON public.post_comment_job_operator_audit USING btree (post_comment_job_id, created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_comment_job_operator_audit_job_created_idx ON post_comment_job_operator_audit(post_comment_job_id,created_at DESC)"
+        },
+        {
+          "name": "post_comment_job_operator_audit_pkey",
+          "postgres": "CREATE UNIQUE INDEX post_comment_job_operator_audit_pkey ON public.post_comment_job_operator_audit USING btree (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "post_comment_jobs": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('post_comment_jobs_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "operator_retry_only",
+          "postgres": "false",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "lease_reclaim_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "post_comment_jobs_attempts_nonnegative",
+          "postgres": "CHECK ((attempts >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(attempts >= 0)"
+        },
+        {
+          "name": "post_comment_jobs_discussion_chat_id_discussion_message_id_key",
+          "postgres": "UNIQUE (discussion_chat_id, discussion_message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "post_comment_jobs_lease_reclaim_count_nonnegative",
+          "postgres": "CHECK ((lease_reclaim_count >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(lease_reclaim_count >= 0)"
+        },
+        {
+          "name": "post_comment_jobs_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "post_comment_jobs_sent_requires_sent_at",
+          "postgres": "CHECK (((status <> 'sent'::text) OR (sent_at IS NOT NULL)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status <> 'sent' OR sent_at IS NOT NULL)"
+        },
+        {
+          "name": "post_comment_jobs_source_channel_id_source_message_id_key",
+          "postgres": "UNIQUE (source_channel_id, source_message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "post_comment_jobs_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'retry_wait'::text, 'processing'::text, 'sending'::text, 'sent'::text, 'failed'::text, 'delivery_unknown'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','retry_wait','processing','sending','sent','failed','delivery_unknown'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "post_comment_jobs_delivery_unknown_idx",
+          "postgres": "CREATE INDEX post_comment_jobs_delivery_unknown_idx ON public.post_comment_jobs USING btree (updated_at, id) WHERE (status = 'delivery_unknown'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_comment_jobs_delivery_unknown_idx ON post_comment_jobs(updated_at,id) WHERE status='delivery_unknown'"
+        },
+        {
+          "name": "post_comment_jobs_discussion_chat_id_discussion_message_id_key",
+          "postgres": "CREATE UNIQUE INDEX post_comment_jobs_discussion_chat_id_discussion_message_id_key ON public.post_comment_jobs USING btree (discussion_chat_id, discussion_message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "post_comment_jobs_operator_retry_processing_idx",
+          "postgres": "CREATE INDEX post_comment_jobs_operator_retry_processing_idx ON public.post_comment_jobs USING btree (lease_expires_at) WHERE ((status = 'processing'::text) AND operator_retry_only)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_comment_jobs_operator_retry_processing_idx ON post_comment_jobs(lease_expires_at) WHERE status='processing' AND operator_retry_only=1"
+        },
+        {
+          "name": "post_comment_jobs_pkey",
+          "postgres": "CREATE UNIQUE INDEX post_comment_jobs_pkey ON public.post_comment_jobs USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "post_comment_jobs_processing_lease_idx",
+          "postgres": "CREATE INDEX post_comment_jobs_processing_lease_idx ON public.post_comment_jobs USING btree (lease_expires_at) WHERE (status = 'processing'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_comment_jobs_processing_lease_idx ON post_comment_jobs(lease_expires_at) WHERE status='processing'"
+        },
+        {
+          "name": "post_comment_jobs_ready_idx",
+          "postgres": "CREATE INDEX post_comment_jobs_ready_idx ON public.post_comment_jobs USING btree (next_attempt_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_comment_jobs_ready_idx ON post_comment_jobs(next_attempt_at,id) WHERE status IN ('pending','retry_wait')"
+        },
+        {
+          "name": "post_comment_jobs_sending_lease_idx",
+          "postgres": "CREATE INDEX post_comment_jobs_sending_lease_idx ON public.post_comment_jobs USING btree (lease_expires_at) WHERE (status = 'sending'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_comment_jobs_sending_lease_idx ON post_comment_jobs(lease_expires_at) WHERE status='sending'"
+        },
+        {
+          "name": "post_comment_jobs_sent_at_idx",
+          "postgres": "CREATE INDEX post_comment_jobs_sent_at_idx ON public.post_comment_jobs USING btree (discussion_chat_id, sent_at) WHERE (status = 'sent'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_comment_jobs_sent_at_idx ON post_comment_jobs(discussion_chat_id,sent_at) WHERE status='sent'"
+        },
+        {
+          "name": "post_comment_jobs_source_channel_id_source_message_id_key",
+          "postgres": "CREATE UNIQUE INDEX post_comment_jobs_source_channel_id_source_message_id_key ON public.post_comment_jobs USING btree (source_channel_id, source_message_id)",
+          "disposition": "native_unique"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(discussion_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(source_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(bot_comment_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(attempts <= 2147483647)",
+        "CHECK(operator_retry_only IN (0,1))",
+        "CHECK(lease_reclaim_count <= 2147483647)"
+      ]
+    },
+    "post_history_entries": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('post_history_entries_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "entities",
+          "postgres": "'{}'::text[]",
+          "disposition": "native_constant_default",
+          "native_default": "'[]'"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "lease_reclaim_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "post_history_entries_check1",
+          "postgres": "CHECK (((status <> 'ignored'::text) OR (summary IS NULL)))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status <> 'ignored' OR summary IS NULL)"
+        },
+        {
+          "name": "post_history_entries_lease_reclaim_count_nonnegative",
+          "postgres": "CHECK ((lease_reclaim_count >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(lease_reclaim_count >= 0)"
+        },
+        {
+          "name": "post_history_entries_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "post_history_entries_post_comment_job_id_fkey",
+          "postgres": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "post_history_entries_post_comment_job_id_key",
+          "postgres": "UNIQUE (post_comment_job_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "post_history_entries_ready_embedding_check",
+          "postgres": "CHECK (((status = 'ready'::text) = ((summary IS NOT NULL) AND ((embedding IS NOT NULL) OR (embedding_gemma2 IS NOT NULL)))))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK((status='ready')=(summary IS NOT NULL AND (embedding IS NOT NULL OR embedding_gemma2 IS NOT NULL)))"
+        },
+        {
+          "name": "post_history_entries_source_channel_id_source_message_id_key",
+          "postgres": "UNIQUE (source_channel_id, source_message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "post_history_entries_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'ignored'::text, 'retry'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','ready','ignored','retry','failed'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "post_history_entries_claim_idx",
+          "postgres": "CREATE INDEX post_history_entries_claim_idx ON public.post_history_entries USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_history_entries_claim_idx ON post_history_entries(next_attempt_at,created_at) WHERE status IN ('pending','retry')"
+        },
+        {
+          "name": "post_history_entries_gemma2_ready_hnsw_idx",
+          "postgres": "CREATE INDEX post_history_entries_gemma2_ready_hnsw_idx ON public.post_history_entries USING hnsw (embedding_gemma2 vector_cosine_ops) WHERE ((status = 'ready'::text) AND (embedding_gemma2 IS NOT NULL))",
+          "disposition": "unported_query_performance_index"
+        },
+        {
+          "name": "post_history_entries_pkey",
+          "postgres": "CREATE UNIQUE INDEX post_history_entries_pkey ON public.post_history_entries USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "post_history_entries_post_comment_job_id_key",
+          "postgres": "CREATE UNIQUE INDEX post_history_entries_post_comment_job_id_key ON public.post_history_entries USING btree (post_comment_job_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "post_history_entries_processing_lease_idx",
+          "postgres": "CREATE INDEX post_history_entries_processing_lease_idx ON public.post_history_entries USING btree (lease_expires_at, id) WHERE (status = 'processing'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_history_entries_processing_lease_idx ON post_history_entries(lease_expires_at,id) WHERE status='processing'"
+        },
+        {
+          "name": "post_history_entries_ready_idx",
+          "postgres": "CREATE INDEX post_history_entries_ready_idx ON public.post_history_entries USING btree (created_at DESC) WHERE (status = 'ready'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX post_history_entries_ready_idx ON post_history_entries(created_at DESC) WHERE status='ready'"
+        },
+        {
+          "name": "post_history_entries_source_channel_id_source_message_id_key",
+          "postgres": "CREATE UNIQUE INDEX post_history_entries_source_channel_id_source_message_id_key ON public.post_history_entries USING btree (source_channel_id, source_message_id)",
+          "disposition": "native_unique"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(source_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(used_search_result IS NULL OR json_valid(used_search_result))",
+        "CHECK(json_valid(entities) AND json_type(entities)='array')",
+        "CHECK(attempts BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(lease_reclaim_count <= 2147483647)"
+      ]
+    }
+  }
+}

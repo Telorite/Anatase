@@ -1,0 +1,452 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "native_scope": "authored storage-only; no review threshold transition trigger, notification or delivery worker",
+  "tables": {
+    "admin_events": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('admin_events_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "payload",
+          "postgres": "'{}'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'{}'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "admin_events_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "admin_events_pkey",
+          "postgres": "CREATE UNIQUE INDEX admin_events_pkey ON public.admin_events USING btree (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(json_valid(payload))"
+      ]
+    },
+    "first_message_spam_analysis_jobs": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('first_message_spam_analysis_jobs_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "first_message_spam_analysis_jobs_chat_id_telegram_user_id_key",
+          "postgres": "UNIQUE (chat_id, telegram_user_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "first_message_spam_analysis_jobs_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "first_message_spam_analysis_jobs_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'retry_wait'::text, 'succeeded'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','retry_wait','succeeded','failed'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "first_message_spam_analysis_jobs_chat_id_telegram_user_id_key",
+          "postgres": "CREATE UNIQUE INDEX first_message_spam_analysis_jobs_chat_id_telegram_user_id_key ON public.first_message_spam_analysis_jobs USING btree (chat_id, telegram_user_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "first_message_spam_analysis_jobs_pkey",
+          "postgres": "CREATE UNIQUE INDEX first_message_spam_analysis_jobs_pkey ON public.first_message_spam_analysis_jobs USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "first_message_spam_analysis_jobs_ready_idx",
+          "postgres": "CREATE INDEX first_message_spam_analysis_jobs_ready_idx ON public.first_message_spam_analysis_jobs USING btree (next_attempt_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX first_message_spam_analysis_jobs_ready_idx ON first_message_spam_analysis_jobs(next_attempt_at,id) WHERE status IN ('pending','retry_wait')"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(attempts BETWEEN -2147483648 AND 2147483647)"
+      ]
+    },
+    "shared_spam_reputation": {
+      "defaults": [
+        {
+          "column": "synced_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "shared_spam_reputation_pkey",
+          "postgres": "PRIMARY KEY (telegram_user_id, source_instance_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "shared_spam_reputation_pkey",
+          "postgres": "CREATE UNIQUE INDEX shared_spam_reputation_pkey ON public.shared_spam_reputation USING btree (telegram_user_id, source_instance_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "shared_spam_reputation_source_idx",
+          "postgres": "CREATE INDEX shared_spam_reputation_source_idx ON public.shared_spam_reputation USING btree (source_instance_id, telegram_user_id)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX shared_spam_reputation_source_idx ON shared_spam_reputation(source_instance_id,telegram_user_id)"
+        }
+      ],
+      "target_only_checks": []
+    },
+    "spam_review_requests": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('spam_review_requests_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "risk_signals",
+          "postgres": "'[]'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'[]'"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "notified_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "notification_status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "notification_attempts",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "notification_next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "notification_consecutive_failures",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "notification_lease_reclaim_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "review_threshold",
+          "postgres": "70",
+          "disposition": "native_constant_default",
+          "native_default": "70"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "spam_review_requests_chat_id_telegram_user_id_key",
+          "postgres": "UNIQUE (chat_id, telegram_user_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "spam_review_requests_notification_lease_reclaim_count_nonnegati",
+          "postgres": "CHECK ((notification_lease_reclaim_count >= 0))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(notification_lease_reclaim_count >= 0)"
+        },
+        {
+          "name": "spam_review_requests_notification_status_check",
+          "postgres": "CHECK ((notification_status = ANY (ARRAY['pending'::text, 'processing'::text, 'retry_wait'::text, 'sent'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(notification_status IN ('pending','processing','retry_wait','sent','failed'))"
+        },
+        {
+          "name": "spam_review_requests_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "spam_review_requests_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'confirmed_spam'::text, 'confirmed_not_spam'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','confirmed_spam','confirmed_not_spam'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "spam_review_requests_chat_id_telegram_user_id_key",
+          "postgres": "CREATE UNIQUE INDEX spam_review_requests_chat_id_telegram_user_id_key ON public.spam_review_requests USING btree (chat_id, telegram_user_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "spam_review_requests_notification_ready_idx",
+          "postgres": "CREATE INDEX spam_review_requests_notification_ready_idx ON public.spam_review_requests USING btree (notification_next_attempt_at, id) WHERE ((status = 'pending'::text) AND (risk_score >= review_threshold) AND (notification_status = ANY (ARRAY['pending'::text, 'retry_wait'::text])))",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX spam_review_requests_notification_ready_idx ON spam_review_requests(notification_next_attempt_at,id) WHERE status='pending' AND risk_score>=review_threshold AND notification_status IN ('pending','retry_wait')"
+        },
+        {
+          "name": "spam_review_requests_pending_idx",
+          "postgres": "CREATE INDEX spam_review_requests_pending_idx ON public.spam_review_requests USING btree (notified_at DESC) WHERE (status = 'pending'::text)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX spam_review_requests_pending_idx ON spam_review_requests(notified_at DESC) WHERE status='pending'"
+        },
+        {
+          "name": "spam_review_requests_pkey",
+          "postgres": "CREATE UNIQUE INDEX spam_review_requests_pkey ON public.spam_review_requests USING btree (id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(risk_score BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(notification_attempts BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(notification_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(notified_risk_score BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(notification_consecutive_failures BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(notification_delivery_risk_score BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(review_threshold BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(notification_delivery_review_threshold BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(json_valid(risk_signals))",
+        "CHECK(notified_risk_signals IS NULL OR json_valid(notified_risk_signals))",
+        "CHECK(notification_delivery_risk_signals IS NULL OR json_valid(notification_delivery_risk_signals))",
+        "CHECK(notification_lease_reclaim_count <= 2147483647)"
+      ]
+    },
+    "telegram_report_deliveries": {
+      "defaults": [
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "attempt_count",
+          "postgres": "0",
+          "disposition": "native_constant_default",
+          "native_default": "0"
+        },
+        {
+          "column": "next_attempt_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_report_deliveries_pkey",
+          "postgres": "PRIMARY KEY (report_id, admin_user_id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_report_deliveries_report_id_fkey",
+          "postgres": "FOREIGN KEY (report_id) REFERENCES telegram_reports(id) ON DELETE CASCADE",
+          "disposition": "native_immediate_fk_direct_final_only"
+        },
+        {
+          "name": "telegram_report_deliveries_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'sent'::text, 'unreachable'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','processing','sent','unreachable','failed'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_report_deliveries_claim_idx",
+          "postgres": "CREATE INDEX telegram_report_deliveries_claim_idx ON public.telegram_report_deliveries USING btree (status, next_attempt_at, report_id)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_report_deliveries_claim_idx ON telegram_report_deliveries(status,next_attempt_at,report_id)"
+        },
+        {
+          "name": "telegram_report_deliveries_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_report_deliveries_pkey ON public.telegram_report_deliveries USING btree (report_id, admin_user_id)",
+          "disposition": "native_primary_key"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(attempt_count BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(telegram_message_id BETWEEN -2147483648 AND 2147483647)"
+      ]
+    },
+    "telegram_reports": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('telegram_reports_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "reason",
+          "postgres": "''::text",
+          "disposition": "native_constant_default",
+          "native_default": "''"
+        },
+        {
+          "column": "target_media",
+          "postgres": "'text'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'text'"
+        },
+        {
+          "column": "reporter_snapshot",
+          "postgres": "'{}'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'{}'"
+        },
+        {
+          "column": "target_snapshot",
+          "postgres": "'{}'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'{}'"
+        },
+        {
+          "column": "status",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "resolution",
+          "postgres": "'pending'::text",
+          "disposition": "native_constant_default",
+          "native_default": "'pending'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        },
+        {
+          "column": "updated_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "telegram_reports_chat_id_message_id_key",
+          "postgres": "UNIQUE (chat_id, message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "telegram_reports_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_reports_resolution_check",
+          "postgres": "CHECK ((resolution = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(resolution IN ('pending','accepted','rejected'))"
+        },
+        {
+          "name": "telegram_reports_status_check",
+          "postgres": "CHECK ((status = ANY (ARRAY['pending'::text, 'sent'::text, 'partial'::text, 'failed'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(status IN ('pending','sent','partial','failed'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "telegram_reports_chat_id_message_id_key",
+          "postgres": "CREATE UNIQUE INDEX telegram_reports_chat_id_message_id_key ON public.telegram_reports USING btree (chat_id, message_id)",
+          "disposition": "native_unique"
+        },
+        {
+          "name": "telegram_reports_pkey",
+          "postgres": "CREATE UNIQUE INDEX telegram_reports_pkey ON public.telegram_reports USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "telegram_reports_reporter_created_idx",
+          "postgres": "CREATE INDEX telegram_reports_reporter_created_idx ON public.telegram_reports USING btree (reporter_user_id, created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_reports_reporter_created_idx ON telegram_reports(reporter_user_id,created_at DESC)"
+        },
+        {
+          "name": "telegram_reports_status_idx",
+          "postgres": "CREATE INDEX telegram_reports_status_idx ON public.telegram_reports USING btree (status, created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX telegram_reports_status_idx ON telegram_reports(status,created_at DESC)"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(target_reply_to_message_id BETWEEN -2147483648 AND 2147483647)",
+        "CHECK(json_valid(reporter_snapshot))",
+        "CHECK(json_valid(target_snapshot))"
+      ]
+    }
+  }
+}

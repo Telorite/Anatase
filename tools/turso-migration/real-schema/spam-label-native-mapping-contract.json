@@ -1,0 +1,67 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "native_scope": "exact staged Decision source-table DDL draft; no generation/action authority",
+  "tables": {
+    "spam_label_events": {
+      "defaults": [
+        {
+          "column": "id",
+          "postgres": "nextval('spam_label_events_id_seq'::regclass)",
+          "disposition": "native_autoincrement_floor"
+        },
+        {
+          "column": "evidence",
+          "postgres": "'[]'::jsonb",
+          "disposition": "native_constant_default",
+          "native_default": "'[]'"
+        },
+        {
+          "column": "created_at",
+          "postgres": "now()",
+          "disposition": "explicit_value_required_no_native_default"
+        }
+      ],
+      "constraints": [
+        {
+          "name": "spam_label_events_label_check",
+          "postgres": "CHECK ((label = ANY (ARRAY['spam'::text, 'not_spam'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(label IN ('spam','not_spam'))"
+        },
+        {
+          "name": "spam_label_events_pkey",
+          "postgres": "PRIMARY KEY (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "spam_label_events_source_check",
+          "postgres": "CHECK ((source = ANY (ARRAY['owner_review'::text, 'owner_manual'::text, 'legacy_backfill'::text, 'system'::text])))",
+          "disposition": "authored_native_check",
+          "native_check": "CHECK(source IN ('owner_review','owner_manual','legacy_backfill','system'))"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "spam_label_events_label_idx",
+          "postgres": "CREATE INDEX spam_label_events_label_idx ON public.spam_label_events USING btree (chat_id, label, subtype, created_at DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX spam_label_events_label_idx ON spam_label_events(chat_id,label,subtype,created_at DESC)"
+        },
+        {
+          "name": "spam_label_events_pkey",
+          "postgres": "CREATE UNIQUE INDEX spam_label_events_pkey ON public.spam_label_events USING btree (id)",
+          "disposition": "native_primary_key"
+        },
+        {
+          "name": "spam_label_events_subject_idx",
+          "postgres": "CREATE INDEX spam_label_events_subject_idx ON public.spam_label_events USING btree (chat_id, telegram_user_id, created_at DESC, id DESC)",
+          "disposition": "authored_native_index",
+          "native_index": "CREATE INDEX spam_label_events_subject_idx ON spam_label_events(chat_id,telegram_user_id,created_at DESC,id DESC)"
+        }
+      ],
+      "target_only_checks": [
+        "CHECK(json_valid(evidence))"
+      ]
+    }
+  }
+}

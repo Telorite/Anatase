@@ -7,10 +7,11 @@ pub use crate::db::username_aliases::{
 use crate::db::username_aliases::{normalize_username, resolve_current_username_aliases};
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     time::Duration,
 };
 
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use teloxide::{
@@ -79,140 +80,244 @@ pub fn configured_affiliated_channels(config: &Config, chat_id: i64) -> HashSet<
 const LINKED_CHAT_CACHE_MAX_AGE_SECONDS: i64 = 14 * 24 * 60 * 60;
 const LINKED_CHAT_REFRESH_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
-/// Refresh only operator-configured source channels. The public username/link
-/// in a message is never sent to Telegram for resolution.
-pub async fn refresh_configured_linked_chats(
-    bot: &Bot,
-    pool: &PgPool,
-    config: &Config,
-) -> anyhow::Result<()> {
-    let source_ids = config
+/// Only configured source channel IDs and independently observed known bots
+/// enter this worker. No URL/username lookup or implicit DB fallback.
+pub(crate) fn configured_refresh_sources(config: &Config) -> BTreeSet<i64> {
+    config
         .community
         .first_comment
         .routes
         .iter()
         .map(|route| route.source_channel_id)
-        .collect::<HashSet<_>>();
-    for source_id in source_ids {
+        .collect()
+}
+
+/// The selected repository is established before registering the worker.
+/// Native scope/layout selection does not confer runtime admission.
+#[derive(Clone, Copy)]
+enum LinkedRefreshStore<'a> {
+    Postgres(&'a PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(&'a crate::db::telegram::linked_refresh_native::LinkedRefreshRepository),
+}
+
+#[derive(Clone, Copy)]
+enum LinkObservation {
+    Verified(Option<i64>),
+    Unavailable,
+}
+
+impl LinkedRefreshStore<'_> {
+    fn require_scope(self, sources: &BTreeSet<i64>) -> anyhow::Result<()> {
+        #[cfg(not(feature = "turso-ops"))]
+        let _ = sources;
+        match self {
+            Self::Postgres(_) => Ok(()),
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => {
+                anyhow::ensure!(
+                    repo.configured_sources() == sources,
+                    "linked refresh scope mismatch"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn record_link(
+        self,
+        source: i64,
+        observation: LinkObservation,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        #[cfg(not(feature = "turso-ops"))]
+        let _ = now;
+        match self {
+            Self::Postgres(pool) => {
+                if let LinkObservation::Verified(linked) = observation {
+                    sqlx::query(
+                        r#"insert into public.telegram_linked_chat_cache
+                               (source_channel_id, linked_chat_id, observed_at, checked_at)
+                           values ($1, $2, now(), now())
+                           on conflict (source_channel_id) do update set
+                               linked_chat_id = excluded.linked_chat_id,
+                               observed_at = excluded.observed_at,
+                               checked_at = excluded.checked_at"#,
+                    )
+                    .bind(source)
+                    .bind(linked)
+                    .execute(pool)
+                    .await?;
+                } else {
+                    // A transient API error never erases a verified association.
+                    sqlx::query("update public.telegram_linked_chat_cache set checked_at = now() where source_channel_id = $1")
+                        .bind(source).execute(pool).await?;
+                }
+                Ok(())
+            }
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => match observation {
+                LinkObservation::Verified(linked) => {
+                    repo.record_link_success(source, linked, now).await
+                }
+                LinkObservation::Unavailable => repo.record_link_failure(source, now).await,
+            },
+        }
+    }
+
+    async fn configured_aliases(
+        self,
+        source: i64,
+        chat: &ChatFullInfo,
+        kind: TelegramPeerType,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        #[cfg(not(feature = "turso-ops"))]
+        let _ = (source, now);
+        let usernames = chat_username_observation(chat);
+        match self {
+            Self::Postgres(pool) => {
+                replace_current_telegram_username_aliases(
+                    pool,
+                    chat.id.0,
+                    kind,
+                    "configured_chat_refresh",
+                    &usernames,
+                )
+                .await
+            }
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => {
+                repo.replace_configured_aliases(source, chat.id.0, kind, &usernames, now)
+                    .await
+            }
+        }
+    }
+
+    async fn known_bots_due(self, now: DateTime<Utc>) -> anyhow::Result<Vec<i64>> {
+        #[cfg(not(feature = "turso-ops"))]
+        let _ = now;
+        match self {
+            Self::Postgres(pool) => Ok(sqlx::query_scalar(
+                r#"select profile.telegram_user_id
+                     from public.telegram_user_profiles profile
+                    where profile.is_bot and profile.username is not null
+                      and not exists (
+                            select 1 from public.telegram_username_aliases alias
+                             where alias.telegram_peer_id = profile.telegram_user_id
+                               and alias.peer_type = 'bot'
+                               and alias.source = 'known_bot_refresh'
+                               and alias.is_active
+                               and alias.observed_at >= now() - interval '12 hours'
+                      )
+                    order by profile.updated_at asc
+                    limit $1"#,
+            )
+            .bind(32_i64)
+            .fetch_all(pool)
+            .await?),
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => repo.known_bots_due(now).await,
+        }
+    }
+
+    async fn known_bot_aliases(
+        self,
+        chat: &ChatFullInfo,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        #[cfg(not(feature = "turso-ops"))]
+        let _ = now;
+        let usernames = chat_username_observation(chat);
+        match self {
+            Self::Postgres(pool) => {
+                // Preserve the existing PG per-bot best-effort write policy.
+                if let Err(error) = replace_current_telegram_username_aliases(
+                    pool,
+                    chat.id.0,
+                    TelegramPeerType::Bot,
+                    "known_bot_refresh",
+                    &usernames,
+                )
+                .await
+                {
+                    tracing::warn!(bot_id = chat.id.0, %error, "failed to store known bot username aliases");
+                }
+                Ok(())
+            }
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => {
+                repo.replace_known_bot_aliases(chat.id.0, &usernames, now)
+                    .await
+            }
+        }
+    }
+}
+
+/// A single real Bot API orchestration for both repositories. Typed response
+/// identity and peer kind are checked before any write, even on PostgreSQL.
+async fn refresh_linked_chats_with(
+    bot: &Bot,
+    store: LinkedRefreshStore<'_>,
+    sources: &BTreeSet<i64>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    store.require_scope(sources)?;
+    for &source_id in sources {
         match bot.get_chat(ChatId(source_id)).await {
             Ok(chat) => {
-                sqlx::query(
-                    r#"insert into public.telegram_linked_chat_cache
-                           (source_channel_id, linked_chat_id, observed_at, checked_at)
-                       values ($1, $2, now(), now())
-                       on conflict (source_channel_id) do update set
-                           linked_chat_id = excluded.linked_chat_id,
-                           observed_at = excluded.observed_at,
-                           checked_at = excluded.checked_at"#,
-                )
-                .bind(source_id)
-                .bind(chat.linked_chat_id())
-                .execute(pool)
-                .await?;
-                persist_chat_username_aliases(
-                    pool,
-                    &chat,
-                    Some(TelegramPeerType::Channel),
-                    "configured_chat_refresh",
-                )
-                .await?;
+                anyhow::ensure!(
+                    chat.id.0 == source_id && chat.is_channel(),
+                    "invalid configured source response"
+                );
+                store
+                    .record_link(
+                        source_id,
+                        LinkObservation::Verified(chat.linked_chat_id()),
+                        now,
+                    )
+                    .await?;
+                store
+                    .configured_aliases(source_id, &chat, TelegramPeerType::Channel, now)
+                    .await?;
                 if let Some(linked_chat_id) = chat.linked_chat_id() {
                     match bot.get_chat(ChatId(linked_chat_id)).await {
                         Ok(linked_chat) => {
-                            persist_chat_username_aliases(
-                                pool,
-                                &linked_chat,
-                                Some(TelegramPeerType::Supergroup),
-                                "configured_chat_refresh",
-                            )
-                            .await?;
+                            anyhow::ensure!(
+                                linked_chat.id.0 == linked_chat_id && linked_chat.is_supergroup(),
+                                "invalid linked peer response"
+                            );
+                            store
+                                .configured_aliases(
+                                    source_id,
+                                    &linked_chat,
+                                    TelegramPeerType::Supergroup,
+                                    now,
+                                )
+                                .await?;
                         }
-                        Err(error) => tracing::warn!(
-                            linked_chat_id,
-                            %error,
-                            "failed to refresh configured Telegram linked-chat aliases"
-                        ),
+                        Err(error) => {
+                            tracing::warn!(linked_chat_id, %error, "failed to refresh configured Telegram linked-chat aliases")
+                        }
                     }
                 }
             }
             Err(error) => {
-                // Keep the last successful observation. Freshness expires it;
-                // a transient API error cannot erase a verified association.
-                sqlx::query(
-                    "update public.telegram_linked_chat_cache set checked_at = now() where source_channel_id = $1",
-                )
-                .bind(source_id)
-                .execute(pool)
-                .await?;
+                store
+                    .record_link(source_id, LinkObservation::Unavailable, now)
+                    .await?;
                 tracing::warn!(source_channel_id = source_id, %error, "failed to refresh Telegram linked-chat association");
             }
         }
     }
-    refresh_known_bot_aliases(bot, pool).await?;
-    Ok(())
-}
-
-async fn persist_chat_username_aliases(
-    pool: &PgPool,
-    chat: &ChatFullInfo,
-    peer_type_override: Option<TelegramPeerType>,
-    source: &str,
-) -> anyhow::Result<()> {
-    let peer_type = peer_type_override.unwrap_or_else(|| {
-        if chat.is_private() {
-            TelegramPeerType::PrivateChat
-        } else if chat.is_group() {
-            TelegramPeerType::Group
-        } else if chat.is_supergroup() {
-            TelegramPeerType::Supergroup
-        } else {
-            TelegramPeerType::Channel
-        }
-    });
-    let usernames = chat
-        .active_usernames()
-        .unwrap_or_default()
-        .iter()
-        .cloned()
-        .chain(chat.username().map(str::to_owned))
-        .collect::<Vec<_>>();
-    replace_current_telegram_username_aliases(pool, chat.id.0, peer_type, source, &usernames).await
-}
-
-async fn refresh_known_bot_aliases(bot: &Bot, pool: &PgPool) -> anyhow::Result<()> {
-    const MAX_BOTS_PER_PASS: i64 = 32;
-    let bot_ids: Vec<i64> = sqlx::query_scalar(
-        r#"select profile.telegram_user_id
-             from public.telegram_user_profiles profile
-            where profile.is_bot and profile.username is not null
-              and not exists (
-                    select 1 from public.telegram_username_aliases alias
-                     where alias.telegram_peer_id = profile.telegram_user_id
-                       and alias.peer_type = 'bot'
-                       and alias.source = 'known_bot_refresh'
-                       and alias.is_active
-                       and alias.observed_at >= now() - interval '12 hours'
-              )
-            order by profile.updated_at asc
-            limit $1"#,
-    )
-    .bind(MAX_BOTS_PER_PASS)
-    .fetch_all(pool)
-    .await?;
-
-    for bot_id in bot_ids {
+    for bot_id in store.known_bots_due(now).await? {
         match bot.get_chat(ChatId(bot_id)).await {
             Ok(chat) => {
-                if let Err(error) = persist_chat_username_aliases(
-                    pool,
-                    &chat,
-                    Some(TelegramPeerType::Bot),
-                    "known_bot_refresh",
-                )
-                .await
-                {
-                    tracing::warn!(bot_id, %error, "failed to store known bot username aliases");
-                }
+                anyhow::ensure!(
+                    chat.id.0 == bot_id && chat.is_private(),
+                    "invalid known bot peer response"
+                );
+                store.known_bot_aliases(&chat, now).await?;
             }
             Err(error) => {
                 tracing::debug!(bot_id, %error, "failed to refresh known bot username aliases")
@@ -222,11 +327,94 @@ async fn refresh_known_bot_aliases(bot: &Bot, pool: &PgPool) -> anyhow::Result<(
     Ok(())
 }
 
-pub fn spawn_linked_chat_refresh_worker(
+pub async fn refresh_configured_linked_chats(
+    bot: &Bot,
+    pool: &PgPool,
+    config: &Config,
+) -> anyhow::Result<()> {
+    refresh_linked_chats_with(
+        bot,
+        LinkedRefreshStore::Postgres(pool),
+        &configured_refresh_sources(config),
+        Utc::now(),
+    )
+    .await
+}
+
+#[cfg(all(feature = "turso-ops", any(test, feature = "moderation")))]
+pub(crate) async fn refresh_native_configured(
+    bot: &Bot,
+    repo: &crate::db::telegram::linked_refresh_native::LinkedRefreshRepository,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    refresh_linked_chats_with(
+        bot,
+        LinkedRefreshStore::Native(repo),
+        repo.configured_sources(),
+        now,
+    )
+    .await
+}
+
+/// Shared typed Bot API username extraction. No URL/username lookup.
+pub(crate) fn chat_username_observation(chat: &ChatFullInfo) -> Vec<String> {
+    chat.active_usernames()
+        .unwrap_or_default()
+        .iter()
+        .cloned()
+        .chain(chat.username().map(str::to_owned))
+        .collect()
+}
+
+pub(crate) enum LinkedRefreshWorkerStore {
+    Postgres(PgPool),
+    #[cfg(feature = "turso-ops")]
+    Native(crate::db::telegram::linked_refresh_native::LinkedRefreshRepository),
+}
+impl From<PgPool> for LinkedRefreshWorkerStore {
+    fn from(pool: PgPool) -> Self {
+        Self::Postgres(pool)
+    }
+}
+#[cfg(feature = "turso-ops")]
+impl From<crate::db::telegram::linked_refresh_native::LinkedRefreshRepository>
+    for LinkedRefreshWorkerStore
+{
+    fn from(repo: crate::db::telegram::linked_refresh_native::LinkedRefreshRepository) -> Self {
+        Self::Native(repo)
+    }
+}
+impl LinkedRefreshWorkerStore {
+    fn borrowed(&self) -> LinkedRefreshStore<'_> {
+        match self {
+            Self::Postgres(pool) => LinkedRefreshStore::Postgres(pool),
+            #[cfg(feature = "turso-ops")]
+            Self::Native(repo) => LinkedRefreshStore::Native(repo),
+        }
+    }
+}
+
+/// Owns the preselected repository for the full lifetime of the existing
+/// periodic worker. Its exact source scope is checked before registration.
+#[allow(dead_code)] // Not selected during ordinary startup until native owner qualification.
+pub(crate) fn spawn_selected_linked_chat_refresh_worker(
     supervisor: &mut WorkerSupervisor,
     bot: Bot,
-    pool: PgPool,
+    store: impl Into<LinkedRefreshWorkerStore>,
     config: Config,
+) -> anyhow::Result<()> {
+    let store = store.into();
+    let sources = configured_refresh_sources(&config);
+    store.borrowed().require_scope(&sources)?;
+    spawn_linked_chat_worker(supervisor, bot, store, sources);
+    Ok(())
+}
+
+fn spawn_linked_chat_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    store: LinkedRefreshWorkerStore,
+    sources: BTreeSet<i64>,
 ) {
     supervisor.spawn(WorkerId::LinkedChatRefresh, move |shutdown| async move {
         run_interval_worker(
@@ -236,7 +424,7 @@ pub fn spawn_linked_chat_refresh_worker(
             true,
             true,
             || async {
-                refresh_configured_linked_chats(&bot, &pool, &config)
+                refresh_linked_chats_with(&bot, store.borrowed(), &sources, Utc::now())
                     .await
                     .err()
                     .map(|_| "linked_chat_refresh_failed")
@@ -244,6 +432,20 @@ pub fn spawn_linked_chat_refresh_worker(
         )
         .await;
     });
+}
+
+pub fn spawn_linked_chat_refresh_worker(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    pool: PgPool,
+    config: Config,
+) {
+    spawn_linked_chat_worker(
+        supervisor,
+        bot,
+        pool.into(),
+        configured_refresh_sources(&config),
+    );
 }
 
 /// Adds only fresh Bot-API-confirmed linked IDs to the configured discussion
@@ -288,20 +490,66 @@ pub async fn recent_link_relationship_summary(
     telegram_user_id: i64,
     feed: Option<&FeedSnapshot>,
 ) -> anyhow::Result<Value> {
+    recent_link_relationship_summary_from(
+        &RelationReadSource::Pg(pool),
+        config,
+        chat_id,
+        telegram_user_id,
+        feed,
+    )
+    .await
+}
+
+mod relation_read_source;
+use relation_read_source::RelationReadSource;
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn native_link_relationship_summary_on(
+    conn: &turso::Connection,
+    now: chrono::DateTime<chrono::Utc>,
+    config: &Config,
+    chat_id: i64,
+    telegram_user_id: i64,
+    feed: Option<&FeedSnapshot>,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        telegram_user_id > 0 && config.chat_by_id(chat_id).is_some(),
+        "invalid native relationship scope"
+    );
+    let source = RelationReadSource::native(conn, now).await?;
+    recent_link_relationship_summary_from(&source, config, chat_id, telegram_user_id, feed).await
+}
+
+/// Private synthetic seam only. It does not admit a worker/observation
+/// writer or change the shared relation algorithm.
+#[cfg(all(test, feature = "turso-ops", feature = "search-turso"))]
+pub(crate) async fn staged_revision_link_relationship_summary_for_test(
+    conn: &turso::Connection,
+    now: chrono::DateTime<chrono::Utc>,
+    config: &Config,
+    chat_id: i64,
+    telegram_user_id: i64,
+    feed: Option<&FeedSnapshot>,
+    gate: &crate::features::search_turso::native_revision::RevisionGate,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(telegram_user_id > 0, "invalid native relationship subject");
+    gate.require_audited_shadow_scope_for_test(chat_id)?;
+    let source = RelationReadSource::native_revision_for_test(conn, now, gate).await?;
+    recent_link_relationship_summary_from(&source, config, chat_id, telegram_user_id, feed).await
+}
+
+async fn recent_link_relationship_summary_from(
+    source: &RelationReadSource<'_>,
+    config: &Config,
+    chat_id: i64,
+    telegram_user_id: i64,
+    feed: Option<&FeedSnapshot>,
+) -> anyhow::Result<Value> {
     const MAX_MESSAGES: i64 = 64;
     const MAX_TARGETS: usize = 128;
-    let affiliated = load_affiliated_peer_ids(pool, config, chat_id).await?;
-    let rows: Vec<(Option<String>, Value)> = sqlx::query_as(
-        r#"select text, raw_json from telegram_messages
-           where chat_id = $1 and user_id = $2 and source_channel_id is null
-             and created_at >= now() - interval '24 hours'
-           order by created_at desc, message_id desc limit $3"#,
-    )
-    .bind(chat_id)
-    .bind(telegram_user_id)
-    .bind(MAX_MESSAGES)
-    .fetch_all(pool)
-    .await?;
+    let affiliated = source.affiliated(config, chat_id).await?;
+    let rows = source
+        .recent_messages(chat_id, telegram_user_id, MAX_MESSAGES)
+        .await?;
 
     let mut affiliated_message_links = 0u16;
     let mut external_message_links = 0u16;
@@ -350,7 +598,7 @@ pub async fn recent_link_relationship_summary(
                 && parse_telegram_link(&target).is_none()
             {
                 verified_threat_feed_hit |= feed
-                    .and_then(|snapshot| snapshot.lookup(&target, unix_now()))
+                    .and_then(|snapshot| snapshot.lookup(&target, source.unix_now()))
                     .is_some();
                 continue;
             }
@@ -419,7 +667,7 @@ pub async fn recent_link_relationship_summary(
     // Resolve only fresh aliases from authoritative current snapshots. History is
     // deliberately excluded because Telegram may reassign usernames.
     let usernames = username_targets.into_iter().collect::<Vec<_>>();
-    let resolved_names = resolve_current_username_aliases(pool, &usernames).await?;
+    let resolved_names = source.resolve_aliases(&usernames).await?;
     let mut resolved_username_count = 0u16;
     let mut confirmed_bot_candidate_count = 0u16;
     let mut resolved_bot_count = 0u16;
@@ -475,35 +723,7 @@ pub async fn recent_link_relationship_summary(
         .into_iter()
         .take(MAX_TARGETS)
         .collect::<Vec<_>>();
-    let user_rows: Vec<LinkedUserSnapshot> = if user_ids.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_as(
-            r#"select user_row.telegram_user_id,
-                      case when member_observed_at >= now() - make_interval(secs => $3)
-                           then member_status else null end,
-                      case when member_observed_at >= now() - make_interval(secs => $3)
-                           then is_present else null end,
-                      membership_first_confirmed_at is not null,
-                      coalesce(user_row.is_spammer, false), human_label.label
-               from telegram_chat_users user_row
-               left join lateral (
-                    select event.label
-                      from public.spam_label_events event
-                     where event.chat_id = user_row.chat_id
-                       and event.telegram_user_id = user_row.telegram_user_id
-                       and event.source in ('owner_review', 'owner_manual', 'legacy_backfill')
-                     order by event.created_at desc, event.id desc
-                     limit 1
-               ) human_label on true
-               where user_row.chat_id = $1 and user_row.telegram_user_id = any($2)"#,
-        )
-        .bind(chat_id)
-        .bind(&user_ids)
-        .bind((30_i64 * 24 * 60 * 60) as f64)
-        .fetch_all(pool)
-        .await?
-    };
+    let user_rows = source.linked_user_rows(chat_id, &user_ids).await?;
     let mut currently_flagged_spammer_user_links = 0u16;
     let mut operator_confirmed_spammer_user_links = 0u16;
     let mut operator_confirmed_normal_user_links = 0u16;
@@ -552,26 +772,7 @@ pub async fn recent_link_relationship_summary(
         }
     }
 
-    let url_target_rows: Vec<(String, Option<String>, String, bool)> = sqlx::query_as(
-        r#"select evidence.target_sha256::text,
-                  min(evidence.host),
-                  min(evidence.display_hint),
-                  bool_or(evidence.source = 'qr' and evidence.qr_relation = 'external')
-           from public.telegram_message_url_evidence evidence
-           join public.telegram_messages message
-             on message.chat_id = evidence.chat_id and message.message_id = evidence.message_id
-           where message.chat_id = $1 and message.user_id = $2
-             and message.created_at >= now() - interval '24 hours'
-             and evidence.parser_version = $3 and evidence.kind = 'url'
-           group by evidence.target_sha256
-           order by max(message.created_at) desc
-           limit 128"#,
-    )
-    .bind(chat_id)
-    .bind(telegram_user_id)
-    .bind(crate::db::url_evidence::URL_EVIDENCE_PARSER_VERSION)
-    .fetch_all(pool)
-    .await?;
+    let url_target_rows = source.url_target_rows(chat_id, telegram_user_id).await?;
     let unique_external_url_count = url_target_rows
         .iter()
         .filter(|(_, host, display_hint, _)| {
@@ -587,26 +788,10 @@ pub async fn recent_link_relationship_summary(
         .min(u16::MAX as usize) as u16;
 
     if let Some(feed) = feed {
-        let qr_hashes: Vec<String> = sqlx::query_scalar(
-            r#"select evidence.target_sha256::text
-               from public.telegram_message_url_evidence evidence
-               join public.telegram_messages message
-                 on message.chat_id = evidence.chat_id and message.message_id = evidence.message_id
-               where message.chat_id = $1 and message.user_id = $2
-                 and message.created_at >= now() - interval '24 hours'
-                 and evidence.parser_version = $3
-                 and evidence.source = 'qr' and evidence.kind = 'url'
-               order by message.created_at desc, message.message_id desc
-               limit 128"#,
-        )
-        .bind(chat_id)
-        .bind(telegram_user_id)
-        .bind(crate::db::url_evidence::URL_EVIDENCE_PARSER_VERSION)
-        .fetch_all(pool)
-        .await?;
+        let qr_hashes = source.qr_hashes(chat_id, telegram_user_id).await?;
         verified_threat_feed_hit |= qr_hashes
             .iter()
-            .any(|hash| feed.contains_evidence_hash(hash, unix_now()));
+            .any(|hash| feed.contains_evidence_hash(hash, source.unix_now()));
     }
     Ok(json!({
         "mode": "observational_only",
@@ -642,7 +827,7 @@ pub async fn recent_link_relationship_summary(
             "revision": snapshot.revision,
             "upstream_commit_unix": snapshot.loaded_unix,
             "max_age_seconds": snapshot.max_age_seconds,
-            "fresh": snapshot.is_fresh(unix_now()),
+            "fresh": snapshot.is_fresh(source.unix_now()),
             "entry_count": snapshot.entry_count(),
         })),
         "linked_user_id_targets": {
@@ -696,33 +881,163 @@ pub fn classify_qr_url(
     domain::classify_qr_url(target, chat_id, affiliated_channels)
 }
 
+/// QR username resolution uses one snapshot of all distinct normalized
+/// aliases, preserving target order and the fail-closed unresolved fallback.
+/// Source selection remains independent of the existing classification rules.
+async fn classify_qr_urls_from_source(
+    source: &RelationReadSource<'_>,
+    targets: &[String],
+    chat_id: i64,
+    affiliated_channels: &HashSet<i64>,
+) -> anyhow::Result<Vec<QrUrlRelation>> {
+    classify_qr_urls_with_resolver(targets, chat_id, affiliated_channels, |names| async move {
+        source.resolve_aliases(&names).await
+    })
+    .await
+}
+
+// One actual QR classification kernel for both database read adapters.
+// Only distinct normalized aliases are passed to the resolver.
+async fn classify_qr_urls_with_resolver<R, F>(
+    targets: &[String],
+    chat_id: i64,
+    affiliated_channels: &HashSet<i64>,
+    resolve: R,
+) -> anyhow::Result<Vec<QrUrlRelation>>
+where
+    R: FnOnce(Vec<String>) -> F,
+    F: std::future::Future<Output = anyhow::Result<HashMap<String, TelegramUsernameResolution>>>,
+{
+    enum Target<'a> {
+        Username(Option<String>),
+        Other(&'a str),
+    }
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|target| match parse_telegram_link(target) {
+            Some(TelegramLink::Message {
+                peer: TelegramPeer::Username(username),
+                ..
+            }) => Target::Username(normalize_username(&username)),
+            _ => Target::Other(target.as_str()),
+        })
+        .collect();
+    let names = targets
+        .iter()
+        .filter_map(|target| match target {
+            Target::Username(Some(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let resolutions = resolve(names).await?;
+    Ok(targets
+        .into_iter()
+        .map(|target| match target {
+            Target::Other(target) => classify_qr_url(target, chat_id, affiliated_channels),
+            Target::Username(name) => match name.as_ref().and_then(|name| resolutions.get(name)) {
+                Some(TelegramUsernameResolution::Unique(peer))
+                    if matches!(peer.peer_type.as_str(), "channel" | "group" | "supergroup") =>
+                {
+                    if peer.peer_id == chat_id || affiliated_channels.contains(&peer.peer_id) {
+                        QrUrlRelation::Affiliated
+                    } else {
+                        QrUrlRelation::External
+                    }
+                }
+                _ => QrUrlRelation::Unresolved,
+            },
+        })
+        .collect())
+}
+
+pub(crate) async fn classify_qr_urls_with_aliases(
+    pool: &PgPool,
+    targets: &[String],
+    chat_id: i64,
+    affiliated_channels: &HashSet<i64>,
+) -> anyhow::Result<Vec<QrUrlRelation>> {
+    classify_qr_urls_from_source(
+        &RelationReadSource::Pg(pool),
+        targets,
+        chat_id,
+        affiliated_channels,
+    )
+    .await
+}
+
+// Only an existing bound repository's transaction may supply this read
+// adapter. No external lookup, writable owner, or runtime selection here.
+#[cfg(feature = "turso-ops")]
+pub(crate) async fn classify_native_qr_urls_on(
+    conn: &turso::Connection,
+    config: &Config,
+    chat_id: i64,
+    targets: &[String],
+    now: DateTime<Utc>,
+) -> anyhow::Result<Vec<QrUrlRelation>> {
+    use crate::db::telegram::{
+        NATIVE_USERNAME_ALIASES_DDL,
+        linked_refresh_native::{self, LINK_DDL, LINK_INDEX},
+    };
+    use crate::db::turso_native::require_native_definition;
+    anyhow::ensure!(
+        config.chat_by_id(chat_id).is_some(),
+        "unconfigured native QR chat"
+    );
+    for (kind, name, ddl) in [
+        (
+            "table",
+            "telegram_username_aliases",
+            NATIVE_USERNAME_ALIASES_DDL,
+        ),
+        ("table", "telegram_linked_chat_cache", LINK_DDL),
+        ("index", "telegram_linked_chat_cache_fresh_idx", LINK_INDEX),
+    ] {
+        require_native_definition(conn, kind, name, ddl).await?;
+    }
+    let mut triggers=conn.query("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('telegram_username_aliases','telegram_linked_chat_cache') LIMIT 1",()).await?;
+    anyhow::ensure!(
+        triggers.next().await?.is_none(),
+        "unexpected native QR relationship source trigger"
+    );
+    drop(triggers);
+    let sources = config
+        .first_comment_route_for_chat(chat_id)
+        .map(|r| r.source_channel_id)
+        .collect::<BTreeSet<_>>();
+    let affiliated = linked_refresh_native::read_affiliated_on(conn, &sources, now)
+        .await?
+        .into_iter()
+        .collect::<HashSet<_>>();
+    classify_qr_urls_with_resolver(targets, chat_id, &affiliated, |names| async move {
+        let mut results = HashMap::new();
+        for name in names {
+            let resolution =
+                linked_refresh_native::resolve_current_alias_on(conn, &name, now).await?;
+            if resolution != TelegramUsernameResolution::Unknown {
+                results.insert(name, resolution);
+            }
+        }
+        Ok(results)
+    })
+    .await
+}
+
 pub async fn classify_qr_url_with_aliases(
     pool: &PgPool,
     target: &str,
     chat_id: i64,
     affiliated_channels: &HashSet<i64>,
 ) -> anyhow::Result<QrUrlRelation> {
-    if let Some(TelegramLink::Message {
-        peer: TelegramPeer::Username(username),
-        ..
-    }) = parse_telegram_link(target)
-    {
-        return Ok(match resolve_telegram_username(pool, &username).await? {
-            TelegramUsernameResolution::Unique(peer)
-                if matches!(peer.peer_type.as_str(), "channel" | "group" | "supergroup")
-                    && (peer.peer_id == chat_id || affiliated_channels.contains(&peer.peer_id)) =>
-            {
-                QrUrlRelation::Affiliated
-            }
-            TelegramUsernameResolution::Unique(peer)
-                if matches!(peer.peer_type.as_str(), "channel" | "group" | "supergroup") =>
-            {
-                QrUrlRelation::External
-            }
-            _ => QrUrlRelation::Unresolved,
-        });
-    }
-    Ok(classify_qr_url(target, chat_id, affiliated_channels))
+    let result =
+        classify_qr_urls_with_aliases(pool, &[target.to_owned()], chat_id, affiliated_channels)
+            .await?;
+    result
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("QR classification result missing"))
 }
 
 fn unix_now() -> u64 {
@@ -738,6 +1053,139 @@ pub fn relation(link: &TelegramLink, context: &RelationContext<'_>) -> LinkRelat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "turso-ops")]
+    async fn qr_batch_classifier_fixture(pool: Option<&PgPool>) {
+        use crate::db::{
+            telegram::{
+                NATIVE_CHAT_USERS_DDL, NATIVE_MESSAGES_DDL, NATIVE_USERNAME_ALIASES_DDL,
+                linked_refresh_native::{LINK_DDL, LINK_INDEX},
+            },
+            turso_time::canonical_timestamp,
+            url_evidence::embedded::NATIVE_URL_EVIDENCE_DDL,
+        };
+        use crate::features::decision_audit::repo::embedded::NATIVE_SPAM_LABEL_EVENTS_DDL;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = turso::Builder::new_local(tmp.path().join("qr-batch.db").to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for ddl in [
+            NATIVE_MESSAGES_DDL,
+            NATIVE_URL_EVIDENCE_DDL,
+            NATIVE_CHAT_USERS_DDL,
+            NATIVE_USERNAME_ALIASES_DDL,
+            LINK_DDL,
+            LINK_INDEX,
+            NATIVE_SPAM_LABEL_EVENTS_DDL,
+        ] {
+            conn.execute(ddl, ()).await.unwrap();
+        }
+        let now = Utc::now();
+        let stale = now - chrono::TimeDelta::hours(25);
+        // A t.me/c/<id> link maps to Telegram's marked -1000000000000-id.
+        let chat = -1_000_000_004_242_i64;
+        let linked = -1_000_000_005_555_i64;
+        let affiliated = HashSet::from([chat, linked]);
+        for (name, id, kind, at, active) in [
+            ("affiliatedchannel", linked, "channel", now, true),
+            ("outsidechannel", -1006666, "supergroup", now, true),
+            ("sharedalias", linked, "channel", now, true),
+            ("sharedalias", -1006666, "group", now, true),
+            ("stalechannel", linked, "channel", stale, true),
+            ("inactivechannel", linked, "channel", now, false),
+            ("fixturebot", 7004, "bot", now, true),
+        ] {
+            conn.execute("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES(?1,?2,?3,'configured_chat_refresh',?4,?5)",(name,id,kind,canonical_timestamp(at),i64::from(active))).await.unwrap();
+            if let Some(pool) = pool {
+                sqlx::query("INSERT INTO telegram_username_aliases(username_normalized,telegram_peer_id,peer_type,source,observed_at,is_active) VALUES($1,$2,$3,'configured_chat_refresh',$4,$5)").bind(name).bind(id).bind(kind).bind(at).bind(active).execute(pool).await.unwrap();
+            }
+        }
+        let targets = [
+            "https://t.me/AffiliatedChannel/1",
+            "https://t.me/OutsideChannel/2",
+            "https://t.me/affiliatedchannel/3",
+            "https://t.me/SharedAlias/4",
+            "https://t.me/StaleChannel/5",
+            "https://t.me/InactiveChannel/6",
+            "https://t.me/fixturebot/7",
+            "https://t.me/unknownchannel/8",
+            "https://t.me/c/4242/9",
+            "https://t.me/c/9999/10",
+            "https://example.org/qr",
+            "https://t.me/affiliatedchannel/1",
+        ]
+        .map(str::to_owned);
+        use QrUrlRelation::{Affiliated, External, Unresolved};
+        let expected = vec![
+            Affiliated, External, Affiliated, Unresolved, Unresolved, Unresolved, Unresolved,
+            Unresolved, Affiliated, External, External, Affiliated,
+        ];
+        let source = RelationReadSource::native(&conn, now).await.unwrap();
+        assert_eq!(
+            classify_qr_urls_from_source(&source, &targets, chat, &affiliated)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert!(
+            classify_qr_urls_from_source(&source, &[], chat, &affiliated)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        if let Some(pool) = pool {
+            let pg = classify_qr_urls_with_aliases(pool, &targets, chat, &affiliated)
+                .await
+                .unwrap();
+            assert_eq!(pg, expected);
+            for (target, relation) in targets.iter().zip(&expected) {
+                assert_eq!(
+                    classify_qr_url_with_aliases(pool, target, chat, &affiliated)
+                        .await
+                        .unwrap(),
+                    *relation
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "turso-ops")]
+    #[tokio::test]
+    async fn qr_batch_classification_native_exact_order_and_freshness() {
+        qr_batch_classifier_fixture(None).await;
+    }
+
+    #[cfg(feature = "turso-ops")]
+    #[tokio::test]
+    #[ignore = "requires fresh local disposable PostgreSQL archive_mock_fixture"]
+    async fn qr_batch_classification_actual_pg_native_differential() {
+        let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+        let url: url::Url = dsn.parse().unwrap();
+        assert!(matches!(
+            url.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]")
+        ));
+        assert_eq!(url.path(), "/archive_mock_fixture");
+        let pool = PgPool::connect(&dsn).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SHOW server_version_num")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            "160014"
+        );
+        crate::db::migrate(&pool).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_username_aliases")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        qr_batch_classifier_fixture(Some(&pool)).await;
+    }
 
     #[test]
     fn usernames_are_candidate_only_and_require_authoritative_current_profile() {

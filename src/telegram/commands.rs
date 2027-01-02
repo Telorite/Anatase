@@ -27,7 +27,7 @@ mod top_word_tests {
     fn topword_command_parses_the_word_and_render_flag() {
         assert!(matches!(
             Command::parse("/topword амудятел -p", "nedobot"),
-            Ok(Command::TopWord(args)) if args.word.as_deref()==Some("амудятел") && args.output.render==crate::features::stats::types::StatsRender::Html
+            Ok(Command::TopWord(args)) if args.query.as_ref().and_then(anatase_commands::WordQuery::phrase)==Some("амудятел") && args.output.render==crate::features::stats::types::StatsRender::Html
         ));
     }
 
@@ -185,7 +185,10 @@ pub enum Command {
         description = "кто писал больше всех, например /topmsg 7d"
     )]
     TopMsg(TopArgs),
-    #[command(rename = "topword", description = "кто писал слово или фразу")]
+    #[command(
+        rename = "topword",
+        description = "кто писал слово, фразу или по шаблону"
+    )]
     TopWord(WordArgs),
     #[command(
         rename = "topreact",

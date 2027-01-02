@@ -11,9 +11,11 @@ RUN bash ./release_bundle.sh verify . && \
 
 FROM ${RUNTIME_IMAGE}
 ARG SOURCE_COMMIT
+ARG BUILD_PROFILE=postgres-default
 LABEL org.opencontainers.image.title="Anatase" \
       org.opencontainers.image.source="https://github.com/Telorite/Anatase" \
-      org.opencontainers.image.revision="${SOURCE_COMMIT}"
+      org.opencontainers.image.revision="${SOURCE_COMMIT}" \
+      io.anatase.build_profile="${BUILD_PROFILE}"
 RUN if [ ! -s /etc/ssl/certs/ca-certificates.crt ] || [ ! -f /usr/share/zoneinfo/UTC ]; then \
       apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata && \
       rm -rf /var/lib/apt/lists/*; \

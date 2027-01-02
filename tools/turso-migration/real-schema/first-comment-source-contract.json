@@ -1,0 +1,1025 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "tables": [
+    {
+      "name": "llm_generations",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('llm_generations_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "post_comment_job_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 3,
+          "attname": "provider",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "model",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "prompt",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 6,
+          "attname": "image_used",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "response",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "final_html",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 9,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "jsonb",
+          "attnum": 10,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'[]'::jsonb"
+        },
+        {
+          "type": "integer",
+          "attnum": 11,
+          "attname": "used_search_result_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer[]",
+          "attnum": 12,
+          "attname": "used_chat_message_ids",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'{}'::integer[]"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "llm_generations_pkey",
+          "definition": "CREATE UNIQUE INDEX llm_generations_pkey ON public.llm_generations USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "llm_generations_post_comment_job_id_unique",
+          "definition": "CREATE UNIQUE INDEX llm_generations_post_comment_job_id_unique ON public.llm_generations USING btree (post_comment_job_id) WHERE (post_comment_job_id IS NOT NULL)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "llm_generations_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "llm_generations_post_comment_job_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "post_comment_job_operator_audit",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('post_comment_job_operator_audit_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "post_comment_job_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 3,
+          "attname": "action",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 4,
+          "attname": "actor",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "reason",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "previous_status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "resulting_status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 8,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "post_comment_job_operator_audit_job_created_idx",
+          "definition": "CREATE INDEX post_comment_job_operator_audit_job_created_idx ON public.post_comment_job_operator_audit USING btree (post_comment_job_id, created_at DESC)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "post_comment_job_operator_audit_pkey",
+          "definition": "CREATE UNIQUE INDEX post_comment_job_operator_audit_pkey ON public.post_comment_job_operator_audit USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "post_comment_job_operator_audit_action_check",
+          "contype": "c",
+          "definition": "CHECK ((action = ANY (ARRAY['mark_delivered'::text, 'mark_failed'::text, 'retry'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_job_operator_audit_actor_check",
+          "contype": "c",
+          "definition": "CHECK (((char_length(actor) >= 1) AND (char_length(actor) <= 128)))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_job_operator_audit_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_job_operator_audit_post_comment_job_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE RESTRICT",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_job_operator_audit_reason_check",
+          "contype": "c",
+          "definition": "CHECK (((char_length(reason) >= 1) AND (char_length(reason) <= 1000)))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "post_comment_jobs",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('post_comment_jobs_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "discussion_chat_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 3,
+          "attname": "discussion_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 4,
+          "attname": "source_channel_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 5,
+          "attname": "source_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "cleaned_post_text",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 7,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "error",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 9,
+          "attname": "bot_comment_message_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 10,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 11,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "integer",
+          "attnum": 12,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 13,
+          "attname": "next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 14,
+          "attname": "processing_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 15,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 16,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 17,
+          "attname": "image_file_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 18,
+          "attname": "image_file_unique_id",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 19,
+          "attname": "sent_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 20,
+          "attname": "sending_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "boolean",
+          "attnum": 21,
+          "attname": "operator_retry_only",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "false"
+        },
+        {
+          "type": "integer",
+          "attnum": 22,
+          "attname": "lease_reclaim_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_comment_jobs_delivery_unknown_idx",
+          "definition": "CREATE INDEX post_comment_jobs_delivery_unknown_idx ON public.post_comment_jobs USING btree (updated_at, id) WHERE (status = 'delivery_unknown'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "post_comment_jobs_discussion_chat_id_discussion_message_id_key",
+          "definition": "CREATE UNIQUE INDEX post_comment_jobs_discussion_chat_id_discussion_message_id_key ON public.post_comment_jobs USING btree (discussion_chat_id, discussion_message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_comment_jobs_operator_retry_processing_idx",
+          "definition": "CREATE INDEX post_comment_jobs_operator_retry_processing_idx ON public.post_comment_jobs USING btree (lease_expires_at) WHERE ((status = 'processing'::text) AND operator_retry_only)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "post_comment_jobs_pkey",
+          "definition": "CREATE UNIQUE INDEX post_comment_jobs_pkey ON public.post_comment_jobs USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_comment_jobs_processing_lease_idx",
+          "definition": "CREATE INDEX post_comment_jobs_processing_lease_idx ON public.post_comment_jobs USING btree (lease_expires_at) WHERE (status = 'processing'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_comment_jobs_ready_idx",
+          "definition": "CREATE INDEX post_comment_jobs_ready_idx ON public.post_comment_jobs USING btree (next_attempt_at, id) WHERE (status = ANY (ARRAY['pending'::text, 'retry_wait'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_comment_jobs_sending_lease_idx",
+          "definition": "CREATE INDEX post_comment_jobs_sending_lease_idx ON public.post_comment_jobs USING btree (lease_expires_at) WHERE (status = 'sending'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_comment_jobs_sent_at_idx",
+          "definition": "CREATE INDEX post_comment_jobs_sent_at_idx ON public.post_comment_jobs USING btree (discussion_chat_id, sent_at) WHERE (status = 'sent'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "post_comment_jobs_source_channel_id_source_message_id_key",
+          "definition": "CREATE UNIQUE INDEX post_comment_jobs_source_channel_id_source_message_id_key ON public.post_comment_jobs USING btree (source_channel_id, source_message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "post_comment_jobs_attempts_nonnegative",
+          "contype": "c",
+          "definition": "CHECK ((attempts >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_jobs_discussion_chat_id_discussion_message_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (discussion_chat_id, discussion_message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_jobs_lease_reclaim_count_nonnegative",
+          "contype": "c",
+          "definition": "CHECK ((lease_reclaim_count >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_jobs_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_jobs_sent_requires_sent_at",
+          "contype": "c",
+          "definition": "CHECK (((status <> 'sent'::text) OR (sent_at IS NOT NULL)))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_jobs_source_channel_id_source_message_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (source_channel_id, source_message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_comment_jobs_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'retry_wait'::text, 'processing'::text, 'sending'::text, 'sent'::text, 'failed'::text, 'delivery_unknown'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    },
+    {
+      "name": "post_history_entries",
+      "columns": [
+        {
+          "type": "bigint",
+          "attnum": 1,
+          "attname": "id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "nextval('post_history_entries_id_seq'::regclass)"
+        },
+        {
+          "type": "bigint",
+          "attnum": 2,
+          "attname": "post_comment_job_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "bigint",
+          "attnum": 3,
+          "attname": "source_channel_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 4,
+          "attname": "source_message_id",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 5,
+          "attname": "post_text",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 6,
+          "attname": "bot_comment",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "jsonb",
+          "attnum": 7,
+          "attname": "used_search_result",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 8,
+          "attname": "summary",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text[]",
+          "attnum": 9,
+          "attname": "entities",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'{}'::text[]"
+        },
+        {
+          "type": "text",
+          "attnum": 10,
+          "attname": "used_angle",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 11,
+          "attname": "external_fact",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 12,
+          "attname": "external_source_url",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 13,
+          "attname": "skip_reason",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 14,
+          "attname": "status",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "'pending'::text"
+        },
+        {
+          "type": "integer",
+          "attnum": 15,
+          "attname": "attempts",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 16,
+          "attname": "next_attempt_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 17,
+          "attname": "processing_started_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 18,
+          "attname": "provider",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 19,
+          "attname": "model",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "vector(312)",
+          "attnum": 20,
+          "attname": "embedding",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 21,
+          "attname": "embedding_model",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 22,
+          "attname": "error_kind",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 23,
+          "attname": "created_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 24,
+          "attname": "updated_at",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "now()"
+        },
+        {
+          "type": "timestamp with time zone",
+          "attnum": 25,
+          "attname": "lease_expires_at",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "integer",
+          "attnum": 26,
+          "attname": "lease_reclaim_count",
+          "attnotnull": true,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": "0"
+        },
+        {
+          "type": "vector(512)",
+          "attnum": 27,
+          "attname": "embedding_gemma2",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        },
+        {
+          "type": "text",
+          "attnum": 28,
+          "attname": "embedding_gemma2_model",
+          "attnotnull": false,
+          "attidentity": "",
+          "attgenerated": "",
+          "default_expression": null
+        }
+      ],
+      "indexes": [
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_history_entries_claim_idx",
+          "definition": "CREATE INDEX post_history_entries_claim_idx ON public.post_history_entries USING btree (next_attempt_at, created_at) WHERE (status = ANY (ARRAY['pending'::text, 'retry'::text]))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "hnsw",
+          "partial": true,
+          "relname": "post_history_entries_gemma2_ready_hnsw_idx",
+          "definition": "CREATE INDEX post_history_entries_gemma2_ready_hnsw_idx ON public.post_history_entries USING hnsw (embedding_gemma2 vector_cosine_ops) WHERE ((status = 'ready'::text) AND (embedding_gemma2 IS NOT NULL))",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "post_history_entries_pkey",
+          "definition": "CREATE UNIQUE INDEX post_history_entries_pkey ON public.post_history_entries USING btree (id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": true
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "post_history_entries_post_comment_job_id_key",
+          "definition": "CREATE UNIQUE INDEX post_history_entries_post_comment_job_id_key ON public.post_history_entries USING btree (post_comment_job_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_history_entries_processing_lease_idx",
+          "definition": "CREATE INDEX post_history_entries_processing_lease_idx ON public.post_history_entries USING btree (lease_expires_at, id) WHERE (status = 'processing'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": true,
+          "relname": "post_history_entries_ready_idx",
+          "definition": "CREATE INDEX post_history_entries_ready_idx ON public.post_history_entries USING btree (created_at DESC) WHERE (status = 'ready'::text)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": false,
+          "indisprimary": false
+        },
+        {
+          "amname": "btree",
+          "partial": false,
+          "relname": "post_history_entries_source_channel_id_source_message_id_key",
+          "definition": "CREATE UNIQUE INDEX post_history_entries_source_channel_id_source_message_id_key ON public.post_history_entries USING btree (source_channel_id, source_message_id)",
+          "expression": false,
+          "indisvalid": true,
+          "indisunique": true,
+          "indisprimary": false
+        }
+      ],
+      "constraints": [
+        {
+          "conname": "post_history_entries_check1",
+          "contype": "c",
+          "definition": "CHECK (((status <> 'ignored'::text) OR (summary IS NULL)))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_history_entries_lease_reclaim_count_nonnegative",
+          "contype": "c",
+          "definition": "CHECK ((lease_reclaim_count >= 0))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_history_entries_pkey",
+          "contype": "p",
+          "definition": "PRIMARY KEY (id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_history_entries_post_comment_job_id_fkey",
+          "contype": "f",
+          "definition": "FOREIGN KEY (post_comment_job_id) REFERENCES post_comment_jobs(id) ON DELETE CASCADE",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_history_entries_post_comment_job_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (post_comment_job_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_history_entries_ready_embedding_check",
+          "contype": "c",
+          "definition": "CHECK (((status = 'ready'::text) = ((summary IS NOT NULL) AND ((embedding IS NOT NULL) OR (embedding_gemma2 IS NOT NULL)))))",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_history_entries_source_channel_id_source_message_id_key",
+          "contype": "u",
+          "definition": "UNIQUE (source_channel_id, source_message_id)",
+          "condeferred": false,
+          "condeferrable": false
+        },
+        {
+          "conname": "post_history_entries_status_check",
+          "contype": "c",
+          "definition": "CHECK ((status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'ignored'::text, 'retry'::text, 'failed'::text])))",
+          "condeferred": false,
+          "condeferrable": false
+        }
+      ]
+    }
+  ]
+}

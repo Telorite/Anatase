@@ -301,13 +301,27 @@ pub async fn select(
     append_filters(&mut sql, definition, &request.filters, &mut binds)?;
     append_order(&mut sql, definition, &request.order_by)?;
     sql.push_str(&format!(" limit {} offset {}", limit + 1, request.offset));
-    let mut rows = json_rows(pool, &sql, &binds).await?;
+    let rows = json_rows(pool, &sql, &binds).await?;
+    finish_selected_page(rows, limit, request.offset)
+}
+
+/// Shared page budget, sanitization and cursor semantics. The producer
+/// must have applied the reviewed per-cell projection and fetched limit+1.
+pub(crate) fn finish_selected_page(
+    mut rows: Vec<Value>,
+    limit: i64,
+    offset: i64,
+) -> anyhow::Result<Page> {
+    ensure!(
+        (1..=MAX_LIMIT).contains(&limit) && offset >= 0,
+        "invalid reviewed page"
+    );
     let database_has_more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     let (rows, budget_has_more) = sanitize_rows_within_budget(rows)?;
     let has_more = database_has_more || budget_has_more;
     Ok(Page {
-        next_offset: has_more.then_some(request.offset.saturating_add(rows.len() as i64)),
+        next_offset: has_more.then_some(offset.saturating_add(rows.len() as i64)),
         rows,
         has_more,
     })
@@ -570,6 +584,117 @@ fn selection(name: &str, field: &CatalogColumn) -> anyhow::Result<Vec<String>> {
         format!("{expression} as {quoted}"),
         format!("{truncated} as {marker}"),
     ])
+}
+
+/// Native staged equivalent of the selected text/JSONB projection for
+/// membership label fields. The import representation preserves integers,
+/// strings, booleans and arrays/objects; decimal scale is not proven. Fail
+/// closed for unsupported numeric JSON rather than guessing the PG JSONB
+/// octet-length threshold or returning a partially equivalent row.
+#[cfg(all(test, feature = "turso-ops", feature = "public-mcp"))]
+pub(crate) fn native_membership_cell(
+    row: &mut serde_json::Map<String, Value>,
+    name: &str,
+    ty: &str,
+    mut value: Value,
+) -> anyhow::Result<()> {
+    fn pg_jsonb_bytes(v: &Value) -> anyhow::Result<usize> {
+        let add = |a: usize, b: usize| {
+            a.checked_add(b)
+                .ok_or_else(|| anyhow::anyhow!("JSONB width overflow"))
+        };
+        Ok(match v {
+            Value::Null => 4,
+            Value::Bool(v) => {
+                if *v {
+                    4
+                } else {
+                    5
+                }
+            }
+            Value::Number(v) => {
+                ensure!(
+                    v.is_i64() || v.is_u64(),
+                    "unqualified fractional JSONB membership value"
+                );
+                v.to_string().len()
+            }
+            Value::String(s) => serde_json::to_string(s)?.len(),
+            Value::Array(values) => {
+                let mut len = 2usize;
+                for (i, v) in values.iter().enumerate() {
+                    if i > 0 {
+                        len = add(len, 2)?;
+                    }
+                    len = add(len, pg_jsonb_bytes(v)?)?;
+                }
+                len
+            }
+            Value::Object(values) => {
+                let mut len = 2usize;
+                for (i, (k, v)) in values.iter().enumerate() {
+                    if i > 0 {
+                        len = add(len, 2)?;
+                    }
+                    len = add(len, serde_json::to_string(k)?.len())?;
+                    len = add(len, 2)?;
+                    len = add(len, pg_jsonb_bytes(v)?)?;
+                }
+                len
+            }
+        })
+    }
+    let truncated = match (ty, &value) {
+        ("text", Value::String(s)) => s.chars().count() > MAX_TEXT_CELL_CHARS,
+        ("jsonb", v) => pg_jsonb_bytes(v)? > MAX_JSON_CELL_BYTES,
+        _ => false,
+    };
+    if truncated {
+        value = match ty {
+            "text" => Value::String(anatase_engine_api::first_chars(
+                value.as_str().expect("checked text"),
+                MAX_TEXT_CELL_CHARS,
+            )),
+            "jsonb" => json!({"_truncated":true}),
+            _ => unreachable!(),
+        };
+        row.insert(
+            format!("{TRUNCATION_MARKER_PREFIX}{name}"),
+            Value::Bool(true),
+        );
+    }
+    row.insert(name.to_owned(), value);
+    Ok(())
+}
+
+/// PostgreSQL's JSONB object serialization orders keys by UTF-8 byte
+/// length and then bytes. Preserve that order before the shared sanitizer:
+/// its `_truncated_fields` array follows marker iteration order.
+#[cfg(all(test, feature = "turso-ops", feature = "public-mcp"))]
+pub(crate) fn native_membership_pg_jsonb_order(value: Value) -> Value {
+    match value {
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(native_membership_pg_jsonb_order)
+                .collect(),
+        ),
+        Value::Object(values) => {
+            let mut fields = values.into_iter().collect::<Vec<_>>();
+            fields.sort_by(|(a, _), (b, _)| {
+                a.len()
+                    .cmp(&b.len())
+                    .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+            });
+            Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (key, native_membership_pg_jsonb_order(value)))
+                    .collect(),
+            )
+        }
+        other => other,
+    }
 }
 
 fn quote(value: &str) -> String {

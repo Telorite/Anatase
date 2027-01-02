@@ -1,5 +1,8 @@
 use sqlx::PgPool;
 
+#[cfg(feature = "turso-ops")]
+pub mod embedded;
+
 const MAX_NOTE_CHARS: usize = 1200;
 
 /// Область сообщения и доверенная область retrieval передаются независимо.

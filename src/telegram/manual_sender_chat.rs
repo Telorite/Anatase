@@ -172,6 +172,7 @@ pub(super) async fn handle_reconcile(
     state: &AppState,
     args: &str,
 ) -> ResponseResult<()> {
+    let pool = super::manual_moderation::moderation_postgres_pool(state)?;
     let Some(actor) = msg.from.as_ref().filter(|user| !user.is_bot) else {
         super::manual_moderation::send_reply(
             bot,
@@ -203,7 +204,7 @@ pub(super) async fn handle_reconcile(
     };
     let text = match request {
         ReconcileRequest::List { page } => {
-            match sender_chat::pending(&state.pool, msg.chat.id.0, page).await {
+            match sender_chat::pending(pool, msg.chat.id.0, page).await {
                 Ok(page) => render_pending(&page),
                 Err(error) => {
                     tracing::error!(%error, "failed to list manual channel operations");
@@ -216,7 +217,7 @@ pub(super) async fn handle_reconcile(
             resolution,
             note,
         } => match sender_chat::reconcile(
-            &state.pool,
+            pool,
             msg.chat.id.0,
             operation_id,
             actor.user_id.0 as i64,

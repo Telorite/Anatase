@@ -1,0 +1,18 @@
+{
+  "source_revision": "b1327e8b15720f1be08791275fc4b423c065e346",
+  "triggers": [
+    {
+      "table_name": "spam_review_requests",
+      "trigger_name": "spam_review_requests_low_risk_processing_guard",
+      "function_name": "spam_review_requests_reject_low_risk_processing",
+      "tgtype": 19,
+      "tgenabled": "O",
+      "update_columns": [
+        "notification_status"
+      ],
+      "function_body": "\nbegin\n    if new.notification_status = 'processing'\n       and old.notification_status is distinct from 'processing'\n       and new.risk_score < new.review_threshold then\n        raise exception\n            'cannot transition spam review request into processing below its review threshold'\n            using errcode = 'check_violation';\n    end if;\n\n    return new;\nend;\n",
+      "source_migration": "20260921210100_spam_review_threshold_provenance.sql",
+      "source_sha256": "9e4450165195d385020a9e51b16991337d7df30e318ed484c528c64febb6f914"
+    }
+  ]
+}

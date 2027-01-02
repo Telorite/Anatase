@@ -9,6 +9,31 @@ use crate::features::jobs::policy::{
 };
 use teloxide_antispam::scoring::ScoreComponents;
 
+#[cfg(feature = "turso-ops")]
+pub(crate) mod native;
+
+/// The same job-side persistence decision for both database backends.
+/// The application planner still owns risk/policy and all other effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreparedJobPlan {
+    /// Reuse a compatible in-flight generation or upsert a new generation.
+    Generate,
+    /// Reuse only, never allocate a new generation if none fits.
+    ReuseOnly,
+    /// Reopen an obsolete stored materializer and supersede unused generations.
+    LocalOnly,
+}
+
+impl PreparedJobPlan {
+    pub(crate) fn from_flags(run_generation: bool, same_fingerprint_in_flight: bool) -> Self {
+        match (run_generation, same_fingerprint_in_flight) {
+            (true, _) => Self::Generate,
+            (false, true) => Self::ReuseOnly,
+            (false, false) => Self::LocalOnly,
+        }
+    }
+}
+
 /// Версия правил записи unified score. Меняется при изменении scoring/materializer,
 /// чтобы выбранные сохранённые assessments можно было безопасно переиграть.
 pub const CURRENT_MATERIALIZATION_VERSION: &str = "unified-audit-materialization-v9";

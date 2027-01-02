@@ -98,3 +98,96 @@ fn validator_does_not_log_dotenv_contents_on_parse_error() {
     );
     assert!(!error.contains("fixture-unclosed"), "{error}");
 }
+
+// A deliberately invalid later startup setting gives us a deterministic
+// sentinel for backend acceptance, without loading real profiles, secrets,
+// contacting Telegram or opening a database.
+fn validator_backend_error(dir: &std::path::Path, backend: Option<&std::ffi::OsStr>) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_validate_instance_config"));
+    command
+        .env_clear()
+        .env("ENV_FILE", "chosen.env")
+        .env("ANATASE_STARTUP_MIGRATION_MODE", "fixture-invalid")
+        .current_dir(dir);
+    if let Some(value) = backend {
+        command.env("ANATASE_OPS_BACKEND", value);
+    }
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).unwrap()
+}
+
+const BACKEND_REJECTION: &str = "ANATASE_OPS_BACKEND supports only postgres for the bot; use the optional Turso shadow manifest for a scoped read-only check";
+const LATER_STARTUP_REJECTION: &str =
+    "ANATASE_STARTUP_MIGRATION_MODE must be 'migrate' or 'verify'";
+
+fn validator_backend_fixture(dir: &std::path::Path, dotenv_backend: &str) {
+    std::fs::write(
+        dir.join("chosen.env"),
+        format!(
+            "TELOXIDE_TOKEN=synthetic-fixture\nDATABASE_URL=synthetic-fixture\n{dotenv_backend}"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn validator_rejects_all_explicit_non_postgres_backends_before_later_startup_checks() {
+    use std::ffi::OsStr;
+    let dir = tempfile::tempdir().unwrap();
+    validator_backend_fixture(dir.path(), "");
+    // No normalization: match the original app guard's exact OsString
+    // comparison rather than interpreting empty/invalid UTF-8 as unset.
+    for value in [
+        "turso",
+        "",
+        "postgre",
+        "Postgres",
+        " postgres",
+        "postgres ",
+        "postgresql",
+    ] {
+        let error = validator_backend_error(dir.path(), Some(OsStr::new(value)));
+        assert!(error.contains(BACKEND_REJECTION), "{value:?}: {error}");
+        assert!(
+            !error.contains(LATER_STARTUP_REJECTION),
+            "{value:?}: {error}"
+        );
+    }
+    for accepted in [None, Some(OsStr::new("postgres"))] {
+        let error = validator_backend_error(dir.path(), accepted);
+        assert!(
+            error.contains(LATER_STARTUP_REJECTION),
+            "{accepted:?}: {error}"
+        );
+        assert!(!error.contains(BACKEND_REJECTION), "{accepted:?}: {error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn validator_rejects_non_unicode_backend_instead_of_treating_it_as_unset() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let dir = tempfile::tempdir().unwrap();
+    validator_backend_fixture(dir.path(), "");
+    let error = validator_backend_error(dir.path(), Some(OsStr::from_bytes(b"postgres\xff")));
+    assert!(error.contains(BACKEND_REJECTION), "{error}");
+    assert!(!error.contains(LATER_STARTUP_REJECTION), "{error}");
+}
+
+#[test]
+fn validator_backend_gate_honours_explicit_dotenv_and_process_override() {
+    use std::ffi::OsStr;
+    let dir = tempfile::tempdir().unwrap();
+    validator_backend_fixture(dir.path(), "ANATASE_OPS_BACKEND=turso\n");
+    let error = validator_backend_error(dir.path(), None);
+    assert!(error.contains(BACKEND_REJECTION), "{error}");
+    let error = validator_backend_error(dir.path(), Some(OsStr::new("postgres")));
+    assert!(error.contains(LATER_STARTUP_REJECTION), "{error}");
+    validator_backend_fixture(dir.path(), "ANATASE_OPS_BACKEND=postgres\n");
+    let error = validator_backend_error(dir.path(), None);
+    assert!(error.contains(LATER_STARTUP_REJECTION), "{error}");
+    let error = validator_backend_error(dir.path(), Some(OsStr::new("turso")));
+    assert!(error.contains(BACKEND_REJECTION), "{error}");
+}

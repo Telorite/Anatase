@@ -14,16 +14,15 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Duration, timeout};
 
 use crate::config::Config;
-use crate::features::ask::conversation_memory::{self, ConversationScope, ConversationTurn};
+use crate::features::ask::conversation_memory::{ConversationScope, ConversationTurn};
 use crate::features::ask::mcp_client::{
     McpClient, RESERVED_LOCAL_AGENT_TOOLS, structured_preview, wire_tool_name,
 };
-use crate::features::ask::notes::{
-    AgentNoteScope, add_user_note_from_explicit_request, add_user_note_from_search,
-};
+use crate::features::ask::notes::AgentNoteScope;
 use crate::features::ask::profile::AgentProfile;
 use crate::features::ask::python_sandbox::AskPythonSandbox;
 use crate::features::ask::repo;
+use crate::features::ask::storage::AskStore;
 use crate::features::ask::types::{
     AskFailureKind, AskFailureTag, AskProgress, AskSandboxFile, PendingToolCallAudit,
 };
@@ -86,15 +85,35 @@ pub async fn answer(
     pool: &PgPool,
     request: AskRequest<'_>,
 ) -> anyhow::Result<AskAgentAnswer> {
+    answer_with_store(
+        config,
+        AskStore::Postgres(pool),
+        repo::AuditStore::Postgres(pool),
+        request,
+    )
+    .await
+}
+
+pub(crate) async fn answer_with_store(
+    config: &Config,
+    store: AskStore<'_>,
+    audit: repo::AuditStore<'_>,
+    request: AskRequest<'_>,
+) -> anyhow::Result<AskAgentAnswer> {
     let total_timeout = config
         .agent_profile
         .as_ref()
         .map_or(config.ask_total_timeout_sec, |profile| {
             profile.budgets.total_timeout_sec
         });
+    // Bound the caller's suspended state at the long-lived agent execution
+    // boundary. This future owns model/tool loops and can otherwise be
+    // embedded transitively inside the dispatcher, startup replay and
+    // drafter select. One allocation per /ask is negligible beside I/O;
+    // no spawn or cancellation/deadline semantics change.
     timeout(
         Duration::from_secs(total_timeout),
-        answer_within_deadline(config, pool, request),
+        Box::pin(answer_within_deadline(config, store, audit, request)),
     )
     .await
     .map_err(|_| {
@@ -107,7 +126,8 @@ pub async fn answer(
 
 async fn answer_within_deadline(
     config: &Config,
-    pool: &PgPool,
+    store: AskStore<'_>,
+    audit: repo::AuditStore<'_>,
     request: AskRequest<'_>,
 ) -> anyhow::Result<AskAgentAnswer> {
     let AskRequest {
@@ -141,16 +161,14 @@ async fn answer_within_deadline(
     });
     let mut conversation_history = Vec::new();
     report_progress(progress, AskProgress::Preparing);
-    let mcp = McpClient::start_for_scope(config, scope_chat_id)
-        .await
-        .map_err(|error| {
-            let kind = if AskFailureKind::from_error(&error) == AskFailureKind::Timeout {
-                AskFailureKind::Timeout
-            } else {
-                AskFailureKind::ToolError
-            };
-            AskFailureTag::wrap(kind, error)
-        })?;
+    let mcp = store.client(config, scope_chat_id).await.map_err(|error| {
+        let kind = if AskFailureKind::from_error(&error) == AskFailureKind::Timeout {
+            AskFailureKind::Timeout
+        } else {
+            AskFailureKind::ToolError
+        };
+        AskFailureTag::wrap(kind, error)
+    })?;
     let sandbox_allowed = profile
         .tool_allowlist
         .iter()
@@ -225,16 +243,10 @@ async fn answer_within_deadline(
                             participant_user_id: requester_user_id,
                             memory_epoch: 0,
                         };
-                        scope.memory_epoch =
-                            conversation_memory::capture_epoch(pool, &scope).await?;
-                        conversation_history = conversation_memory::load_recent(
-                            pool,
-                            &scope,
-                            command_message_id,
-                            profile,
-                            Some(&ancestry_ids),
-                        )
-                        .await?;
+                        scope.memory_epoch = store.capture_epoch(&scope).await?;
+                        conversation_history = store
+                            .load_recent(&scope, command_message_id, profile, Some(&ancestry_ids))
+                            .await?;
                         conversation_scope = Some(scope);
                     }
                     reply_scope.message_ids = ancestry_ids;
@@ -242,7 +254,7 @@ async fn answer_within_deadline(
                     let reply_preview = structured_preview(&reply_history, MAX_TOOL_PREVIEW_CHARS)
                         .unwrap_or_else(|_| "ветка ответа недоступна".to_owned());
                     audit_tool_call(
-                        pool,
+                        audit,
                         ask_run_id,
                         PendingToolCallAudit::completed(
                             0,
@@ -260,7 +272,7 @@ async fn answer_within_deadline(
                 }
                 Err(_) => {
                     audit_tool_call(
-                        pool,
+                        audit,
                         ask_run_id,
                         PendingToolCallAudit::failed(
                             0,
@@ -286,10 +298,10 @@ async fn answer_within_deadline(
         && reply_to_message_id.is_none()
         && let Some(scope) = conversation_scope.as_mut()
     {
-        scope.memory_epoch = conversation_memory::capture_epoch(pool, scope).await?;
-        conversation_history =
-            conversation_memory::load_recent(pool, scope, command_message_id, profile, None)
-                .await?;
+        scope.memory_epoch = store.capture_epoch(scope).await?;
+        conversation_history = store
+            .load_recent(scope, command_message_id, profile, None)
+            .await?;
     }
 
     let max_attempts = profile
@@ -338,7 +350,7 @@ async fn answer_within_deadline(
         )
         .await
         .map_err(|AgentGenerationError::Request(error)| error)?;
-        record_generated_turn(pool, ask_run_id, step + 1, &generated).await;
+        record_generated_turn(audit, ask_run_id, step + 1, &generated).await;
         let response = generated.response;
         let tool_calls = response
             .tool_calls()
@@ -384,7 +396,7 @@ async fn answer_within_deadline(
 
             if let Some(cached) = cached_tool_result(tool, &signature, &tool_cache) {
                 audit_tool_call(
-                    pool,
+                    audit,
                     ask_run_id,
                     PendingToolCallAudit::duplicate(step, tool, arguments),
                 )
@@ -405,7 +417,7 @@ async fn answer_within_deadline(
 
             if tool_call_count >= turn_limits.max_tool_calls as usize {
                 audit_tool_call(
-                    pool,
+                    audit,
                     ask_run_id,
                     PendingToolCallAudit::failed(
                         step,
@@ -424,7 +436,7 @@ async fn answer_within_deadline(
             }
             if canonical_tool.is_none() {
                 audit_tool_call(
-                    pool,
+                    audit,
                     ask_run_id,
                     PendingToolCallAudit::failed(
                         step,
@@ -447,7 +459,7 @@ async fn answer_within_deadline(
             }
             if !arguments.is_object() {
                 audit_tool_call(
-                    pool,
+                    audit,
                     ask_run_id,
                     PendingToolCallAudit::failed(
                         step,
@@ -466,7 +478,7 @@ async fn answer_within_deadline(
             }
             if !tool_signatures.insert(signature.clone()) && should_cache_tool_result(tool) {
                 audit_tool_call(
-                    pool,
+                    audit,
                     ask_run_id,
                     PendingToolCallAudit::duplicate(step, tool, arguments),
                 )
@@ -507,7 +519,7 @@ async fn answer_within_deadline(
             }
             if reply_scope_blocks_global_count(&reply_scope, tool) {
                 audit_tool_call(
-                    pool,
+                    audit,
                     ask_run_id,
                     PendingToolCallAudit::failed(
                         step,
@@ -528,7 +540,7 @@ async fn answer_within_deadline(
                 && !count_scope_verified(&count_arguments, &evidence)
             {
                 audit_tool_call(
-                    pool,
+                    audit,
                     ask_run_id,
                     PendingToolCallAudit::failed(
                         step,
@@ -549,7 +561,7 @@ async fn answer_within_deadline(
             match ToolCallExecutor::execute(
                 ToolCallContext {
                     config,
-                    pool,
+                    store,
                     scope_chat_id,
                     conversation_chat_id,
                     requester_user_id,
@@ -581,7 +593,7 @@ async fn answer_within_deadline(
                         tool_cache.insert(signature, result.clone());
                     }
                     audit_tool_call(
-                        pool,
+                        audit,
                         ask_run_id,
                         PendingToolCallAudit::completed(
                             step,
@@ -603,7 +615,7 @@ async fn answer_within_deadline(
                 }
                 Err(error) => {
                     audit_tool_call(
-                        pool,
+                        audit,
                         ask_run_id,
                         PendingToolCallAudit::failed(
                             step,
@@ -647,7 +659,13 @@ async fn answer_within_deadline(
     )
     .await
     .map_err(|AgentGenerationError::Request(error)| error)?;
-    record_generated_turn(pool, ask_run_id, max_attempts.saturating_add(1), &generated).await;
+    record_generated_turn(
+        audit,
+        ask_run_id,
+        max_attempts.saturating_add(1),
+        &generated,
+    )
+    .await;
     let response = generated.response;
     if let Some(markdown) = response.first_text().and_then(|text| non_empty(Some(text))) {
         return finish_answer(mcp, progress, markdown, &evidence, conversation_scope).await;
@@ -676,14 +694,15 @@ async fn finish_answer(
 }
 
 async fn record_generated_turn(
-    pool: &PgPool,
+    audit: repo::AuditStore<'_>,
     run_id: Option<i64>,
     turn: usize,
     generated: &GeneratedChat,
 ) {
     if let Some(run_id) = run_id
-        && let Err(error) =
-            repo::record_model_turn(pool, run_id, turn, &generated.provider, &generated.model).await
+        && let Err(error) = audit
+            .record_model_turn(run_id, turn, &generated.provider, &generated.model)
+            .await
     {
         tracing::warn!(%error, run_id, "failed to audit ask model turn");
     }
