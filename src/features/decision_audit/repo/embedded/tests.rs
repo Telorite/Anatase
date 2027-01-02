@@ -465,6 +465,99 @@ async fn native_decision_example_and_topic_provenance_revoke() {
     assert!(!source::current(&conn, &candidate, now()).await.unwrap());
 }
 
+#[tokio::test]
+async fn native_profile_latest_author_observation_uses_exact_scoped_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile-decision.db");
+    let mut cfg = config("profile-decision-fixture", CHAT, 100);
+    cfg.community.moderation.decision.avatar_enabled = true;
+    let db = create_native(&path, true).await;
+    let conn = db.connect().unwrap();
+    let recent = canonical_timestamp(now() - Duration::seconds(30));
+    let earlier = canonical_timestamp(now() - Duration::seconds(40));
+    let later = canonical_timestamp(now() - Duration::seconds(10));
+    for (chat, user) in [(CHAT, USER), (CHAT, USER + 1), (CHAT - 1, USER)] {
+        archive_user(&conn, chat, user, &earlier).await;
+    }
+    for (chat, user, id, text, stamp) in [
+        (CHAT, USER, 90, "older high ID", earlier.as_str()),
+        (CHAT, USER, 21, "first tie", recent.as_str()),
+        (CHAT, USER, 22, "latest tie", recent.as_str()),
+        (CHAT, USER, 23, "forwarded channel", later.as_str()),
+        (CHAT, USER + 1, 24, "other author", later.as_str()),
+        (CHAT - 1, USER, 25, "other chat", later.as_str()),
+    ] {
+        archive_message(&conn, chat, user, id, Some(text), "{}", stamp).await;
+    }
+    conn.execute(
+        "UPDATE telegram_messages SET source_channel_id=?1 WHERE chat_id=?2 AND message_id=23",
+        (CHAT - 9, CHAT),
+    )
+    .await
+    .unwrap();
+    let floors = DecisionSourceFloors {
+        messages: 6,
+        label_events: 0,
+    };
+    let repo =
+        TursoDecisionRepository::from_database_with_clock(db.clone(), &cfg, 0, Some(floors), now)
+            .await
+            .unwrap();
+    assert!(matches!(
+        repo.observe_latest_author_message(&cfg, CHAT, USER)
+            .await
+            .unwrap(),
+        NativeObservationOutcome::Observed(_)
+    ));
+    let selected = repo.inspect_observation(CHAT, 22).await.unwrap().unwrap();
+    assert_eq!(selected.user_id, USER);
+    assert_eq!(selected.source_hash, hash_bytes(b"latest tie"));
+    for id in [21, 23, 24, 90] {
+        assert!(repo.inspect_observation(CHAT, id).await.unwrap().is_none());
+    }
+    assert!(matches!(
+        repo.observe_latest_author_message(&cfg, CHAT, USER + 123)
+            .await
+            .unwrap(),
+        NativeObservationOutcome::Skipped
+    ));
+    let mut drift = cfg.clone();
+    drift.community.moderation.decision.model = "different-model".into();
+    assert!(
+        repo.observe_latest_author_message(&drift, CHAT, USER)
+            .await
+            .is_err()
+    );
+    let mut disabled = cfg.clone();
+    disabled.community.moderation.decision.avatar_enabled = false;
+    assert!(matches!(
+        repo.observe_latest_author_message(&disabled, CHAT, USER)
+            .await
+            .unwrap(),
+        NativeObservationOutcome::Skipped
+    ));
+    assert!(matches!(
+        repo.observe_latest_author_message(&cfg, CHAT - 1, USER)
+            .await
+            .unwrap(),
+        NativeObservationOutcome::Skipped
+    ));
+    assert!(
+        repo.observe_latest_author_message(&cfg, CHAT, 0)
+            .await
+            .is_err()
+    );
+    let storage_only = TursoDecisionRepository::from_database_with_clock(db, &cfg, 0, None, now)
+        .await
+        .unwrap();
+    assert!(
+        storage_only
+            .observe_latest_author_message(&cfg, CHAT, USER)
+            .await
+            .is_err()
+    );
+}
+
 /// Dedicated migrated localhost DB only. Differential against the actual PG
 /// repo functions, not a second hand-written SQL queue oracle.
 #[tokio::test]

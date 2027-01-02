@@ -193,6 +193,35 @@ impl TursoDecisionRepository {
         Ok(repo)
     }
 
+    /// Bind the ordinary profile observer to an already selected database
+    /// and independently supplied allocator floors. It is still a data
+    /// repository, not a worker registration or an action capability.
+    pub(crate) async fn bind_profile_shadow_observer(
+        db: turso::Database,
+        config: &Config,
+        job_floor: i64,
+        source_floors: DecisionSourceFloors,
+    ) -> Result<Self> {
+        let repo =
+            Self::from_database_with_clock(db, config, job_floor, Some(source_floors), Utc::now)
+                .await?;
+        repo.require_shadow_worker_config(config)?;
+        ensure!(
+            config.community.moderation.decision.avatar_enabled,
+            "Decision profile observation disabled"
+        );
+        Ok(repo)
+    }
+
+    pub(crate) fn require_profile_shadow_binding(&self, config: &Config, chat: i64) -> Result<()> {
+        self.require_shadow_worker_config(config)?;
+        ensure!(
+            config.community.moderation.decision.avatar_enabled && self.chats.contains(&chat),
+            "Decision profile observer scope mismatch"
+        );
+        Ok(())
+    }
+
     /// The native assessment worker has no action executor. Refuse a
     /// score-captcha profile and storage-only or mismatched bindings before
     /// client construction, registration, claim, or provider traffic.
@@ -469,10 +498,65 @@ impl TursoDecisionRepository {
         chat: i64,
         message: i32,
     ) -> Result<NativeObservationOutcome> {
-        use crate::features::decision_audit::{contacts, examples, service, topics};
         if !self.observation_chats.contains(&chat) {
             return Ok(NativeObservationOutcome::Skipped);
         }
+        self.require_observer_config(config, chat)?;
+        write_tx!(self, |tx, instant, now| {
+            self.require_source(&tx).await?;
+            self.observe_message_in_tx(&tx, config, chat, message, instant, &now)
+                .await
+        })
+    }
+
+    /// The ordinary profile refresh also revisits only the author's latest
+    /// archived message. Match the PG query including its tie breaker and
+    /// refusal to fall back past an ineligible newest message. Source and
+    /// selection are checked in the same transaction. No provider is called.
+    pub async fn observe_latest_author_message(
+        &self,
+        config: &Config,
+        chat: i64,
+        user: i64,
+    ) -> Result<NativeObservationOutcome> {
+        if !enabled_for_chat(config, chat) || !config.community.moderation.decision.avatar_enabled {
+            return Ok(NativeObservationOutcome::Skipped);
+        }
+        ensure!(
+            user > 0 && self.observation_chats.contains(&chat),
+            "native Decision profile subject/scope mismatch"
+        );
+        self.require_observer_config(config, chat)?;
+        write_tx!(self, |tx, instant, now| {
+            self.require_source(&tx).await?;
+            let mut rows = tx.query(
+                "SELECT message_id FROM telegram_messages WHERE chat_id=?1 AND user_id=?2 AND source_channel_id IS NULL ORDER BY created_at DESC,message_id DESC LIMIT 1",
+                (chat, user)
+            ).await?;
+            let message = rows
+                .next()
+                .await?
+                .map(|row| row.get::<i64>(0))
+                .transpose()?;
+            drop(rows);
+            match message {
+                Some(message) => {
+                    self.observe_message_in_tx(
+                        &tx,
+                        config,
+                        chat,
+                        i32::try_from(message)?,
+                        instant,
+                        &now,
+                    )
+                    .await
+                }
+                None => Ok(NativeObservationOutcome::Skipped),
+            }
+        })
+    }
+
+    fn require_observer_config(&self, config: &Config, chat: i64) -> Result<()> {
         ensure!(
             config.community.instance.id == self.instance_id
                 && configuration_hash(config) == self.configuration_hash
@@ -484,81 +568,89 @@ impl TursoDecisionRepository {
                 && self.chats.contains(&chat) == enabled_for_chat(config, chat),
             "native Decision observer config drift"
         );
-        write_tx!(self, |tx, instant, now| {
-            self.require_source(&tx).await?;
-            let Some(input) = source::load_observation_inputs(&tx, chat, message, instant).await?
-            else {
-                return Ok(NativeObservationOutcome::Skipped);
-            };
-            let allowed = !input.normal_veto && !input.trusted;
-            let prior_ids = if allowed
-                && self.chats.contains(&chat)
-                && crate::features::decision_audit::repeated_offer::matches(&input.text)
-            {
-                source::prior_offer_ids(
-                    &tx,
-                    chat,
-                    input.user_id,
-                    message,
-                    &input.text,
-                    input.created_at,
-                    false,
-                )
-                .await?
-            } else {
-                Vec::new()
-            };
-            if !service::observation_eligible(&input, &prior_ids) {
-                return Ok(NativeObservationOutcome::Skipped);
-            }
-            // Sticker ingestion is a separate staged lane: do not claim a
-            // successful observer while a configured sticker side-effect is lost.
-            ensure!(
-                !(self.chats.contains(&chat)
-                    && config
-                        .community
-                        .moderation
-                        .decision
-                        .sticker_embeddings_enabled
-                    && input
-                        .sticker_obj
-                        .as_ref()
-                        .and_then(crate::features::sticker_embeddings::sticker_ref_from_object)
-                        .is_some()),
-                "native Decision sticker observation requires separate storage writer"
-            );
-            let contacts = contacts::extract_native(
-                &tx,
+        Ok(())
+    }
+
+    async fn observe_message_in_tx(
+        &self,
+        tx: &Connection,
+        config: &Config,
+        chat: i64,
+        message: i32,
+        instant: DateTime<Utc>,
+        now: &str,
+    ) -> Result<NativeObservationOutcome> {
+        use crate::features::decision_audit::{contacts, examples, service, topics};
+        let Some(input) = source::load_observation_inputs(tx, chat, message, instant).await? else {
+            return Ok(NativeObservationOutcome::Skipped);
+        };
+        let allowed = !input.normal_veto && !input.trusted;
+        let prior_ids = if allowed
+            && self.chats.contains(&chat)
+            && crate::features::decision_audit::repeated_offer::matches(&input.text)
+        {
+            source::prior_offer_ids(
+                tx,
                 chat,
                 input.user_id,
+                message,
                 &input.text,
-                &input.entities,
-                instant,
+                input.created_at,
+                false,
             )
-            .await?;
-            let draft = service::prepare_observation(config, &input, contacts, prior_ids)
-                .context("eligible native observation draft absent")?;
-            let requires_job = draft.requires_job(config, &input, chat);
-            let source_hash = draft.source_hash.clone();
-            let reason = draft.reason;
-            let local_candidate = draft.local_candidate;
-            let mut observation = draft.observation.clone();
-            let user_id = input.user_id;
-            let outcome = if requires_job {
-                let post = topics::load_native(&tx, config, chat, message).await?;
-                let examples = examples::load_native(&tx, chat, user_id).await?;
-                let job =
-                    service::prepare_job(config, chat, message, input, draft, post, examples)?;
-                let queued = self.enqueue_in_tx(&tx, &job, &now).await?;
-                observation["decision_enqueue"] = serde_json::to_value(queued)?;
-                NativeObservationOutcome::Observed(Some(queued))
-            } else {
-                NativeObservationOutcome::Observed(None)
-            };
-            let changed=tx.execute("INSERT INTO moderation_text_observations(instance_id,chat_id,message_id,user_id,source_hash,eligible,reason,local_candidate,features,observed_at) VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?9) ON CONFLICT(instance_id,chat_id,message_id) DO UPDATE SET source_hash=excluded.source_hash,eligible=excluded.eligible,reason=excluded.reason,local_candidate=excluded.local_candidate,features=excluded.features,observed_at=excluded.observed_at",turso::params![self.instance_id.as_str(),chat,i64::from(message),user_id,source_hash,reason,i64::from(local_candidate),serde_json::to_string(&observation)?,now]).await?;
-            changed_one(changed)?;
-            Ok(outcome)
-        })
+            .await?
+        } else {
+            Vec::new()
+        };
+        if !service::observation_eligible(&input, &prior_ids) {
+            return Ok(NativeObservationOutcome::Skipped);
+        }
+        // Sticker ingestion is a separate staged lane: do not claim a
+        // successful observer while a configured sticker side-effect is lost.
+        ensure!(
+            !(self.chats.contains(&chat)
+                && config
+                    .community
+                    .moderation
+                    .decision
+                    .sticker_embeddings_enabled
+                && input
+                    .sticker_obj
+                    .as_ref()
+                    .and_then(crate::features::sticker_embeddings::sticker_ref_from_object)
+                    .is_some()),
+            "native Decision sticker observation requires separate storage writer"
+        );
+        let contacts = contacts::extract_native(
+            tx,
+            chat,
+            input.user_id,
+            &input.text,
+            &input.entities,
+            instant,
+        )
+        .await?;
+        let draft = service::prepare_observation(config, &input, contacts, prior_ids)
+            .context("eligible native observation draft absent")?;
+        let requires_job = draft.requires_job(config, &input, chat);
+        let source_hash = draft.source_hash.clone();
+        let reason = draft.reason;
+        let local_candidate = draft.local_candidate;
+        let mut observation = draft.observation.clone();
+        let user_id = input.user_id;
+        let outcome = if requires_job {
+            let post = topics::load_native(tx, config, chat, message).await?;
+            let examples = examples::load_native(tx, chat, user_id).await?;
+            let job = service::prepare_job(config, chat, message, input, draft, post, examples)?;
+            let queued = self.enqueue_in_tx(tx, &job, now).await?;
+            observation["decision_enqueue"] = serde_json::to_value(queued)?;
+            NativeObservationOutcome::Observed(Some(queued))
+        } else {
+            NativeObservationOutcome::Observed(None)
+        };
+        let changed=tx.execute("INSERT INTO moderation_text_observations(instance_id,chat_id,message_id,user_id,source_hash,eligible,reason,local_candidate,features,observed_at) VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?9) ON CONFLICT(instance_id,chat_id,message_id) DO UPDATE SET source_hash=excluded.source_hash,eligible=excluded.eligible,reason=excluded.reason,local_candidate=excluded.local_candidate,features=excluded.features,observed_at=excluded.observed_at",turso::params![self.instance_id.as_str(),chat,i64::from(message),user_id,source_hash,reason,i64::from(local_candidate),serde_json::to_string(&observation)?,now]).await?;
+        changed_one(changed)?;
+        Ok(outcome)
     }
 
     /// Scoped inspection on imported jobs, including the independent action

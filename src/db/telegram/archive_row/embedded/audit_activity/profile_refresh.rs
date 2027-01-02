@@ -24,6 +24,15 @@ pub(crate) enum OrdinaryAvatarRefreshOutcome {
     Failed,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum OrdinaryDecisionRefreshOutcome {
+    Disabled,
+    Skipped,
+    Observed,
+    Failed,
+}
+
 #[allow(dead_code)] // Ordinary data composition is tested; runtime registration remains separate.
 pub(crate) struct AuditProfileRefreshToken<'a> {
     store: &'a OrdinaryProfileAuditStore,
@@ -34,6 +43,34 @@ pub(crate) struct AuditProfileRefreshToken<'a> {
 
 #[allow(dead_code)] // Do not register an unqualified owner merely to make these methods reachable.
 impl OrdinaryProfileAuditStore {
+    /// Same-database binding; floors come from the independently checked
+    /// import, never from observed maxima. Only the shadow profile is
+    /// supported until the separate action lane is qualified.
+    pub(crate) async fn with_decision_profile_observation(
+        mut self,
+        config: &Config,
+        job_floor: i64,
+        label_floor: i64,
+    ) -> anyhow::Result<Self> {
+        use crate::features::decision_audit::repo::embedded::{
+            DecisionSourceFloors, TursoDecisionRepository,
+        };
+        self.require_scope(config)?;
+        self.decision_profile = Some(
+            TursoDecisionRepository::bind_profile_shadow_observer(
+                self.db.clone(),
+                config,
+                job_floor,
+                DecisionSourceFloors {
+                    messages: self.floors.message,
+                    label_events: label_floor,
+                },
+            )
+            .await?,
+        );
+        Ok(self)
+    }
+
     fn require_fetch_scope(&self, config: &Config) -> anyhow::Result<()> {
         self.require_scope(config)?;
         ensure!(
@@ -64,8 +101,23 @@ impl OrdinaryProfileAuditStore {
     ) -> anyhow::Result<(
         OrdinaryProfileFetchOutcome,
         OrdinaryAvatarRefreshOutcome,
+        OrdinaryDecisionRefreshOutcome,
         OrdinaryIntentOutcome,
     )> {
+        use crate::features::decision_audit::repo::{
+            embedded::NativeObservationOutcome, enabled_for_chat,
+        };
+        self.require_fetch_scope(config)?;
+        let decision_enabled = enabled_for_chat(config, self.chat)
+            && config.community.moderation.decision.avatar_enabled;
+        // A required missing lane must fail before transport or materialization,
+        // not masquerade as an ordinary profile success.
+        if decision_enabled {
+            self.decision_profile
+                .as_ref()
+                .context("unbound native Decision profile observer")?
+                .require_profile_shadow_binding(config, self.chat)?;
+        }
         let refreshed =
             refresh_ordinary_profile_details(self, bot, config, user, observation_floor).await?;
         let avatar = if !config.avatar_embeddings_enabled {
@@ -85,8 +137,28 @@ impl OrdinaryProfileAuditStore {
                 Err(_) => OrdinaryAvatarRefreshOutcome::Failed,
             }
         };
+        let decision = if decision_enabled {
+            if let Some(observer) = &self.decision_profile {
+                match observer
+                    .observe_latest_author_message(config, self.chat, user)
+                    .await
+                {
+                    Ok(NativeObservationOutcome::Skipped) => {
+                        OrdinaryDecisionRefreshOutcome::Skipped
+                    }
+                    Ok(NativeObservationOutcome::Observed(_)) => {
+                        OrdinaryDecisionRefreshOutcome::Observed
+                    }
+                    Err(_) => OrdinaryDecisionRefreshOutcome::Failed,
+                }
+            } else {
+                anyhow::bail!("unbound native Decision profile observer");
+            }
+        } else {
+            OrdinaryDecisionRefreshOutcome::Disabled
+        };
         let audited = self.process_due_intent(config, Some(user), feed).await?;
-        Ok((refreshed, avatar, audited))
+        Ok((refreshed, avatar, decision, audited))
     }
 }
 #[async_trait::async_trait]

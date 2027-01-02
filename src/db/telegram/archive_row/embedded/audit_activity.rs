@@ -155,6 +155,8 @@ pub(crate) struct OrdinaryProfileAuditStore {
     chat: i64,
     instance: String,
     floors: OrdinaryAuditFloors,
+    decision_profile:
+        Option<crate::features::decision_audit::repo::embedded::TursoDecisionRepository>,
 }
 impl OrdinaryProfileAuditStore {
     #[allow(dead_code)]
@@ -169,6 +171,7 @@ impl OrdinaryProfileAuditStore {
             chat,
             instance: config.community.instance.id.clone(),
             floors,
+            decision_profile: None,
         };
         store.require_scope(config)?;
         Ok(store)
@@ -309,7 +312,7 @@ mod profile_refresh;
 #[cfg(test)]
 pub(super) use audit_intent::OrdinaryIntentOutcome;
 #[cfg(test)]
-pub(super) use profile_refresh::OrdinaryAvatarRefreshOutcome;
+pub(super) use profile_refresh::{OrdinaryAvatarRefreshOutcome, OrdinaryDecisionRefreshOutcome};
 
 /// The complete typed source projection, before planner selection or any
 /// mutation. The IDs and evidence are retained from the scoped read itself.

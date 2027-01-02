@@ -3800,6 +3800,7 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
         (
             OrdinaryProfileFetchOutcome::Stored,
             audit_activity::OrdinaryAvatarRefreshOutcome::Queued(1),
+            audit_activity::OrdinaryDecisionRefreshOutcome::Disabled,
             Intent::Materialized {
                 user,
                 revision: rev + 3,
@@ -3818,6 +3819,7 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
         (
             OrdinaryProfileFetchOutcome::NotDue,
             audit_activity::OrdinaryAvatarRefreshOutcome::NotRefreshed,
+            audit_activity::OrdinaryDecisionRefreshOutcome::Disabled,
             Intent::Idle
         )
     );
@@ -3875,6 +3877,90 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
             ),
             pg
         );
+    }
+    // The enabled profile lane must not silently disappear. First prove
+    // missing binding fails before transport even with a fresh profile,
+    // then bind the exact shared fixture and independently supplied floors.
+    cfg.community.moderation.decision.enabled = true;
+    cfg.community.moderation.decision.avatar_enabled = true;
+    cfg.community
+        .moderation
+        .decision
+        .external_processing_allowed = true;
+    cfg.community.moderation.decision.mode = crate::config_file::DecisionMode::Shadow;
+    let err = store
+        .refresh_profile_and_audit_data(&bot, &cfg, user, 503, None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unbound native Decision profile observer")
+    );
+    for prefix in [
+        "CREATE TABLE moderation_decision_budget (",
+        "CREATE TABLE moderation_text_observations (",
+        "CREATE INDEX moderation_decision_ready_idx ",
+        "CREATE INDEX moderation_decision_action_ready_idx ",
+    ] {
+        let ddl = AUDIT_SCHEMA
+            .split(';')
+            .map(str::trim)
+            .find(|s| s.starts_with(prefix))
+            .unwrap();
+        c.execute(ddl, ()).await.unwrap();
+    }
+    let store = store
+        .with_decision_profile_observation(&cfg, 0, 0)
+        .await
+        .unwrap();
+    let mut drift = cfg.clone();
+    drift.community.moderation.decision.mode = crate::config_file::DecisionMode::ScoreCaptcha;
+    assert!(
+        store
+            .refresh_profile_and_audit_data(&bot, &drift, user, 503, None)
+            .await
+            .is_err()
+    );
+    let before = calls.lock().unwrap().len();
+    // Existing fixture has 11 authored messages, outside the 10-message
+    // ordinary eligibility window. PG should also persist no observation.
+    assert_eq!(
+        store
+            .refresh_profile_and_audit_data(&bot, &cfg, user, 503, None)
+            .await
+            .unwrap(),
+        (
+            OrdinaryProfileFetchOutcome::NotDue,
+            audit_activity::OrdinaryAvatarRefreshOutcome::NotRefreshed,
+            audit_activity::OrdinaryDecisionRefreshOutcome::Skipped,
+            Intent::Idle
+        )
+    );
+    assert_eq!(calls.lock().unwrap().len(), before);
+    let mut rows = c
+        .query("SELECT count(*) FROM moderation_text_observations", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0
+    );
+    drop(rows);
+    if let Some(pool) = pool {
+        crate::features::decision_audit::service::observe_latest_author_message(
+            pool, &cfg, CHAT, user,
+        )
+        .await
+        .unwrap();
+        let pg: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM moderation_text_observations WHERE instance_id=$1 AND chat_id=$2",
+        )
+        .bind(&cfg.community.instance.id)
+        .bind(CHAT)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(pg, 0);
     }
     server.abort();
 }
