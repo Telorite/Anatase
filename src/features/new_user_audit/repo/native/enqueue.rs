@@ -35,13 +35,13 @@ pub(crate) struct NativeAuditSnapshotReceipt {
     pub materialization_reset: bool,
 }
 
-type RawObject<'a> = BTreeMap<String, &'a RawValue>;
+pub(super) type RawObject<'a> = BTreeMap<String, &'a RawValue>;
 
-fn object(raw: &str) -> Result<RawObject<'_>> {
+pub(super) fn object(raw: &str) -> Result<RawObject<'_>> {
     serde_json::from_str(raw).context("invalid audit input object")
 }
 
-fn nullable_string(raw: Option<&RawValue>) -> Result<Option<String>> {
+pub(super) fn nullable_string(raw: Option<&RawValue>) -> Result<Option<String>> {
     match raw.map(RawValue::get) {
         None | Some("null") => Ok(None),
         Some(s) => Ok(Some(
@@ -184,17 +184,11 @@ fn prepare_input(old: Option<(&str, Option<&str>, &str)>, input: &Value) -> Resu
 }
 
 impl NativeAuditQueue {
-    /// Store the queued job and advance its existing profile baseline
-    /// generation atomically. The caller must supply a previously planned
-    /// snapshot and the exact still-current baseline witness. Unlike the
-    /// legacy helper, an absent/stale baseline is refused rather than
-    /// leaving an orphan generation-zero job.
-    #[allow(dead_code)] // Not registered as a full native audit planner.
-    pub(crate) async fn enqueue_prepared_snapshot(
+    pub(super) fn checked_plan_generation(
         &self,
         params: NewUserAuditJobParams<'_>,
         baseline: AuditBaselineWitness<'_>,
-    ) -> Result<NativeAuditSnapshotReceipt> {
+    ) -> Result<i64> {
         ensure!(
             self.chats.contains(&params.chat_id)
                 && params.telegram_user_id > 0
@@ -203,16 +197,18 @@ impl NativeAuditQueue {
                 && baseline.generation >= 0,
             "native prepared audit scope or snapshot mismatch"
         );
-        let generation = baseline
+        baseline
             .generation
             .checked_add(1)
-            .context("audit baseline generation exhausted")?;
-        let mut conn = self.connect()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .await?;
-        self.require_layout(&tx).await?;
-        require_native_definition(&tx, "table", BASELINE, baseline_ddl()?).await?;
+            .context("audit baseline generation exhausted")
+    }
+
+    pub(super) async fn require_baseline_layout(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+    ) -> Result<()> {
+        self.require_layout(tx).await?;
+        require_native_definition(tx, "table", BASELINE, baseline_ddl()?).await?;
         let mut triggers = tx
             .query(
                 "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?1 LIMIT 1",
@@ -224,6 +220,16 @@ impl NativeAuditQueue {
             "unexpected native audit baseline trigger"
         );
         drop(triggers);
+        Ok(())
+    }
+
+    pub(super) async fn require_plan_baseline(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        params: NewUserAuditJobParams<'_>,
+        baseline: AuditBaselineWitness<'_>,
+    ) -> Result<()> {
+        self.require_baseline_layout(tx).await?;
         let mut rows=tx.query("SELECT unified_audit_generation,unified_audit_snapshot_hash FROM telegram_new_user_profile_audits WHERE chat_id=?1 AND telegram_user_id=?2",(params.chat_id,params.telegram_user_id)).await?;
         let row = rows
             .next()
@@ -236,7 +242,29 @@ impl NativeAuditQueue {
             "stale or duplicate prepared audit baseline"
         );
         drop(rows);
+        Ok(())
+    }
 
+    pub(super) async fn advance_plan_baseline(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        params: NewUserAuditJobParams<'_>,
+        baseline: AuditBaselineWitness<'_>,
+        generation: i64,
+    ) -> Result<()> {
+        ensure!(tx.execute("UPDATE telegram_new_user_profile_audits SET unified_audit_snapshot_hash=?3,unified_audit_generation=?4 WHERE chat_id=?1 AND telegram_user_id=?2 AND unified_audit_generation=?5 AND unified_audit_snapshot_hash IS ?6",
+            turso::params![params.chat_id,params.telegram_user_id,params.snapshot_hash,generation,baseline.generation,baseline.snapshot_hash]).await?==1,"prepared audit baseline changed");
+        Ok(())
+    }
+
+    pub(super) async fn enqueue_job_on(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        params: NewUserAuditJobParams<'_>,
+        baseline: AuditBaselineWitness<'_>,
+        generation: i64,
+        at: &str,
+    ) -> Result<NativeAuditSnapshotReceipt> {
         let mut prior=tx.query("SELECT input_json,error_kind,materialization_version,generation_fence,materialization_fence,audit_generation FROM new_user_audit_jobs WHERE chat_id=?1 AND telegram_user_id=?2 AND snapshot_hash=?3 AND prompt_version=?4",(params.chat_id,params.telegram_user_id,params.snapshot_hash,params.prompt_version)).await?;
         let prepared = if let Some(row) = prior.next().await? {
             let input = row.get::<String>(0)?;
@@ -263,7 +291,6 @@ impl NativeAuditQueue {
             prepare_input(None, params.input_json)?
         };
         drop(prior);
-        let at = canonical_pg_timestamp((self.clock)())?;
         let mut rows=tx.query(
             "INSERT INTO new_user_audit_jobs(chat_id,telegram_user_id,snapshot_hash,prompt_version,input_json,
                     avatar_file_id,avatar_file_unique_id,review_threshold,materialization_version,
@@ -299,7 +326,7 @@ impl NativeAuditQueue {
              RETURNING id",
             turso::params![params.chat_id,params.telegram_user_id,params.snapshot_hash,params.prompt_version,
                 prepared.json.as_str(),params.avatar_file_id,params.avatar_file_unique_id,params.review_threshold,
-                CURRENT_MATERIALIZATION_VERSION,at.as_str(),generation,i64::from(prepared.generation_reset),i64::from(prepared.materialization_reset)],
+                CURRENT_MATERIALIZATION_VERSION,at,generation,i64::from(prepared.generation_reset),i64::from(prepared.materialization_reset)],
         ).await?;
         let job_id = rows
             .next()
@@ -311,15 +338,39 @@ impl NativeAuditQueue {
             "invalid prepared audit job ID"
         );
         drop(rows);
-        ensure!(tx.execute("UPDATE telegram_new_user_profile_audits SET unified_audit_snapshot_hash=?3,unified_audit_generation=?4 WHERE chat_id=?1 AND telegram_user_id=?2 AND unified_audit_generation=?5 AND unified_audit_snapshot_hash IS ?6",
-            turso::params![params.chat_id,params.telegram_user_id,params.snapshot_hash,generation,baseline.generation,baseline.snapshot_hash]).await?==1,"prepared audit baseline changed");
-        tx.commit().await?;
         Ok(NativeAuditSnapshotReceipt {
             job_id,
             audit_generation: generation,
             generation_reset: prepared.generation_reset,
             materialization_reset: prepared.materialization_reset,
         })
+    }
+
+    /// Store the queued job and advance its existing profile baseline
+    /// generation atomically. The caller must supply a previously planned
+    /// snapshot and the exact still-current baseline witness. Unlike the
+    /// legacy helper, an absent/stale baseline is refused rather than
+    /// leaving an orphan generation-zero job.
+    #[allow(dead_code)] // Not registered as a full native audit planner.
+    pub(crate) async fn enqueue_prepared_snapshot(
+        &self,
+        params: NewUserAuditJobParams<'_>,
+        baseline: AuditBaselineWitness<'_>,
+    ) -> Result<NativeAuditSnapshotReceipt> {
+        let generation = self.checked_plan_generation(params, baseline)?;
+        let mut conn = self.connect()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        self.require_plan_baseline(&tx, params, baseline).await?;
+        let at = canonical_pg_timestamp((self.clock)())?;
+        let result = self
+            .enqueue_job_on(&tx, params, baseline, generation, &at)
+            .await?;
+        self.advance_plan_baseline(&tx, params, baseline, generation)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
     }
 }
 

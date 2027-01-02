@@ -550,3 +550,504 @@ async fn native_prepared_audit_enqueue_actual_pg_differential() {
     );
     exercise(Some(&pool)).await;
 }
+
+use crate::features::new_user_audit::repo::native::planned::{
+    PreparedJobDisposition, PreparedJobReceipt,
+};
+
+#[test]
+fn common_planner_preserves_all_flag_combinations() {
+    assert_eq!(
+        PreparedJobPlan::from_flags(true, true),
+        PreparedJobPlan::Generate
+    );
+    assert_eq!(
+        PreparedJobPlan::from_flags(true, false),
+        PreparedJobPlan::Generate
+    );
+    assert_eq!(
+        PreparedJobPlan::from_flags(false, true),
+        PreparedJobPlan::ReuseOnly
+    );
+    assert_eq!(
+        PreparedJobPlan::from_flags(false, false),
+        PreparedJobPlan::LocalOnly
+    );
+}
+
+async fn plan_both(
+    queue: &NativeAuditQueue,
+    clock: &Mutex<DateTime<Utc>>,
+    pool: Option<&PgPool>,
+    params: NewUserAuditJobParams<'_>,
+    baseline: AuditBaselineWitness<'_>,
+    plan: PreparedJobPlan,
+) -> PreparedJobReceipt {
+    let expected_pg = if let Some(pool) = pool {
+        let mut tx = pool.begin().await.unwrap();
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        *clock.lock().unwrap() = now;
+        let reused = match plan {
+            PreparedJobPlan::Generate | PreparedJobPlan::ReuseOnly => {
+                let reused = refresh_in_flight_audit_snapshot_in_transaction(&mut tx, params)
+                    .await
+                    .unwrap();
+                if !reused && plan == PreparedJobPlan::Generate {
+                    enqueue_new_user_audit_job_in_transaction(&mut tx, params)
+                        .await
+                        .unwrap();
+                }
+                reused
+            }
+            PreparedJobPlan::LocalOnly => {
+                reopen_obsolete_materialization_in_transaction(&mut tx, params)
+                    .await
+                    .unwrap();
+                supersede_unneeded_new_user_audit_jobs_in_transaction(
+                    &mut tx,
+                    params.chat_id,
+                    params.telegram_user_id,
+                )
+                .await
+                .unwrap();
+                false
+            }
+        };
+        record_new_user_audit_snapshot_in_transaction(&mut tx, params)
+            .await
+            .unwrap();
+        let target:Option<(i64,i64)>=sqlx::query_as("SELECT id,audit_generation FROM new_user_audit_jobs WHERE chat_id=$1 AND telegram_user_id=$2 AND snapshot_hash=$3 AND prompt_version=$4")
+            .bind(params.chat_id).bind(params.telegram_user_id).bind(params.snapshot_hash).bind(params.prompt_version).fetch_optional(&mut *tx).await.unwrap();
+        let generation:i64=sqlx::query_scalar("SELECT unified_audit_generation FROM telegram_new_user_profile_audits WHERE chat_id=$1 AND telegram_user_id=$2").bind(params.chat_id).bind(params.telegram_user_id).fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        Some((reused, target, generation))
+    } else {
+        *clock.lock().unwrap() += TimeDelta::seconds(1);
+        None
+    };
+    let receipt = queue
+        .apply_prepared_job_plan(params, baseline, plan)
+        .await
+        .unwrap();
+    if let Some((reused, target, generation)) = expected_pg {
+        assert_eq!(receipt.generation, generation);
+        assert_eq!(receipt.target_job_id, target.map(|(id, _)| id));
+        if let Some((_, target_generation)) = target {
+            assert_eq!(target_generation, generation);
+        }
+        assert_eq!(
+            matches!(receipt.disposition, PreparedJobDisposition::Reused(_)),
+            reused
+        );
+    }
+    receipt
+}
+
+async fn claim_both(
+    queue: &NativeAuditQueue,
+    clock: &Mutex<DateTime<Utc>>,
+    pool: Option<&PgPool>,
+) -> NewUserAuditJob {
+    let expected_pg = if let Some(pool) = pool {
+        let job = claim_next_new_user_audit_job(pool).await.unwrap().unwrap();
+        let start:DateTime<Utc>=sqlx::query_scalar(
+            "SELECT CASE WHEN $2 THEN materialization_processing_started_at ELSE processing_started_at END FROM new_user_audit_jobs WHERE id=$1")
+            .bind(job.id).bind(job.is_materialization_replay).fetch_one(pool).await.unwrap();
+        *clock.lock().unwrap() = start;
+        Some(job)
+    } else {
+        *clock.lock().unwrap() += TimeDelta::seconds(1);
+        None
+    };
+    let held = queue.claim().await.unwrap().unwrap();
+    if let Some(job) = expected_pg {
+        assert_eq!(
+            (
+                held.id,
+                held.snapshot_hash.as_str(),
+                held.audit_generation,
+                held.generation_fence,
+                held.materialization_fence,
+                held.is_materialization_replay
+            ),
+            (
+                job.id,
+                job.snapshot_hash.as_str(),
+                job.audit_generation,
+                job.generation_fence,
+                job.materialization_fence,
+                job.is_materialization_replay
+            )
+        );
+    }
+    held
+}
+
+async fn current(queue: &NativeAuditQueue, pool: Option<&PgPool>, job: &NewUserAuditJob) -> bool {
+    let native = queue.is_current_job_snapshot(job).await.unwrap();
+    if let Some(pool) = pool {
+        let pg:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM telegram_new_user_profile_audits WHERE chat_id=$1 AND telegram_user_id=$2 AND unified_audit_snapshot_hash=$3 AND unified_audit_generation=$4)")
+            .bind(job.chat_id).bind(job.telegram_user_id).bind(&job.snapshot_hash).bind(job.audit_generation).fetch_one(pool).await.unwrap();
+        assert_eq!(native, pg);
+    }
+    native
+}
+
+async fn exercise_plans(pool: Option<&PgPool>) {
+    let (_temp, db) = fixture().await;
+    let cfg = config();
+    let chat = cfg.discussion_chat_id;
+    let conn = db.connect().unwrap();
+    let at = DateTime::from_timestamp(1700000000, 0).unwrap();
+    let clock = Arc::new(Mutex::new(at));
+    conn.execute("INSERT INTO telegram_new_user_profile_audits(chat_id,telegram_user_id,analyzed_at) VALUES(?1,?2,?3)",(chat,USER,canonical_pg_timestamp(at).unwrap())).await.unwrap();
+    if let Some(pool) = pool {
+        sqlx::query("INSERT INTO telegram_new_user_profile_audits(chat_id,telegram_user_id,analyzed_at) VALUES($1,$2,$3)").bind(chat).bind(USER).bind(at).execute(pool).await.unwrap();
+    }
+    let mut queue = NativeAuditQueue::from_database(db, &cfg, 0).await.unwrap();
+    let reader = clock.clone();
+    queue.clock = Arc::new(move || *reader.lock().unwrap());
+    let input = json!({"text":{"first_message_preview":"first"},"audit_trigger_fingerprint":"finger","deterministic_campaign_rule":"rule"});
+    let first = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap1", &input, 70),
+        AuditBaselineWitness {
+            generation: 0,
+            snapshot_hash: None,
+        },
+        PreparedJobPlan::Generate,
+    )
+    .await;
+    assert_eq!(
+        first,
+        PreparedJobReceipt {
+            generation: 1,
+            target_job_id: Some(1),
+            disposition: PreparedJobDisposition::Enqueued(1)
+        }
+    );
+    let original = claim_both(&queue, &clock, pool).await;
+    assert!(current(&queue, pool, &original).await);
+    compare(&conn, pool, chat).await;
+
+    let compatible = json!({"text":{"first_message_preview":"updated context"},"audit_trigger_fingerprint":"finger","deterministic_campaign_rule":"rule"});
+    let reused = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap2", &compatible, 80),
+        AuditBaselineWitness {
+            generation: 1,
+            snapshot_hash: Some("snap1"),
+        },
+        PreparedJobPlan::Generate,
+    )
+    .await;
+    assert_eq!(
+        reused,
+        PreparedJobReceipt {
+            generation: 2,
+            target_job_id: Some(1),
+            disposition: PreparedJobDisposition::Reused(1)
+        }
+    );
+    let moved = compare(&conn, pool, chat).await;
+    assert_eq!(moved["jobs"][0][6], json!("processing"));
+    assert_eq!(moved["jobs"][0][30], json!(original.generation_fence));
+    assert_eq!(moved["jobs"][0][7], json!(original.attempts));
+    assert!(!current(&queue, pool, &original).await);
+    let incompatible =
+        json!({"audit_trigger_fingerprint":"other","deterministic_campaign_rule":"rule"});
+    let local = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap3", &incompatible, 70),
+        AuditBaselineWitness {
+            generation: 2,
+            snapshot_hash: Some("snap2"),
+        },
+        PreparedJobPlan::LocalOnly,
+    )
+    .await;
+    assert_eq!(
+        local,
+        PreparedJobReceipt {
+            generation: 3,
+            target_job_id: None,
+            disposition: PreparedJobDisposition::LocalOnly {
+                reopened_materializer: false,
+                superseded: 1
+            }
+        }
+    );
+    let state = compare(&conn, pool, chat).await;
+    assert_eq!(state["jobs"][0][6], json!("failed"));
+    assert_eq!(state["jobs"][0][11], json!("audit_not_required"));
+    assert_eq!(state["jobs"][0][30], json!(original.generation_fence));
+
+    let reuse_only = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap4", &input, 70),
+        AuditBaselineWitness {
+            generation: 3,
+            snapshot_hash: Some("snap3"),
+        },
+        PreparedJobPlan::ReuseOnly,
+    )
+    .await;
+    assert_eq!(
+        reuse_only,
+        PreparedJobReceipt {
+            generation: 4,
+            target_job_id: None,
+            disposition: PreparedJobDisposition::NoCompatibleGeneration
+        }
+    );
+    assert_eq!(
+        compare(&conn, pool, chat).await["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let restarted = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap2", &compatible, 80),
+        AuditBaselineWitness {
+            generation: 4,
+            snapshot_hash: Some("snap4"),
+        },
+        PreparedJobPlan::Generate,
+    )
+    .await;
+    assert_eq!(
+        restarted,
+        PreparedJobReceipt {
+            generation: 5,
+            target_job_id: Some(1),
+            disposition: PreparedJobDisposition::Enqueued(1)
+        }
+    );
+    assert_eq!(
+        compare(&conn, pool, chat).await["jobs"][0][6],
+        json!("pending")
+    );
+
+    // Stored assessment with old materializer rules, plus another currently
+    // pending generation that the local-only decision must obsolete.
+    conn.execute("UPDATE new_user_audit_jobs SET status='succeeded',assessment_json='{\"fixture\":1}',materialization_version='fixture-old',materialization_status='succeeded',materialization_fence=4 WHERE id=1",()).await.unwrap();
+    if let Some(pool) = pool {
+        sqlx::query("UPDATE new_user_audit_jobs SET status='succeeded',assessment_json='{\"fixture\":1}',materialization_version='fixture-old',materialization_status='succeeded',materialization_fence=4 WHERE id=1").execute(pool).await.unwrap();
+    }
+    let fresh = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap5", &incompatible, 70),
+        AuditBaselineWitness {
+            generation: 5,
+            snapshot_hash: Some("snap2"),
+        },
+        PreparedJobPlan::Generate,
+    )
+    .await;
+    assert_eq!(
+        fresh,
+        PreparedJobReceipt {
+            generation: 6,
+            target_job_id: Some(3),
+            disposition: PreparedJobDisposition::Enqueued(3)
+        }
+    );
+    let local = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap2", &compatible, 80),
+        AuditBaselineWitness {
+            generation: 6,
+            snapshot_hash: Some("snap5"),
+        },
+        PreparedJobPlan::LocalOnly,
+    )
+    .await;
+    assert_eq!(
+        local,
+        PreparedJobReceipt {
+            generation: 7,
+            target_job_id: Some(1),
+            disposition: PreparedJobDisposition::LocalOnly {
+                reopened_materializer: true,
+                superseded: 1
+            }
+        }
+    );
+    let state = compare(&conn, pool, chat).await;
+    assert_eq!(state["jobs"][0][22], json!("pending"));
+    assert_eq!(state["jobs"][0][31], json!(5));
+    assert_eq!(state["jobs"][0][16], json!({"fixture":1}));
+    assert_eq!(state["jobs"][1][6], json!("failed"));
+    let replay = claim_both(&queue, &clock, pool).await;
+    assert!(replay.is_materialization_replay);
+    assert!(current(&queue, pool, &replay).await);
+    compare(&conn, pool, chat).await;
+
+    // Two historical in-flight rows now match the same fingerprint and time.
+    // The source selects the latest ID, not arbitrary insertion order.
+    let a = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap6", &input, 70),
+        AuditBaselineWitness {
+            generation: 7,
+            snapshot_hash: Some("snap2"),
+        },
+        PreparedJobPlan::Generate,
+    )
+    .await;
+    let b = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap7", &incompatible, 70),
+        AuditBaselineWitness {
+            generation: 8,
+            snapshot_hash: Some("snap6"),
+        },
+        PreparedJobPlan::Generate,
+    )
+    .await;
+    assert_eq!((a.target_job_id, b.target_job_id), (Some(4), Some(5)));
+    let aligned = DateTime::from_timestamp(1700000010, 123000000).unwrap();
+    conn.execute(
+        "UPDATE new_user_audit_jobs SET input_json=?1,updated_at=?2 WHERE id IN (4,5)",
+        (input.to_string(), canonical_pg_timestamp(aligned).unwrap()),
+    )
+    .await
+    .unwrap();
+    if let Some(pool) = pool {
+        sqlx::query("UPDATE new_user_audit_jobs SET input_json=$1,updated_at=$2 WHERE id IN (4,5)")
+            .bind(&input)
+            .bind(aligned)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let tie = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap8", &compatible, 70),
+        AuditBaselineWitness {
+            generation: 9,
+            snapshot_hash: Some("snap7"),
+        },
+        PreparedJobPlan::ReuseOnly,
+    )
+    .await;
+    assert_eq!(
+        tie,
+        PreparedJobReceipt {
+            generation: 10,
+            target_job_id: Some(5),
+            disposition: PreparedJobDisposition::Reused(5)
+        }
+    );
+    let existing = plan_both(
+        &queue,
+        &clock,
+        pool,
+        params(chat, "snap6", &compatible, 75),
+        AuditBaselineWitness {
+            generation: 10,
+            snapshot_hash: Some("snap8"),
+        },
+        PreparedJobPlan::Generate,
+    )
+    .await;
+    assert_eq!(
+        existing,
+        PreparedJobReceipt {
+            generation: 11,
+            target_job_id: Some(4),
+            disposition: PreparedJobDisposition::Enqueued(4)
+        }
+    );
+    let before = compare(&conn, pool, chat).await;
+    assert!(!current(&queue, pool, &replay).await);
+    assert!(
+        queue
+            .apply_prepared_job_plan(
+                params(chat, "snap9", &input, 70),
+                AuditBaselineWitness {
+                    generation: 10,
+                    snapshot_hash: Some("snap8")
+                },
+                PreparedJobPlan::LocalOnly
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(before, compare(&conn, pool, chat).await);
+    // Stale baseline or exhausted materializer fence must never partially
+    // supersede another job or advance baseline generation.
+    conn.execute("UPDATE new_user_audit_jobs SET materialization_version='old',materialization_fence=9223372036854775807 WHERE id=1",()).await.unwrap();
+    let frozen = native_state(&conn, chat).await;
+    assert!(
+        queue
+            .apply_prepared_job_plan(
+                params(chat, "snap2", &compatible, 70),
+                AuditBaselineWitness {
+                    generation: 11,
+                    snapshot_hash: Some("snap6")
+                },
+                PreparedJobPlan::LocalOnly
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(frozen, native_state(&conn, chat).await);
+}
+
+#[tokio::test]
+async fn native_prepared_job_plan_reuses_supersedes_and_preserves_generation() {
+    exercise_plans(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG16 archive_mock_fixture"]
+async fn native_prepared_job_plan_actual_pg_differential() {
+    let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = dsn.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&dsn).await.unwrap();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version / 10000, 16);
+    crate::db::migrate(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM new_user_audit_jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    exercise_plans(Some(&pool)).await;
+}

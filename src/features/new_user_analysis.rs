@@ -13,9 +13,10 @@ use crate::{
         deterministic,
         prompt::PROMPT_VERSION,
         repo::{
-            NewUserAuditJobParams, NewUserAuditStatus, enqueue_new_user_audit_job_in_transaction,
-            has_materialized_audit_for_first_message, latest_audit_link_message_id,
-            latest_audit_trigger_fingerprint, record_new_user_audit_snapshot_in_transaction,
+            NewUserAuditJobParams, NewUserAuditStatus, PreparedJobPlan,
+            enqueue_new_user_audit_job_in_transaction, has_materialized_audit_for_first_message,
+            latest_audit_link_message_id, latest_audit_trigger_fingerprint,
+            record_new_user_audit_snapshot_in_transaction,
             refresh_in_flight_audit_snapshot_in_transaction,
             reopen_obsolete_materialization_in_transaction,
             supersede_unneeded_new_user_audit_jobs_in_transaction,
@@ -279,18 +280,26 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
     )
     .await?;
     // Authoritative transactions consistently lock job, then audit, then review.
-    let preserved_in_flight = if run_audit_job || same_fingerprint_in_flight {
-        let reused_in_flight =
-            refresh_in_flight_audit_snapshot_in_transaction(&mut tx, params).await?;
-        if run_audit_job && !reused_in_flight {
-            enqueue_new_user_audit_job_in_transaction(&mut tx, params).await?;
+    let job_plan = PreparedJobPlan::from_flags(run_audit_job, same_fingerprint_in_flight);
+    let preserved_in_flight = match job_plan {
+        PreparedJobPlan::Generate | PreparedJobPlan::ReuseOnly => {
+            let reused_in_flight =
+                refresh_in_flight_audit_snapshot_in_transaction(&mut tx, params).await?;
+            if job_plan == PreparedJobPlan::Generate && !reused_in_flight {
+                enqueue_new_user_audit_job_in_transaction(&mut tx, params).await?;
+            }
+            reused_in_flight
         }
-        reused_in_flight
-    } else {
-        reopen_obsolete_materialization_in_transaction(&mut tx, params).await?;
-        supersede_unneeded_new_user_audit_jobs_in_transaction(&mut tx, chat_id, telegram_user_id)
+        PreparedJobPlan::LocalOnly => {
+            reopen_obsolete_materialization_in_transaction(&mut tx, params).await?;
+            supersede_unneeded_new_user_audit_jobs_in_transaction(
+                &mut tx,
+                chat_id,
+                telegram_user_id,
+            )
             .await?;
-        false
+            false
+        }
     };
     save_audit_in_transaction(&mut tx, &features, &risk, &analysis_config, avatar_changed).await?;
     if !run_audit_job || avatar_changed {
