@@ -1022,3 +1022,93 @@ async fn ordinary_native_profile_worker_recovery_and_drain() {
     );
     server.abort();
 }
+
+#[cfg(feature = "ask")]
+#[tokio::test]
+async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
+    use crate::features::jobs::{
+        native_background::{NativeBackgroundFloors, PreparedNativeBackground},
+        worker::WorkerId,
+    };
+    use std::{sync::Arc, time::Duration};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("background.db");
+    let db = turso::Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    for stmt in PROFILE_SCHEMA
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        conn.execute(stmt, ()).await.unwrap();
+    }
+    conn.execute("CREATE SEQUENCE anatase_profile_observation_ids START WITH 51 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807",()).await.unwrap();
+    conn.execute(
+        "INSERT INTO telegram_gemma2_claim_clock(singleton,generation) VALUES(1,40)",
+        (),
+    )
+    .await
+    .unwrap();
+    let mut cfg = fixture_config();
+    cfg.new_user_audit_enabled = false;
+    cfg.avatar_embeddings_enabled = false;
+    cfg.community.moderation.decision.enabled = false;
+    cfg.profile_refresh_concurrency = 2;
+    cfg.discussion_chat_id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().ingest = true;
+    cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+    cfg.chat_retrieval_embeddings_enabled = true;
+    cfg.chat_retrieval_embedding_batch_size = 1;
+    cfg.chat_retrieval_embedding_poll_sec = 1;
+    cfg.chat_retrieval_embedding_timeout_sec = 1;
+    cfg.chat_retrieval_embedding_url = "http://127.0.0.1:1".into();
+    cfg.rag_enabled = true;
+    cfg.rag_embedding_model = crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID.into();
+    let floors = || NativeBackgroundFloors {
+        messages: 0,
+        profile_observations: 51,
+        gemma_generation: 40,
+        history_jobs: 0,
+        history_entries: 0,
+    };
+    let mut invalid = floors();
+    invalid.gemma_generation = 41;
+    assert!(
+        PreparedNativeBackground::bind(db.clone(), Arc::new(cfg.clone()), invalid)
+            .await
+            .is_err()
+    );
+    let group = PreparedNativeBackground::bind(db, Arc::new(cfg), floors())
+        .await
+        .unwrap();
+    let bot = Bot::with_client(
+        "123456:fixture",
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap(),
+    )
+    .set_api_url("http://127.0.0.1:1/".parse().unwrap());
+    let (mut workers, queue) = group.start(bot, Duration::from_millis(10)).await.unwrap();
+    for (id, count) in [
+        (WorkerId::ProfileRefresh, 2),
+        (WorkerId::ProfileRefreshReconciler, 1),
+        (WorkerId::ChatRetrievalEmbedding, 1),
+        (WorkerId::PostHistory, 1),
+        (WorkerId::AskMemoryExpiry, 1),
+    ] {
+        assert_eq!(workers.registered_count(id), count);
+    }
+    tokio::time::timeout(Duration::from_secs(2), workers.shutdown_and_drain())
+        .await
+        .unwrap();
+    assert!(matches!(
+        queue.try_enqueue(CHAT, USER),
+        crate::features::user_profiles::enrichment::ProfileRefreshEnqueueResult::Closed
+    ));
+}

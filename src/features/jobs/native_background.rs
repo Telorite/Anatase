@@ -1,0 +1,142 @@
+//! Same-database background component composition for one managed chat.
+//! This deliberately does not choose an app backend or confer serving authority.
+//! All data components must bind before any worker is started.
+use super::worker::{WorkerId, WorkerSupervisor};
+use crate::{
+    config::Config,
+    db::telegram::{OrdinaryGemma2QueueData, profile_refresh_native::OrdinaryProfileWorkerStore},
+    features::{
+        ask::conversation_memory::embedded::{
+            NativeMemoryRetention, spawn_native_memory_expiry_worker,
+        },
+        chat_retrieval::{native_stage::NativeEmbeddingProfile, spawn_native_document_data_worker},
+        memory::service::{native_history::TursoHistoryRepository, spawn_native_history_worker},
+        user_profiles::enrichment::{
+            ProfileRefreshQueue, register_ordinary_native_profile_workers,
+        },
+    },
+};
+use anyhow::ensure;
+use std::{sync::Arc, time::Duration};
+use teloxide::Bot;
+
+#[allow(dead_code)]
+pub(crate) struct NativeBackgroundFloors {
+    pub(crate) messages: i64,
+    pub(crate) profile_observations: i64,
+    pub(crate) gemma_generation: i64,
+    pub(crate) history_jobs: i64,
+    pub(crate) history_entries: i64,
+}
+
+/// Only the four ordinary data components covered here. Other enabled
+/// lanes (voice, routing, public reads, health archive, etc.) remain the
+/// responsibility of the qualified enclosing owner.
+#[allow(dead_code)]
+pub(crate) struct PreparedNativeBackground {
+    config: Arc<Config>,
+    profile: Arc<OrdinaryProfileWorkerStore>,
+    document: Arc<OrdinaryGemma2QueueData>,
+    history: Arc<TursoHistoryRepository>,
+    expiry: Arc<NativeMemoryRetention>,
+}
+
+#[allow(dead_code)]
+impl PreparedNativeBackground {
+    pub(crate) async fn bind(
+        db: turso::Database,
+        config: Arc<Config>,
+        floors: NativeBackgroundFloors,
+    ) -> anyhow::Result<Self> {
+        let chat = config.discussion_chat_id;
+        let profile = Arc::new(
+            OrdinaryProfileWorkerStore::bind(
+                db.clone(),
+                &config,
+                chat,
+                floors.messages,
+                floors.profile_observations,
+            )
+            .await?,
+        );
+        let document = Arc::new(
+            OrdinaryGemma2QueueData::bind(
+                db.clone(),
+                &config,
+                floors.messages,
+                floors.gemma_generation,
+            )
+            .await?,
+        );
+        // Validate the actual transport configuration before any task starts.
+        NativeEmbeddingProfile::new_ordinary(&config, chat)?;
+        let history = Arc::new(
+            TursoHistoryRepository::from_database_with_clock(
+                db.clone(),
+                chat,
+                floors.history_jobs,
+                floors.history_entries,
+                chrono::Utc::now,
+            )
+            .await?,
+        );
+        history.require_worker_config(&config)?;
+        let expiry = Arc::new(NativeMemoryRetention::from_database(db, chrono::Utc::now).await?);
+        Ok(Self {
+            config,
+            profile,
+            document,
+            history,
+            expiry,
+        })
+    }
+
+    /// Consume the prepared group, own its supervisor, and drain on any
+    /// registration failure. It cannot be used to duplicate a group.
+    pub(crate) async fn start(
+        self,
+        bot: Bot,
+        recovery_period: Duration,
+    ) -> anyhow::Result<(WorkerSupervisor, ProfileRefreshQueue)> {
+        ensure!(
+            !recovery_period.is_zero(),
+            "invalid native background recovery period"
+        );
+        let mut supervisor = WorkerSupervisor::new();
+        let registered = (|| {
+            let queue = register_ordinary_native_profile_workers(
+                &mut supervisor,
+                bot,
+                self.profile,
+                self.config.clone(),
+                recovery_period,
+            )?;
+            spawn_native_document_data_worker(&mut supervisor, self.document, self.config.clone())?;
+            spawn_native_history_worker(&mut supervisor, self.history, self.config.clone())?;
+            spawn_native_memory_expiry_worker(&mut supervisor, self.expiry);
+            for (id, count) in [
+                (
+                    WorkerId::ProfileRefresh,
+                    self.config.profile_refresh_concurrency,
+                ),
+                (WorkerId::ProfileRefreshReconciler, 1),
+                (WorkerId::ChatRetrievalEmbedding, 1),
+                (WorkerId::PostHistory, 1),
+                (WorkerId::AskMemoryExpiry, 1),
+            ] {
+                ensure!(
+                    supervisor.registered_count(id) == count,
+                    "incomplete native background worker group"
+                );
+            }
+            Ok::<_, anyhow::Error>(queue)
+        })();
+        match registered {
+            Ok(queue) => Ok((supervisor, queue)),
+            Err(err) => {
+                supervisor.shutdown_and_drain().await;
+                Err(err)
+            }
+        }
+    }
+}

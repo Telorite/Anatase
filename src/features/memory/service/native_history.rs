@@ -117,7 +117,7 @@ impl TursoHistoryRepository {
     /// Ordinary source storage is already bound to one managed discussion
     /// chat. The revision-specific fixture's additional transport/admission
     /// checks remain separate and are not promoted into this path.
-    pub(super) fn require_worker_config(&self, config: &Config) -> anyhow::Result<()> {
+    pub(crate) fn require_worker_config(&self, config: &Config) -> anyhow::Result<()> {
         ensure!(
             config.rag_enabled
                 && config.discussion_chat_id == self.scope_chat

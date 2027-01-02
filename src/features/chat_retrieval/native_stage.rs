@@ -110,7 +110,7 @@ impl NativeEmbeddingProfile {
         Self::new_mode(config, chat_id, Mode::Selected { cursed_rag })
     }
 
-    pub(super) fn new_ordinary(config: &Config, chat_id: i64) -> anyhow::Result<Self> {
+    pub(crate) fn new_ordinary(config: &Config, chat_id: i64) -> anyhow::Result<Self> {
         Self::new_mode(config, chat_id, Mode::Ordinary)
     }
 
