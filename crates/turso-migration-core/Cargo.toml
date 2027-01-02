@@ -18,6 +18,6 @@ serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "chrono"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
-turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "aae9ee3b2ecade908fa1483468fdc887c91b8ca9", default-features = false }
-turso_ast = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "aae9ee3b2ecade908fa1483468fdc887c91b8ca9", default-features = false }
-turso_parser = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "aae9ee3b2ecade908fa1483468fdc887c91b8ca9", default-features = false }
+turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "5bfb7a138fff418258804e44560bb6986c2190dc", default-features = false }
+turso_ast = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "5bfb7a138fff418258804e44560bb6986c2190dc", default-features = false }
+turso_parser = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "5bfb7a138fff418258804e44560bb6986c2190dc", default-features = false }

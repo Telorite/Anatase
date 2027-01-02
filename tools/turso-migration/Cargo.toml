@@ -17,6 +17,6 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "chrono"] }
-turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "aae9ee3b2ecade908fa1483468fdc887c91b8ca9", default-features = false }
+turso = { version = "=0.9.0-pre.8", git = "https://github.com/Mar2ianen/turso", rev = "5bfb7a138fff418258804e44560bb6986c2190dc", default-features = false }
 
 [workspace]

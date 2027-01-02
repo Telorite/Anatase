@@ -2513,7 +2513,7 @@ dependencies = [
 [[package]]
 name = "turso"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "thiserror",
  "tracing",
@@ -2525,7 +2525,7 @@ dependencies = [
 [[package]]
 name = "turso_ast"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "bitflags",
  "miette",
@@ -2538,7 +2538,7 @@ dependencies = [
 [[package]]
 name = "turso_core"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "aegis",
  "aes",
@@ -2608,7 +2608,7 @@ dependencies = [
 [[package]]
 name = "turso_ext"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -2618,7 +2618,7 @@ dependencies = [
 [[package]]
 name = "turso_macros"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2628,7 +2628,7 @@ dependencies = [
 [[package]]
 name = "turso_parser"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "memchr",
  "turso_ast",
@@ -2638,7 +2638,7 @@ dependencies = [
 [[package]]
 name = "turso_sdk_kit"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -2656,7 +2656,7 @@ dependencies = [
 [[package]]
 name = "turso_sdk_kit_macros"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2666,7 +2666,7 @@ dependencies = [
 [[package]]
 name = "turso_sqlite"
 version = "0.9.0-pre.8"
-source = "git+https://github.com/Mar2ianen/turso?rev=aae9ee3b2ecade908fa1483468fdc887c91b8ca9#aae9ee3b2ecade908fa1483468fdc887c91b8ca9"
+source = "git+https://github.com/Mar2ianen/turso?rev=5bfb7a138fff418258804e44560bb6986c2190dc#5bfb7a138fff418258804e44560bb6986c2190dc"
 dependencies = [
  "turso_core",
  "turso_parser",
