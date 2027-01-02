@@ -3708,6 +3708,134 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
         )
     );
     assert_eq!(generation(()).await, 4);
+
+    // Exercise the existing real profile fetch through the same ordinary
+    // audit data store. The independent synthetic observation allocator
+    // and exact authored indexes are installed before any profile write.
+    for stmt in AUDIT_SCHEMA.split(';').map(str::trim).filter(|s| {
+        (s.starts_with("CREATE INDEX ") || s.starts_with("CREATE UNIQUE INDEX "))
+            && s.contains(" ON telegram_profile_identity_observations(")
+    }) {
+        c.execute(stmt, ()).await.unwrap();
+    }
+    c.execute("CREATE SEQUENCE anatase_profile_observation_ids START WITH 503 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807",()).await.unwrap();
+    cfg.profile_refresh_concurrency = 2;
+    c.execute("UPDATE telegram_user_profiles SET profile_refreshed_at=NULL,personal_channel_refreshed_at=NULL,profile_refresh_error=NULL,profile_refresh_retry_at=NULL,profile_refresh_failure_count=0 WHERE telegram_user_id=?1",(user,)).await.unwrap();
+    c.execute("UPDATE telegram_profile_refresh_intents SET revision=revision+1,attempts=0,next_attempt_at=?1,failed_at=NULL,last_error=NULL WHERE instance_id=?2 AND chat_id=?3 AND telegram_user_id=?4",
+        (due.as_str(),instance,CHAT,user)).await.unwrap();
+    if let Some(pool) = pool {
+        sqlx::query("SELECT setval(pg_get_serial_sequence('telegram_profile_identity_observations','observation_id'),503,false)").execute(pool).await.unwrap();
+        sqlx::query("UPDATE telegram_user_profiles SET profile_refreshed_at=NULL,personal_channel_refreshed_at=NULL,profile_refresh_error=NULL,profile_refresh_retry_at=NULL,profile_refresh_failure_count=0 WHERE telegram_user_id=$1").bind(user).execute(pool).await.unwrap();
+    }
+    use crate::features::user_profiles::enrichment::OrdinaryProfileFetchOutcome;
+    use axum::{Json as WireJson, Router, body::Bytes, http::Uri, routing::post};
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let handler = {
+        let calls = calls.clone();
+        move |uri: Uri, body: Bytes| {
+            let calls = calls.clone();
+            async move {
+                let method = uri.path().rsplit('/').next().unwrap().to_ascii_lowercase();
+                let payload: Json = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    payload[if method == "getchat" {
+                        "chat_id"
+                    } else {
+                        "user_id"
+                    }]
+                    .as_i64(),
+                    Some(user)
+                );
+                calls.lock().unwrap().push(method.clone());
+                let result = match method.as_str() {
+                    "getchat" => {
+                        json!({"id":user,"type":"private","first_name":"Native fixture","username":"native_fixture","active_usernames":["fixture_alias"],"max_reaction_count":0,"accepted_gift_types":{"unlimited_gifts":false,"limited_gifts":false,"unique_gifts":false,"premium_subscription":false}})
+                    }
+                    "getuserprofilephotos" => json!({"total_count":0,"photos":[]}),
+                    "getuserpersonalchatmessages" => json!([]),
+                    other => panic!("unexpected profile fixture method {other}"),
+                };
+                WireJson(json!({"ok":true,"result":result}))
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(post(handler)))
+            .await
+            .unwrap();
+    });
+    let bot = Bot::with_client(
+        "123456:fixture",
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap(),
+    )
+    .set_api_url(format!("http://{address}/").parse().unwrap());
+    assert_eq!(
+        store
+            .refresh_profile_and_audit_data(&bot, &cfg, user, 503, None)
+            .await
+            .unwrap(),
+        (
+            OrdinaryProfileFetchOutcome::Stored,
+            Intent::Materialized {
+                user,
+                revision: rev + 3,
+                attempt: 1
+            }
+        )
+    );
+    assert_eq!(generation(()).await, 5);
+    // A fresh profile and already completed internal revision produce no
+    // second transport call, no second materialization.
+    assert_eq!(
+        store
+            .refresh_profile_and_audit_data(&bot, &cfg, user, 503, None)
+            .await
+            .unwrap(),
+        (OrdinaryProfileFetchOutcome::NotDue, Intent::Idle)
+    );
+    let mut actual = calls.lock().unwrap().clone();
+    actual.sort();
+    assert_eq!(
+        actual,
+        [
+            "getchat",
+            "getuserpersonalchatmessages",
+            "getuserprofilephotos"
+        ]
+    );
+    let mut rows=c.query("SELECT username,first_name,profile_photo_count,profile_refreshed_at,personal_channel_refreshed_at FROM telegram_user_profiles WHERE telegram_user_id=?1",(user,)).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "native_fixture");
+    assert_eq!(row.get::<String>(1).unwrap(), "Native fixture");
+    assert_eq!(row.get::<i64>(2).unwrap(), 0);
+    assert!(parse_canonical_timestamp(&row.get::<String>(3).unwrap()).is_some());
+    assert!(parse_canonical_timestamp(&row.get::<String>(4).unwrap()).is_some());
+    drop(rows);
+    let mut rows=c.query("SELECT observation_id,username_normalized,display_name_normalized FROM telegram_profile_identity_observations WHERE telegram_user_id=?1 ORDER BY observation_id DESC LIMIT 1",(user,)).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 503);
+    assert_eq!(row.get::<String>(1).unwrap(), "native_fixture");
+    if let Some(pool) = pool {
+        crate::features::user_profiles::service::refresh_profile(&bot, pool, user)
+            .await
+            .unwrap();
+        let pg:(i64,String,String)=sqlx::query_as("SELECT observation_id,username_normalized,display_name_normalized FROM telegram_profile_identity_observations WHERE telegram_user_id=$1 ORDER BY observation_id DESC LIMIT 1").bind(user).fetch_one(pool).await.unwrap();
+        assert_eq!(
+            (
+                row.get::<i64>(0).unwrap(),
+                row.get::<String>(1).unwrap(),
+                row.get::<String>(2).unwrap()
+            ),
+            pg
+        );
+    }
+    server.abort();
 }
 
 #[cfg(feature = "moderation")]

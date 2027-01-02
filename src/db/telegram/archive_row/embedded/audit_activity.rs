@@ -305,6 +305,7 @@ impl OrdinaryProfileAuditStore {
 }
 
 mod audit_intent;
+mod profile_refresh;
 #[cfg(test)]
 pub(super) use audit_intent::OrdinaryIntentOutcome;
 

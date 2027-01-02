@@ -143,3 +143,36 @@ impl TursoArchiveRepository {
         Ok(())
     }
 }
+
+#[async_trait::async_trait]
+impl crate::features::user_profiles::enrichment::OrdinaryProfileStorage for TursoArchiveRepository {
+    type Token<'a> = OrdinaryProfileRefreshToken<'a>;
+    async fn begin_ordinary<'a>(
+        &'a self,
+        config: &Config,
+        user: i64,
+        floor: i64,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<Self::Token<'a>>> {
+        self.begin_ordinary_profile(config, user, floor, now).await
+    }
+    async fn finish_ordinary<'a>(
+        &'a self,
+        config: &Config,
+        token: Self::Token<'a>,
+        details: UserProfileDetails,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        self.finish_ordinary_profile(config, token, details, now)
+            .await
+    }
+    async fn fail_ordinary<'a>(
+        &'a self,
+        config: &Config,
+        token: Self::Token<'a>,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        self.fail_ordinary_profile(config, token, error, now).await
+    }
+}

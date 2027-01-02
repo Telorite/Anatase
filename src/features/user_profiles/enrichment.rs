@@ -680,6 +680,37 @@ pub(crate) enum OrdinaryProfileFetchOutcome {
     RetryScheduled,
 }
 
+/// Shared ordinary profile storage contract. Tokens remain tied to the
+/// concrete scoped store; transport code does not select or admit an owner.
+#[cfg(feature = "turso-ops")]
+#[async_trait::async_trait]
+pub(crate) trait OrdinaryProfileStorage: Sync {
+    type Token<'a>: Send
+    where
+        Self: 'a;
+    async fn begin_ordinary<'a>(
+        &'a self,
+        config: &Config,
+        user: i64,
+        floor: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Option<Self::Token<'a>>>;
+    async fn finish_ordinary<'a>(
+        &'a self,
+        config: &Config,
+        token: Self::Token<'a>,
+        details: crate::db::telegram::UserProfileDetails,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()>;
+    async fn fail_ordinary<'a>(
+        &'a self,
+        config: &Config,
+        token: Self::Token<'a>,
+        error: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()>;
+}
+
 /// Execute the real existing profile fetch against ordinary scoped storage.
 /// Check freshness after the process-wide user gate and hold no database
 /// transaction across I/O. A changed identity or source row is refused, not
@@ -687,8 +718,8 @@ pub(crate) enum OrdinaryProfileFetchOutcome {
 /// and avatar lanes separately; this is not application startup admission.
 #[cfg(feature = "turso-ops")]
 #[allow(dead_code)]
-pub(crate) async fn refresh_ordinary_profile_details(
-    repo: &crate::db::telegram::TursoArchiveRepository,
+pub(crate) async fn refresh_ordinary_profile_details<S: OrdinaryProfileStorage>(
+    repo: &S,
     bot: &Bot,
     config: &Config,
     user_id: i64,
@@ -696,14 +727,14 @@ pub(crate) async fn refresh_ordinary_profile_details(
 ) -> anyhow::Result<OrdinaryProfileFetchOutcome> {
     let _gate = profile_refresh_gate(user_id).lock().await;
     let Some(token) = repo
-        .begin_ordinary_profile(config, user_id, observation_floor, chrono::Utc::now())
+        .begin_ordinary(config, user_id, observation_floor, chrono::Utc::now())
         .await?
     else {
         return Ok(OrdinaryProfileFetchOutcome::NotDue);
     };
     match crate::features::user_profiles::service::fetch_profile_details(bot, user_id).await {
         Ok(details) => {
-            repo.finish_ordinary_profile(config, token, details, chrono::Utc::now())
+            repo.finish_ordinary(config, token, details, chrono::Utc::now())
                 .await?;
             Ok(OrdinaryProfileFetchOutcome::Stored)
         }
@@ -717,7 +748,7 @@ pub(crate) async fn refresh_ordinary_profile_details(
         Err(_) => {
             // Do not store a potentially credential-bearing upstream URL or
             // raw transport error. The durable failure/backoff is unchanged.
-            repo.fail_ordinary_profile(config, token, "profile fetch failed", chrono::Utc::now())
+            repo.fail_ordinary(config, token, "profile fetch failed", chrono::Utc::now())
                 .await?;
             Ok(OrdinaryProfileFetchOutcome::RetryScheduled)
         }
