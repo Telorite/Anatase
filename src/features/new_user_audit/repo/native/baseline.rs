@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use teloxide_antispam::signals::{NewUserAnalysisConfig, NewUserFeatures, RiskAnalysis};
 use turso::{Value as T, params_from_iter, transaction::Transaction};
 
-fn decision_parent_ddl() -> Result<&'static str> {
+pub(super) fn decision_parent_ddl() -> Result<&'static str> {
     BASELINE_SCHEMA
         .split(';')
         .map(str::trim)
@@ -21,7 +21,7 @@ fn decision_parent_ddl() -> Result<&'static str> {
         .context("missing authored baseline foreign-key parent")
 }
 
-fn validate_pg_raw_json(raw: &RawValue) -> Result<()> {
+pub(super) fn validate_pg_raw_json(raw: &RawValue) -> Result<()> {
     let mut pending = vec![raw];
     while let Some(value) = pending.pop() {
         match value.get().trim_start().as_bytes().first() {
@@ -313,6 +313,26 @@ impl NativeAuditQueue {
         prepared: &PreparedProfileAudit<'_>,
         expected: Option<AuditBaselineWitness<'_>>,
     ) -> Result<PreparedJobReceipt> {
+        let mut conn = self.connect()?;
+        conn.execute("PRAGMA foreign_keys=ON", ()).await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let at = canonical_pg_timestamp((self.clock)())?;
+        let receipt = self
+            .persist_prepared_ordinary_audit_on(&tx, prepared, expected, &at)
+            .await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    pub(super) async fn persist_prepared_ordinary_audit_on(
+        &self,
+        tx: &Transaction<'_>,
+        prepared: &PreparedProfileAudit<'_>,
+        expected: Option<AuditBaselineWitness<'_>>,
+        at: &str,
+    ) -> Result<PreparedJobReceipt> {
         let features = prepared.features;
         ensure!(
             prepared.input_json["subject"]["chat_id"].as_i64() == Some(features.chat_id)
@@ -335,14 +355,8 @@ impl NativeAuditQueue {
             avatar_file_unique_id: features.profile_photo_file_unique_id.as_deref(),
             review_threshold: prepared.analysis_config.review_threshold,
         };
-        let mut conn = self.connect()?;
-        conn.execute("PRAGMA foreign_keys=ON", ()).await?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .await?;
-        let at = canonical_pg_timestamp((self.clock)())?;
         self.write_baseline_on(
-            &tx,
+            tx,
             BaselineWrite {
                 features,
                 risk: &prepared.risk,
@@ -350,7 +364,7 @@ impl NativeAuditQueue {
                 reset_avatar: prepared.avatar_changed,
                 expected,
             },
-            &at,
+            at,
         )
         .await?;
         let baseline = expected.unwrap_or(AuditBaselineWitness {
@@ -358,9 +372,8 @@ impl NativeAuditQueue {
             snapshot_hash: None,
         });
         let receipt = self
-            .apply_prepared_job_plan_on(&tx, params, baseline, prepared.job_plan, &at)
+            .apply_prepared_job_plan_on(tx, params, baseline, prepared.job_plan, at)
             .await?;
-        tx.commit().await?;
         Ok(receipt)
     }
 }

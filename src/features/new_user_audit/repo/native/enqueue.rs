@@ -85,7 +85,7 @@ fn normalized_decimal(raw: &str) -> Result<(bool, String, i64)> {
     Ok((negative, significant.into(), exponent))
 }
 
-fn jsonb_equal(a: Option<&RawValue>, b: Option<&RawValue>, depth: u8) -> Result<bool> {
+pub(super) fn jsonb_equal(a: Option<&RawValue>, b: Option<&RawValue>, depth: u8) -> Result<bool> {
     ensure!(depth <= 64, "audit JSON comparison depth");
     let (Some(a), Some(b)) = (a, b) else {
         return Ok(a.is_none() && b.is_none());

@@ -19,6 +19,7 @@ use turso::{Connection, transaction::TransactionBehavior};
 pub(crate) mod baseline;
 pub(crate) mod enqueue;
 pub(crate) mod planned;
+pub(crate) mod review_sync;
 
 const DDL: &str = include_str!("../../decision_audit/repo/embedded/audit_job_native.sql");
 const COLUMNS: &str = "id,chat_id,telegram_user_id,snapshot_hash,prompt_version,input_json,avatar_file_id,avatar_file_unique_id,assessment_json,review_threshold,attempts,status,materialization_status,materialization_attempts,generation_fence,materialization_fence,audit_generation";
