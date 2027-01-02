@@ -114,6 +114,160 @@ pub mod embedded {
     use super::super::projection_store::embedded::replay;
     use super::*;
     use crate::db::turso_time::canonical_timestamp;
+    use crate::{
+        config::Config,
+        db::turso_native::{require_native_definition, require_native_identity},
+    };
+    use anyhow::{Context, ensure};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    // Exact current offline payload schema, not a generic or selected writer.
+    const NATIVE79_SCHEMA: &str = include_str!(
+        "../../../tools/turso-migration/real-schema/unified_ordered_rules_avatar_claim_v2_native.sql"
+    );
+
+    /// Ordinary maintenance of already stored poll projections. This does
+    /// not receive Telegram updates, send Telegram requests or authorize an
+    /// archive owner. No personal/revision projection is admitted here.
+    #[allow(dead_code)]
+    pub(crate) struct OrdinaryPollMaintenance {
+        db: turso::Database,
+        chat: i64,
+        instance: String,
+        message_floor: i64,
+        registered: AtomicBool,
+    }
+
+    impl OrdinaryPollMaintenance {
+        #[allow(dead_code)]
+        pub(crate) async fn bind(
+            db: turso::Database,
+            config: &Config,
+            message_floor: i64,
+        ) -> Result<Self> {
+            let store = Self {
+                db,
+                chat: config.discussion_chat_id,
+                instance: config.community.instance.id.clone(),
+                message_floor,
+                registered: AtomicBool::new(false),
+            };
+            store.require_config(config)?;
+            let mut conn = store.connect().await?;
+            let tx = conn
+                .transaction_with_behavior(turso::transaction::TransactionBehavior::Deferred)
+                .await?;
+            store.require_layout(&tx).await?;
+            tx.commit().await?;
+            Ok(store)
+        }
+        fn require_config(&self, config: &Config) -> Result<()> {
+            ensure!(
+                !self.instance.is_empty()
+                    && self.instance == config.community.instance.id
+                    && self.chat == config.discussion_chat_id
+                    && config.managed_chat_ids().eq(std::iter::once(self.chat))
+                    && config.chat_allows(self.chat, |c| c.ingest),
+                "ordinary poll maintenance scope mismatch"
+            );
+            Ok(())
+        }
+        async fn connect(&self) -> Result<turso::Connection> {
+            let conn = self.db.connect()?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            crate::db::telegram::enable_archive_fk(&conn).await?;
+            Ok(conn)
+        }
+        async fn require_layout(&self, conn: &turso::Connection) -> Result<()> {
+            require_native_identity(
+                conn,
+                "telegram_messages",
+                crate::db::telegram::NATIVE_MESSAGES_DDL,
+                self.message_floor,
+            )
+            .await?;
+            for name in [
+                "telegram_poll_inbox",
+                "telegram_poll_answers",
+                "telegram_poll_option_events",
+            ] {
+                let prefix = format!("CREATE TABLE {name} (");
+                let (_, tail) = NATIVE79_SCHEMA
+                    .split_once(&prefix)
+                    .context("missing authored poll schema")?;
+                let (ddl, _) = tail
+                    .split_once(";\n")
+                    .context("unterminated authored poll schema")?;
+                require_native_definition(conn, "table", name, &format!("{prefix}{ddl}")).await?;
+            }
+            // No trigger or materialized personal projection may be silently
+            // ignored when a stored poll changes its parent message.
+            let mut rows = conn.query("SELECT 1 FROM sqlite_schema WHERE (type='trigger' AND tbl_name IN ('telegram_messages','telegram_poll_inbox','telegram_poll_answers','telegram_poll_option_events')) OR name GLOB 'native_personal_*' LIMIT 1", ()).await?;
+            ensure!(
+                rows.next().await?.is_none(),
+                "ordinary poll maintenance refuses additional projection or trigger"
+            );
+            drop(rows);
+            // Require the existing ordinary Decision closure check before
+            // starting/replaying any data work, including feature-disabled builds.
+            crate::db::native_decision_change::has_closure(conn).await?;
+            let mut fk = conn.query("PRAGMA foreign_keys", ()).await?;
+            ensure!(
+                fk.next()
+                    .await?
+                    .context("missing foreign key mode")?
+                    .get::<i64>(0)?
+                    == 1,
+                "ordinary poll maintenance requires foreign keys"
+            );
+            Ok(())
+        }
+        #[allow(dead_code)]
+        pub(crate) async fn pass(
+            &self,
+            config: &Config,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<MaintenanceReport> {
+            self.require_config(config)?;
+            let mut conn = self.connect().await?;
+            maintain_inner(
+                &mut conn,
+                &[self.chat],
+                now,
+                None,
+                Some(self),
+                #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
+                None,
+            )
+            .await
+        }
+        #[allow(dead_code)]
+        pub(crate) fn register(
+            self: Arc<Self>,
+            workers: &mut crate::features::jobs::worker::WorkerSupervisor,
+            config: Arc<Config>,
+        ) -> Result<()> {
+            use crate::features::jobs::worker::WorkerId;
+            self.require_config(&config)?;
+            ensure!(
+                workers.registered_count(WorkerId::PollInbox) == 0
+                    && self
+                        .registered
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok(),
+                "duplicate ordinary poll maintenance registration"
+            );
+            crate::db::polls::spawn_maintenance(workers, move || {
+                let store = self.clone();
+                let config = config.clone();
+                async move { store.pass(&config, chrono::Utc::now()).await.map(|_| ()) }
+            });
+            Ok(())
+        }
+    }
 
     /// Deterministic staged maintenance. One committed prune of <=128 rows
     /// and one candidate scan of <=32 parents, then one BEGIN IMMEDIATE
@@ -138,6 +292,7 @@ pub mod embedded {
             chats,
             now,
             personal_words,
+            None,
             #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))]
             None,
         )
@@ -159,7 +314,7 @@ pub mod embedded {
             "selected32 poll maintenance scope mismatch"
         );
         gate.require_audited_shadow_scope_for_test(chats[0])?;
-        maintain_inner(conn, chats, now, None, Some(gate)).await
+        maintain_inner(conn, chats, now, None, None, Some(gate)).await
     }
 
     pub(super) async fn candidates_on(
@@ -241,6 +396,7 @@ pub mod embedded {
         chats: &[i64],
         now: chrono::DateTime<chrono::Utc>,
         personal_words: Option<&crate::db::personal_words::Activation>,
+        ordinary: Option<&OrdinaryPollMaintenance>,
         #[cfg(all(test, feature = "search-turso", feature = "turso-ops"))] revision: Option<
             &crate::features::search_turso::native_revision::RevisionGate,
         >,
@@ -248,6 +404,9 @@ pub mod embedded {
         let tx = conn
             .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
             .await?;
+        if let Some(ordinary) = ordinary {
+            ordinary.require_layout(&tx).await?;
+        }
         if let Some(activation) = personal_words {
             activation.validate(&tx).await?;
         }
@@ -275,6 +434,9 @@ pub mod embedded {
             let tx = conn
                 .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
                 .await?;
+            if let Some(ordinary) = ordinary {
+                ordinary.require_layout(&tx).await?;
+            }
             if let Some(msg) = eligible_parent_on(&tx, &candidate).await? {
                 if let Some(activation) = personal_words {
                     activation.validate(&tx).await?;
@@ -296,5 +458,62 @@ pub mod embedded {
             }
         }
         Ok(report)
+    }
+
+    #[cfg(all(test, feature = "moderation"))]
+    mod ordinary_tests {
+        use super::*;
+        use chrono::{Duration, Utc};
+        use serde_json::json;
+
+        #[tokio::test]
+        async fn ordinary_native79_poll_maintenance_replays_stored_projection_once() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let db = turso::Builder::new_local(tmp.path().join("poll.db").to_str().unwrap())
+                .build()
+                .await?;
+            let conn = db.connect()?;
+            conn.execute_batch(NATIVE79_SCHEMA).await?;
+            let mut cfg = crate::config::test_config();
+            let chat = -1004242i64;
+            let bot = 123456i64;
+            cfg.discussion_chat_id = chat;
+            cfg.community.chats.get_mut("main").unwrap().id = chat;
+            cfg.community.chats.get_mut("main").unwrap().ingest = true;
+            cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community)?;
+            let now = Utc::now();
+            let time = canonical_timestamp(now);
+            let poll = |count| json!({"id":"stored-poll-fixture","question":"Synthetic","type":"regular","is_anonymous":false,"is_closed":false,"allows_multiple_answers":true,"allows_revoting":true,"total_voter_count":count,"options":[{"persistent_id":"a","text":"A","voter_count":0},{"persistent_id":"b","text":"B","voter_count":0}]});
+            let raw = json!({"message_id":70,"date":1700000000,"chat":{"id":chat,"type":"supergroup"},"from":{"id":bot,"is_bot":true,"first_name":"Fixture"},"poll":poll(0)}).to_string();
+            conn.execute("INSERT INTO telegram_messages(chat_id,message_id,user_id,is_automatic_forward,raw_json,has_photo,has_video,has_document,has_audio,has_voice,has_sticker,has_animation,has_links,is_forwarded,created_at,updated_at,edit_count,poll_origin) VALUES(?1,70,?2,0,?3,0,0,0,0,0,0,0,0,0,?4,?4,0,'bot')",turso::params![chat,bot,raw,time.as_str()]).await?;
+            let event = json!({"update_id":60,"poll":poll(9)}).to_string();
+            let expiry = canonical_timestamp(now + Duration::hours(1));
+            conn.execute("INSERT INTO telegram_poll_inbox(target,seq,bot_id,event,expires_at) VALUES('poll:stored-poll-fixture',60,?1,?2,?3)",turso::params![bot,event,expiry]).await?;
+            let store = OrdinaryPollMaintenance::bind(db.clone(), &cfg, 1).await?;
+            let mut wrong_cfg = cfg.clone();
+            wrong_cfg.discussion_chat_id -= 1;
+            assert!(store.pass(&wrong_cfg, now).await.is_err());
+            let report = store.pass(&cfg, now).await?;
+            assert_eq!(
+                (
+                    report.valid_parents,
+                    report.consumed,
+                    report.deferred_parents
+                ),
+                (1, 1, 0)
+            );
+            assert_eq!(store.pass(&cfg, now).await?.consumed, 0);
+            let mut rows = conn.query("SELECT CAST(json_extract(raw_json,'$.poll.total_voter_count') AS INTEGER),poll_update_id FROM telegram_messages WHERE chat_id=?1 AND message_id=70",(chat,)).await?;
+            let row = rows.next().await?.unwrap();
+            assert_eq!((row.get::<i64>(0)?, row.get::<i64>(1)?), (9, 60));
+            drop(rows);
+            conn.execute(
+                "CREATE TABLE native_personal_word_state(chat_id INTEGER PRIMARY KEY)",
+                (),
+            )
+            .await?;
+            assert!(store.pass(&cfg, now).await.is_err());
+            Ok(())
+        }
     }
 }

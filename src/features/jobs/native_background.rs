@@ -9,7 +9,10 @@ use crate::features::voice::{
 use crate::{
     app::worker_plan::{OrdinaryLane, ordinary_worker_plan},
     config::Config,
-    db::telegram::{OrdinaryGemma2QueueData, profile_refresh_native::OrdinaryProfileWorkerStore},
+    db::{
+        polls::maintenance_store::embedded::OrdinaryPollMaintenance,
+        telegram::{OrdinaryGemma2QueueData, profile_refresh_native::OrdinaryProfileWorkerStore},
+    },
     features::{
         ask::conversation_memory::embedded::{
             NativeMemoryRetention, spawn_native_memory_expiry_worker,
@@ -47,6 +50,7 @@ pub(crate) struct PreparedNativeBackground {
     document: Option<Arc<OrdinaryGemma2QueueData>>,
     history: Option<Arc<TursoHistoryRepository>>,
     expiry: Arc<NativeMemoryRetention>,
+    polls: Arc<OrdinaryPollMaintenance>,
     #[cfg(feature = "voice")]
     voice: Option<Arc<TursoVoiceRepository>>,
 }
@@ -142,6 +146,8 @@ impl PreparedNativeBackground {
         };
         let expiry =
             Arc::new(NativeMemoryRetention::from_database(db.clone(), chrono::Utc::now).await?);
+        let polls =
+            Arc::new(OrdinaryPollMaintenance::bind(db.clone(), &config, floors.messages).await?);
         Ok(Self {
             db,
             config,
@@ -149,6 +155,7 @@ impl PreparedNativeBackground {
             document,
             history,
             expiry,
+            polls,
             #[cfg(feature = "voice")]
             voice,
         })
@@ -213,6 +220,7 @@ impl PreparedNativeBackground {
                 spawn_native_history_worker(&mut supervisor, history, self.config.clone())?;
             }
             spawn_native_memory_expiry_worker(&mut supervisor, self.expiry);
+            self.polls.register(&mut supervisor, self.config.clone())?;
             for (id, count) in [
                 (
                     WorkerId::ProfileRefresh,
@@ -222,6 +230,7 @@ impl PreparedNativeBackground {
                 (WorkerId::ChatRetrievalEmbedding, document_count),
                 (WorkerId::PostHistory, history_count),
                 (WorkerId::AskMemoryExpiry, 1),
+                (WorkerId::PollInbox, 1),
             ] {
                 ensure!(
                     supervisor.registered_count(id) == count,

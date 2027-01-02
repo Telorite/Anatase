@@ -1081,6 +1081,16 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
         history_entries: Some(0),
         voice: None,
     };
+    if !cfg!(feature = "moderation") {
+        // Native79 includes Decision closure tables: without moderation,
+        // poll maintenance must refuse the group before any task starts.
+        assert!(
+            PreparedNativeBackground::bind(db, Arc::new(cfg), floors())
+                .await
+                .is_err()
+        );
+        return;
+    }
     let mut invalid = floors();
     invalid.gemma_generation = Some(41);
     assert!(
@@ -1200,6 +1210,7 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
         (WorkerId::ChatRetrievalEmbedding, 1),
         (WorkerId::PostHistory, 1),
         (WorkerId::AskMemoryExpiry, 1),
+        (WorkerId::PollInbox, 1),
     ] {
         assert_eq!(workers.registered_count(id), count);
     }
@@ -1269,6 +1280,7 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
             started.workers.registered_count(WorkerId::AskMemoryExpiry),
             1
         );
+        assert_eq!(started.workers.registered_count(WorkerId::PollInbox), 1);
         assert_eq!(
             started.workers.registered_count(WorkerId::ProfileRefresh),
             2

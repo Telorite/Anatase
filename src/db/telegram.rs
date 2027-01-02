@@ -26,7 +26,7 @@ pub(crate) mod profile_refresh_native;
 pub(crate) use archive_row::embedded::NATIVE_FIRST_COMMENT_DERIVED_FIXTURE_DDL;
 #[cfg(feature = "turso-ops")]
 pub(crate) use archive_row::embedded::OrdinaryGemma2QueueData;
-#[cfg(all(feature = "turso-origin-audit", unix))]
+#[cfg(feature = "turso-ops")]
 pub(crate) use archive_row::embedded::enable_archive_fk;
 #[cfg(feature = "turso-ops")]
 pub use archive_row::embedded::{
