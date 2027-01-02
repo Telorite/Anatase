@@ -24,6 +24,75 @@ pub struct TursoMembershipRepository {
         Option<std::sync::Arc<crate::features::search_turso::native_revision::RevisionGate>>,
 }
 
+impl TursoArchiveRepository {
+    /// Ordinary startup membership refresh on the archive's own prepared DB.
+    /// Only the already bound ingest chat is admitted. No selected revision,
+    /// personal archive, independent DB handle, or application startup gate
+    /// is accepted here; the caller owns the independently verified floor.
+    #[allow(dead_code)] // Ordinary native app composition is still separate.
+    pub(crate) async fn refresh_ordinary_startup_members(
+        &self,
+        bot: &teloxide::adaptors::DefaultParseMode<Bot>,
+        config: &Config,
+        event_id_floor: i64,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            config.managed_chat_ids().eq(std::iter::once(self.chat_id))
+                && config.chat_allows(self.chat_id, |c| c.ingest)
+                && self.personal_words.is_none(),
+            "ordinary membership startup scope mismatch"
+        );
+        #[cfg(feature = "search-turso")]
+        ensure!(
+            self.search_revision.is_none(),
+            "selected archive requires its own startup membership gate"
+        );
+        let membership =
+            TursoMembershipRepository::from_database(self.db.clone(), self.chat_id, event_id_floor)
+                .await?;
+        let users = {
+            let _guard = self.gate.lock().await;
+            let mut conn = self.connect()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .await?;
+            // Validate both table families in the same read snapshot before
+            // any member lookup; no arbitrary filesystem path is opened.
+            self.require_layout(&tx).await?;
+            self.require_archive_triggers(&tx).await?;
+            membership.require_layout(&tx).await?;
+            let mut rows = tx.query(
+                "SELECT DISTINCT user_id FROM telegram_messages WHERE chat_id=?1 AND user_id IS NOT NULL ORDER BY user_id LIMIT 250",
+                (self.chat_id,),
+            ).await?;
+            let mut users = Vec::new();
+            while let Some(row) = rows.next().await? {
+                users.push(row.get::<i64>(0)?);
+            }
+            drop(rows);
+            tx.commit().await?;
+            users
+        };
+        // Network is outside the read transaction; the same ordinary DB
+        // handle owns both profile and snapshot commits. The existing
+        // shared loop preserves best-effort transport and fatal store errors.
+        super::super::super::refresh_startup_member_observations(
+            bot,
+            self.chat_id,
+            users,
+            |requested, member| {
+                let membership = &membership;
+                async move {
+                    membership
+                        .observe_ranked_member(requested, &member, Utc::now(), config)
+                        .await
+                }
+            },
+        )
+        .await
+    }
+}
+
 impl TursoMembershipRepository {
     pub async fn open(path: &Path, chat_id: i64, event_id_floor: i64) -> anyhow::Result<Self> {
         ensure!(

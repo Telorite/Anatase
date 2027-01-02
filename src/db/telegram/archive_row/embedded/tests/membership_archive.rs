@@ -224,6 +224,309 @@ async fn state(path: &Path) -> serde_json::Value {
     }
     json!({"events":events,"snapshots":snapshots,"users":users,"profiles":profiles,"aliases":aliases})
 }
+async fn exercise_ordinary_startup_members(pool: Option<&PgPool>) {
+    use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+    use std::sync::{Arc, Mutex};
+    use teloxide::types::ParseMode;
+    #[derive(Default)]
+    struct Mock {
+        wrong_identity: bool,
+        calls: Vec<(i64, i64)>,
+    }
+    async fn get_member(
+        State(mock): State<Arc<Mutex<Mock>>>,
+        body: axum::body::Bytes,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let chat = payload["chat_id"].as_i64().unwrap();
+        let user = payload["user_id"].as_i64().unwrap();
+        let mut mock = mock.lock().unwrap();
+        mock.calls.push((chat, user));
+        assert_eq!(chat, CHAT);
+        if user == 102 || user >= 104 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error_code":400,"description":"synthetic missing member"})),
+            );
+        }
+        assert!(matches!(user, 101 | 103));
+        let returned = if mock.wrong_identity && user == 101 {
+            999
+        } else {
+            user
+        };
+        let status = if user == 103 { "creator" } else { "member" };
+        (
+            StatusCode::OK,
+            Json(
+                json!({"ok":true,"result":member_value(returned,&format!("observed_{returned}"),status)}),
+            ),
+        )
+    }
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("ordinary-startup-member.db");
+    prepare_member(&path).await;
+    let archive = TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+        .await
+        .unwrap();
+    let mut cfg = fixture_config();
+    cfg.new_user_audit_enabled = false;
+    cfg.community.chats.get_mut("main").unwrap().id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().ingest = true;
+    cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+    // Independently archive users out of order, including a duplicate.
+    for (mid, user) in [(1, 103), (2, 101), (3, 102), (4, 101)] {
+        let mut raw =
+            serde_json::to_value(fixture(mid, None, Some("synthetic archived member"))).unwrap();
+        raw["from"]["id"] = json!(user);
+        raw["from"]["username"] = json!(format!("initial_{user}"));
+        let message: Message = serde_json::from_value(raw).unwrap();
+        archive
+            .persist_incoming(&message, &cfg, None)
+            .await
+            .unwrap();
+        if let Some(pg) = pool {
+            save_telegram_message(pg, &message, &cfg).await.unwrap();
+        }
+    }
+    let conn = archive.connect().unwrap();
+    let mock = Arc::new(Mutex::new(Mock::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new()
+        .fallback(post(get_member))
+        .with_state(mock.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let bot = Bot::with_client(
+        "123456:fixture",
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap(),
+    )
+    .set_api_url(format!("http://{address}/").parse().unwrap())
+    .parse_mode(ParseMode::Html);
+    // A bad scope or a bad verified floor cannot cause even one lookup.
+    let mut wrong = cfg.clone();
+    wrong.community.chats.get_mut("main").unwrap().id = CHAT - 1;
+    wrong.chat_registry = crate::community::ChatRegistry::new(&wrong.community).unwrap();
+    assert!(
+        archive
+            .refresh_ordinary_startup_members(&bot, &wrong, FLOOR)
+            .await
+            .is_err()
+    );
+    assert!(
+        archive
+            .refresh_ordinary_startup_members(&bot, &cfg, FLOOR + 1)
+            .await
+            .is_err()
+    );
+    assert!(mock.lock().unwrap().calls.is_empty());
+    archive
+        .refresh_ordinary_startup_members(&bot, &cfg, FLOOR)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::mem::take(&mut mock.lock().unwrap().calls),
+        [(CHAT, 101), (CHAT, 102), (CHAT, 103)]
+    );
+    if let Some(pg) = pool {
+        crate::db::telegram::refresh_known_member_snapshots(&bot, pg, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut mock.lock().unwrap().calls),
+            [(CHAT, 101), (CHAT, 102), (CHAT, 103)]
+        );
+    }
+    let mut rows = conn.query("SELECT s.telegram_user_id,s.status,s.is_admin,s.is_present,p.username,s.raw_json FROM telegram_chat_member_snapshots s JOIN telegram_user_profiles p ON p.telegram_user_id=s.telegram_user_id WHERE s.chat_id=?1 ORDER BY s.telegram_user_id",(CHAT,)).await.unwrap();
+    let mut native = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        native.push((
+            row.get::<i64>(0).unwrap(),
+            row.get::<String>(1).unwrap(),
+            row.get::<i64>(2).unwrap() == 1,
+            row.get::<i64>(3).unwrap() == 1,
+            row.get::<String>(4).unwrap(),
+            value(&row, 5),
+        ));
+    }
+    drop(rows);
+    assert_eq!(
+        native
+            .iter()
+            .map(|r| (r.0, r.1.as_str(), r.2, r.3, r.4.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (101, "member", false, true, "observed_101"),
+            (103, "creator", true, true, "observed_103")
+        ]
+    );
+    if let Some(pg) = pool {
+        let expected:Vec<(i64,String,bool,bool,String,serde_json::Value)>=sqlx::query_as("SELECT s.telegram_user_id,s.status,s.is_admin,s.is_present,p.username,s.raw_json FROM telegram_chat_member_snapshots s JOIN telegram_user_profiles p ON p.telegram_user_id=s.telegram_user_id WHERE s.chat_id=$1 ORDER BY s.telegram_user_id").bind(CHAT).fetch_all(pg).await.unwrap();
+        assert_eq!(native, expected);
+    }
+    let mut rows = conn.query("SELECT telegram_user_id,member_status,is_admin,is_present,message_count,(membership_first_confirmed_at IS NOT NULL),(membership_last_confirmed_at IS NOT NULL) FROM telegram_chat_users WHERE chat_id=?1 ORDER BY telegram_user_id",(CHAT,)).await.unwrap();
+    let mut member_users = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        member_users.push((
+            row.get::<i64>(0).unwrap(),
+            row.get::<Option<String>>(1).unwrap(),
+            row.get::<Option<i64>>(2).unwrap().map(|n| n == 1),
+            row.get::<Option<i64>>(3).unwrap().map(|n| n == 1),
+            row.get::<i64>(4).unwrap(),
+            row.get::<i64>(5).unwrap() == 1,
+            row.get::<i64>(6).unwrap() == 1,
+        ));
+    }
+    drop(rows);
+    assert_eq!(
+        member_users
+            .iter()
+            .map(|r| (r.0, r.1.as_deref(), r.4, r.5, r.6))
+            .collect::<Vec<_>>(),
+        [
+            (101, Some("member"), 2, true, true),
+            (102, None, 1, false, false),
+            (103, Some("creator"), 1, true, true)
+        ]
+    );
+    let mut rows = conn.query("SELECT username_normalized,telegram_peer_id,is_active FROM telegram_username_aliases ORDER BY 1,2",()).await.unwrap();
+    let mut aliases = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        aliases.push((
+            row.get::<String>(0).unwrap(),
+            row.get::<i64>(1).unwrap(),
+            row.get::<i64>(2).unwrap() == 1,
+        ));
+    }
+    drop(rows);
+    assert!(
+        aliases
+            .iter()
+            .any(|r| r.0 == "observed_101" && r.1 == 101 && r.2)
+    );
+    assert!(
+        aliases
+            .iter()
+            .any(|r| r.0 == "observed_103" && r.1 == 103 && r.2)
+    );
+    assert!(!aliases.iter().any(|r| r.0 == "initial_101" && r.2));
+    let mut rows = conn
+        .query("SELECT COUNT(*) FROM telegram_chat_member_events", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0
+    );
+    drop(rows);
+    if let Some(pg) = pool {
+        type MemberUserState = (
+            i64,
+            Option<String>,
+            Option<bool>,
+            Option<bool>,
+            i64,
+            bool,
+            bool,
+        );
+        let expected: Vec<MemberUserState> = sqlx::query_as("SELECT telegram_user_id,member_status,is_admin,is_present,message_count,(membership_first_confirmed_at IS NOT NULL),(membership_last_confirmed_at IS NOT NULL) FROM telegram_chat_users WHERE chat_id=$1 ORDER BY telegram_user_id").bind(CHAT).fetch_all(pg).await.unwrap();
+        assert_eq!(member_users, expected);
+        let expected:Vec<(String,i64,bool)>=sqlx::query_as("SELECT username_normalized,telegram_peer_id,is_active FROM telegram_username_aliases ORDER BY 1,2").fetch_all(pg).await.unwrap();
+        assert_eq!(aliases, expected);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM telegram_chat_member_events")
+            .fetch_one(pg)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    // The strict existing native observation reducer rejects a mismatched
+    // response and never creates that profile or advances to later users.
+    mock.lock().unwrap().wrong_identity = true;
+    assert!(
+        archive
+            .refresh_ordinary_startup_members(&bot, &cfg, FLOOR)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::mem::take(&mut mock.lock().unwrap().calls),
+        [(CHAT, 101)]
+    );
+    let mut rows = conn
+        .query(
+            "SELECT COUNT(*) FROM telegram_user_profiles WHERE telegram_user_id=999",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0
+    );
+    drop(rows);
+    mock.lock().unwrap().wrong_identity = false;
+    // Populate bounded synthetic history for the original 250-author cap.
+    // Distinct ID order, negative-ID skip, NULL exclusion and foreign-chat
+    // exclusion are observable through the actual shared mock client loop.
+    for (chat, mid, user) in [
+        (CHAT, 800, Some(-1_i64)),
+        (CHAT, 801, None),
+        (CHAT - 1, 802, Some(50)),
+    ]
+    .into_iter()
+    .chain((104_i64..=360).map(|id| (CHAT, 1000 + id, Some(id))))
+    {
+        conn.execute("INSERT INTO telegram_messages(chat_id,message_id,user_id,is_automatic_forward,text,raw_json,has_photo,has_video,has_document,has_audio,has_voice,has_sticker,has_animation,has_links,is_forwarded,created_at,updated_at,edit_count) SELECT ?1,?2,?3,0,text,'{}',0,0,0,0,0,0,0,0,0,created_at,updated_at,0 FROM telegram_messages WHERE chat_id=?4 AND message_id=1",(chat,mid,user,CHAT)).await.unwrap();
+    }
+    archive
+        .refresh_ordinary_startup_members(&bot, &cfg, FLOOR)
+        .await
+        .unwrap();
+    let calls = std::mem::take(&mut mock.lock().unwrap().calls);
+    // Negative ID occupies a slot in the original SQL cap but is not sent
+    // to Telegram (249 valid IDs remain); null and foreign rows consume none.
+    assert_eq!(
+        calls,
+        (101_i64..=349).map(|id| (CHAT, id)).collect::<Vec<_>>()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn ordinary_native_startup_membership_uses_shared_loop() {
+    exercise_ordinary_startup_members(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+async fn ordinary_startup_membership_actual_pg_native_differential() {
+    let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = dsn.parse().unwrap();
+    assert_eq!(url.scheme(), "postgres");
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    assert!(url.query().is_none() && url.fragment().is_none() && url.port().is_some());
+    let pg = PgPool::connect(&dsn).await.unwrap();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    assert_eq!(version / 10000, 16);
+    let empty: bool =
+        sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM pg_tables WHERE schemaname='public')")
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+    assert!(empty, "fixture must be empty");
+    crate::db::migrate(&pg).await.unwrap();
+    exercise_ordinary_startup_members(Some(&pg)).await;
+    pg.close().await;
+}
+
 async fn run_local(path: &Path) {
     let config = fixture_config();
     let repo = TursoMembershipRepository::open(path, CHAT, FLOOR)
