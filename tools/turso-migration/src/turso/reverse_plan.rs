@@ -74,7 +74,14 @@ impl RowDelta<'_> {
 
 #[cfg(test)]
 pub(in crate::turso) struct RowPlan<'a> {
+    before: &'a Tables,
     pub(in crate::turso) by_table: BTreeMap<&'a str, Vec<RowDelta<'a>>>,
+}
+
+#[cfg(test)]
+pub(in crate::turso) struct OrderedPostImage {
+    pub(in crate::turso) tables: Tables,
+    pub(in crate::turso) deletion_order: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -124,6 +131,290 @@ impl RowPlan<'_> {
             }
         }
         Ok(expected)
+    }
+
+    /// Deletion-aware counterpart to expected_without_deletes for disposable
+    /// rehearsals only: pure tables-in/tables-out calculation, no SQL, and
+    /// matching post-image is never rollback authorization. This orders
+    /// deletions relative to deletions, not a general executable SQL plan.
+    /// Fixtures use standard MATCH SIMPLE FK semantics; not a claim about
+    /// unspecified production constraint modes.
+    pub(in crate::turso) fn expected_with_deletes(
+        &self,
+        selected: &[TableSchema],
+        frozen: &Tables,
+    ) -> Result<OrderedPostImage> {
+        self.validate(selected)?;
+        ensure!(
+            frozen == self.before,
+            "reverse frozen pre-image differs from planned baseline"
+        );
+        bounded_tables(frozen)?;
+        let schemas = selected
+            .iter()
+            .map(|s| (s.name.as_str(), s))
+            .collect::<BTreeMap<_, _>>();
+        ensure!(
+            frozen.keys().map(String::as_str).collect::<BTreeSet<_>>()
+                == schemas.keys().copied().collect::<BTreeSet<_>>(),
+            "reverse post-image table set mismatch"
+        );
+        for schema in selected {
+            for (key, row) in &frozen[schema.name.as_str()] {
+                RowDelta::Delete { key, before: row }.validate(schema)?;
+            }
+        }
+        let mut deleted = BTreeSet::new();
+        for (table, changes) in &self.by_table {
+            let frozen_rows = &frozen[*table];
+            let mut seen = BTreeSet::new();
+            for change in changes {
+                ensure!(
+                    seen.insert(change.key()),
+                    "duplicate reverse delta key in {table}"
+                );
+                match change {
+                    RowDelta::Insert { key, .. } => {
+                        ensure!(
+                            !frozen_rows.contains_key(*key),
+                            "new key collides with pre-image in {table}"
+                        );
+                    }
+                    RowDelta::Delete { key, before } => {
+                        ensure!(
+                            frozen_rows.get(*key) == Some(*before),
+                            "old checkpoint mismatch in {table}"
+                        );
+                        deleted.insert(((*table).to_owned(), (*key).to_owned()));
+                    }
+                    RowDelta::Update { key, before, .. } => {
+                        ensure!(
+                            frozen_rows.get(*key) == Some(*before),
+                            "old checkpoint mismatch in {table}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut fks: Vec<(&TableSchema, &ForeignKey)> = Vec::new();
+        for child in selected {
+            for fk in &child.foreign_keys {
+                ensure!(
+                    !fk.columns.is_empty() && fk.columns.len() == fk.ref_columns.len(),
+                    "foreign key {} in {} has mismatched arity",
+                    fk.name,
+                    child.name
+                );
+                ensure!(
+                    fk.columns.iter().collect::<BTreeSet<_>>().len() == fk.columns.len()
+                        && fk.ref_columns.iter().collect::<BTreeSet<_>>().len()
+                            == fk.ref_columns.len(),
+                    "foreign key {} in {} repeats a column",
+                    fk.name,
+                    child.name
+                );
+                ensure!(
+                    fk.columns.iter().all(|c| child.column(c).is_some()),
+                    "foreign key {} in {} names a missing column",
+                    fk.name,
+                    child.name
+                );
+                ensure!(
+                    schemas.contains_key(fk.ref_table.as_str()),
+                    "unresolved foreign key {} in {}: parent {} not selected",
+                    fk.name,
+                    child.name,
+                    fk.ref_table
+                );
+                let parent = schemas[fk.ref_table.as_str()];
+                ensure!(
+                    fk.ref_columns.iter().all(|c| parent.column(c).is_some()),
+                    "foreign key {} in {} names a missing parent column",
+                    fk.name,
+                    child.name
+                );
+                let ref_set = fk
+                    .ref_columns
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>();
+                let references_key = ref_set
+                    == parent
+                        .primary_key
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<BTreeSet<_>>()
+                    || parent.uniques.iter().any(|unique| {
+                        ref_set == unique.iter().map(String::as_str).collect::<BTreeSet<_>>()
+                    });
+                ensure!(
+                    references_key,
+                    "foreign key {} in {} does not reference a key of {}",
+                    fk.name,
+                    child.name,
+                    fk.ref_table
+                );
+                fks.push((child, fk));
+            }
+        }
+        let tuple_key = |row: &Row, columns: &[String]| -> Result<Option<String>> {
+            let mut values = Vec::with_capacity(columns.len());
+            for column in columns {
+                let value = row
+                    .get(column)
+                    .with_context(|| format!("missing FK column {column}"))?;
+                if matches!(value, LogicalValue::Null) {
+                    return Ok(None);
+                }
+                values.push(value.clone());
+            }
+            Ok(Some(serde_json::to_string(&values)?))
+        };
+        let mut frozen_indexes = Vec::with_capacity(fks.len());
+        for (child, fk) in &fks {
+            let mut index = BTreeMap::new();
+            for (pk, row) in &frozen[fk.ref_table.as_str()] {
+                if let Some(key) = tuple_key(row, &fk.ref_columns)? {
+                    ensure!(
+                        index.insert(key, pk.clone()).is_none(),
+                        "duplicate referenced key in pre-image for {} in {}",
+                        fk.name,
+                        child.name
+                    );
+                }
+            }
+            frozen_indexes.push(index);
+        }
+        // A missing reference in the old image is not repaired or ignored,
+        // even if the invalid child is itself subsequently removed.
+        for ((child, fk), index) in fks.iter().zip(&frozen_indexes) {
+            for row in frozen[child.name.as_str()].values() {
+                if let Some(tuple) = tuple_key(row, &fk.columns)? {
+                    ensure!(
+                        index.contains_key(&tuple),
+                        "unresolved foreign key in pre-image"
+                    );
+                }
+            }
+        }
+        let mut dependents: BTreeMap<(String, String), BTreeSet<(String, String)>> = deleted
+            .iter()
+            .map(|node| (node.clone(), BTreeSet::new()))
+            .collect();
+        let mut blockers: BTreeMap<(String, String), usize> =
+            deleted.iter().map(|node| (node.clone(), 0)).collect();
+        for child_node in &deleted {
+            let (child_table, child_key) = child_node;
+            let child_row = &frozen[child_table.as_str()][child_key.as_str()];
+            for (index, (child, fk)) in fks.iter().enumerate() {
+                if child.name.as_str() != child_table.as_str() {
+                    continue;
+                }
+                let Some(tuple) = tuple_key(child_row, &fk.columns)? else {
+                    continue;
+                };
+                let parent_key = frozen_indexes[index]
+                    .get(&tuple)
+                    .context("unresolved foreign key in deleted pre-image")?;
+                let parent_node = (fk.ref_table.clone(), parent_key.clone());
+                if &parent_node == child_node || !deleted.contains(&parent_node) {
+                    continue;
+                }
+                if dependents
+                    .entry(child_node.clone())
+                    .or_default()
+                    .insert(parent_node.clone())
+                {
+                    *blockers.entry(parent_node.clone()).or_default() += 1;
+                }
+            }
+        }
+        let mut ready = blockers
+            .iter()
+            .filter(|(_, count)| **count == 0)
+            .map(|(node, _)| node.clone())
+            .collect::<BTreeSet<_>>();
+        let mut deletion_order = Vec::with_capacity(deleted.len());
+        while let Some(node) = ready.iter().next().cloned() {
+            ready.remove(&node);
+            if let Some(parents) = dependents.get(&node) {
+                for parent in parents {
+                    let count = blockers.get_mut(parent).context("deleted parent missing")?;
+                    *count = count
+                        .checked_sub(1)
+                        .context("reverse deletion dependency underflow")?;
+                    if *count == 0 {
+                        ready.insert(parent.clone());
+                    }
+                }
+            }
+            deletion_order.push(node);
+        }
+        ensure!(
+            deletion_order.len() == deleted.len(),
+            "cyclic foreign-key deletion dependency"
+        );
+        let mut expected = frozen.clone();
+        for (&table, changes) in &self.by_table {
+            let target = expected.get_mut(table).context("no source table")?;
+            for change in changes {
+                match change {
+                    RowDelta::Insert { key, after } => {
+                        ensure!(
+                            !target.contains_key(*key),
+                            "new key collides outside checkpoint in {table}"
+                        );
+                        target.insert((*key).to_owned(), (*after).clone());
+                    }
+                    RowDelta::Update { key, before, after } => {
+                        ensure!(
+                            target.get(*key) == Some(*before),
+                            "old checkpoint mismatch in {table}"
+                        );
+                        target.insert((*key).to_owned(), (*after).clone());
+                    }
+                    RowDelta::Delete { key, before } => {
+                        ensure!(
+                            target.get(*key) == Some(*before),
+                            "old checkpoint mismatch in {table}"
+                        );
+                        let _ = target.remove(*key);
+                    }
+                }
+            }
+        }
+        let mut post_indexes = Vec::with_capacity(fks.len());
+        for (child, fk) in &fks {
+            let mut index = BTreeMap::new();
+            for (pk, row) in &expected[fk.ref_table.as_str()] {
+                if let Some(key) = tuple_key(row, &fk.ref_columns)? {
+                    ensure!(
+                        index.insert(key, pk.clone()).is_none(),
+                        "duplicate referenced key in post-image for {} in {}",
+                        fk.name,
+                        child.name
+                    );
+                }
+            }
+            post_indexes.push(index);
+        }
+        for ((child, fk), index) in fks.iter().zip(&post_indexes) {
+            for row in expected[child.name.as_str()].values() {
+                if let Some(tuple) = tuple_key(row, &fk.columns)? {
+                    ensure!(
+                        index.contains_key(&tuple),
+                        "unresolved foreign key {} in {}: missing {}",
+                        fk.name,
+                        child.name,
+                        fk.ref_table
+                    );
+                }
+            }
+        }
+        Ok(OrderedPostImage {
+            tables: expected,
+            deletion_order,
+        })
     }
 }
 
@@ -221,7 +512,7 @@ pub(in crate::turso) fn plan_rows<'a>(
         }
         by_table.insert(name.as_str(), changes);
     }
-    Ok(RowPlan { by_table })
+    Ok(RowPlan { before, by_table })
 }
 
 pub(in crate::turso) struct AllocatorRestart<'a> {
@@ -324,6 +615,398 @@ mod tests {
             })
             .collect();
         Tables::from([("items".into(), rows)])
+    }
+
+    fn int_col(name: &str, nullable: bool) -> ColumnSchema {
+        ColumnSchema {
+            name: name.into(),
+            data_type: "bigint".into(),
+            udt_name: "int8".into(),
+            nullable,
+            target: TargetKind::Integer,
+        }
+    }
+
+    fn text_col(name: &str, nullable: bool) -> ColumnSchema {
+        ColumnSchema {
+            name: name.into(),
+            data_type: "text".into(),
+            udt_name: "text".into(),
+            nullable,
+            target: TargetKind::Text,
+        }
+    }
+
+    fn int(value: i64) -> LogicalValue {
+        LogicalValue::Int(value)
+    }
+
+    fn txt(value: &str) -> LogicalValue {
+        LogicalValue::Text(value.into())
+    }
+
+    fn null() -> LogicalValue {
+        LogicalValue::Null
+    }
+
+    fn table_schema(
+        name: &str,
+        columns: Vec<ColumnSchema>,
+        pk: &[&str],
+        fks: Vec<ForeignKey>,
+    ) -> TableSchema {
+        TableSchema {
+            schema: "public".into(),
+            name: name.into(),
+            columns,
+            primary_key: pk.iter().map(|c| (*c).into()).collect(),
+            uniques: vec![],
+            foreign_keys: fks,
+        }
+    }
+
+    fn fk(name: &str, columns: &[&str], ref_table: &str, ref_columns: &[&str]) -> ForeignKey {
+        ForeignKey {
+            name: name.into(),
+            columns: columns.iter().map(|c| (*c).into()).collect(),
+            ref_table: ref_table.into(),
+            ref_columns: ref_columns.iter().map(|c| (*c).into()).collect(),
+            on_delete: "RESTRICT".into(),
+            on_update: "RESTRICT".into(),
+        }
+    }
+
+    fn trow(values: &[(&str, LogicalValue)]) -> Row {
+        values
+            .iter()
+            .map(|(k, v)| ((*k).into(), v.clone()))
+            .collect()
+    }
+
+    fn tables_from(selected: &[TableSchema], rows: &[(&str, Vec<Row>)]) -> Tables {
+        let mut out = Tables::new();
+        for schema in selected {
+            let mut entries = Rows::new();
+            if let Some((_, found)) = rows.iter().find(|(name, _)| *name == schema.name.as_str()) {
+                for row in found {
+                    let key = schema.pk_json(row).unwrap();
+                    assert!(entries.insert(key, row.clone()).is_none());
+                }
+            }
+            out.insert(schema.name.clone(), entries);
+        }
+        out
+    }
+
+    fn put(tables: &mut Tables, schema: &TableSchema, row: Row) {
+        let key = schema.pk_json(&row).unwrap();
+        tables.get_mut(&schema.name).unwrap().insert(key, row);
+    }
+
+    fn parent_child_schemas() -> Vec<TableSchema> {
+        vec![
+            table_schema(
+                "parents",
+                vec![int_col("id", false), text_col("label", false)],
+                &["id"],
+                vec![],
+            ),
+            table_schema(
+                "children",
+                vec![
+                    int_col("id", false),
+                    int_col("parent_id", true),
+                    text_col("note", false),
+                ],
+                &["id"],
+                vec![fk("children_parent", &["parent_id"], "parents", &["id"])],
+            ),
+        ]
+    }
+
+    fn parent_child_fixture() -> (Vec<TableSchema>, Tables, Tables, Row, Row) {
+        let schemas = parent_child_schemas();
+        let p1 = trow(&[("id", int(1)), ("label", txt("p1"))]);
+        let p2 = trow(&[("id", int(2)), ("label", txt("p2"))]);
+        let p2_new = trow(&[("id", int(2)), ("label", txt("p2-new"))]);
+        let p3 = trow(&[("id", int(3)), ("label", txt("p3"))]);
+        let c10 = trow(&[("id", int(10)), ("parent_id", int(1)), ("note", txt("c10"))]);
+        let c11 = trow(&[("id", int(11)), ("parent_id", int(2)), ("note", txt("old"))]);
+        let c11_new = trow(&[("id", int(11)), ("parent_id", int(2)), ("note", txt("new"))]);
+        let c12 = trow(&[("id", int(12)), ("parent_id", null()), ("note", txt("c12"))]);
+        let c13 = trow(&[("id", int(13)), ("parent_id", int(3)), ("note", txt("c13"))]);
+        let frozen = tables_from(
+            &schemas,
+            &[
+                ("parents", vec![p1.clone(), p2]),
+                ("children", vec![c10.clone(), c11, c12.clone()]),
+            ],
+        );
+        let after = tables_from(
+            &schemas,
+            &[
+                ("parents", vec![p2_new, p3]),
+                ("children", vec![c11_new, c12, c13]),
+            ],
+        );
+        (schemas, frozen, after, p1, c10)
+    }
+
+    fn composite_schemas() -> Vec<TableSchema> {
+        vec![
+            table_schema(
+                "cparents",
+                vec![
+                    int_col("a", false),
+                    text_col("b", false),
+                    text_col("label", false),
+                ],
+                &["a", "b"],
+                vec![],
+            ),
+            table_schema(
+                "cchildren",
+                vec![
+                    int_col("id", false),
+                    int_col("pa", true),
+                    text_col("pb", true),
+                ],
+                &["id"],
+                vec![fk(
+                    "cchildren_parent",
+                    &["pa", "pb"],
+                    "cparents",
+                    &["a", "b"],
+                )],
+            ),
+        ]
+    }
+
+    #[test]
+    fn deletion_aware_post_image_matches_after_and_deletes_child_first() {
+        let (schemas, frozen, after, p1, c10) = parent_child_fixture();
+        let plan = plan_rows(&frozen, &frozen, &after).unwrap();
+        assert!(plan.expected_without_deletes(&frozen).is_err());
+        let result = plan.expected_with_deletes(&schemas, &frozen).unwrap();
+        assert_eq!(result.tables, after);
+        assert_eq!(result.deletion_order.len(), 2);
+        let child_key = schemas[1].pk_json(&c10).unwrap();
+        let parent_key = schemas[0].pk_json(&p1).unwrap();
+        let position = |table: &str, key: &str| {
+            result
+                .deletion_order
+                .iter()
+                .position(|(t, k)| t.as_str() == table && k.as_str() == key)
+                .unwrap()
+        };
+        assert!(position("children", &child_key) < position("parents", &parent_key));
+    }
+
+    #[test]
+    fn deletion_aware_rejects_surviving_or_inserted_dangling_children() {
+        let (schemas, frozen, after, _p1, c10) = parent_child_fixture();
+        let mut surviving = after.clone();
+        put(&mut surviving, &schemas[1], c10);
+        let plan = plan_rows(&frozen, &frozen, &surviving).unwrap();
+        assert!(plan.expected_with_deletes(&schemas, &frozen).is_err());
+        let mut inserted = after;
+        put(
+            &mut inserted,
+            &schemas[1],
+            trow(&[
+                ("id", int(14)),
+                ("parent_id", int(99)),
+                ("note", txt("bad")),
+            ]),
+        );
+        let plan = plan_rows(&frozen, &frozen, &inserted).unwrap();
+        assert!(plan.expected_with_deletes(&schemas, &frozen).is_err());
+    }
+
+    #[test]
+    fn deletion_aware_composite_partial_null_is_not_a_reference_but_full_tuple_is() {
+        let schemas = composite_schemas();
+        let cp1 = trow(&[("a", int(1)), ("b", txt("x")), ("label", txt("p1"))]);
+        let cp2 = trow(&[("a", int(2)), ("b", txt("y")), ("label", txt("p2"))]);
+        let c10 = trow(&[("id", int(10)), ("pa", int(1)), ("pb", txt("x"))]);
+        let c11 = trow(&[("id", int(11)), ("pa", null()), ("pb", txt("x"))]);
+        let c12 = trow(&[("id", int(12)), ("pa", int(1)), ("pb", null())]);
+        let c13 = trow(&[("id", int(13)), ("pa", null()), ("pb", null())]);
+        let frozen = tables_from(
+            &schemas,
+            &[
+                ("cparents", vec![cp1.clone(), cp2.clone()]),
+                (
+                    "cchildren",
+                    vec![c10.clone(), c11.clone(), c12.clone(), c13.clone()],
+                ),
+            ],
+        );
+        let after = tables_from(
+            &schemas,
+            &[("cparents", vec![cp2]), ("cchildren", vec![c11, c12, c13])],
+        );
+        let plan = plan_rows(&frozen, &frozen, &after).unwrap();
+        let result = plan.expected_with_deletes(&schemas, &frozen).unwrap();
+        assert_eq!(result.tables, after);
+        assert_eq!(result.deletion_order.len(), 2);
+        let child_key = schemas[1].pk_json(&c10).unwrap();
+        let parent_key = schemas[0].pk_json(&cp1).unwrap();
+        let position = |table: &str, key: &str| {
+            result
+                .deletion_order
+                .iter()
+                .position(|(t, k)| t.as_str() == table && k.as_str() == key)
+                .unwrap()
+        };
+        assert!(position("cchildren", &child_key) < position("cparents", &parent_key));
+        let mut surviving = after.clone();
+        put(&mut surviving, &schemas[1], c10.clone());
+        let plan = plan_rows(&frozen, &frozen, &surviving).unwrap();
+        assert!(plan.expected_with_deletes(&schemas, &frozen).is_err());
+        let mut inserted = after;
+        put(
+            &mut inserted,
+            &schemas[1],
+            trow(&[("id", int(14)), ("pa", int(2)), ("pb", txt("x"))]),
+        );
+        let plan = plan_rows(&frozen, &frozen, &inserted).unwrap();
+        assert!(plan.expected_with_deletes(&schemas, &frozen).is_err());
+    }
+
+    #[test]
+    fn deletion_aware_rejects_partial_extra_missing_and_tampered_preimage() {
+        let (schemas, frozen, after, p1, _c10) = parent_child_fixture();
+        let plan = plan_rows(&frozen, &frozen, &after).unwrap();
+        let mut missing_table = frozen.clone();
+        missing_table.remove("children");
+        assert!(plan
+            .expected_with_deletes(&schemas, &missing_table)
+            .is_err());
+        let mut extra_table = frozen.clone();
+        extra_table.insert("extra".into(), Rows::new());
+        assert!(plan.expected_with_deletes(&schemas, &extra_table).is_err());
+        let mut missing_row = frozen.clone();
+        let parent_key = schemas[0].pk_json(&p1).unwrap();
+        let _ = missing_row.get_mut("parents").unwrap().remove(&parent_key);
+        assert!(plan.expected_with_deletes(&schemas, &missing_row).is_err());
+        let mut tampered = frozen.clone();
+        put(
+            &mut tampered,
+            &schemas[0],
+            trow(&[("id", int(1)), ("label", txt("tampered"))]),
+        );
+        assert!(plan.expected_with_deletes(&schemas, &tampered).is_err());
+        let mut typed = frozen.clone();
+        put(
+            &mut typed,
+            &schemas[1],
+            trow(&[("id", int(12)), ("parent_id", null()), ("note", int(42))]),
+        );
+        assert!(plan.expected_with_deletes(&schemas, &typed).is_err());
+        let mut collision = frozen.clone();
+        put(
+            &mut collision,
+            &schemas[0],
+            trow(&[("id", int(3)), ("label", txt("p3"))]),
+        );
+        assert!(plan.expected_with_deletes(&schemas, &collision).is_err());
+    }
+
+    #[test]
+    fn deletion_aware_orders_self_reference_chain() {
+        let schemas = vec![table_schema(
+            "employees",
+            vec![int_col("id", false), int_col("manager_id", true)],
+            &["id"],
+            vec![fk(
+                "employees_manager",
+                &["manager_id"],
+                "employees",
+                &["id"],
+            )],
+        )];
+        let e1 = trow(&[("id", int(1)), ("manager_id", null())]);
+        let e2 = trow(&[("id", int(2)), ("manager_id", int(1))]);
+        let e3 = trow(&[("id", int(3)), ("manager_id", int(2))]);
+        let frozen = tables_from(
+            &schemas,
+            &[("employees", vec![e1.clone(), e2.clone(), e3.clone()])],
+        );
+        let after = tables_from(&schemas, &[("employees", vec![])]);
+        let plan = plan_rows(&frozen, &frozen, &after).unwrap();
+        let result = plan.expected_with_deletes(&schemas, &frozen).unwrap();
+        assert_eq!(result.tables, after);
+        assert_eq!(result.deletion_order.len(), 3);
+        let k1 = schemas[0].pk_json(&e1).unwrap();
+        let k2 = schemas[0].pk_json(&e2).unwrap();
+        let k3 = schemas[0].pk_json(&e3).unwrap();
+        let position = |table: &str, key: &str| {
+            result
+                .deletion_order
+                .iter()
+                .position(|(t, k)| t.as_str() == table && k.as_str() == key)
+                .unwrap()
+        };
+        assert!(position("employees", &k3) < position("employees", &k2));
+        assert!(position("employees", &k2) < position("employees", &k1));
+    }
+
+    #[test]
+    fn deletion_aware_rejects_dangling_deleted_preimage_and_changed_unchanged_row() {
+        let (schemas, mut before, after, _, _) = parent_child_fixture();
+        put(
+            &mut before,
+            &schemas[1],
+            trow(&[
+                ("id", int(10)),
+                ("parent_id", int(99)),
+                ("note", txt("c10")),
+            ]),
+        );
+        let plan = plan_rows(&before, &before, &after).unwrap();
+        assert!(plan.expected_with_deletes(&schemas, &before).is_err());
+        let (schemas, before, after, _, _) = parent_child_fixture();
+        let plan = plan_rows(&before, &before, &after).unwrap();
+        let mut tampered = before.clone();
+        put(
+            &mut tampered,
+            &schemas[1],
+            trow(&[
+                ("id", int(12)),
+                ("parent_id", null()),
+                ("note", txt("changed unchanged row")),
+            ]),
+        );
+        assert!(plan.expected_with_deletes(&schemas, &tampered).is_err());
+    }
+
+    #[test]
+    fn deletion_aware_rejects_cyclic_deleted_references() {
+        let schemas = vec![
+            table_schema(
+                "a",
+                vec![int_col("id", false), int_col("b_id", true)],
+                &["id"],
+                vec![fk("a_b", &["b_id"], "b", &["id"])],
+            ),
+            table_schema(
+                "b",
+                vec![int_col("id", false), int_col("a_id", true)],
+                &["id"],
+                vec![fk("b_a", &["a_id"], "a", &["id"])],
+            ),
+        ];
+        let frozen = tables_from(
+            &schemas,
+            &[
+                ("a", vec![trow(&[("id", int(1)), ("b_id", int(1))])]),
+                ("b", vec![trow(&[("id", int(1)), ("a_id", int(1))])]),
+            ],
+        );
+        let after = tables_from(&schemas, &[("a", vec![]), ("b", vec![])]);
+        let plan = plan_rows(&frozen, &frozen, &after).unwrap();
+        assert!(plan.expected_with_deletes(&schemas, &frozen).is_err());
     }
 
     #[test]

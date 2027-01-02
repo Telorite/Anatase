@@ -694,6 +694,15 @@ async fn avatar_claim_v2_actual_pg_reverse_roundtrip() -> Result<()> {
     // Do not change the generic test-only no-delete rule. The one independent
     // explicitly authored V2 leaf deletion is verified and applied separately.
     assert!(plan.expected_without_deletes(&frozen).is_err());
+    // Independently calculated post-image must match the exact V2 native
+    // write/readback and its one explicitly authored leaf deletion. The
+    // existing SQL fixture path and admission checks remain unchanged.
+    let ordered = plan.expected_with_deletes(&schemas, &frozen)?;
+    assert_eq!(ordered.tables, expected);
+    assert_eq!(
+        ordered.deletion_order,
+        vec![(avatar.name.clone(), pending_key.clone())]
+    );
     assert!(schemas
         .iter()
         .all(|t| t.foreign_keys.iter().all(|fk| fk.ref_table != avatar.name)));
