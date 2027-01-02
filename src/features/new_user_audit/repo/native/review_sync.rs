@@ -92,16 +92,96 @@ impl NativeAuditQueue {
     }
 }
 
+use super::enqueue::AuditBaselineWitness;
+use super::planned::PreparedJobReceipt;
+use crate::db::turso_native::require_native_definition;
+use crate::features::new_user_analysis::audit_preparation::{
+    PreparedProfileAudit, project_profile_audit_url_observation,
+};
+
+const URL_SHADOW_TABLE: &str = "telegram_url_shadow_observations";
+const URL_SHADOW_INDEX: &str = "telegram_url_shadow_observations_recent_idx";
+
+fn url_shadow_ddl() -> Result<&'static str> {
+    BASELINE_SCHEMA
+        .split(';')
+        .map(str::trim)
+        .find(|s| s.starts_with("CREATE TABLE telegram_url_shadow_observations ("))
+        .context("missing authored URL shadow table")
+}
+fn url_shadow_index_ddl() -> Result<&'static str> {
+    BASELINE_SCHEMA
+        .split(';')
+        .map(str::trim)
+        .find(|s| s.starts_with("CREATE INDEX telegram_url_shadow_observations_recent_idx "))
+        .context("missing authored URL shadow index")
+}
+
+/// Data-only inputs for storage of one ordinary audit snapshot. URL source
+/// facts must come from the same observation used to prepare the audit;
+/// this type neither authorizes a live startup nor a moderation action.
+pub(crate) struct PreparedOrdinaryEffects<'a, 'f> {
+    pub prepared: &'a PreparedProfileAudit<'f>,
+    pub expected: Option<AuditBaselineWitness<'a>>,
+    pub review_floor: i64,
+    pub latest_link: Option<&'a (i32, Option<String>)>,
+    pub relationships: &'a Value,
+}
+
 impl NativeAuditQueue {
-    /// Ordinary data-only transaction for baseline, job and moderator queue.
-    /// No notification or moderation action is dispatched.
-    #[allow(dead_code)]
-    pub(crate) async fn persist_prepared_ordinary_audit_with_review(
+    pub(super) async fn write_profile_url_shadow_on(
         &self,
-        prepared: &crate::features::new_user_analysis::audit_preparation::PreparedProfileAudit<'_>,
-        expected: Option<super::enqueue::AuditBaselineWitness<'_>>,
-        review_floor: i64,
-    ) -> Result<super::planned::PreparedJobReceipt> {
+        tx: &Transaction<'_>,
+        prepared: &PreparedProfileAudit<'_>,
+        latest_link: Option<&(i32, Option<String>)>,
+        relationships: &Value,
+        at: &str,
+    ) -> Result<()> {
+        let chat = prepared.features.chat_id;
+        let user = prepared.features.telegram_user_id;
+        ensure!(
+            self.chats.contains(&chat) && user > 0,
+            "native URL observation scope mismatch"
+        );
+        require_native_definition(tx, "table", URL_SHADOW_TABLE, url_shadow_ddl()?).await?;
+        require_native_definition(tx, "index", URL_SHADOW_INDEX, url_shadow_index_ddl()?).await?;
+        let mut triggers = tx
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?1 LIMIT 1",
+                (URL_SHADOW_TABLE,),
+            )
+            .await?;
+        ensure!(
+            triggers.next().await?.is_none(),
+            "unexpected native URL observation trigger"
+        );
+        drop(triggers);
+        parse_canonical_timestamp(at).context("invalid URL observation time")?;
+        ensure!(relationships.is_object(), "invalid URL observation shape");
+        let projected = project_profile_audit_url_observation(
+            prepared.trigger_fingerprint.as_deref(),
+            latest_link,
+            relationships,
+            prepared.campaign_present || prepared.features.personal_channel_has_adult_links,
+        )?;
+        let evidence = serde_json::to_string(&serde_json::json!({
+            "relationships": relationships,
+            "analysis": projected.analysis,
+        }))?;
+        ensure!(tx.execute("INSERT INTO telegram_url_shadow_observations(chat_id,telegram_user_id,source_fingerprint,observed_at,shadow_score,evidence)
+            VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(chat_id,telegram_user_id) DO UPDATE SET
+            source_fingerprint=excluded.source_fingerprint,observed_at=excluded.observed_at,shadow_score=excluded.shadow_score,evidence=excluded.evidence",
+            (chat,user,projected.source_fingerprint,at,i64::from(projected.shadow_score),evidence)).await? == 1, "native URL observation upsert lost");
+        Ok(())
+    }
+
+    /// The four data obligations of the ordinary audit commit, with the
+    /// existing review refresh rule and no notification/provider dispatch.
+    #[allow(dead_code)]
+    pub(crate) async fn persist_prepared_ordinary_audit_with_effects(
+        &self,
+        effects: PreparedOrdinaryEffects<'_, '_>,
+    ) -> Result<PreparedJobReceipt> {
         let mut conn = self.connect()?;
         conn.execute("PRAGMA foreign_keys=ON", ()).await?;
         let tx = conn
@@ -109,20 +189,41 @@ impl NativeAuditQueue {
             .await?;
         let at = canonical_pg_timestamp((self.clock)())?;
         let receipt = self
-            .persist_prepared_ordinary_audit_on(&tx, prepared, expected, &at)
+            .persist_prepared_ordinary_audit_with_effects_on(&tx, effects, &at)
+            .await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    pub(crate) async fn persist_prepared_ordinary_audit_with_effects_on(
+        &self,
+        tx: &Transaction<'_>,
+        effects: PreparedOrdinaryEffects<'_, '_>,
+        at: &str,
+    ) -> Result<PreparedJobReceipt> {
+        let PreparedOrdinaryEffects {
+            prepared,
+            expected,
+            review_floor,
+            latest_link,
+            relationships,
+        } = effects;
+        self.write_profile_url_shadow_on(tx, prepared, latest_link, relationships, at)
+            .await?;
+        let receipt = self
+            .persist_prepared_ordinary_audit_on(tx, prepared, expected, at)
             .await?;
         if !prepared.run_audit_job || prepared.avatar_changed {
             self.sync_review_from_baseline_on(
-                &tx,
+                tx,
                 prepared.features.chat_id,
                 prepared.features.telegram_user_id,
                 prepared.analysis_config.review_threshold,
                 review_floor,
-                &at,
+                at,
             )
             .await?;
         }
-        tx.commit().await?;
         Ok(receipt)
     }
 }
@@ -135,6 +236,8 @@ mod tests {
     use crate::features::new_user_analysis::audit_preparation::{
         AuditPriorFacts, prepare_profile_audit,
     };
+    use crate::features::new_user_analysis::record_url_shadow_observation_in_transaction;
+    use serde_json::json;
     use sqlx::Row;
     use std::sync::Mutex;
     use turso::Value as T;
@@ -348,6 +451,35 @@ mod tests {
         compare(queue, pool, chat, user).await
     }
 
+    async fn compare_url(
+        conn: &Connection,
+        pool: Option<&PgPool>,
+        chat: i64,
+        user: i64,
+    ) -> (String, i64) {
+        let mut rows=conn.query("SELECT source_fingerprint,shadow_score,observed_at,evidence FROM telegram_url_shadow_observations WHERE chat_id=?1 AND telegram_user_id=?2",(chat,user)).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let fingerprint = row.get::<String>(0).unwrap();
+        let score = row.get::<i64>(1).unwrap();
+        let at = row.get::<String>(2).unwrap();
+        let evidence = row.get::<String>(3).unwrap();
+        assert!(rows.next().await.unwrap().is_none());
+        if let Some(pool) = pool {
+            let pg=sqlx::query("SELECT source_fingerprint,shadow_score,observed_at,evidence FROM telegram_url_shadow_observations WHERE chat_id=$1 AND telegram_user_id=$2").bind(chat).bind(user).fetch_one(pool).await.unwrap();
+            assert_eq!(fingerprint, pg.get::<String, _>(0));
+            assert_eq!(score, i64::from(pg.get::<i16, _>(1)));
+            assert_eq!(
+                at,
+                canonical_pg_timestamp(pg.get::<DateTime<Utc>, _>(2)).unwrap()
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&evidence).unwrap(),
+                pg.get::<Value, _>(3)
+            );
+        }
+        (fingerprint, score)
+    }
+
     async fn exercise(pool: Option<&PgPool>) {
         let mut cfg = crate::config::test_config();
         cfg.new_user_audit_enabled = true;
@@ -368,6 +500,10 @@ mod tests {
             .await
             .unwrap();
         conn.execute(review_ddl().unwrap(), ()).await.unwrap();
+        conn.execute(url_shadow_ddl().unwrap(), ()).await.unwrap();
+        conn.execute(url_shadow_index_ddl().unwrap(), ())
+            .await
+            .unwrap();
         let mut queue = NativeAuditQueue::from_database(db, &cfg, 0).await.unwrap();
         let now = DateTime::from_timestamp(1700000000, 123456000).unwrap();
         let at = canonical_pg_timestamp(now).unwrap();
@@ -499,17 +635,29 @@ mod tests {
         )
         .unwrap();
         assert!(prepared.avatar_changed);
+        let relationships = json!({"unique_external_url_count":3,"verified_threat_feed_hit":true,"feed_snapshot":{"revision":"fixture"}});
+        let effects = |review_floor| PreparedOrdinaryEffects {
+            prepared: &prepared,
+            expected: None,
+            review_floor,
+            latest_link: None,
+            relationships: &relationships,
+        };
         assert!(
             queue
-                .persist_prepared_ordinary_audit_with_review(&prepared, None, 999)
+                .persist_prepared_ordinary_audit_with_effects(effects(999))
                 .await
                 .is_err()
         );
-        let mut rows=conn.query("SELECT (SELECT count(*) FROM telegram_new_user_profile_audits WHERE chat_id=?1 AND telegram_user_id=?2),(SELECT count(*) FROM new_user_audit_jobs WHERE chat_id=?1 AND telegram_user_id=?2)",(chat,user+1)).await.unwrap();
+        let mut rows=conn.query("SELECT (SELECT count(*) FROM telegram_new_user_profile_audits WHERE chat_id=?1 AND telegram_user_id=?2),(SELECT count(*) FROM new_user_audit_jobs WHERE chat_id=?1 AND telegram_user_id=?2),(SELECT count(*) FROM telegram_url_shadow_observations WHERE chat_id=?1 AND telegram_user_id=?2)",(chat,user+1)).await.unwrap();
         let row = rows.next().await.unwrap().unwrap();
         assert_eq!(
-            (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()),
-            (0, 0)
+            (
+                row.get::<i64>(0).unwrap(),
+                row.get::<i64>(1).unwrap(),
+                row.get::<i64>(2).unwrap()
+            ),
+            (0, 0, 0)
         );
         drop(rows);
         let params = NewUserAuditJobParams {
@@ -530,6 +678,24 @@ mod tests {
                 .await
                 .unwrap();
             *clock.lock().unwrap() = at;
+            let projection = project_profile_audit_url_observation(
+                prepared.trigger_fingerprint.as_deref(),
+                None,
+                &relationships,
+                prepared.campaign_present || features.personal_channel_has_adult_links,
+            )
+            .unwrap();
+            record_url_shadow_observation_in_transaction(
+                &mut tx,
+                chat,
+                user + 1,
+                &projection.source_fingerprint,
+                projection.shadow_score,
+                &relationships,
+                &projection.analysis,
+            )
+            .await
+            .unwrap();
             enqueue_new_user_audit_job_in_transaction(&mut tx, params)
                 .await
                 .unwrap();
@@ -556,7 +722,7 @@ mod tests {
             tx.commit().await.unwrap();
         }
         let receipt = queue
-            .persist_prepared_ordinary_audit_with_review(&prepared, None, 0)
+            .persist_prepared_ordinary_audit_with_effects(effects(0))
             .await
             .unwrap();
         assert_eq!(receipt.generation, 1);
@@ -565,6 +731,59 @@ mod tests {
             compare(&queue, pool, chat, user + 1).await.unwrap(),
             (8, "pending".into(), 8)
         );
+        let initial = compare_url(&conn, pool, chat, user + 1).await;
+        assert!(initial.1 > 0);
+        // Current empty source must replace a prior positive observation,
+        // not leave stale advisory evidence on the row.
+        let empty = json!({});
+        let cleared_at = if let Some(pool) = pool {
+            let mut tx = pool.begin().await.unwrap();
+            let at: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            let expected = project_profile_audit_url_observation(
+                prepared.trigger_fingerprint.as_deref(),
+                None,
+                &empty,
+                prepared.campaign_present || features.personal_channel_has_adult_links,
+            )
+            .unwrap();
+            record_url_shadow_observation_in_transaction(
+                &mut tx,
+                chat,
+                user + 1,
+                &expected.source_fingerprint,
+                expected.shadow_score,
+                &empty,
+                &expected.analysis,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            at
+        } else {
+            *clock.lock().unwrap() + chrono::TimeDelta::seconds(1)
+        };
+        let mut writer = queue.connect().unwrap();
+        let tx = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        queue
+            .write_profile_url_shadow_on(
+                &tx,
+                &prepared,
+                None,
+                &empty,
+                &canonical_pg_timestamp(cleared_at).unwrap(),
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let cleared = compare_url(&conn, pool, chat, user + 1).await;
+        assert_ne!(cleared.0, initial.0);
+        assert_eq!(cleared.1, 0);
     }
 
     #[tokio::test]

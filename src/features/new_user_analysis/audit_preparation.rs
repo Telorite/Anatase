@@ -103,6 +103,31 @@ pub(crate) fn prepare_profile_audit<'a>(
     })
 }
 
+/// Keep the profile-audit fingerprint distinct from the ordinary link-refresh
+/// fingerprint. Both backends use this exact projection of the current state.
+pub(crate) fn project_profile_audit_url_observation(
+    trigger: Option<&str>,
+    latest_link: Option<&(i32, Option<String>)>,
+    relationships: &Value,
+    promotional: bool,
+) -> anyhow::Result<LinkShadowObservation> {
+    let analysis = crate::features::url_shadow_projection::UrlShadowProjection::project(
+        relationships,
+        promotional,
+    );
+    let material = serde_json::to_vec(&(
+        trigger,
+        latest_link,
+        &relationships["feed_snapshot"]["revision"],
+        relationships,
+    ))?;
+    Ok(LinkShadowObservation {
+        source_fingerprint: FingerprintCalculator::digest(&material),
+        shadow_score: analysis.suggested_delta,
+        analysis: serde_json::to_value(&analysis)?,
+    })
+}
+
 #[cfg(all(test, feature = "turso-ops"))]
 impl PreparedProfileAudit<'_> {
     pub(crate) fn test_projection(&self) -> Value {
@@ -143,4 +168,36 @@ pub(crate) async fn pg_preparation_for_test(
         prior,
     )?;
     Ok(Some((snapshot.snapshot_now, result.test_projection())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_url_fingerprint_preserves_existing_wire_tuple() {
+        // SHA-256 of the historical exact serialized tuple:
+        // ["trigger",[42,"link"],"feed",{"feed_snapshot":{"revision":"feed"},"unique_external_url_count":3,"verified_threat_feed_hit":true}]
+        let relationships = json!({
+            "feed_snapshot": {"revision":"feed"},
+            "unique_external_url_count":3,
+            "verified_threat_feed_hit":true,
+        });
+        let latest = (42, Some("link".to_owned()));
+        let projection = project_profile_audit_url_observation(
+            Some("trigger"),
+            Some(&latest),
+            &relationships,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            projection.source_fingerprint,
+            "52f6352cbcd47cfc9baeca1eac467001a36040af4c77d43d1cc6d717bba096be"
+        );
+        assert_eq!(projection.shadow_score, 32);
+        let empty = project_profile_audit_url_observation(None, None, &json!({}), false).unwrap();
+        assert_eq!(empty.shadow_score, 0);
+        assert_ne!(projection.source_fingerprint, empty.source_fingerprint);
+    }
 }

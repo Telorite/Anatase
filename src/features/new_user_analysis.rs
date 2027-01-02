@@ -209,23 +209,13 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
             url_feed.as_deref(),
         )
         .await?;
-    let url_shadow = crate::features::url_shadow_projection::UrlShadowProjection::project(
+    // Always retain a current observation, including empty/zero state.
+    let url_shadow = audit_preparation::project_profile_audit_url_observation(
+        trigger_fingerprint.as_deref(),
+        latest_link_evidence.as_ref(),
         &url_relationship_observation,
         campaign_present || features.personal_channel_has_adult_links,
-    );
-    // Always materialize the current URL state, including an empty/zero result.
-    // Otherwise a previously positive observation would survive after a user
-    // edits or removes their only link.
-    let url_shadow_fingerprint = {
-        let material = serde_json::to_vec(&(
-            trigger_fingerprint.as_deref(),
-            latest_link_evidence.as_ref(),
-            url_relationship_observation["feed_snapshot"]["revision"].clone(),
-            url_relationship_observation.clone(),
-        ))
-        .unwrap_or_default();
-        FingerprintCalculator::digest(&material)
-    };
+    )?;
     let params = NewUserAuditJobParams {
         chat_id,
         telegram_user_id,
@@ -241,10 +231,10 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
         &mut tx,
         chat_id,
         telegram_user_id,
-        &url_shadow_fingerprint,
-        url_shadow.suggested_delta,
+        &url_shadow.source_fingerprint,
+        url_shadow.shadow_score,
         &url_relationship_observation,
-        &serde_json::to_value(&url_shadow)?,
+        &url_shadow.analysis,
     )
     .await?;
     // Authoritative transactions consistently lock job, then audit, then review.
@@ -301,7 +291,7 @@ const LONG_FIRST_COMMENT_MIN_CHARS: usize = 220;
 // users to refresh concurrently.
 static URL_SHADOW_LOCK_SLOTS: Semaphore = Semaphore::const_new(4);
 
-async fn record_url_shadow_observation_in_transaction(
+pub(crate) async fn record_url_shadow_observation_in_transaction(
     tx: &mut Transaction<'_, Postgres>,
     chat_id: i64,
     telegram_user_id: i64,
