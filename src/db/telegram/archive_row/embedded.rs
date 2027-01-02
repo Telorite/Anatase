@@ -46,6 +46,7 @@ pub(crate) const NATIVE_FIRST_COMMENT_DERIVED_FIXTURE_DDL: [&str; 2] =
 mod derived_workers;
 mod identity;
 mod membership;
+mod ordinary_profile;
 mod reaction;
 pub use identity::{
     NATIVE_CHAT_USERS_DDL, NATIVE_PROFILE_REFRESH_INTENTS_DDL, NATIVE_USER_PROFILES_DDL,
@@ -2901,6 +2902,7 @@ mod tests {
     mod gemma_worker_lifecycle;
     mod imported_runtime;
     mod membership_archive;
+    mod ordinary_profile;
     mod poll_archive;
     mod reaction_archive;
     use serde_json::json;

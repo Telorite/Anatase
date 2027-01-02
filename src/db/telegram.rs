@@ -20,10 +20,7 @@ pub(crate) mod ingress_store;
 #[cfg(all(feature = "turso-ops", any(test, feature = "moderation")))]
 pub(crate) mod linked_refresh_native;
 mod profile_freshness;
-#[cfg(any(
-    all(test, feature = "turso-ops", feature = "search-turso"),
-    all(feature = "turso-origin-audit", unix)
-))]
+#[cfg(feature = "turso-ops")]
 pub(crate) mod profile_refresh_native;
 #[cfg(all(test, feature = "turso-ops", feature = "auto-comment"))]
 pub(crate) use archive_row::embedded::NATIVE_FIRST_COMMENT_DERIVED_FIXTURE_DDL;

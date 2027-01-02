@@ -1,18 +1,25 @@
-//! Shared profile reducers for the audited selected probe and private
-//! actual-v4 synthetic caller-held operation. Not an AppState admission
-//! or a new production worker. No separate queue or wire client.
+//! Shared transactional profile reducers. Ordinary, selected and actual-v4
+//! callers independently qualify their own scope/schema. This module does
+//! not provide AppState admission, queue registration or a wire client.
 use super::{ProfileIdentityObservation, UserProfileDetails, normalize_telegram_username};
 use crate::db::{turso_native::norm_ddl, turso_time::canonical_pg_timestamp};
 use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
 use turso::{Connection, Value, params_from_iter, transaction::Transaction};
-#[cfg(test)]
+#[cfg(all(test, feature = "search-turso"))]
 use turso::{Database, transaction::TransactionBehavior};
 #[path = "../../../tools/turso-migration/src/core_observation.rs"]
 mod core_observation;
 
+#[cfg(any(
+    all(test, feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 const SCHEMA: &str =
     include_str!("../../../tools/turso-migration/real-schema/composite_voice_v3_native.sql");
+const ORDINARY_SCHEMA: &str = include_str!(
+    "../../../tools/turso-migration/real-schema/unified_ordered_rules_avatar_claim_v2_native.sql"
+);
 const TABLES: &[&str] = &[
     "telegram_user_profiles",
     "telegram_username_aliases",
@@ -23,7 +30,7 @@ const OBSERVATIONS: &str = "telegram_profile_identity_observations";
 
 /// Receipt provenance admitted only by the independent exact-copy fixture.
 /// This is intentionally not accepted by the V8 projection/owner.
-#[cfg(test)]
+#[cfg(all(test, feature = "search-turso"))]
 pub(crate) struct AuditedProfileProbe {
     db: Database,
     chat: i64,
@@ -57,10 +64,22 @@ async fn scalar(conn: &Connection, sql: &str) -> anyhow::Result<i64> {
     ensure!(rs.next().await?.is_none(), "multiple profile scalars");
     Ok(value)
 }
+#[cfg(any(
+    all(test, feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 async fn require_layout(conn: &Connection, composed: bool) -> anyhow::Result<()> {
+    require_profile_layout(conn, SCHEMA, composed).await
+}
+
+async fn require_profile_layout(
+    conn: &Connection,
+    schema: &str,
+    composed: bool,
+) -> anyhow::Result<()> {
     for table in TABLES {
         let prefix = format!("CREATE TABLE {table} (");
-        let expected = SCHEMA
+        let expected = schema
             .split(';')
             .map(str::trim)
             .find(|s| s.starts_with(&prefix))
@@ -96,7 +115,7 @@ async fn require_layout(conn: &Connection, composed: bool) -> anyhow::Result<()>
     }
     // Exact authored observation indexes, including the public ID uniqueness
     // and natural composite key. No broad observed-schema acceptance.
-    let expected: std::collections::BTreeSet<_> = SCHEMA
+    let expected: std::collections::BTreeSet<_> = schema
         .split(';')
         .map(str::trim)
         .filter(|s| s.starts_with("CREATE INDEX ") || s.starts_with("CREATE UNIQUE INDEX "))
@@ -127,7 +146,20 @@ async fn require_layout(conn: &Connection, composed: bool) -> anyhow::Result<()>
         .await?;
     Ok(())
 }
-#[cfg(test)]
+/// Independent ordinary profile storage preflight, under the archive's
+/// own transaction. The supplied source floor is an independent migration
+/// input, not inferred from retained observation IDs.
+pub(super) async fn ordinary_profile_preflight(
+    tx: &Transaction<'_>,
+    floor: i64,
+) -> anyhow::Result<(i64, i64)> {
+    require_profile_layout(tx, ORDINARY_SCHEMA, false).await?;
+    let highest = observation_high_water_on(tx, floor).await?;
+    let cookie = scalar(tx, "PRAGMA schema_version").await?;
+    Ok((cookie, highest))
+}
+
+#[cfg(all(test, feature = "search-turso"))]
 impl AuditedProfileProbe {
     /// Caller must authenticate the complete independent immutable fixture
     /// receipt and copy before opening; source floor5, retained max50.
@@ -353,7 +385,7 @@ async fn scoped_profile_row(conn: &Connection, chat: i64, user: i64) -> anyhow::
     Ok(raw)
 }
 
-async fn begin_profile_on(
+pub(super) async fn begin_profile_on(
     tx: &Transaction<'_>,
     chat: i64,
     user: i64,
@@ -372,6 +404,10 @@ async fn begin_profile_on(
     }))
 }
 
+#[cfg(any(
+    all(test, feature = "search-turso"),
+    all(feature = "turso-origin-audit", unix)
+))]
 async fn recovery_page_on(
     tx: &Transaction<'_>,
     chat: i64,
@@ -400,7 +436,7 @@ async fn recovery_page_on(
     Ok(result)
 }
 
-async fn finish_profile_on(
+pub(super) async fn finish_profile_on(
     tx: &Transaction<'_>,
     chat: i64,
     imported_max: i64,
@@ -514,7 +550,7 @@ async fn finish_profile_on(
     Ok(())
 }
 
-async fn fail_profile_on(
+pub(super) async fn fail_profile_on(
     tx: &Transaction<'_>,
     chat: i64,
     token: RefreshToken,
@@ -587,8 +623,7 @@ pub(crate) fn actual_profile_observation_fields(
 /// candidate is independently verified source evidence, never inferred
 /// from the retained maximum. Source sequence gaps and empty history are
 /// valid; an allocation may skip on natural-key conflict.
-#[cfg(all(feature = "turso-origin-audit", unix))]
-async fn actual_observation_high_water_on(tx: &Transaction<'_>, floor: i64) -> anyhow::Result<i64> {
+async fn observation_high_water_on(tx: &Transaction<'_>, floor: i64) -> anyhow::Result<i64> {
     ensure!(
         (1..i64::MAX).contains(&floor),
         "invalid actual observation floor"
@@ -655,7 +690,7 @@ async fn require_actual_profile_on(
     );
     revision.require_writer_tables(tx, TABLES).await?;
     require_layout(tx, true).await?;
-    let highest = actual_observation_high_water_on(tx, floor).await?;
+    let highest = observation_high_water_on(tx, floor).await?;
     Ok((chat, highest))
 }
 
