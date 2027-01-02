@@ -101,6 +101,28 @@ async fn validate_active_voice_owner(
     Ok(())
 }
 
+/// Prepare only voice queue data on the supplied, already selected database.
+/// The staged AppState path and the ordinary background group share the
+/// same config, active-row, identity and document receipt checks. The
+/// repository is not an archive/inbox binding or permission to serve.
+pub(crate) async fn prepare_voice_repository(
+    db: turso::Database,
+    config: &Config,
+    chat_id: i64,
+    voice_floor: i64,
+    clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static,
+) -> anyhow::Result<Arc<TursoVoiceRepository>> {
+    validate_voice_config(config, chat_id)?;
+    validate_active_voice_owner(&db, config, chat_id).await?;
+    let repo =
+        TursoVoiceRepository::from_database_with_clock(db, &[chat_id], voice_floor, clock).await?;
+    ensure!(
+        !config.voice.send_full_file || repo.supports_file_delivery(),
+        "native voice full-file config requires audited v3 document receipt schema"
+    );
+    Ok(Arc::new(repo))
+}
+
 impl AppState {
     /// Explicit, bounded native voice + archive stage. Must be called on a
     /// new state with verified bot identity, offline prepared v2 queue and
@@ -184,16 +206,9 @@ impl AppState {
         let InboxStore::Turso(inbox) = &state.inbox else {
             anyhow::bail!("native inbox not bound")
         };
-        validate_active_voice_owner(&db, &original, chat_id).await?;
-        let repo =
-            TursoVoiceRepository::from_database_with_clock(db, &[chat_id], voice_floor, clock)
-                .await?;
-        ensure!(
-            !original.voice.send_full_file || repo.supports_file_delivery(),
-            "native voice full-file config requires audited v3 document receipt schema"
-        );
+        let repo = prepare_voice_repository(db, &original, chat_id, voice_floor, clock).await?;
         state.native_voice = Some(NativeVoiceBinding {
-            repo: Arc::new(repo),
+            repo,
             inbox: Arc::clone(inbox),
             chat_id,
             #[cfg(all(test, feature = "search-turso"))]

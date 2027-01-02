@@ -2,6 +2,10 @@
 //! This deliberately does not choose an app backend or confer serving authority.
 //! All data components must bind before any worker is started.
 use super::worker::{WorkerId, WorkerSupervisor};
+#[cfg(feature = "voice")]
+use crate::features::voice::{
+    repo::embedded::TursoVoiceRepository, staging::prepare_voice_repository,
+};
 use crate::{
     config::Config,
     db::telegram::{OrdinaryGemma2QueueData, profile_refresh_native::OrdinaryProfileWorkerStore},
@@ -28,11 +32,12 @@ pub(crate) struct NativeBackgroundFloors {
     pub(crate) gemma_generation: i64,
     pub(crate) history_jobs: i64,
     pub(crate) history_entries: i64,
+    pub(crate) voice: Option<i64>,
 }
 
-/// Only the four ordinary data components and read-only health probe covered
-/// here. Other enabled lanes (voice, routing, public reads, health archive) remain the
-/// responsibility of the qualified enclosing owner.
+/// Ordinary background data components and read-only health. Voice storage
+/// is optional; starting voice delivery, routing, public reads and health
+/// archive still requires a qualified enclosing owner.
 #[allow(dead_code)]
 pub(crate) struct PreparedNativeBackground {
     db: turso::Database,
@@ -41,6 +46,18 @@ pub(crate) struct PreparedNativeBackground {
     document: Arc<OrdinaryGemma2QueueData>,
     history: Arc<TursoHistoryRepository>,
     expiry: Arc<NativeMemoryRetention>,
+    #[cfg(feature = "voice")]
+    voice: Option<Arc<TursoVoiceRepository>>,
+}
+
+/// A running ordinary group retains the data-only voice repository, if
+/// present. No voice worker is authorized or started by this group.
+#[allow(dead_code)]
+pub(crate) struct StartedNativeBackground {
+    pub(crate) workers: WorkerSupervisor,
+    pub(crate) profile_queue: ProfileRefreshQueue,
+    #[cfg(feature = "voice")]
+    pub(crate) voice_data: Option<Arc<TursoVoiceRepository>>,
 }
 
 #[allow(dead_code)]
@@ -51,6 +68,20 @@ impl PreparedNativeBackground {
         floors: NativeBackgroundFloors,
     ) -> anyhow::Result<Self> {
         let chat = config.discussion_chat_id;
+        ensure!(
+            config.voice.enabled == floors.voice.is_some(),
+            "native background voice config/floor mismatch"
+        );
+        #[cfg(not(feature = "voice"))]
+        ensure!(!config.voice.enabled, "native voice feature not compiled");
+        #[cfg(feature = "voice")]
+        let voice = match floors.voice {
+            Some(floor) => Some(
+                prepare_voice_repository(db.clone(), &config, chat, floor, chrono::Utc::now)
+                    .await?,
+            ),
+            None => None,
+        };
         let profile = Arc::new(
             OrdinaryProfileWorkerStore::bind(
                 db.clone(),
@@ -92,6 +123,8 @@ impl PreparedNativeBackground {
             document,
             history,
             expiry,
+            #[cfg(feature = "voice")]
+            voice,
         })
     }
 
@@ -102,7 +135,7 @@ impl PreparedNativeBackground {
         bot: Bot,
         recovery_period: Duration,
         health: &Arc<HealthRegistry>,
-    ) -> anyhow::Result<(WorkerSupervisor, ProfileRefreshQueue)> {
+    ) -> anyhow::Result<StartedNativeBackground> {
         ensure!(
             !recovery_period.is_zero(),
             "invalid native background recovery period"
@@ -142,7 +175,12 @@ impl PreparedNativeBackground {
             Ok::<_, anyhow::Error>(queue)
         })();
         match registered {
-            Ok(queue) => Ok((supervisor, queue)),
+            Ok(queue) => Ok(StartedNativeBackground {
+                workers: supervisor,
+                profile_queue: queue,
+                #[cfg(feature = "voice")]
+                voice_data: self.voice,
+            }),
             Err(err) => {
                 supervisor.shutdown_and_drain().await;
                 Err(err)

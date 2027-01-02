@@ -1060,6 +1060,9 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
     cfg.discussion_chat_id = CHAT;
     cfg.community.chats.get_mut("main").unwrap().id = CHAT;
     cfg.community.chats.get_mut("main").unwrap().ingest = true;
+    cfg.voice.enabled = false;
+    cfg.community.voice.enabled = false;
+    cfg.community.chats.get_mut("main").unwrap().voice = false;
     cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
     cfg.chat_retrieval_embeddings_enabled = true;
     cfg.chat_retrieval_embedding_batch_size = 1;
@@ -1074,6 +1077,7 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
         gemma_generation: 40,
         history_jobs: 0,
         history_entries: 0,
+        voice: None,
     };
     let mut invalid = floors();
     invalid.gemma_generation = 41;
@@ -1082,6 +1086,61 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
             .await
             .is_err()
     );
+    let mut invalid = floors();
+    invalid.voice = Some(0);
+    assert!(
+        PreparedNativeBackground::bind(db.clone(), Arc::new(cfg.clone()), invalid)
+            .await
+            .is_err()
+    );
+    #[cfg(feature = "voice")]
+    let (group, expect_voice) = {
+        let disabled = PreparedNativeBackground::bind(db.clone(), Arc::new(cfg.clone()), floors())
+            .await
+            .unwrap();
+        drop(disabled);
+        cfg.voice.enabled = true;
+        cfg.voice.auto_transcribe = false;
+        cfg.voice.asr_provider = "gemini".into();
+        cfg.voice.asr_model = "fixture-asr".into();
+        cfg.voice.asr_shadow_model = "fixture-video".into();
+        cfg.voice.asr_shadow_enabled = false;
+        cfg.voice.send_full_file = true;
+        cfg.community.voice.enabled = true;
+        cfg.community.voice.private_enabled = false;
+        cfg.community.chats.get_mut("main").unwrap().voice = true;
+        cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+        assert!(
+            PreparedNativeBackground::bind(db.clone(), Arc::new(cfg.clone()), floors())
+                .await
+                .is_err()
+        );
+        let mut bad = floors();
+        bad.voice = Some(1);
+        assert!(
+            PreparedNativeBackground::bind(db.clone(), Arc::new(cfg.clone()), bad)
+                .await
+                .is_err()
+        );
+        let mut good = floors();
+        good.voice = Some(0);
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.voice.asr_model.clear();
+        let mut valid_floor = floors();
+        valid_floor.voice = Some(0);
+        assert!(
+            PreparedNativeBackground::bind(db.clone(), Arc::new(bad_cfg), valid_floor)
+                .await
+                .is_err()
+        );
+        (
+            PreparedNativeBackground::bind(db, Arc::new(cfg), good)
+                .await
+                .unwrap(),
+            true,
+        )
+    };
+    #[cfg(not(feature = "voice"))]
     let group = PreparedNativeBackground::bind(db, Arc::new(cfg), floors())
         .await
         .unwrap();
@@ -1095,10 +1154,29 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
     )
     .set_api_url("http://127.0.0.1:1/".parse().unwrap());
     let health = Arc::new(crate::features::health::HealthRegistry::new());
-    let (mut workers, queue) = group
+    let started = group
         .start(bot, Duration::from_millis(10), &health)
         .await
         .unwrap();
+    #[cfg(feature = "voice")]
+    {
+        assert_eq!(started.voice_data.is_some(), expect_voice);
+        assert!(
+            started
+                .voice_data
+                .as_ref()
+                .unwrap()
+                .supports_file_delivery()
+        );
+        assert_eq!(
+            started
+                .workers
+                .registered_count(WorkerId::VoiceTranscription),
+            0
+        );
+    }
+    let mut workers = started.workers;
+    let queue = started.profile_queue;
     let snapshot = health.snapshot();
     assert!(!snapshot.busy);
     for id in ["turso", "queues", "ask", "voice", "moderation", "qr"] {
