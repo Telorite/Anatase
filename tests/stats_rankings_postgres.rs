@@ -25,7 +25,7 @@ async fn pg_words_and_rolling_rankings_follow_archive_boundaries() -> anyhow::Re
         create table telegram_user_profiles (
            telegram_user_id bigint primary key, username text, first_name text, last_name text, is_bot boolean);
         create table telegram_chat_member_snapshots (
-           chat_id bigint, telegram_user_id bigint, status text, is_admin bool, is_present bool);
+           chat_id bigint, telegram_user_id bigint, status text, is_admin bool, is_present bool, primary key(chat_id, telegram_user_id));
         create table telegram_message_reaction_counts (
            chat_id bigint not null, message_id int not null, total_count bigint not null default 0,
            reactions jsonb not null default '[]', raw_json jsonb not null default '{}',
@@ -572,6 +572,17 @@ async fn check_full_history_template_boundaries(pool: &PgPool) -> anyhow::Result
         assert_eq!(phrase.kind, TopWordKind::Phrase);
         let single = service::top_word_report_data(pool, chat, "кот", 20).await?;
         assert_eq!(compact(&single), SINGLE, "{fragments} single phrase");
+        for word in ["кот", "кот кот", "КОТ", "absent"] {
+            let full = top_word_users(pool, chat, word, 20).await?;
+            for k in [0, 1, 2, 20] {
+                let limited = top_word_users(pool, chat, word, k as i64).await?;
+                assert_eq!(
+                    limited,
+                    full[..full.len().min(k)],
+                    "{fragments} {word} limit {k}: exact ranked metadata"
+                );
+            }
+        }
         for (pair, single, kind, ru, en) in [
             (
                 WordQuery::Mask("кот* кот*"),

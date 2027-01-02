@@ -673,15 +673,12 @@ pub async fn top_word_users(
             from eligible_messages m
             cross join needle n
             cross join lateral {word_segments} as segments(segment)
-            cross join lateral (
-                select regexp_split_to_array(segment, {word_token_split}) as tokens
-            ) as haystack
-            cross join lateral generate_subscripts(haystack.tokens, 1) as positions(i)
-            where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens
+            {word_matches}
             group by m.user_id, m.message_id
         ), word_counts as (
             select user_id, sum(occurrences)::bigint as occurrences, count(*)::bigint as messages
             from matches_per_message group by user_id
+            order by occurrences desc, user_id asc limit $4
         )
         select counts.user_id, p.username,
                coalesce(nullif(case when p.first_name = 'пользователь' then '' else p.first_name end, ''), raw_name.display_name, 'скрытый пользователь') as first_name,
@@ -701,7 +698,24 @@ pub async fn top_word_users(
         order by counts.occurrences desc, counts.user_id asc
         limit $4
         "#;
-    let sql = with_human_message_filter(&stats_word_sql(sql), "$2");
+    // A one-token needle needs no per-position array allocation or slice.
+    // Keep the exact same fragment and token boundaries as the phrase path.
+    // Rank before resolving metadata; profile and member rows are unique by
+    // their keys, so this cannot change the selected authors.
+    let word_matches = if !word.is_empty() && !word.contains(' ') {
+        r#"cross join lateral regexp_split_to_table(segment, {word_token_split}) as haystack(token)
+            where haystack.token = lower($3)"#
+    } else {
+        r#"cross join lateral (
+                select regexp_split_to_array(segment, {word_token_split}) as tokens
+            ) as haystack
+            cross join lateral generate_subscripts(haystack.tokens, 1) as positions(i)
+            where haystack.tokens[i:i + cardinality(n.tokens) - 1] = n.tokens"#
+    };
+    let sql = with_human_message_filter(
+        &stats_word_sql(&sql.replace("{word_matches}", word_matches)),
+        "$2",
+    );
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(discussion_chat_id)
