@@ -152,6 +152,20 @@ async fn compare(conn: &Connection, pool: Option<&PgPool>) -> serde_json::Value 
     state
 }
 
+async fn prepare_profile_tables(conn: &Connection) {
+    conn.execute("PRAGMA foreign_keys=ON", ()).await.unwrap();
+    // Independently authored latest schema and an imported public ID with
+    // an explicit separately installed next candidate, not max-derived.
+    for stmt in PROFILE_SCHEMA.split(';').map(str::trim).filter(|s| {
+        s.starts_with("CREATE TABLE telegram_profile_identity_observations (")
+            || ((s.starts_with("CREATE INDEX ") || s.starts_with("CREATE UNIQUE INDEX "))
+                && s.contains(" ON telegram_profile_identity_observations("))
+    }) {
+        conn.execute(stmt, ()).await.unwrap();
+    }
+    conn.execute("CREATE SEQUENCE anatase_profile_observation_ids START WITH 51 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807",()).await.unwrap();
+}
+
 async fn exercise(pool: Option<&PgPool>) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("ordinary-profile.db");
@@ -174,17 +188,7 @@ async fn exercise(pool: Option<&PgPool>) {
         save_telegram_message(pool, &message, &cfg).await.unwrap();
     }
     let conn = archive.connect().unwrap();
-    conn.execute("PRAGMA foreign_keys=ON", ()).await.unwrap();
-    // Independently authored latest schema and an imported public ID with
-    // an explicit separately installed next candidate, not max-derived.
-    for stmt in PROFILE_SCHEMA.split(';').map(str::trim).filter(|s| {
-        s.starts_with("CREATE TABLE telegram_profile_identity_observations (")
-            || ((s.starts_with("CREATE INDEX ") || s.starts_with("CREATE UNIQUE INDEX "))
-                && s.contains(" ON telegram_profile_identity_observations("))
-    }) {
-        conn.execute(stmt, ()).await.unwrap();
-    }
-    conn.execute("CREATE SEQUENCE anatase_profile_observation_ids START WITH 51 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807",()).await.unwrap();
+    prepare_profile_tables(&conn).await;
     let now = DateTime::from_timestamp(1700001000, 0).unwrap();
     let at = time_text(now);
     conn.execute("INSERT INTO telegram_profile_identity_observations(telegram_user_id,snapshot_key,username_normalized,first_seen_at,last_seen_at,observation_id) VALUES(?1,'historic','old',?2,?2,50)",(USER,at.as_str())).await.unwrap();
@@ -555,4 +559,286 @@ async fn ordinary_native_profile_actual_pg_differential() {
         0
     );
     exercise(Some(&pool)).await;
+}
+
+async fn exercise_profile_wire(pool: Option<&PgPool>) {
+    use crate::features::user_profiles::enrichment::{
+        OrdinaryProfileFetchOutcome, refresh_ordinary_profile_details,
+    };
+    use axum::{
+        Json, Router,
+        body::Bytes,
+        http::{StatusCode, Uri},
+        routing::post,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ordinary-profile-wire.db");
+    prepare(&path).await;
+    let archive = TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+        .await
+        .unwrap();
+    let mut cfg = fixture_config();
+    cfg.new_user_audit_enabled = false;
+    cfg.profile_refresh_concurrency = 2;
+    cfg.community.chats.get_mut("main").unwrap().id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().ingest = true;
+    cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+
+    for (i, user) in [USER, USER + 1, USER + 2, USER + 3].into_iter().enumerate() {
+        let mut raw = serde_json::to_value(fixture(
+            i32::try_from(i + 1).unwrap(),
+            None,
+            Some("Synthetic profile author"),
+        ))
+        .unwrap();
+        raw["from"]["id"] = json!(user);
+        let message: Message = serde_json::from_value(raw).unwrap();
+        archive
+            .persist_incoming(&message, &cfg, None)
+            .await
+            .unwrap();
+        if let Some(pool) = pool {
+            save_telegram_message(pool, &message, &cfg).await.unwrap();
+        }
+    }
+    let conn = archive.connect().unwrap();
+    prepare_profile_tables(&conn).await;
+    if let Some(pool) = pool {
+        sqlx::query("SELECT setval(pg_get_serial_sequence('telegram_profile_identity_observations','observation_id'),51,false)").execute(pool).await.unwrap();
+    }
+
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+    let handler = {
+        let (arrived, release, calls) = (arrived.clone(), release.clone(), calls.clone());
+        move |uri: Uri, body: Bytes| {
+            let (arrived, release, calls) = (arrived.clone(), release.clone(), calls.clone());
+            async move {
+                let method = uri.path().rsplit('/').next().unwrap().to_ascii_lowercase();
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let user = payload[if method == "getchat" {
+                    "chat_id"
+                } else {
+                    "user_id"
+                }]
+                .as_i64()
+                .unwrap();
+                let first = {
+                    let mut calls = calls.lock().unwrap();
+                    let first = !calls.iter().any(|(m, u)| m == &method && *u == user);
+                    calls.push((method.clone(), user));
+                    first
+                };
+                if user == USER + 1 || user == USER + 3 && method == "getuserpersonalchatmessages" {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(
+                            json!({"ok":false,"error_code":500,"description":"synthetic failure"}),
+                        ),
+                    );
+                }
+                let result = match method.as_str() {
+                    "getchat" => {
+                        if user == USER && first {
+                            arrived.notify_one();
+                            release.notified().await;
+                        }
+                        json!({
+                            "id": if user==USER+2 {USER+100} else {user},
+                            "type":"private","first_name":"Fixture",
+                            "username":"fixture_wire","active_usernames":["fixture_alias"],
+                            "max_reaction_count":0,
+                            "accepted_gift_types":{"unlimited_gifts":false,"limited_gifts":false,"unique_gifts":false,"premium_subscription":false}
+                        })
+                    }
+                    "getuserprofilephotos" => json!({"total_count":0,"photos":[]}),
+                    "getuserpersonalchatmessages" => json!([]),
+                    other => panic!("unexpected profile wire method {other}"),
+                };
+                (StatusCode::OK, Json(json!({"ok":true,"result":result})))
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(post(handler)))
+            .await
+            .unwrap();
+    });
+    let bot = Bot::with_client(
+        "123456:fixture",
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap(),
+    )
+    .set_api_url(format!("http://{address}/").parse().unwrap());
+    assert!(
+        refresh_ordinary_profile_details(&archive, &bot, &cfg, USER, FLOOR + 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        refresh_ordinary_profile_details(&archive, &bot, &cfg, USER + 100, FLOOR)
+            .await
+            .is_err()
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let first = refresh_ordinary_profile_details(&archive, &bot, &cfg, USER, FLOOR);
+        tokio::pin!(first);
+        tokio::select! {
+            _=&mut first=>panic!("ordinary refresh completed before mock released the fetch"),
+            _=arrived.notified()=>{}
+        }
+        let second = refresh_ordinary_profile_details(&archive, &bot, &cfg, USER, FLOOR);
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            _=&mut second=>panic!("second fetch did not wait for the user gate"),
+            _=std::future::ready(())=>{}
+        }
+        release.notify_one();
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap(), OrdinaryProfileFetchOutcome::Stored);
+        assert_eq!(second.unwrap(), OrdinaryProfileFetchOutcome::NotDue);
+    })
+    .await
+    .unwrap();
+    {
+        let mut actual = calls.lock().unwrap().clone();
+        actual.sort();
+        assert_eq!(
+            actual,
+            vec![
+                ("getchat".into(), USER),
+                ("getuserpersonalchatmessages".into(), USER),
+                ("getuserprofilephotos".into(), USER)
+            ]
+        );
+    }
+    // The identical real shared fetch against actual PG produces the same
+    // profile, aliases and generated observation as the native service.
+    if let Some(pool) = pool {
+        crate::features::user_profiles::service::refresh_profile(&bot, pool, USER)
+            .await
+            .unwrap();
+    }
+    let state = compare(&conn, pool).await;
+    assert_eq!(state["profile"][0], json!("fixture_wire"));
+    assert_eq!(state["profile"][22], json!(1));
+    assert_eq!(state["profile"][23], json!(1));
+    assert_eq!(state["observations"][0][0], json!(51));
+
+    assert_eq!(
+        refresh_ordinary_profile_details(&archive, &bot, &cfg, USER + 1, FLOOR)
+            .await
+            .unwrap(),
+        OrdinaryProfileFetchOutcome::RetryScheduled
+    );
+    assert_eq!(
+        refresh_ordinary_profile_details(&archive, &bot, &cfg, USER + 1, FLOOR)
+            .await
+            .unwrap(),
+        OrdinaryProfileFetchOutcome::NotDue
+    );
+    assert!(
+        refresh_ordinary_profile_details(&archive, &bot, &cfg, USER + 2, FLOOR)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        refresh_ordinary_profile_details(&archive, &bot, &cfg, USER + 3, FLOOR)
+            .await
+            .unwrap(),
+        OrdinaryProfileFetchOutcome::Stored
+    );
+    let mut rows=conn.query("SELECT telegram_user_id,username,profile_refresh_failure_count,profile_refresh_error,profile_refreshed_at IS NOT NULL,personal_channel_refreshed_at IS NOT NULL FROM telegram_user_profiles WHERE telegram_user_id IN (?1,?2,?3) ORDER BY telegram_user_id",(USER+1,USER+2,USER+3)).await.unwrap();
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        result.push((
+            row.get::<i64>(0).unwrap(),
+            row.get::<String>(1).unwrap(),
+            row.get::<i64>(2).unwrap(),
+            row.get::<Option<String>>(3).unwrap(),
+            row.get::<i64>(4).unwrap(),
+            row.get::<i64>(5).unwrap(),
+        ));
+    }
+    assert_eq!(
+        result,
+        vec![
+            (
+                USER + 1,
+                "fixture_user".into(),
+                1,
+                Some("profile fetch failed".into()),
+                0,
+                0
+            ),
+            (USER + 2, "fixture_user".into(), 0, None, 0, 0),
+            (USER + 3, "fixture_wire".into(), 0, None, 1, 0),
+        ]
+    );
+    for user in [USER + 1, USER + 2, USER + 3] {
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, u)| *u == user)
+                .count(),
+            3
+        );
+    }
+    // A profile-only substep cannot materialize an audit or create review
+    // effects. Existing caller obligations remain independent.
+    let mut rows = conn
+        .query("SELECT count(*) FROM telegram_profile_refresh_intents", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn ordinary_native_profile_wire_fetch_coalesces_and_refuses_bad_identity() {
+    exercise_profile_wire(None).await;
+}
+
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG16 archive_mock_fixture"]
+async fn ordinary_native_profile_wire_actual_pg_differential() {
+    let dsn = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = dsn.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&dsn).await.unwrap();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::integer")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version / 10000, 16);
+    crate::db::migrate(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_user_profiles")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    exercise_profile_wire(Some(&pool)).await;
 }

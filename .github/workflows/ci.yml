@@ -709,6 +709,7 @@ jobs:
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_shadow_context_kinds_actual_pg_differential
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::membership_archive::ordinary_startup_membership_actual_pg_native_differential
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::ordinary_profile::ordinary_native_profile_actual_pg_differential
+          run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::ordinary_profile::ordinary_native_profile_wire_actual_pg_differential
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::gemma_worker_lifecycle::ordinary_semantic_shadow_actual_pg_native_differential
           run_case archive_mock_fixture TEST_DATABASE_URL db::telegram::archive_row::embedded::tests::native_profile_freshness_actual_pg_differential
           # The preceding fixture test migrates the fresh database. Exercise the

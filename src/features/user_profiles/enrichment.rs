@@ -662,6 +662,61 @@ async fn next_profile_refresh_job(
     }
 }
 
+/// Result of only the ordinary profile retrieval/storage substep, never
+/// completion of the chat-specific audit, avatar, or other worker lanes.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)] // Not registered as a whole native profile worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrdinaryProfileFetchOutcome {
+    NotDue,
+    Stored,
+    RetryScheduled,
+}
+
+/// Execute the real existing profile fetch against ordinary scoped storage.
+/// Check freshness after the process-wide user gate and hold no database
+/// transaction across I/O. A changed identity or source row is refused, not
+/// interpreted as successful delivery. Caller must still run enabled audit
+/// and avatar lanes separately; this is not application startup admission.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)]
+pub(crate) async fn refresh_ordinary_profile_details(
+    repo: &crate::db::telegram::TursoArchiveRepository,
+    bot: &Bot,
+    config: &Config,
+    user_id: i64,
+    observation_floor: i64,
+) -> anyhow::Result<OrdinaryProfileFetchOutcome> {
+    let _gate = profile_refresh_gate(user_id).lock().await;
+    let Some(token) = repo
+        .begin_ordinary_profile(config, user_id, observation_floor, chrono::Utc::now())
+        .await?
+    else {
+        return Ok(OrdinaryProfileFetchOutcome::NotDue);
+    };
+    match crate::features::user_profiles::service::fetch_profile_details(bot, user_id).await {
+        Ok(details) => {
+            repo.finish_ordinary_profile(config, token, details, chrono::Utc::now())
+                .await?;
+            Ok(OrdinaryProfileFetchOutcome::Stored)
+        }
+        Err(err)
+            if err
+                .is::<crate::features::user_profiles::service::SelectedProfileIdentityMismatch>(
+                ) =>
+        {
+            Err(err)
+        }
+        Err(_) => {
+            // Do not store a potentially credential-bearing upstream URL or
+            // raw transport error. The durable failure/backoff is unchanged.
+            repo.fail_ordinary_profile(config, token, "profile fetch failed", chrono::Utc::now())
+                .await?;
+            Ok(OrdinaryProfileFetchOutcome::RetryScheduled)
+        }
+    }
+}
+
 async fn process_profile_refresh_job(
     bot: &Bot,
     pool: &PgPool,
