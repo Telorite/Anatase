@@ -498,6 +498,8 @@ pub struct ScopeRuleRouter {
     catalogue_valid: std::sync::atomic::AtomicBool,
     validated_policy: Mutex<Option<ScopePolicy>>,
     capacity: tokio::sync::Semaphore,
+    #[cfg(all(test, feature = "rules-djs"))]
+    test_trigger_limits: djs::TriggerLimits,
 }
 impl ScopeRuleRouter {
     pub fn new(policy: ScopePolicy, dir: impl Into<PathBuf>) -> Self {
@@ -524,11 +526,22 @@ impl ScopeRuleRouter {
             catalogue_valid: std::sync::atomic::AtomicBool::new(false),
             validated_policy: Mutex::new(None),
             capacity: tokio::sync::Semaphore::new(8),
+            #[cfg(all(test, feature = "rules-djs"))]
+            test_trigger_limits: djs::TriggerLimits::default(),
         }
     }
     #[cfg(feature = "rules-djs")]
     pub fn with_engine(mut self, engine: djs::SharedEngine) -> Self {
         self.engine = Some(engine);
+        self
+    }
+    /// Behavioral tests that deliberately suspend a callback (e.g. hot
+    /// reload while its host read is pending) must control this independent
+    /// wall-clock budget rather than depend on debug interpreter speed.
+    /// The production constructor and all other limits remain unchanged.
+    #[cfg(all(test, feature = "rules-djs"))]
+    pub(super) fn with_test_trigger_deadline(mut self, deadline: std::time::Duration) -> Self {
+        self.test_trigger_limits.deadline = deadline;
         self
     }
     pub fn with_bot_admin(mut self, allowed: bool) -> Self {
@@ -1102,7 +1115,16 @@ impl ScopeRuleRouter {
             let (outcome, eval) = loop {
                 attempts += 1;
                 let eval = if entry.allowed(&policy) {
-                    entry.evaluate(&event, &command, store, &policy).await?
+                    entry
+                        .evaluate(
+                            &event,
+                            &command,
+                            store,
+                            &policy,
+                            #[cfg(all(test, feature = "rules-djs"))]
+                            &self.test_trigger_limits,
+                        )
+                        .await?
                 } else {
                     Evaluation::failed("denied")
                 };
@@ -1312,6 +1334,7 @@ impl Entry {
         command: &str,
         store: &dyn RuleStore,
         _policy: &ScopePolicy,
+        #[cfg(all(test, feature = "rules-djs"))] limits: &djs::TriggerLimits,
     ) -> Result<Evaluation, StoreError> {
         match &self.program {
             Program::Native(_) => unreachable!("native presets own their transactions"),
@@ -1365,9 +1388,9 @@ impl Entry {
             }
             #[cfg(feature = "rules-djs")]
             Program::Script(script, engine) => {
-                match djs::execute_trigger(engine, script, store, _policy, e, &Default::default())
-                    .await
-                {
+                #[cfg(not(test))]
+                let limits = &djs::TriggerLimits::default();
+                match djs::execute_trigger(engine, script, store, _policy, e, limits).await {
                     Ok(output) => Ok(Evaluation {
                         plan: output.actions,
                         reads: output.read_set,

@@ -4479,6 +4479,12 @@ mod scripts {
     #[tokio::test]
     async fn three_pairs_match_plans_state_and_transport() {
         let vm = engine();
+        // This is a semantic comparison, not a 500ms debug throughput
+        // benchmark. The independent deadline test controls host time.
+        let limits = djs::TriggerLimits {
+            deadline: std::time::Duration::from_secs(60),
+            ..djs::TriggerLimits::default()
+        };
         let d = dir();
         let j = dir();
         fs::write(j.path().join("rules.rule.json"), RULES).unwrap();
@@ -4489,7 +4495,9 @@ mod scripts {
         let jsondb = SqliteRuleStore::in_memory().await.unwrap();
         let mut scopes = BTreeMap::new();
         for chat in [-1, -2] {
-            let ts = ScopeRuleRouter::new(policy(9, chat), d.path()).with_engine(vm.clone());
+            let ts = ScopeRuleRouter::new(policy(9, chat), d.path())
+                .with_engine(vm.clone())
+                .with_test_trigger_deadline(limits.deadline);
             let json = ScopeRuleRouter::new(policy(9, chat), j.path());
             ts.reload(&db).await.unwrap();
             json.reload(&jsondb).await.unwrap();
@@ -4503,10 +4511,9 @@ mod scripts {
                 if t.on != e.event_kind {
                     continue;
                 }
-                let output =
-                    djs::execute_trigger(&vm, &t, &db, &ts.policy(), &e, &Default::default())
-                        .await
-                        .unwrap();
+                let output = djs::execute_trigger(&vm, &t, &db, &ts.policy(), &e, &limits)
+                    .await
+                    .unwrap();
                 actual.extend(output.actions.iter().map(RuleAction::to_compact_json));
             }
             assert_eq!(json!(actual), want, "{}", e.event_id);
@@ -4808,7 +4815,12 @@ async fn swap_during_await_and_revoke_at_commit() {
     let mut db = SqliteRuleStore::in_memory().await.unwrap();
     let pause = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
     db.pause_read = Some(pause.clone());
-    let router = ScopeRuleRouter::new(policy(9, -1), d.path()).with_engine(vm);
+    // A real reload compiles a different guest while the previous callback
+    // remains suspended. Do not equate how long that takes on a busy runner
+    // with the snapshot/permission property this test checks.
+    let router = ScopeRuleRouter::new(policy(9, -1), d.path())
+        .with_engine(vm)
+        .with_test_trigger_deadline(std::time::Duration::from_secs(60));
     let rule = "register({id:'s',on:'message.created',needs:['state.get','reply']},async(e: Message)=>{await state.get('k');return [['reply','old']]})";
     fs::write(&path, rule).unwrap();
     router.reload(&db).await.unwrap();
@@ -4818,11 +4830,14 @@ async fn swap_during_await_and_revoke_at_commit() {
     fs::write(&path, rule.replace("'old'", "'new'")).unwrap();
     router.reload(&db).await.unwrap();
     pause.1.notify_one();
-    run.await.unwrap();
-    assert_eq!(
-        db.pending_outbox(100, 5).await.unwrap()[0].action,
-        RuleAction::Reply { text: "old".into() }
+    let outcome = run.await.unwrap();
+    assert!(
+        matches!(outcome.as_slice(), [(_, CommitOutcome::Committed { .. })]),
+        "old snapshot did not commit: {outcome:?}"
     );
+    let outbox = db.pending_outbox(100, 5).await.unwrap();
+    assert_eq!(outbox.len(), 1, "expected one old-snapshot action");
+    assert_eq!(outbox[0].action, RuleAction::Reply { text: "old".into() });
     let next = router.dispatch_event(&db, msg("b"));
     tokio::pin!(next);
     tokio::select! {out=&mut next=>panic!("ended early {out:?}"),_=pause.0.notified()=>{}}
@@ -4830,10 +4845,11 @@ async fn swap_during_await_and_revoke_at_commit() {
     p.revoke_admin();
     router.set_policy(p).await.unwrap();
     pause.1.notify_one();
-    assert!(matches!(
-        next.await.unwrap()[0].1,
-        CommitOutcome::Rejected(_)
-    ));
+    let outcome = next.await.unwrap();
+    assert!(
+        matches!(outcome.as_slice(), [(_, CommitOutcome::Rejected(_))]),
+        "revoked callback did not reject exactly once: {outcome:?}"
+    );
     let m = MockTransport::default();
     assert_eq!(
         drain_outbox(&db, &m, |_, _| Some(router.policy()), 100, 10)
