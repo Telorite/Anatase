@@ -33,6 +33,8 @@ All notable changes to NedoBot are documented here.
 
 ### Changed
 
+- Current-profile reuse counts use one shared Unicode scalar-lowercase comparison for both databases, trim only outer U+0020 spaces and preserve inner spacing and the existing four-character target channel-title gate. The PostgreSQL read uses a read-only repeatable snapshot with one streamed profile scan instead of three locale-dependent SQL lower() scans. Rare locale-specific case mappings may differ from the old PostgreSQL collation; no new homograph rules, labels or scoring thresholds.
+
 - NedoBot pins the exact teloxide implementation used by the semantic Rich Text renderer (`ce840d82daf47c3e9b9ee16fb05d62fbe0c24727`, `0.21.0-rc.2` / teloxide-core `0.17.0-rc.2`, Bot API 10.5);
 - `teloxide-antispam` and `teloxide-url` are pinned to the matching Bot API 10.5 compatibility revision so all crates share one `teloxide-core::Message` type;
 - `/ask` stores source Markdown separately from compiled Markdown so delivered Telegram payloads can be replayed without reparsing with a newer renderer or timezone database;

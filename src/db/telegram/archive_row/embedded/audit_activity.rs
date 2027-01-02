@@ -44,6 +44,8 @@ async fn require_profile_fact_tables(conn: &Connection) -> anyhow::Result<()> {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct OrdinaryAuditSource {
+    pub chat_id: i64,
+    pub telegram_user_id: i64,
     pub activity: AuthoredAuditActivity,
     pub profile: AuditProfileFacts,
     pub latest_link: Option<(i32, Option<String>)>,
@@ -96,10 +98,108 @@ impl TursoArchiveRepository {
         let latest_long = latest_long_evidence_on(&tx, self.chat_id, user, now).await?;
         tx.commit().await?;
         Ok(Some(OrdinaryAuditSource {
+            chat_id: self.chat_id,
+            telegram_user_id: user,
             activity,
             profile,
             latest_link,
             latest_long,
         }))
+    }
+}
+
+/// The complete typed source projection, before planner selection or any
+/// mutation. The IDs and evidence are retained from the scoped read itself.
+#[allow(dead_code)] // Not yet an admitted ordinary native audit worker.
+pub(crate) struct FullOrdinaryAuditSource {
+    pub features: teloxide_antispam::signals::NewUserFeatures,
+    pub membership_context: crate::db::membership::MembershipContext,
+    pub latest_link: Option<(i32, Option<String>)>,
+    pub latest_long: Option<(i32, Option<String>)>,
+}
+
+impl OrdinaryAuditSource {
+    #[allow(dead_code)] // Production audit-worker composition remains separate.
+    pub(crate) fn into_full_snapshot(self) -> FullOrdinaryAuditSource {
+        let a = self.activity;
+        let p = self.profile;
+        FullOrdinaryAuditSource {
+            features: teloxide_antispam::signals::NewUserFeatures {
+                chat_id: self.chat_id,
+                telegram_user_id: self.telegram_user_id,
+                first_seen_at: p.first_seen_at,
+                last_seen_at: p.last_seen_at,
+                account_seen_age_sec: p.account_seen_age_sec,
+                chat_age_sec: a.chat_age_sec,
+                first_message_id: a.first_message_id,
+                last_message_id: a.last_message_id,
+                message_count: a.message_count,
+                reply_count: a.reply_count,
+                link_count: a.link_count,
+                media_count: a.media_count,
+                voice_count: a.voice_count,
+                reply_to_channel_post_count: a.reply_to_channel_post_count,
+                reply_to_bot_count: a.reply_to_bot_count,
+                top_level_message_count: a.top_level_message_count,
+                reply_to_comment_count: a.reply_to_comment_count,
+                message_count_24h: a.message_count_24h,
+                link_count_24h: a.link_count_24h,
+                burst_messages_per_min: a.metrics.burst_messages_per_min,
+                first_message_text: a.first_message_text,
+                first_message_reply_context: a.first_message_reply_context,
+                last_message_text: a.last_message_text,
+                recent_message_texts: a.recent_message_texts,
+                text_texture: a.metrics.texture,
+                message_style: a.metrics.style,
+                id_rank_ratio: p.id_rank_ratio,
+                username: p.username,
+                username_reuse_count: p.reuse.username,
+                username_reuse_spammer_count: p.reuse.username_spammer,
+                local_spammer_identity: p.local_spammer_identity,
+                shared_spammer_identity: p.shared_spammer_identity,
+                lols_spammer_identity: false,
+                first_name: p.first_name,
+                last_name: p.last_name,
+                display_name: p.display_name,
+                display_name_reuse_count: p.reuse.display_name,
+                display_name_reuse_spammer_count: p.reuse.display_name_spammer,
+                is_bot: p.is_bot,
+                is_premium: p.is_premium,
+                language_code: p.language_code,
+                bio: p.bio,
+                profile_photo_file_id: p.profile_photo_file_id,
+                profile_photo_file_unique_id: p.profile_photo_file_unique_id,
+                profile_photo_count: p.profile_photo_count,
+                profile_photo_reuse_count: p.profile_photo_reuse_count,
+                profile_photo_width: p.profile_photo_width,
+                profile_photo_height: p.profile_photo_height,
+                emoji_status_custom_emoji_id: p.emoji_status_custom_emoji_id,
+                profile_accent_color_id: p.profile_accent_color_id,
+                personal_channel_chat_id: p.personal_channel_chat_id,
+                personal_channel_title: p.personal_channel_title,
+                personal_channel_title_reuse_count: p.reuse.personal_channel_title,
+                personal_channel_title_reuse_spammer_count: p.reuse.personal_channel_title_spammer,
+                identity_snapshot_count: p.identity_snapshot_count,
+                identity_display_name_count: p.identity_display_name_count,
+                identity_username_count: p.identity_username_count,
+                personal_channel_username: p.personal_channel_username,
+                personal_channel_message_count: p.personal_channel_message_count,
+                personal_channel_last_message_id: p.personal_channel_last_message_id,
+                personal_channel_last_message_at: p.personal_channel_last_message_at,
+                personal_channel_last_text: p.personal_channel_last_text,
+                personal_channel_has_adult_links: p.personal_channel_has_adult_links,
+                personal_channel_refreshed_at: p.personal_channel_refreshed_at,
+                personal_channel_fetch_error: p.personal_channel_fetch_error,
+                member_status: p.member_status,
+                member_is_present: p.member_is_present,
+                member_is_admin: p.member_is_admin,
+                join_event_seen: p.join_event_seen,
+                invite_link: p.invite_link,
+                via_chat_folder_invite_link: p.via_chat_folder_invite_link,
+            },
+            membership_context: p.membership_context,
+            latest_link: self.latest_link,
+            latest_long: self.latest_long,
+        }
     }
 }

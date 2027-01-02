@@ -1,5 +1,7 @@
+use super::audit_profile_reuse::{ProfileReuseAccumulator, ProfileReuseCounts};
 use super::*;
 use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::TryStreamExt;
 
 pub(super) fn profile_channel_stale(refreshed: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     // Absolute 30-day observation horizon, as the previous Rust check.
@@ -118,8 +120,6 @@ impl SnapshotLoader {
             coalesce(ms.recent_message_texts, array[]::text[]) as recent_message_texts,
             ir.ratio as id_rank_ratio,
             p.username,
-            coalesce(uns.reuse_count, 0)::bigint as username_reuse_count,
-            coalesce(uns.reuse_spammer_count, 0)::bigint as username_reuse_spammer_count,
             coalesce(cu.is_spammer, false) as local_spammer_identity,
             exists (
                 select 1
@@ -130,8 +130,6 @@ impl SnapshotLoader {
             p.first_name,
             p.last_name,
             nullif(trim(concat_ws(' ', p.first_name, p.last_name)), '') as display_name,
-            coalesce(dns.reuse_count, 0)::bigint as display_name_reuse_count,
-            coalesce(dns.reuse_spammer_count, 0)::bigint as display_name_reuse_spammer_count,
             coalesce(p.is_bot, false) as is_bot,
             p.is_premium,
             p.language_code,
@@ -146,9 +144,6 @@ impl SnapshotLoader {
             p.profile_accent_color_id,
             p.personal_channel_chat_id,
             p.personal_channel_title,
-            coalesce(pctr.reuse_count, 0)::bigint as personal_channel_title_reuse_count,
-            coalesce(pctr.reuse_spammer_count, 0)::bigint
-                as personal_channel_title_reuse_spammer_count,
             coalesce(ident.snapshot_count, 0)::bigint as identity_snapshot_count,
             coalesce(ident.display_name_count, 0)::bigint as identity_display_name_count,
             coalesce(ident.username_count, 0)::bigint as identity_username_count,
@@ -182,64 +177,12 @@ impl SnapshotLoader {
         left join id_rank ir on true
         left join latest_join_event lje on true
         left join lateral (
-            select
-                count(*)::bigint as reuse_count,
-                count(*) filter (
-                    where coalesce(cu2.is_spammer, false)
-                       or exists (
-                            select 1 from shared_spam_reputation r
-                            where r.telegram_user_id = p2.telegram_user_id
-                       )
-                )::bigint as reuse_spammer_count
-            from telegram_user_profiles p2
-            left join telegram_chat_users cu2
-              on cu2.chat_id = $1 and cu2.telegram_user_id = p2.telegram_user_id
-            where nullif(lower(trim(p.username)), '') is not null
-              and lower(trim(p2.username)) = lower(trim(p.username))
-              and p2.telegram_user_id <> p.telegram_user_id
-        ) uns on true
-        left join lateral (
-            select
-                count(*)::bigint as reuse_count,
-                count(*) filter (
-                    where coalesce(cu2.is_spammer, false)
-                       or exists (
-                            select 1 from shared_spam_reputation r
-                            where r.telegram_user_id = p2.telegram_user_id
-                       )
-                )::bigint as reuse_spammer_count
-            from telegram_user_profiles p2
-            left join telegram_chat_users cu2
-              on cu2.chat_id = $1 and cu2.telegram_user_id = p2.telegram_user_id
-            where nullif(trim(concat_ws(' ', p.first_name, p.last_name)), '') is not null
-              and lower(nullif(trim(concat_ws(' ', p2.first_name, p2.last_name)), '')) = lower(nullif(trim(concat_ws(' ', p.first_name, p.last_name)), ''))
-              and p2.telegram_user_id <> p.telegram_user_id
-        ) dns on true
-        left join lateral (
             select count(*)::bigint as reuse_count
             from telegram_user_profiles p2
             where p.profile_photo_file_unique_id is not null
               and p2.profile_photo_file_unique_id = p.profile_photo_file_unique_id
               and p2.telegram_user_id <> p.telegram_user_id
         ) pr on true
-        left join lateral (
-            select
-                count(*)::bigint as reuse_count,
-                count(*) filter (
-                    where coalesce(cu2.is_spammer, false)
-                       or exists (
-                            select 1 from shared_spam_reputation r
-                            where r.telegram_user_id = p2.telegram_user_id
-                       )
-                )::bigint as reuse_spammer_count
-            from telegram_user_profiles p2
-            left join telegram_chat_users cu2
-              on cu2.chat_id = $1 and cu2.telegram_user_id = p2.telegram_user_id
-            where nullif(lower(trim(p.personal_channel_title)), '') is not null
-              and char_length(trim(p.personal_channel_title)) >= 4
-              and lower(trim(p2.personal_channel_title)) = lower(trim(p.personal_channel_title))
-              and p2.telegram_user_id <> p.telegram_user_id
-        ) pctr on true
         left join lateral (
             select
                 count(*)::bigint as snapshot_count,
@@ -254,12 +197,54 @@ impl SnapshotLoader {
             "AUTHORED_CONTENT_PREDICATE",
             crate::db::telegram::AUTHORED_CONTENT_SQL,
         );
+        // The raw profile and its reuse counts share one MVCC snapshot.
+        // Streaming one pass avoids materializing all other profiles and
+        // removes three locale-dependent lower()/trim() scans.
+        let mut tx = pool
+            .begin_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await?;
         let row = sqlx::query(sqlx::AssertSqlSafe(snapshot_sql))
             .bind(chat_id)
             .bind(telegram_user_id)
             .bind(instance_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?;
+        let reuse = if let Some(row) = &row {
+            let username: Option<String> = row.get("username");
+            let first: Option<String> = row.get("first_name");
+            let last: Option<String> = row.get("last_name");
+            let title: Option<String> = row.get("personal_channel_title");
+            let mut accumulator = ProfileReuseAccumulator::new(
+                username.as_deref(),
+                first.as_deref(),
+                last.as_deref(),
+                title.as_deref(),
+            );
+            if accumulator.has_keys() {
+                let mut candidates=sqlx::query("SELECT p.username,p.first_name,p.last_name,p.personal_channel_title,
+                    coalesce(cu.is_spammer,false) OR EXISTS(SELECT 1 FROM shared_spam_reputation r WHERE r.telegram_user_id=p.telegram_user_id) AS spammer
+                    FROM telegram_user_profiles p LEFT JOIN telegram_chat_users cu ON cu.chat_id=$1 AND cu.telegram_user_id=p.telegram_user_id
+                    WHERE p.telegram_user_id<>$2")
+                    .bind(chat_id).bind(telegram_user_id).fetch(&mut *tx);
+                while let Some(candidate) = candidates.try_next().await? {
+                    let username: Option<String> = candidate.try_get(0)?;
+                    let first: Option<String> = candidate.try_get(1)?;
+                    let last: Option<String> = candidate.try_get(2)?;
+                    let title: Option<String> = candidate.try_get(3)?;
+                    accumulator.observe(
+                        username.as_deref(),
+                        first.as_deref(),
+                        last.as_deref(),
+                        title.as_deref(),
+                        candidate.try_get(4)?,
+                    )?;
+                }
+            }
+            accumulator.finish()
+        } else {
+            ProfileReuseCounts::default()
+        };
+        tx.commit().await?;
 
         row.map(|row| -> anyhow::Result<LoadedAnalysisSnapshot> {
             let status: Option<String> = row.get("member_status");
@@ -320,8 +305,8 @@ impl SnapshotLoader {
                 message_style: metrics.style,
                 id_rank_ratio: row.get("id_rank_ratio"),
                 username: row.get("username"),
-                username_reuse_count: row.get("username_reuse_count"),
-                username_reuse_spammer_count: row.get("username_reuse_spammer_count"),
+                username_reuse_count: reuse.username,
+                username_reuse_spammer_count: reuse.username_spammer,
                 local_spammer_identity: row.get("local_spammer_identity"),
                 shared_spammer_identity: row.get("shared_spammer_identity"),
                 // Поле внешнего scorer-крейта оставлено выключенным для этого consumer-а.
@@ -329,8 +314,8 @@ impl SnapshotLoader {
                 first_name: row.get("first_name"),
                 last_name: row.get("last_name"),
                 display_name: row.get("display_name"),
-                display_name_reuse_count: row.get("display_name_reuse_count"),
-                display_name_reuse_spammer_count: row.get("display_name_reuse_spammer_count"),
+                display_name_reuse_count: reuse.display_name,
+                display_name_reuse_spammer_count: reuse.display_name_spammer,
                 is_bot: row.get("is_bot"),
                 is_premium: row.get("is_premium"),
                 language_code: row.get("language_code"),
@@ -353,9 +338,8 @@ impl SnapshotLoader {
                 } else {
                     row.get("personal_channel_title")
                 },
-                personal_channel_title_reuse_count: row.get("personal_channel_title_reuse_count"),
-                personal_channel_title_reuse_spammer_count: row
-                    .get("personal_channel_title_reuse_spammer_count"),
+                personal_channel_title_reuse_count: reuse.personal_channel_title,
+                personal_channel_title_reuse_spammer_count: reuse.personal_channel_title_spammer,
                 identity_snapshot_count: row.get("identity_snapshot_count"),
                 identity_display_name_count: row.get("identity_display_name_count"),
                 identity_username_count: row.get("identity_username_count"),

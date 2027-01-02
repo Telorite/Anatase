@@ -1,5 +1,6 @@
 //! Typed ordinary audit profile and membership facts, read in the archive's
 //! existing transaction. No scoring, moderation action, or owner admission.
+use super::audit_profile_reuse::{ProfileReuseAccumulator, ProfileReuseCounts, display_name};
 use super::*;
 use crate::db::turso_time::parse_canonical_timestamp;
 use crate::features::decision_audit::repo::embedded::authored_age_seconds;
@@ -15,6 +16,7 @@ pub(crate) struct AuditProfileFacts {
     pub last_seen_at: Option<DateTime<Utc>>,
     pub account_seen_age_sec: Option<i64>,
     pub id_rank_ratio: Option<f64>,
+    pub reuse: ProfileReuseCounts,
     pub username: Option<String>,
     pub first_name: Option<String>,
     pub last_name: Option<String>,
@@ -82,17 +84,6 @@ fn opt_i16(row: &turso::Row, i: usize) -> anyhow::Result<Option<i16>> {
         .map(|x| i16::try_from(x).map_err(Into::into))
         .transpose()
 }
-fn display_name(first: Option<&str>, last: Option<&str>) -> Option<String> {
-    // concat_ws skips NULL but not empty strings; PostgreSQL trim defaults
-    // to U+0020, not Unicode whitespace.
-    let joined = [first, last]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let trimmed = joined.trim_matches(' ');
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
 
 pub(crate) async fn profile_facts_on(
     conn: &Connection,
@@ -136,6 +127,7 @@ pub(crate) async fn profile_facts_on(
     );
     let first_name = row.get::<Option<String>>(6)?;
     let last_name = row.get::<Option<String>>(7)?;
+    let raw_channel_title: Option<String> = row.get(20)?;
     let refreshed = opt_time(&row, 27)?;
     let stale = super::audit_snapshot::profile_channel_stale(refreshed, now);
     let mut f = AuditProfileFacts {
@@ -171,7 +163,7 @@ pub(crate) async fn profile_facts_on(
     };
     if !stale {
         f.personal_channel_chat_id = row.get(19)?;
-        f.personal_channel_title = row.get(20)?;
+        f.personal_channel_title = raw_channel_title.clone();
         f.personal_channel_username = row.get(21)?;
         f.personal_channel_message_count = opt_i32(&row, 22)?;
         f.personal_channel_last_message_id = opt_i32(&row, 23)?;
@@ -184,8 +176,37 @@ pub(crate) async fn profile_facts_on(
         "ambiguous ordinary audit profile"
     );
     drop(rs);
-    let mut rs=conn.query("SELECT min(telegram_user_id),max(telegram_user_id) FROM telegram_user_profiles WHERE telegram_user_id>0 AND coalesce(is_bot,0)=0",()).await?;
+    let mut accumulator = ProfileReuseAccumulator::new(
+        f.username.as_deref(),
+        f.first_name.as_deref(),
+        f.last_name.as_deref(),
+        raw_channel_title.as_deref(),
+    );
+    if accumulator.has_keys() {
+        let mut candidates=conn.query("SELECT p.username,p.first_name,p.last_name,p.personal_channel_title,
+            cu.is_spammer, EXISTS(SELECT 1 FROM shared_spam_reputation r WHERE r.telegram_user_id=p.telegram_user_id)
+            FROM telegram_user_profiles p LEFT JOIN telegram_chat_users cu ON cu.chat_id=?1 AND cu.telegram_user_id=p.telegram_user_id
+            WHERE p.telegram_user_id<>?2",(chat,user)).await?;
+        while let Some(candidate) = candidates.next().await? {
+            let username: Option<String> = candidate.get(0)?;
+            let first: Option<String> = candidate.get(1)?;
+            let last: Option<String> = candidate.get(2)?;
+            let title: Option<String> = candidate.get(3)?;
+            let local = opt_bool(&candidate, 4)?.unwrap_or(false);
+            let shared = opt_bool(&candidate, 5)?.context("missing profile reuse fact")?;
+            accumulator.observe(
+                username.as_deref(),
+                first.as_deref(),
+                last.as_deref(),
+                title.as_deref(),
+                local || shared,
+            )?;
+        }
+    }
+    f.reuse = accumulator.finish();
+    let mut rs=conn.query("SELECT min(CASE WHEN telegram_user_id>0 AND is_bot=0 THEN telegram_user_id END), max(CASE WHEN telegram_user_id>0 AND is_bot=0 THEN telegram_user_id END), count(*) FILTER(WHERE is_bot NOT IN(0,1)) FROM telegram_user_profiles",()).await?;
     let row = rs.next().await?.context("missing id rank aggregate")?;
+    ensure!(row.get::<i64>(2)? == 0, "invalid imported profile bot flag");
     f.id_rank_ratio = match (row.get::<Option<i64>>(0)?, row.get::<Option<i64>>(1)?) {
         (Some(lo), Some(hi)) if lo == hi => Some(1.0),
         (Some(lo), Some(hi)) => {
@@ -275,6 +296,15 @@ pub(crate) async fn pg_profile_facts(
                     last_seen_at: f.last_seen_at,
                     account_seen_age_sec: f.account_seen_age_sec,
                     id_rank_ratio: f.id_rank_ratio,
+                    reuse: ProfileReuseCounts {
+                        username: f.username_reuse_count,
+                        username_spammer: f.username_reuse_spammer_count,
+                        display_name: f.display_name_reuse_count,
+                        display_name_spammer: f.display_name_reuse_spammer_count,
+                        personal_channel_title: f.personal_channel_title_reuse_count,
+                        personal_channel_title_spammer: f
+                            .personal_channel_title_reuse_spammer_count,
+                    },
                     username: f.username,
                     first_name: f.first_name,
                     last_name: f.last_name,
@@ -314,6 +344,24 @@ pub(crate) async fn pg_profile_facts(
                     invite_link: f.invite_link,
                     via_chat_folder_invite_link: f.via_chat_folder_invite_link,
                 },
+            )
+        }))
+}
+
+#[cfg(test)]
+pub(crate) async fn pg_full_snapshot_for_test(
+    pool: &PgPool,
+    chat: i64,
+    user: i64,
+    instance: &str,
+) -> anyhow::Result<Option<(DateTime<Utc>, String, MembershipContext)>> {
+    Ok(SnapshotLoader::load(pool, chat, user, instance)
+        .await?
+        .map(|snapshot| {
+            (
+                snapshot.snapshot_now,
+                format!("{:?}", snapshot.features),
+                snapshot.membership_context,
             )
         }))
 }

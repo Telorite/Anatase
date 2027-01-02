@@ -2725,7 +2725,9 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     use crate::features::new_user_analysis::audit_activity_native::{
         pg_authored_activity, pg_long_evidence,
     };
-    use crate::features::new_user_analysis::audit_profile_native::pg_profile_facts;
+    use crate::features::new_user_analysis::audit_profile_native::{
+        pg_full_snapshot_for_test, pg_profile_facts,
+    };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ordinary-audit-activity.db");
     prepare(&path).await;
@@ -2829,8 +2831,8 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     let first_at = time_text(first);
     let conn = repo.connect().unwrap();
     conn.execute("UPDATE telegram_chat_users SET first_seen_at=?1,last_seen_at=?2,membership_first_confirmed_at=?1,membership_last_confirmed_at=?2 WHERE chat_id=?3 AND telegram_user_id=?4",(first_at.as_str(),at.as_str(),CHAT,user)).await.unwrap();
-    conn.execute("UPDATE telegram_user_profiles SET first_name='  Имя ',last_name=' Фамилия ',is_premium=1,bio='synthetic bio',profile_photo_file_id='photo',profile_photo_file_unique_id='photo-unique',profile_photo_count=2,profile_photo_width=40,profile_photo_height=60,profile_accent_color_id=7,personal_channel_chat_id=-1009988,personal_channel_title='Synthetic channel',personal_channel_username='fixture_channel',personal_channel_message_count=3,personal_channel_last_message_id=8,personal_channel_last_message_at=?1,personal_channel_last_text='synthetic channel text',personal_channel_has_adult_links=0,personal_channel_refreshed_at=?2,personal_channel_fetch_error='fixture' WHERE telegram_user_id=?3",(first_at.as_str(),at.as_str(),user)).await.unwrap();
-    conn.execute("UPDATE telegram_user_profiles SET profile_photo_file_unique_id='photo-unique' WHERE telegram_user_id=7003",()).await.unwrap();
+    conn.execute("UPDATE telegram_user_profiles SET username='Fixture_User',first_name='  Имя ',last_name=' Фамилия ',is_premium=1,bio='synthetic bio',profile_photo_file_id='photo',profile_photo_file_unique_id='photo-unique',profile_photo_count=2,profile_photo_width=40,profile_photo_height=60,profile_accent_color_id=7,personal_channel_chat_id=-1009988,personal_channel_title='Synthetic channel',personal_channel_username='fixture_channel',personal_channel_message_count=3,personal_channel_last_message_id=8,personal_channel_last_message_at=?1,personal_channel_last_text='synthetic channel text',personal_channel_has_adult_links=0,personal_channel_refreshed_at=?2,personal_channel_fetch_error='fixture' WHERE telegram_user_id=?3",(first_at.as_str(),at.as_str(),user)).await.unwrap();
+    conn.execute("UPDATE telegram_user_profiles SET username=' fixture_user ',first_name='имя   фамилия',last_name=NULL,personal_channel_title=' SYNTHETIC CHANNEL ',profile_photo_file_unique_id='photo-unique' WHERE telegram_user_id=7003",()).await.unwrap();
     conn.execute(
         "DELETE FROM telegram_profile_identity_observations WHERE telegram_user_id=?1",
         (user,),
@@ -2839,8 +2841,8 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     .unwrap();
     if let Some(pool) = pool {
         sqlx::query("UPDATE telegram_chat_users SET first_seen_at=$1,last_seen_at=$2,membership_first_confirmed_at=$1,membership_last_confirmed_at=$2 WHERE chat_id=$3 AND telegram_user_id=$4").bind(first).bind(now).bind(CHAT).bind(user).execute(pool).await.unwrap();
-        sqlx::query("UPDATE telegram_user_profiles SET first_name='  Имя ',last_name=' Фамилия ',is_premium=true,bio='synthetic bio',profile_photo_file_id='photo',profile_photo_file_unique_id='photo-unique',profile_photo_count=2,profile_photo_width=40,profile_photo_height=60,profile_accent_color_id=7,personal_channel_chat_id=-1009988,personal_channel_title='Synthetic channel',personal_channel_username='fixture_channel',personal_channel_message_count=3,personal_channel_last_message_id=8,personal_channel_last_message_at=$1,personal_channel_last_text='synthetic channel text',personal_channel_has_adult_links=false,personal_channel_refreshed_at=$2,personal_channel_fetch_error='fixture' WHERE telegram_user_id=$3").bind(first).bind(now).bind(user).execute(pool).await.unwrap();
-        sqlx::query("UPDATE telegram_user_profiles SET profile_photo_file_unique_id='photo-unique' WHERE telegram_user_id=7003").execute(pool).await.unwrap();
+        sqlx::query("UPDATE telegram_user_profiles SET username='Fixture_User',first_name='  Имя ',last_name=' Фамилия ',is_premium=true,bio='synthetic bio',profile_photo_file_id='photo',profile_photo_file_unique_id='photo-unique',profile_photo_count=2,profile_photo_width=40,profile_photo_height=60,profile_accent_color_id=7,personal_channel_chat_id=-1009988,personal_channel_title='Synthetic channel',personal_channel_username='fixture_channel',personal_channel_message_count=3,personal_channel_last_message_id=8,personal_channel_last_message_at=$1,personal_channel_last_text='synthetic channel text',personal_channel_has_adult_links=false,personal_channel_refreshed_at=$2,personal_channel_fetch_error='fixture' WHERE telegram_user_id=$3").bind(first).bind(now).bind(user).execute(pool).await.unwrap();
+        sqlx::query("UPDATE telegram_user_profiles SET username=' fixture_user ',first_name='имя   фамилия',last_name=NULL,personal_channel_title=' SYNTHETIC CHANNEL ',profile_photo_file_unique_id='photo-unique' WHERE telegram_user_id=7003").execute(pool).await.unwrap();
         sqlx::query("DELETE FROM telegram_profile_identity_observations WHERE telegram_user_id=$1")
             .bind(user)
             .execute(pool)
@@ -2867,6 +2869,19 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     conn.execute("INSERT INTO telegram_chat_member_snapshots(chat_id,telegram_user_id,status,is_admin,is_present,raw_json,observed_at) VALUES (?1,?2,'member',0,1,'{}',?3)",(CHAT,user,at.as_str())).await.unwrap();
     if let Some(pool) = pool {
         sqlx::query("INSERT INTO telegram_chat_member_snapshots(chat_id,telegram_user_id,status,is_admin,is_present,raw_json,observed_at) VALUES ($1,$2,'member',false,true,'{}',$3)").bind(CHAT).bind(user).bind(now).execute(pool).await.unwrap();
+    }
+    conn.execute(
+        "UPDATE telegram_chat_users SET is_spammer=1 WHERE chat_id=?1 AND telegram_user_id=7003",
+        (CHAT,),
+    )
+    .await
+    .unwrap();
+    conn.execute("INSERT INTO telegram_user_profiles(telegram_user_id,username,is_bot,last_seen_at,updated_at,personal_channel_has_adult_links,profile_refresh_failure_count) VALUES (7004,'FIXTURE_USER',0,?1,?1,0,0)",(at.as_str(),)).await.unwrap();
+    conn.execute("INSERT INTO shared_spam_reputation(telegram_user_id,source_instance_id,synced_at) VALUES (7004,?1,?2)",(cfg.community.instance.id.as_str(),at.as_str())).await.unwrap();
+    if let Some(pool) = pool {
+        sqlx::query("UPDATE telegram_chat_users SET is_spammer=true WHERE chat_id=$1 AND telegram_user_id=7003").bind(CHAT).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO telegram_user_profiles(telegram_user_id,username,is_bot,last_seen_at,updated_at,personal_channel_has_adult_links,profile_refresh_failure_count) VALUES (7004,'FIXTURE_USER',false,$1,$1,false,0)").bind(now).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO shared_spam_reputation(telegram_user_id,source_instance_id,synced_at) VALUES (7004,$1,$2)").bind(&cfg.community.instance.id).bind(now).execute(pool).await.unwrap();
     }
     // Tie of true joins, later leave and non-boolean restricted evidence.
     for (id, age, chat, old, new, invite, folder, raw) in [
@@ -2977,6 +2992,17 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     assert_eq!(p.profile_photo_reuse_count, 1);
     assert_eq!(
         (
+            p.reuse.username,
+            p.reuse.username_spammer,
+            p.reuse.display_name,
+            p.reuse.display_name_spammer,
+            p.reuse.personal_channel_title,
+            p.reuse.personal_channel_title_spammer
+        ),
+        (2, 2, 1, 1, 1, 1)
+    );
+    assert_eq!(
+        (
             p.identity_snapshot_count,
             p.identity_username_count,
             p.identity_display_name_count
@@ -3007,6 +3033,27 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     assert_eq!(a.top_level_message_count, 3);
     assert_eq!(observed.latest_long, Some((95, Some(longer))));
     assert_eq!(observed.latest_link.as_ref().map(|(id, _)| *id), Some(96));
+    if pool.is_none() {
+        // SQLite's OR would coerce malformed integers into true; the
+        // typed projection must reject them instead of inventing facts.
+        let conn = repo.connect().unwrap();
+        conn.execute("UPDATE telegram_chat_users SET is_spammer=2 WHERE chat_id=?1 AND telegram_user_id=7003",(CHAT,)).await.unwrap();
+        assert!(repo.ordinary_audit_source(&cfg, user, now).await.is_err());
+        conn.execute("UPDATE telegram_chat_users SET is_spammer=1 WHERE chat_id=?1 AND telegram_user_id=7003",(CHAT,)).await.unwrap();
+        conn.execute(
+            "UPDATE telegram_user_profiles SET is_bot=2 WHERE telegram_user_id=7004",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(repo.ordinary_audit_source(&cfg, user, now).await.is_err());
+        conn.execute(
+            "UPDATE telegram_user_profiles SET is_bot=0 WHERE telegram_user_id=7004",
+            (),
+        )
+        .await
+        .unwrap();
+    }
     let before = repo.ordinary_audit_source(&cfg, user, now).await.unwrap();
     cfg.new_user_audit_enabled = false;
     assert!(repo.ordinary_audit_source(&cfg, user, now).await.is_err());
@@ -3088,6 +3135,10 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
         crate::db::membership::MembershipContext::Unknown
     );
     assert!(stale.join_event_seen);
+    // Reuse counts derive from the current stored raw title, even when
+    // presentation masks the stale channel itself.
+    assert_eq!(stale.reuse.personal_channel_title, 1);
+    assert_eq!(stale.reuse.personal_channel_title_spammer, 1);
     assert_eq!(stale.invite_link.as_deref(), Some("second"));
     // Left join on a missing profile must not synthesize facts; retain the
     // ordinary archived subject and its own member context.
@@ -3144,6 +3195,9 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
             serde_json::to_value(photo(id, &format!("audit-text-{id}"), body, None)).unwrap();
         wire.as_object_mut().unwrap().remove("photo");
         wire.as_object_mut().unwrap().remove("caption");
+        wire["from"]["username"] = json!("Fixture_User");
+        wire["from"]["first_name"] = json!("  Имя ");
+        wire["from"]["last_name"] = json!(" Фамилия ");
         wire["text"] = json!(body);
         wire["date"] = json!(now.timestamp() - age);
         let msg: Message = serde_json::from_value(wire).unwrap();
@@ -3193,6 +3247,34 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     );
     assert!(m.repetitive_pattern);
     assert_eq!(metric_observed.activity.message_count, 11);
+    // Exhaustive typed projection consumed by the ordinary planner.
+    let full = metric_observed.into_full_snapshot();
+    assert_eq!(full.features.chat_id, CHAT);
+    assert_eq!(full.features.telegram_user_id, user);
+    assert_eq!(full.features.username_reuse_count, 1);
+    assert_eq!(full.features.username_reuse_spammer_count, 1);
+    assert_eq!(full.features.message_count, 11);
+    if let Some(pool) = pool {
+        let (snapshot_now, pg, member) =
+            pg_full_snapshot_for_test(pool, CHAT, user, &cfg.community.instance.id)
+                .await
+                .unwrap()
+                .unwrap();
+        let actual = repo
+            .ordinary_audit_source(&cfg, user, snapshot_now)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_full_snapshot();
+        assert_eq!(format!("{:?}", actual.features), pg);
+        assert_eq!(actual.membership_context, member);
+        assert_eq!(
+            actual.latest_link,
+            crate::features::new_user_analysis::load_latest_link_evidence(pool, CHAT, user)
+                .await
+                .unwrap()
+        );
+    }
 
     assert_eq!(
         tied.activity

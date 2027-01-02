@@ -28,7 +28,7 @@ ask = ["anatase-engine-api/ask", "anatase-commands/ask"]
 voice = []
 public-mcp = []
 mcp-http-fuzz = ["public-mcp"]
-moderation = []
+moderation = ["dep:futures-util"]
 spam-sync = []
 manual-moderation = ["dep:teloxide-moderation"]
 emoji = ["dep:emojis", "dep:icu_properties", "dep:icu_segmenter"]
@@ -213,7 +213,7 @@ oxc_parser = { version = "0.164.0", default-features = false, optional = true }
 oxc_span = { version = "0.164.0", optional = true }
 oxc_semantic = { version = "0.164.0", optional = true }
 
-# Observed local synthetic audit listener; reuse exact existing dev/locked identity.
+# Shared read-stream and observed local synthetic audit listener; reuse exact locked identity.
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]

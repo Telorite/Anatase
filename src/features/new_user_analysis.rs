@@ -38,6 +38,7 @@ mod audit_materializer;
 mod audit_planner;
 #[cfg(feature = "turso-ops")]
 pub(crate) mod audit_profile_native;
+mod audit_profile_reuse;
 mod audit_snapshot;
 mod audit_text_metrics;
 pub(crate) mod profile_context;
