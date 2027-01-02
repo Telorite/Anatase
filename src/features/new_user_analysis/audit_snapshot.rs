@@ -44,18 +44,6 @@ impl SnapshotLoader {
             from user_messages
             order by created_at desc, message_id desc
             limit 1
-        ), normalized_messages as (
-            select
-                message_id,
-                text,
-                created_at,
-                nullif(regexp_replace(lower(coalesce(text, '')), '\\s+', ' ', 'g'), '') as normalized_text
-            from user_messages
-        ), normalized_counts as (
-            select normalized_text, count(*)::bigint as reuse_count
-            from normalized_messages
-            where normalized_text is not null
-            group by normalized_text
         ), msg_stats as (
             select
                 count(*)::bigint as message_count,
@@ -75,16 +63,8 @@ impl SnapshotLoader {
                 )::bigint as reply_to_comment_count,
                 count(*) filter (where created_at >= now() - interval '24 hours')::bigint as message_count_24h,
                 count(*) filter (where has_links and created_at >= now() - interval '24 hours')::bigint as link_count_24h,
-                avg(char_length(coalesce(text, '')))::double precision as avg_message_len,
                 array_remove(array_agg(text order by created_at desc, message_id desc), null) as recent_message_texts
             from user_messages
-        ), texture_stats as (
-            select
-                coalesce(sum(reuse_count), 0)::bigint as normalized_message_count,
-                count(normalized_text)::bigint as distinct_normalized_message_count,
-                coalesce(sum(greatest(reuse_count - 1, 0)), 0)::bigint as duplicate_normalized_message_count,
-                coalesce(max(reuse_count), 0)::bigint as max_normalized_message_reuse_count
-            from normalized_counts
         ), id_rank as (
             select
                 case
@@ -128,22 +108,14 @@ impl SnapshotLoader {
             coalesce(ms.reply_to_comment_count, 0)::bigint as reply_to_comment_count,
             coalesce(ms.message_count_24h, 0)::bigint as message_count_24h,
             coalesce(ms.link_count_24h, 0)::bigint as link_count_24h,
-            case
-                when ms.first_content_at is null or ms.last_content_at is null then null
-                when extract(epoch from (ms.last_content_at - ms.first_content_at)) <= 0 then null
-                else (ms.message_count::double precision / greatest(extract(epoch from (ms.last_content_at - ms.first_content_at)) / 60.0, 1.0))
-            end as burst_messages_per_min,
+            ms.first_content_at,
+            ms.last_content_at,
             fm.message_id as first_message_id_from_messages,
             fm.text as first_message_text,
             reply_parent.text as first_message_reply_context,
             lm.message_id as last_message_id_from_messages,
             lm.text as last_message_text,
             coalesce(ms.recent_message_texts, array[]::text[]) as recent_message_texts,
-            coalesce(ts.normalized_message_count, 0)::bigint as normalized_message_count,
-            coalesce(ts.distinct_normalized_message_count, 0)::bigint as distinct_normalized_message_count,
-            coalesce(ts.duplicate_normalized_message_count, 0)::bigint as duplicate_normalized_message_count,
-            coalesce(ts.max_normalized_message_reuse_count, 0)::bigint as max_normalized_message_reuse_count,
-            ms.avg_message_len,
             ir.ratio as id_rank_ratio,
             p.username,
             coalesce(uns.reuse_count, 0)::bigint as username_reuse_count,
@@ -207,7 +179,6 @@ impl SnapshotLoader {
           on reply_parent.chat_id = cu.chat_id
          and reply_parent.message_id = fm.reply_to_message_id
         left join last_msg lm on true
-        left join texture_stats ts on true
         left join id_rank ir on true
         left join latest_join_event lje on true
         left join lateral (
@@ -290,7 +261,7 @@ impl SnapshotLoader {
             .fetch_optional(pool)
             .await?;
 
-        Ok(row.map(|row| {
+        row.map(|row| -> anyhow::Result<LoadedAnalysisSnapshot> {
             let status: Option<String> = row.get("member_status");
             let membership_context = MembershipContext::from_snapshot(
                 status.as_deref(),
@@ -298,13 +269,13 @@ impl SnapshotLoader {
                 row.get("membership_confirmed"),
             );
             let recent_message_texts = row.get::<Vec<String>, _>("recent_message_texts");
-            let message_style = message_style(&recent_message_texts);
-            let max_pairwise_similarity = max_pairwise_message_similarity(&recent_message_texts);
-            let max_reuse_count = row.get("max_normalized_message_reuse_count");
-            let duplicate_normalized_message_count = row.get("duplicate_normalized_message_count");
-            let repetitive_pattern = duplicate_normalized_message_count > 0
-                || max_reuse_count > 1
-                || max_pairwise_similarity.is_some_and(|similarity| similarity >= 0.86);
+            let message_count = row.get("message_count");
+            let metrics = super::audit_text_metrics::calculate(
+                message_count,
+                &recent_message_texts,
+                row.get("first_content_at"),
+                row.get("last_content_at"),
+            )?;
 
             // Personal-channel data refreshed long ago (or never) is not
             // evidence about the current channel: consumers do not gate
@@ -329,7 +300,7 @@ impl SnapshotLoader {
                     .try_get("last_message_id_from_messages")
                     .ok()
                     .or_else(|| row.try_get("last_message_id").ok()),
-                message_count: row.get("message_count"),
+                message_count,
                 reply_count: row.get("reply_count"),
                 link_count: row.get("link_count"),
                 media_count: row.get("media_count"),
@@ -340,21 +311,13 @@ impl SnapshotLoader {
                 reply_to_comment_count: row.get("reply_to_comment_count"),
                 message_count_24h: row.get("message_count_24h"),
                 link_count_24h: row.get("link_count_24h"),
-                burst_messages_per_min: row.get("burst_messages_per_min"),
+                burst_messages_per_min: metrics.burst_messages_per_min,
                 first_message_text: row.get("first_message_text"),
                 first_message_reply_context: row.get("first_message_reply_context"),
                 last_message_text: row.get("last_message_text"),
                 recent_message_texts,
-                text_texture: TextTexture {
-                    normalized_count: row.get("normalized_message_count"),
-                    distinct_normalized_count: row.get("distinct_normalized_message_count"),
-                    duplicate_normalized_count: duplicate_normalized_message_count,
-                    max_reuse_count,
-                    max_pairwise_similarity,
-                    avg_message_len: row.get("avg_message_len"),
-                    repetitive_pattern,
-                },
-                message_style,
+                text_texture: metrics.texture,
+                message_style: metrics.style,
                 id_rank_ratio: row.get("id_rank_ratio"),
                 username: row.get("username"),
                 username_reuse_count: row.get("username_reuse_count"),
@@ -435,13 +398,14 @@ impl SnapshotLoader {
                 invite_link: row.get("invite_link"),
                 via_chat_folder_invite_link: row.get("via_chat_folder_invite_link"),
             };
-            LoadedAnalysisSnapshot {
+            Ok(LoadedAnalysisSnapshot {
                 features,
                 membership_context,
                 #[cfg(all(test, feature = "turso-ops"))]
                 snapshot_now: row.get("snapshot_now"),
-            }
-        }))
+            })
+        })
+        .transpose()
     }
 }
 

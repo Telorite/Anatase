@@ -3132,6 +3132,68 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
         );
     }
 
+    // Actual loader query: whitespace normalization is independent of DB
+    // collation and SQL escaping. Literal backslash+s is not whitespace.
+    for (id, age, body) in [
+        (98, 600, "  Метрика   тест!"),
+        (99, 500, " Метрика\tтест!"),
+        (100, 400, " Метрика\u{a0}тест!"),
+        (101, 300, " Метрика\\sss тест!"),
+    ] {
+        let mut wire =
+            serde_json::to_value(photo(id, &format!("audit-text-{id}"), body, None)).unwrap();
+        wire.as_object_mut().unwrap().remove("photo");
+        wire.as_object_mut().unwrap().remove("caption");
+        wire["text"] = json!(body);
+        wire["date"] = json!(now.timestamp() - age);
+        let msg: Message = serde_json::from_value(wire).unwrap();
+        let at = now - chrono::Duration::seconds(age);
+        if let Some(pool) = pool {
+            save_both(pool, &repo, &msg, &cfg).await;
+            fixture_created_at(pool, &repo, id, at).await;
+        } else {
+            repo.persist_incoming(&msg, &cfg, None).await.unwrap();
+            repo.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE telegram_messages SET created_at=?1 WHERE chat_id=?2 AND message_id=?3",
+                    (time_text(at), CHAT, i64::from(id)),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let metric_observed = if let Some(pool) = pool {
+        let (snapshot_now, pg) = pg_authored_activity(pool, CHAT, user, &cfg.community.instance.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let native = repo
+            .ordinary_audit_source(&cfg, user, snapshot_now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(native.activity, pg);
+        native
+    } else {
+        repo.ordinary_audit_source(&cfg, user, now)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let m = &metric_observed.activity.metrics.texture;
+    assert_eq!(
+        (
+            m.normalized_count,
+            m.distinct_normalized_count,
+            m.duplicate_normalized_count,
+            m.max_reuse_count
+        ),
+        (11, 9, 2, 3)
+    );
+    assert!(m.repetitive_pattern);
+    assert_eq!(metric_observed.activity.message_count, 11);
+
     assert_eq!(
         tied.activity
             .recent_message_texts

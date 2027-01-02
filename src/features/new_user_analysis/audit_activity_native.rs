@@ -1,6 +1,7 @@
 //! Ordinary, read-only authored message activity for the audit snapshot.
 //! No scoring, action, provider, or runtime admission. The archive owns
 //! the checked scope and read transaction.
+use super::audit_text_metrics::{self, AuditTextMetrics};
 use super::*;
 use crate::db::turso_time::parse_canonical_timestamp;
 use crate::features::decision_audit::repo::embedded::{
@@ -12,7 +13,7 @@ use turso::Connection;
 
 /// The exact existing message-derived subset. Profile/identity/reputation,
 /// normalized texture and remaining fields still have separate contracts.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct AuthoredAuditActivity {
     pub message_count: i64,
     pub chat_age_sec: Option<i64>,
@@ -32,6 +33,7 @@ pub(crate) struct AuthoredAuditActivity {
     pub message_count_24h: i64,
     pub link_count_24h: i64,
     pub recent_message_texts: Vec<String>,
+    pub metrics: AuditTextMetrics,
 }
 
 fn timestamp(value: &str) -> anyhow::Result<DateTime<Utc>> {
@@ -228,12 +230,19 @@ pub(crate) async fn authored_activity_on(
             }
         }
     }
+    let last_content_at = last.as_ref().map(|message| message.time);
     if let Some(last) = last {
         result.last_message_id = Some(last.id);
         result.last_message_text = last.text;
     }
     recent.sort_by_key(|r| std::cmp::Reverse(r.0));
     result.recent_message_texts = recent.into_iter().map(|(_, text)| text).collect();
+    result.metrics = audit_text_metrics::calculate(
+        result.message_count,
+        &result.recent_message_texts,
+        first_content,
+        last_content_at,
+    )?;
     Ok(Some(result))
 }
 
@@ -271,6 +280,11 @@ pub(crate) async fn pg_authored_activity(
                     message_count_24h: f.message_count_24h,
                     link_count_24h: f.link_count_24h,
                     recent_message_texts: f.recent_message_texts,
+                    metrics: AuditTextMetrics {
+                        texture: f.text_texture,
+                        style: f.message_style,
+                        burst_messages_per_min: f.burst_messages_per_min,
+                    },
                 },
             )
         }))

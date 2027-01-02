@@ -19,6 +19,8 @@ All notable changes to NedoBot are documented here.
 
 ### Fixed
 
+- Audit text texture uses one deterministic Rust projection in PostgreSQL and Turso. Corrects the double-escaped SQL whitespace pattern that matched literal backslash+s; now collapses Unicode whitespace (including NBSP), lowercases Unicode scalar values, preserves literal backslashes and one leading/trailing whitespace run, and excludes only empty or absent normalized text. Duplicate counts can intentionally differ from the faulty legacy query; no scoring thresholds or delivery rules changed.
+
 - bounded URL-aware time scanning no longer treats ordinary dates, URI paths or code fragments as malformed markers;
 - final and segment delivery errors retain conservative certainty instead of triggering unsafe retries or duplicate fallback messages;
 - temporary progress previews are cleaned best-effort after confirmed final rejection;
