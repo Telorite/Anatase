@@ -11,7 +11,8 @@ pub(crate) struct AuditPriorFacts {
     pub previous_link_message_id: Option<i32>,
     pub first_message_materialized: bool,
 }
-pub(crate) struct PreparedProfileAudit {
+pub(crate) struct PreparedProfileAudit<'a> {
+    pub features: &'a NewUserFeatures,
     pub risk: RiskAnalysis,
     pub analysis_config: NewUserAnalysisConfig,
     pub avatar_changed: bool,
@@ -23,15 +24,15 @@ pub(crate) struct PreparedProfileAudit {
     pub campaign_present: bool,
 }
 
-pub(crate) fn prepare_profile_audit(
-    features: &NewUserFeatures,
+pub(crate) fn prepare_profile_audit<'a>(
+    features: &'a NewUserFeatures,
     membership_context: MembershipContext,
     config: &Config,
     snapshot_now: DateTime<Utc>,
     latest_link_evidence: Option<&(i32, Option<String>)>,
     latest_long_message_evidence: Option<&(i32, Option<String>)>,
     prior: &AuditPriorFacts,
-) -> anyhow::Result<PreparedProfileAudit> {
+) -> anyhow::Result<PreparedProfileAudit<'a>> {
     let analysis_config =
         audit_planner::analysis_config_from_runtime_at(config, snapshot_now.date_naive());
     let is_old_active_user = features.message_count >= analysis_config.old_user_message_threshold;
@@ -89,6 +90,7 @@ pub(crate) fn prepare_profile_audit(
     material_revision["membership"]["context"] = serde_json::to_value(membership_context)?;
     let snapshot_hash = FingerprintCalculator::digest(&serde_json::to_vec(&material_revision)?);
     Ok(PreparedProfileAudit {
+        features,
         risk,
         analysis_config,
         avatar_changed,
@@ -102,7 +104,7 @@ pub(crate) fn prepare_profile_audit(
 }
 
 #[cfg(all(test, feature = "turso-ops"))]
-impl PreparedProfileAudit {
+impl PreparedProfileAudit<'_> {
     pub(crate) fn test_projection(&self) -> Value {
         json!({
             "risk_score":self.risk.score,"risk_level":self.risk.level,

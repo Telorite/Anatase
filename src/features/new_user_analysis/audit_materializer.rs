@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn audit_insert_columns() -> &'static [&'static str] {
+pub(crate) fn audit_insert_columns() -> &'static [&'static str] {
     &[
         "chat_id",
         "telegram_user_id",
@@ -114,13 +114,125 @@ pub(super) fn audit_insert_columns() -> &'static [&'static str] {
     ]
 }
 
-pub(super) async fn save_audit_in_transaction(
-    tx: &mut Transaction<'_, Postgres>,
+/// Exact SQL bind types for the one common baseline projection. Nullable
+/// fields retain SQL NULL independently of actual JSON null.
+#[derive(Debug, Clone)]
+pub(crate) enum AuditBaselineValue {
+    I16(Option<i16>),
+    I32(Option<i32>),
+    I64(Option<i64>),
+    F64(Option<f64>),
+    Bool(Option<bool>),
+    Text(Option<String>),
+    Json(Value),
+    Time(Option<chrono::DateTime<chrono::Utc>>),
+}
+macro_rules! bind_scalar {
+    ($variant:ident,$ty:ty) => {
+        impl From<$ty> for AuditBaselineValue {
+            fn from(value: $ty) -> Self {
+                Self::$variant(Some(value))
+            }
+        }
+        impl From<Option<$ty>> for AuditBaselineValue {
+            fn from(value: Option<$ty>) -> Self {
+                Self::$variant(value)
+            }
+        }
+    };
+}
+bind_scalar!(I16, i16);
+bind_scalar!(I32, i32);
+bind_scalar!(I64, i64);
+bind_scalar!(F64, f64);
+bind_scalar!(Bool, bool);
+bind_scalar!(Time, chrono::DateTime<chrono::Utc>);
+impl From<String> for AuditBaselineValue {
+    fn from(value: String) -> Self {
+        Self::Text(Some(value))
+    }
+}
+impl From<&String> for AuditBaselineValue {
+    fn from(value: &String) -> Self {
+        Self::Text(Some(value.clone()))
+    }
+}
+impl From<&Option<String>> for AuditBaselineValue {
+    fn from(value: &Option<String>) -> Self {
+        Self::Text(value.clone())
+    }
+}
+impl From<Value> for AuditBaselineValue {
+    fn from(value: Value) -> Self {
+        Self::Json(value)
+    }
+}
+impl From<&Value> for AuditBaselineValue {
+    fn from(value: &Value) -> Self {
+        Self::Json(value.clone())
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+impl AuditBaselineValue {
+    pub(crate) fn native(&self) -> anyhow::Result<turso::Value> {
+        use turso::Value as T;
+        Ok(match self {
+            Self::I16(v) => v.map_or(T::Null, |x| T::Integer(i64::from(x))),
+            Self::I32(v) => v.map_or(T::Null, |x| T::Integer(i64::from(x))),
+            Self::I64(v) => v.map_or(T::Null, T::Integer),
+            Self::Bool(v) => v.map_or(T::Null, |x| T::Integer(i64::from(x))),
+            Self::F64(v) => match v {
+                Some(x) => {
+                    anyhow::ensure!(x.is_finite(), "non-finite audit baseline number");
+                    T::Text(format!("{x}"))
+                }
+                None => T::Null,
+            },
+            Self::Text(v) => match v {
+                Some(x) => {
+                    anyhow::ensure!(!x.contains('\0'), "invalid native audit baseline text");
+                    T::Text(x.clone())
+                }
+                None => T::Null,
+            },
+            Self::Json(v) => {
+                validate_pg_text_json(v)?;
+                T::Text(serde_json::to_string(v)?)
+            }
+            Self::Time(v) => match v {
+                Some(at) => T::Text(crate::db::turso_time::canonical_pg_timestamp(*at)?),
+                None => T::Null,
+            },
+        })
+    }
+}
+
+#[cfg(feature = "turso-ops")]
+fn validate_pg_text_json(value: &Value) -> anyhow::Result<()> {
+    match value {
+        Value::String(s) => anyhow::ensure!(!s.contains('\0'), "invalid native audit JSON string"),
+        Value::Object(map) => {
+            for (key, value) in map {
+                anyhow::ensure!(!key.contains('\0'), "invalid native audit JSON key");
+                validate_pg_text_json(value)?;
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                validate_pg_text_json(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn project_audit_baseline_values(
     features: &NewUserFeatures,
     risk: &RiskAnalysis,
     config: &NewUserAnalysisConfig,
-    reset_avatar_risk: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<AuditBaselineValue>> {
     let username_stats = username_stats(features.username.as_deref());
     let profile_photo_dc = best_effort_profile_photo_dc(features.profile_photo_file_id.as_deref());
     let first_message_len = features.first_message_text.as_deref().map(char_count_i32);
@@ -208,6 +320,134 @@ pub(super) async fn save_audit_in_transaction(
         },
     });
 
+    let values = vec![
+        AuditBaselineValue::from(features.chat_id),
+        AuditBaselineValue::from(features.telegram_user_id),
+        AuditBaselineValue::from(features.first_seen_at),
+        AuditBaselineValue::from(features.last_seen_at),
+        AuditBaselineValue::from(features.account_seen_age_sec),
+        AuditBaselineValue::from(features.chat_age_sec),
+        AuditBaselineValue::from(features.first_message_id),
+        AuditBaselineValue::from(features.last_message_id),
+        AuditBaselineValue::from(features.message_count),
+        AuditBaselineValue::from(features.reply_count),
+        AuditBaselineValue::from(features.link_count),
+        AuditBaselineValue::from(features.media_count),
+        AuditBaselineValue::from(features.voice_count),
+        AuditBaselineValue::from(features.reply_to_channel_post_count),
+        AuditBaselineValue::from(features.reply_to_bot_count),
+        AuditBaselineValue::from(features.top_level_message_count),
+        AuditBaselineValue::from(features.reply_to_comment_count),
+        AuditBaselineValue::from(only_replies_or_comments(features)),
+        AuditBaselineValue::from(only_channel_post_comments(features)),
+        AuditBaselineValue::from(features.message_count_24h),
+        AuditBaselineValue::from(features.link_count_24h),
+        AuditBaselineValue::from(features.burst_messages_per_min),
+        AuditBaselineValue::from(&features.first_message_text),
+        AuditBaselineValue::from(first_message_len),
+        AuditBaselineValue::from(&features.last_message_text),
+        AuditBaselineValue::from(last_message_len),
+        AuditBaselineValue::from(features.text_texture.normalized_count),
+        AuditBaselineValue::from(features.text_texture.distinct_normalized_count),
+        AuditBaselineValue::from(features.text_texture.duplicate_normalized_count),
+        AuditBaselineValue::from(features.text_texture.max_reuse_count),
+        AuditBaselineValue::from(features.text_texture.max_pairwise_similarity),
+        AuditBaselineValue::from(features.text_texture.avg_message_len),
+        AuditBaselineValue::from(features.text_texture.repetitive_pattern),
+        AuditBaselineValue::from(id_bucket(features.telegram_user_id)),
+        AuditBaselineValue::from(features.id_rank_ratio),
+        AuditBaselineValue::from(telegram_user_id_is_recent),
+        AuditBaselineValue::from(&features.username),
+        AuditBaselineValue::from(features.username.as_deref().map(char_count_i32)),
+        AuditBaselineValue::from(username_stats.has_digits),
+        AuditBaselineValue::from(username_stats.digit_count),
+        AuditBaselineValue::from(username_stats.has_random_suffix),
+        AuditBaselineValue::from(&username_stats.pattern),
+        AuditBaselineValue::from(&features.first_name),
+        AuditBaselineValue::from(&features.last_name),
+        AuditBaselineValue::from(&features.display_name),
+        AuditBaselineValue::from(looks_like_feminine_first_name(
+            features.first_name.as_deref(),
+        )),
+        AuditBaselineValue::from(features.display_name_reuse_count),
+        AuditBaselineValue::from(features.display_name_reuse_spammer_count),
+        AuditBaselineValue::from(features.display_name_reuse_spammer_count > 0),
+        AuditBaselineValue::from(features.is_bot),
+        AuditBaselineValue::from(features.is_premium),
+        AuditBaselineValue::from(&features.language_code),
+        AuditBaselineValue::from(&features.bio),
+        AuditBaselineValue::from(bio_len),
+        AuditBaselineValue::from(has_profile_photo(features)),
+        AuditBaselineValue::from(features.profile_photo_count),
+        AuditBaselineValue::from(features.profile_photo_reuse_count),
+        AuditBaselineValue::from(&features.profile_photo_file_unique_id),
+        AuditBaselineValue::from(profile_photo_dc.dc_id),
+        AuditBaselineValue::from(&profile_photo_dc.source),
+        AuditBaselineValue::from(features.profile_photo_width),
+        AuditBaselineValue::from(features.profile_photo_height),
+        AuditBaselineValue::from(features.emoji_status_custom_emoji_id.is_some()),
+        AuditBaselineValue::from(features.profile_accent_color_id),
+        AuditBaselineValue::from(features.personal_channel_chat_id),
+        AuditBaselineValue::from(&features.personal_channel_title),
+        AuditBaselineValue::from(features.personal_channel_title_reuse_count),
+        AuditBaselineValue::from(features.personal_channel_title_reuse_spammer_count),
+        AuditBaselineValue::from(features.personal_channel_title_reuse_spammer_count > 0),
+        AuditBaselineValue::from(&features.personal_channel_username),
+        AuditBaselineValue::from(features.personal_channel_message_count),
+        AuditBaselineValue::from(features.personal_channel_last_message_id),
+        AuditBaselineValue::from(features.personal_channel_last_message_at),
+        AuditBaselineValue::from(&features.personal_channel_last_text),
+        AuditBaselineValue::from(features.personal_channel_has_adult_links),
+        AuditBaselineValue::from(personal_channel_has_invite_link(features)),
+        AuditBaselineValue::from(personal_channel_has_external_link(features)),
+        AuditBaselineValue::from(channel_title_len),
+        AuditBaselineValue::from(channel_last_text_len),
+        AuditBaselineValue::from(features.personal_channel_refreshed_at),
+        AuditBaselineValue::from(&features.personal_channel_fetch_error),
+        AuditBaselineValue::from(&features.member_status),
+        AuditBaselineValue::from(features.member_is_present),
+        AuditBaselineValue::from(features.member_is_admin),
+        AuditBaselineValue::from(features.join_event_seen),
+        AuditBaselineValue::from(&features.invite_link),
+        AuditBaselineValue::from(features.via_chat_folder_invite_link),
+        AuditBaselineValue::from(risk.score),
+        AuditBaselineValue::from(&risk.signals),
+        AuditBaselineValue::from(0_i32),
+        AuditBaselineValue::from(json!([])),
+        AuditBaselineValue::from(0_i32),
+        AuditBaselineValue::from(json!([])),
+        AuditBaselineValue::from(0_i32),
+        AuditBaselineValue::from(json!([])),
+        AuditBaselineValue::from(0_i32),
+        AuditBaselineValue::from(json!([])),
+        AuditBaselineValue::from(risk.score),
+        AuditBaselineValue::from(&risk.level),
+        AuditBaselineValue::from(&risk.primary_class),
+        AuditBaselineValue::from(&risk.class_scores),
+        AuditBaselineValue::from(json!(risk.labels)),
+        AuditBaselineValue::from(json!(risk.reasons)),
+        AuditBaselineValue::from(&risk.signals),
+        AuditBaselineValue::from(&config.risk_profile),
+        AuditBaselineValue::from(&config.risk_profile_version),
+        AuditBaselineValue::from(&config.telegram_id_model_version),
+        AuditBaselineValue::from(telegram_id_spam_probability),
+        AuditBaselineValue::from(raw_features),
+    ];
+    anyhow::ensure!(
+        values.len() == audit_insert_columns().len(),
+        "audit baseline column/value mismatch"
+    );
+    Ok(values)
+}
+
+pub(crate) async fn save_audit_in_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    features: &NewUserFeatures,
+    risk: &RiskAnalysis,
+    config: &NewUserAnalysisConfig,
+    reset_avatar_risk: bool,
+) -> anyhow::Result<()> {
+    let projected = project_audit_baseline_values(features, risk, config)?;
     let columns = audit_insert_columns();
     let mut query = QueryBuilder::<Postgres>::new("insert into telegram_new_user_profile_audits (");
 
@@ -221,117 +461,34 @@ pub(super) async fn save_audit_in_transaction(
     query.push(") values (");
     {
         let mut values = query.separated(", ");
-        values.push_bind(features.chat_id);
-        values.push_bind(features.telegram_user_id);
-        values.push_bind(features.first_seen_at);
-        values.push_bind(features.last_seen_at);
-        values.push_bind(features.account_seen_age_sec);
-        values.push_bind(features.chat_age_sec);
-        values.push_bind(features.first_message_id);
-        values.push_bind(features.last_message_id);
-        values.push_bind(features.message_count);
-        values.push_bind(features.reply_count);
-        values.push_bind(features.link_count);
-        values.push_bind(features.media_count);
-        values.push_bind(features.voice_count);
-        values.push_bind(features.reply_to_channel_post_count);
-        values.push_bind(features.reply_to_bot_count);
-        values.push_bind(features.top_level_message_count);
-        values.push_bind(features.reply_to_comment_count);
-        values.push_bind(only_replies_or_comments(features));
-        values.push_bind(only_channel_post_comments(features));
-        values.push_bind(features.message_count_24h);
-        values.push_bind(features.link_count_24h);
-        values.push_bind(features.burst_messages_per_min);
-        values.push_bind(&features.first_message_text);
-        values.push_bind(first_message_len);
-        values.push_bind(&features.last_message_text);
-        values.push_bind(last_message_len);
-        values.push_bind(features.text_texture.normalized_count);
-        values.push_bind(features.text_texture.distinct_normalized_count);
-        values.push_bind(features.text_texture.duplicate_normalized_count);
-        values.push_bind(features.text_texture.max_reuse_count);
-        values.push_bind(features.text_texture.max_pairwise_similarity);
-        values.push_bind(features.text_texture.avg_message_len);
-        values.push_bind(features.text_texture.repetitive_pattern);
-        values.push_bind(id_bucket(features.telegram_user_id));
-        values.push_bind(features.id_rank_ratio);
-        values.push_bind(telegram_user_id_is_recent);
-        values.push_bind(&features.username);
-        values.push_bind(features.username.as_deref().map(char_count_i32));
-        values.push_bind(username_stats.has_digits);
-        values.push_bind(username_stats.digit_count);
-        values.push_bind(username_stats.has_random_suffix);
-        values.push_bind(&username_stats.pattern);
-        values.push_bind(&features.first_name);
-        values.push_bind(&features.last_name);
-        values.push_bind(&features.display_name);
-        values.push_bind(looks_like_feminine_first_name(
-            features.first_name.as_deref(),
-        ));
-        values.push_bind(features.display_name_reuse_count);
-        values.push_bind(features.display_name_reuse_spammer_count);
-        values.push_bind(features.display_name_reuse_spammer_count > 0);
-        values.push_bind(features.is_bot);
-        values.push_bind(features.is_premium);
-        values.push_bind(&features.language_code);
-        values.push_bind(&features.bio);
-        values.push_bind(bio_len);
-        values.push_bind(has_profile_photo(features));
-        values.push_bind(features.profile_photo_count);
-        values.push_bind(features.profile_photo_reuse_count);
-        values.push_bind(&features.profile_photo_file_unique_id);
-        values.push_bind(profile_photo_dc.dc_id);
-        values.push_bind(&profile_photo_dc.source);
-        values.push_bind(features.profile_photo_width);
-        values.push_bind(features.profile_photo_height);
-        values.push_bind(features.emoji_status_custom_emoji_id.is_some());
-        values.push_bind(features.profile_accent_color_id);
-        values.push_bind(features.personal_channel_chat_id);
-        values.push_bind(&features.personal_channel_title);
-        values.push_bind(features.personal_channel_title_reuse_count);
-        values.push_bind(features.personal_channel_title_reuse_spammer_count);
-        values.push_bind(features.personal_channel_title_reuse_spammer_count > 0);
-        values.push_bind(&features.personal_channel_username);
-        values.push_bind(features.personal_channel_message_count);
-        values.push_bind(features.personal_channel_last_message_id);
-        values.push_bind(features.personal_channel_last_message_at);
-        values.push_bind(&features.personal_channel_last_text);
-        values.push_bind(features.personal_channel_has_adult_links);
-        values.push_bind(personal_channel_has_invite_link(features));
-        values.push_bind(personal_channel_has_external_link(features));
-        values.push_bind(channel_title_len);
-        values.push_bind(channel_last_text_len);
-        values.push_bind(features.personal_channel_refreshed_at);
-        values.push_bind(&features.personal_channel_fetch_error);
-        values.push_bind(&features.member_status);
-        values.push_bind(features.member_is_present);
-        values.push_bind(features.member_is_admin);
-        values.push_bind(features.join_event_seen);
-        values.push_bind(&features.invite_link);
-        values.push_bind(features.via_chat_folder_invite_link);
-        values.push_bind(risk.score);
-        values.push_bind(&risk.signals);
-        values.push_bind(0_i32);
-        values.push_bind(json!([]));
-        values.push_bind(0_i32);
-        values.push_bind(json!([]));
-        values.push_bind(0_i32);
-        values.push_bind(json!([]));
-        values.push_bind(0_i32);
-        values.push_bind(json!([]));
-        values.push_bind(risk.score);
-        values.push_bind(&risk.level);
-        values.push_bind(&risk.primary_class);
-        values.push_bind(&risk.class_scores);
-        values.push_bind(json!(risk.labels));
-        values.push_bind(json!(risk.reasons));
-        values.push_bind(&risk.signals);
-        values.push_bind(&config.risk_profile);
-        values.push_bind(&config.risk_profile_version);
-        values.push_bind(&config.telegram_id_model_version);
-        values.push_bind(telegram_id_spam_probability);
-        values.push_bind(raw_features);
+        for v in projected {
+            match v {
+                AuditBaselineValue::I16(v) => {
+                    values.push_bind(v);
+                }
+                AuditBaselineValue::I32(v) => {
+                    values.push_bind(v);
+                }
+                AuditBaselineValue::I64(v) => {
+                    values.push_bind(v);
+                }
+                AuditBaselineValue::F64(v) => {
+                    values.push_bind(v);
+                }
+                AuditBaselineValue::Bool(v) => {
+                    values.push_bind(v);
+                }
+                AuditBaselineValue::Text(v) => {
+                    values.push_bind(v);
+                }
+                AuditBaselineValue::Json(v) => {
+                    values.push_bind(v);
+                }
+                AuditBaselineValue::Time(v) => {
+                    values.push_bind(v);
+                }
+            }
+        }
     }
 
     query.push(") on conflict (chat_id, telegram_user_id) do update set analyzed_at = now(), ");

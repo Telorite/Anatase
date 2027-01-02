@@ -34,7 +34,7 @@ use teloxide_antispam::signals::{
 #[cfg(feature = "turso-ops")]
 pub(crate) mod audit_activity_native;
 mod audit_fingerprint;
-mod audit_materializer;
+pub(crate) mod audit_materializer;
 mod audit_planner;
 pub(crate) mod audit_preparation;
 #[cfg(feature = "turso-ops")]
@@ -181,6 +181,7 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
         first_message_materialized: has_completed_first_message_audit,
     };
     let audit_preparation::PreparedProfileAudit {
+        features,
         risk,
         analysis_config,
         avatar_changed,
@@ -267,7 +268,7 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
             false
         }
     };
-    save_audit_in_transaction(&mut tx, &features, &risk, &analysis_config, avatar_changed).await?;
+    save_audit_in_transaction(&mut tx, features, &risk, &analysis_config, avatar_changed).await?;
     if !run_audit_job || avatar_changed {
         sync_spam_review_from_audit_in_transaction(
             &mut tx,

@@ -7,11 +7,11 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 const BASELINE: &str = "telegram_new_user_profile_audits";
-const BASELINE_SCHEMA: &str = include_str!(
+pub(super) const BASELINE_SCHEMA: &str = include_str!(
     "../../../../../tools/turso-migration/real-schema/unified_ordered_rules_avatar_claim_v2_native.sql"
 );
 
-fn baseline_ddl() -> Result<&'static str> {
+pub(super) fn baseline_ddl() -> Result<&'static str> {
     BASELINE_SCHEMA
         .split(';')
         .map(str::trim)

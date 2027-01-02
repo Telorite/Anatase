@@ -217,12 +217,13 @@ impl FullOrdinaryAuditSource {
     /// loaded prior observations. This grants no permission to persist or
     /// apply the plan, and is not a worker registration.
     #[allow(dead_code)]
-    pub(crate) fn prepare_audit(
-        &self,
+    pub(crate) fn prepare_audit<'a>(
+        &'a self,
         config: &Config,
         prior: &crate::features::new_user_analysis::audit_preparation::AuditPriorFacts,
-    ) -> anyhow::Result<crate::features::new_user_analysis::audit_preparation::PreparedProfileAudit>
-    {
+    ) -> anyhow::Result<
+        crate::features::new_user_analysis::audit_preparation::PreparedProfileAudit<'a>,
+    > {
         ensure!(
             self.instance_id == config.community.instance.id
                 && config

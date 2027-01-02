@@ -152,31 +152,46 @@ impl NativeAuditQueue {
         baseline: AuditBaselineWitness<'_>,
         plan: PreparedJobPlan,
     ) -> Result<PreparedJobReceipt> {
-        let generation = self.checked_plan_generation(params, baseline)?;
         let mut conn = self.connect()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
-        self.require_plan_baseline(&tx, params, baseline).await?;
         let at = canonical_pg_timestamp((self.clock)())?;
+        let receipt = self
+            .apply_prepared_job_plan_on(&tx, params, baseline, plan, &at)
+            .await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    pub(super) async fn apply_prepared_job_plan_on(
+        &self,
+        tx: &Transaction<'_>,
+        params: NewUserAuditJobParams<'_>,
+        baseline: AuditBaselineWitness<'_>,
+        plan: PreparedJobPlan,
+        at: &str,
+    ) -> Result<PreparedJobReceipt> {
+        let generation = self.checked_plan_generation(params, baseline)?;
+        self.require_plan_baseline(tx, params, baseline).await?;
         let disposition = match plan {
             PreparedJobPlan::Generate | PreparedJobPlan::ReuseOnly => {
-                if let Some(id) = reuse_in_flight(&tx, params, baseline.generation, &at).await? {
+                if let Some(id) = reuse_in_flight(tx, params, baseline.generation, at).await? {
                     PreparedJobDisposition::Reused(id)
                 } else if plan == PreparedJobPlan::Generate {
                     let receipt = self
-                        .enqueue_job_on(&tx, params, baseline, generation, &at)
+                        .enqueue_job_on(tx, params, baseline, generation, at)
                         .await?;
                     PreparedJobDisposition::Enqueued(receipt.job_id)
                 } else {
                     PreparedJobDisposition::NoCompatibleGeneration
                 }
             }
-            PreparedJobPlan::LocalOnly => local_only(&tx, params, &at).await?,
+            PreparedJobPlan::LocalOnly => local_only(tx, params, at).await?,
         };
         // All branches, including a local-only snapshot that has no job,
         // advance the same baseline exactly like the existing source flow.
-        let target = target_job(&tx, params).await?;
+        let target = target_job(tx, params).await?;
         if let Some((_, previous)) = target {
             let valid = if matches!(disposition, PreparedJobDisposition::Enqueued(_)) {
                 previous == generation
@@ -185,12 +200,11 @@ impl NativeAuditQueue {
             };
             ensure!(valid, "prepared target audit generation inconsistent");
         }
-        self.advance_plan_baseline(&tx, params, baseline, generation)
+        self.advance_plan_baseline(tx, params, baseline, generation)
             .await?;
         if let Some((id, previous)) = target {
             ensure!(tx.execute("UPDATE new_user_audit_jobs SET audit_generation=?1 WHERE id=?2 AND chat_id=?3 AND telegram_user_id=?4 AND snapshot_hash=?5 AND prompt_version=?6 AND audit_generation=?7",turso::params![generation,id,params.chat_id,params.telegram_user_id,params.snapshot_hash,params.prompt_version,previous]).await?==1,"prepared target audit generation changed");
         }
-        tx.commit().await?;
         Ok(PreparedJobReceipt {
             generation,
             target_job_id: target.map(|(id, _)| id),

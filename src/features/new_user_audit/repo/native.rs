@@ -16,6 +16,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use std::{collections::BTreeSet, sync::Arc};
 use turso::{Connection, transaction::TransactionBehavior};
 
+pub(crate) mod baseline;
 pub(crate) mod enqueue;
 pub(crate) mod planned;
 
