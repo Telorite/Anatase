@@ -396,7 +396,9 @@ async fn dispatch_manual_moderation(
 mod tests {
     use teloxide::types::Message;
 
-    use super::{ActorIdentity, actor_identity, reply_target};
+    #[cfg(feature = "ask")]
+    use super::reply_target;
+    use super::{ActorIdentity, actor_identity};
 
     fn synthetic_message() -> Message {
         serde_json::from_value(serde_json::json!({
@@ -445,6 +447,7 @@ mod tests {
         assert_eq!(actor_identity(&missing), ActorIdentity::Missing);
     }
 
+    #[cfg(feature = "ask")]
     #[test]
     fn reply_projection_keeps_only_same_chat_positive_targets() {
         let same_chat = serde_json::from_value::<Message>(serde_json::json!({

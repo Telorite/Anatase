@@ -1080,6 +1080,10 @@ jobs:
         working-directory: .
         run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --features turso-ops,search-turso,rules-djs,rules-turso --lib features::jobs::observability::native::tests::report_preserves_queue_populations_and_microsecond_boundaries -- --exact
 
+      - name: Exercise native background without the Ask feature
+        working-directory: .
+        run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,moderation,search-turso --lib db::telegram::archive_row::embedded::tests::ordinary_profile::ordinary_native_background_workers_bind_current_schema_and_drain -- --exact
+
       - name: Exercise auto-comment on embedded Turso
         working-directory: .
         run: python3 scripts/run_cargo_test_checked.py cargo test --offline --locked --no-default-features --features turso-ops,auto-comment --test turso_comment_queue

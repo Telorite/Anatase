@@ -6,5 +6,5 @@ pub mod observability;
 pub mod policy;
 pub mod worker;
 
-#[cfg(all(feature = "turso-ops", feature = "ask"))]
+#[cfg(feature = "turso-ops")]
 pub(crate) mod native_background;

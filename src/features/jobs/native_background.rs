@@ -2,6 +2,10 @@
 //! This deliberately does not choose an app backend or confer serving authority.
 //! All data components must bind before any worker is started.
 use super::worker::{WorkerId, WorkerSupervisor};
+#[cfg(feature = "ask")]
+use crate::features::ask::conversation_memory::embedded::{
+    NativeMemoryRetention, spawn_native_memory_expiry_worker,
+};
 #[cfg(feature = "voice")]
 use crate::features::voice::{
     repo::embedded::TursoVoiceRepository, staging::prepare_voice_repository,
@@ -14,9 +18,6 @@ use crate::{
         telegram::{OrdinaryGemma2QueueData, profile_refresh_native::OrdinaryProfileWorkerStore},
     },
     features::{
-        ask::conversation_memory::embedded::{
-            NativeMemoryRetention, spawn_native_memory_expiry_worker,
-        },
         chat_retrieval::{native_stage::NativeEmbeddingProfile, spawn_native_document_data_worker},
         health::HealthRegistry,
         memory::service::{native_history::TursoHistoryRepository, spawn_native_history_worker},
@@ -57,6 +58,7 @@ pub(crate) struct PreparedNativeBackground {
     profile: Arc<OrdinaryProfileWorkerStore>,
     document: Option<Arc<OrdinaryGemma2QueueData>>,
     history: Option<Arc<TursoHistoryRepository>>,
+    #[cfg(feature = "ask")]
     expiry: Arc<NativeMemoryRetention>,
     polls: Arc<OrdinaryPollMaintenance>,
     #[cfg(feature = "moderation")]
@@ -154,6 +156,7 @@ impl PreparedNativeBackground {
             (None, None) => None,
             _ => anyhow::bail!("native background history floor/config mismatch"),
         };
+        #[cfg(feature = "ask")]
         let expiry =
             Arc::new(NativeMemoryRetention::from_database(db.clone(), chrono::Utc::now).await?);
         let polls =
@@ -176,6 +179,7 @@ impl PreparedNativeBackground {
             profile,
             document,
             history,
+            #[cfg(feature = "ask")]
             expiry,
             polls,
             #[cfg(feature = "moderation")]
@@ -221,15 +225,14 @@ impl PreparedNativeBackground {
         // archive are separate requirements; even an empty list is not GO.
         let unbound_lanes = plan
             .into_iter()
-            .filter(|lane| {
-                !matches!(
-                    lane,
-                    OrdinaryLane::PollMaintenance
-                        | OrdinaryLane::ProfileRefresh
-                        | OrdinaryLane::AskMemoryExpiry
-                        | OrdinaryLane::ChatRetrievalEmbedding
-                        | OrdinaryLane::PostHistory
-                )
+            .filter(|lane| match lane {
+                OrdinaryLane::PollMaintenance
+                | OrdinaryLane::ProfileRefresh
+                | OrdinaryLane::ChatRetrievalEmbedding
+                | OrdinaryLane::PostHistory => false,
+                #[cfg(feature = "ask")]
+                OrdinaryLane::AskMemoryExpiry => false,
+                _ => true,
             })
             .collect();
         // Collect the ordinary diagnostic snapshot on the same bound handle.
@@ -276,6 +279,7 @@ impl PreparedNativeBackground {
             if let Some(history) = self.history {
                 spawn_native_history_worker(&mut supervisor, history, self.config.clone())?;
             }
+            #[cfg(feature = "ask")]
             spawn_native_memory_expiry_worker(&mut supervisor, self.expiry);
             for (id, count) in [
                 (
@@ -285,7 +289,10 @@ impl PreparedNativeBackground {
                 (WorkerId::ProfileRefreshReconciler, 1),
                 (WorkerId::ChatRetrievalEmbedding, document_count),
                 (WorkerId::PostHistory, history_count),
-                (WorkerId::AskMemoryExpiry, 1),
+                (
+                    WorkerId::AskMemoryExpiry,
+                    usize::from(cfg!(feature = "ask")),
+                ),
                 (WorkerId::PollInbox, poll_count),
             ] {
                 ensure!(

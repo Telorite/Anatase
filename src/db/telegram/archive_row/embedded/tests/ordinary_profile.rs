@@ -1023,7 +1023,6 @@ async fn ordinary_native_profile_worker_recovery_and_drain() {
     server.abort();
 }
 
-#[cfg(feature = "ask")]
 #[tokio::test]
 async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
     use crate::features::jobs::{
@@ -1221,7 +1220,10 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
         (WorkerId::ProfileRefreshReconciler, 1),
         (WorkerId::ChatRetrievalEmbedding, 1),
         (WorkerId::PostHistory, 1),
-        (WorkerId::AskMemoryExpiry, 1),
+        (
+            WorkerId::AskMemoryExpiry,
+            usize::from(cfg!(feature = "ask")),
+        ),
         (WorkerId::PollInbox, 1),
     ] {
         assert_eq!(workers.registered_count(id), count);
@@ -1290,7 +1292,7 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
         );
         assert_eq!(
             started.workers.registered_count(WorkerId::AskMemoryExpiry),
-            1
+            usize::from(cfg!(feature = "ask"))
         );
         assert_eq!(started.workers.registered_count(WorkerId::PollInbox), 1);
         assert_eq!(

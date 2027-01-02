@@ -234,7 +234,6 @@ impl HealthRegistry {
 
     /// Await the bounded read-only check as part of the composed background
     /// startup, rather than leaving a detached probe outside its lifetime.
-    #[cfg(feature = "ask")]
     pub(crate) async fn refresh_native_once(
         self: &Arc<Self>,
         db: turso::Database,
