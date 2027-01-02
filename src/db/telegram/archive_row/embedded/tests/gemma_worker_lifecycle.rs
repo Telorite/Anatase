@@ -142,9 +142,11 @@ async fn compare_in_chat(
     (native_clock, native)
 }
 
-async fn exercise_common_document_workers(pool: Option<&PgPool>) {
+async fn exercise_common_document_workers(pool: Option<&PgPool>, ordinary_data: bool) {
     use crate::features::{
-        chat_retrieval::{spawn_embedding_worker, spawn_native_document_worker},
+        chat_retrieval::{
+            spawn_embedding_worker, spawn_native_document_data_worker, spawn_native_document_worker,
+        },
         jobs::worker::{WorkerId, WorkerSupervisor},
         memory::embedding::{EMBEDDINGGEMMA2_MODEL_ID, EMBEDDINGGEMMA2_RAG_DOCUMENT_PREFIX},
     };
@@ -218,7 +220,31 @@ async fn exercise_common_document_workers(pool: Option<&PgPool>) {
         repo.persist_incoming(&msg, &cfg, None).await.unwrap();
     }
     let cfg = Arc::new(cfg);
-    spawn_native_document_worker(&mut native_workers, repo.clone(), cfg.clone()).unwrap();
+    if ordinary_data {
+        let conn = repo.connect().unwrap();
+        conn.execute("CREATE INDEX telegram_message_embeddings_gemma2_claim_idx ON telegram_message_embeddings_gemma2(next_attempt_at,created_at) WHERE status IN ('pending','retry_wait')",()).await.unwrap();
+        conn.execute(
+            "CREATE TABLE additional_native_worker_data (id INTEGER PRIMARY KEY)",
+            (),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        assert!(
+            OrdinaryGemma2QueueData::bind(repo.db.clone(), &cfg, MSG_FLOOR, FLOOR + 1)
+                .await
+                .is_err()
+        );
+        let data = Arc::new(
+            OrdinaryGemma2QueueData::bind(repo.db.clone(), &cfg, MSG_FLOOR, FLOOR)
+                .await
+                .unwrap(),
+        );
+        spawn_native_document_data_worker(&mut native_workers, data.clone(), cfg.clone()).unwrap();
+        assert!(spawn_native_document_data_worker(&mut native_workers, data, cfg.clone()).is_err());
+    } else {
+        spawn_native_document_worker(&mut native_workers, repo.clone(), cfg.clone()).unwrap();
+    }
     assert_eq!(
         native_workers.registered_count(WorkerId::ChatRetrievalEmbedding),
         1
@@ -274,7 +300,12 @@ async fn exercise_common_document_workers(pool: Option<&PgPool>) {
 
 #[tokio::test]
 async fn ordinary_native_document_worker_uses_common_loop() {
-    exercise_common_document_workers(None).await;
+    exercise_common_document_workers(None, false).await;
+}
+
+#[tokio::test]
+async fn ordinary_native_document_data_worker_uses_common_loop() {
+    exercise_common_document_workers(None, true).await;
 }
 
 #[tokio::test]
@@ -299,7 +330,7 @@ async fn ordinary_document_worker_actual_pg_native_differential() {
             .unwrap();
     assert!(empty, "fixture must be empty");
     crate::db::migrate(&pool).await.unwrap();
-    exercise_common_document_workers(Some(&pool)).await;
+    exercise_common_document_workers(Some(&pool), true).await;
     pool.close().await;
 }
 

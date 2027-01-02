@@ -46,6 +46,7 @@ mod derived;
 pub(crate) const NATIVE_FIRST_COMMENT_DERIVED_FIXTURE_DDL: [&str; 2] =
     [derived::NATIVE_QR_JOBS_DDL, derived::NATIVE_GEMMA2_DDL];
 mod derived_workers;
+pub(crate) use derived_workers::OrdinaryGemma2QueueData;
 mod identity;
 mod membership;
 mod ordinary_profile;

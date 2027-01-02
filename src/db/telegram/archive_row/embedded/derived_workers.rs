@@ -882,9 +882,8 @@ impl TursoArchiveRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         self.require_layout(&tx).await?;
-        let (jobs, _) = self
-            .claim_gemma2_matching_on(&tx, batch_size, expired)
-            .await?;
+        let (jobs, _) =
+            Self::claim_gemma2_matching_on(self.chat_id, &tx, batch_size, expired).await?;
         tx.commit().await?;
         Ok(jobs)
     }
@@ -894,7 +893,7 @@ impl TursoArchiveRepository {
     /// commit (including ignored rows) and separate expired fallback.
     /// Count all changed candidates, not only returned eligible jobs.
     async fn claim_gemma2_matching_on(
-        &self,
+        chat_id: i64,
         tx: &turso::transaction::Transaction<'_>,
         batch_size: usize,
         expired: bool,
@@ -911,11 +910,7 @@ impl TursoArchiveRepository {
         let mut rows = tx
             .query(
                 sql,
-                (
-                    self.chat_id,
-                    timestamp.as_str(),
-                    batch_size.clamp(1, 64) as i64,
-                ),
+                (chat_id, timestamp.as_str(), batch_size.clamp(1, 64) as i64),
             )
             .await?;
         let mut candidates = Vec::new();
@@ -989,11 +984,11 @@ impl TursoArchiveRepository {
                 generation > 0 && candidate.message_id > 0 && reclaims >= 0,
                 "invalid native Gemma2 claim identity"
             );
-            let changed=tx.execute("UPDATE telegram_message_embeddings_gemma2 SET claim_generation=?,status=?,attempts=?,lease_reclaim_count=?,processing_started_at=?,lease_expires_at=?,updated_at=? WHERE chat_id=? AND message_id=?",params_from_iter(vec![Value::Integer(generation),text_value(if candidate.eligible{"processing"}else{"ignored"}),Value::Integer(i64::from(attempts)),Value::Integer(i64::from(reclaims)),nullable_text(candidate.eligible.then_some(timestamp.as_str())),nullable_text(candidate.eligible.then_some(lease.as_str())),text_value(&timestamp),Value::Integer(self.chat_id),Value::Integer(i64::from(candidate.message_id))])).await?;
+            let changed=tx.execute("UPDATE telegram_message_embeddings_gemma2 SET claim_generation=?,status=?,attempts=?,lease_reclaim_count=?,processing_started_at=?,lease_expires_at=?,updated_at=? WHERE chat_id=? AND message_id=?",params_from_iter(vec![Value::Integer(generation),text_value(if candidate.eligible{"processing"}else{"ignored"}),Value::Integer(i64::from(attempts)),Value::Integer(i64::from(reclaims)),nullable_text(candidate.eligible.then_some(timestamp.as_str())),nullable_text(candidate.eligible.then_some(lease.as_str())),text_value(&timestamp),Value::Integer(chat_id),Value::Integer(i64::from(candidate.message_id))])).await?;
             ensure!(changed == 1, "native Gemma2 claim lost candidate");
             if candidate.eligible {
                 jobs.push(EmbeddingJob {
-                    chat_id: self.chat_id,
+                    chat_id,
                     message_id: candidate.message_id,
                     text: candidate
                         .text
@@ -1048,9 +1043,7 @@ impl TursoArchiveRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         self.require_layout(&tx).await?;
-        let result = self
-            .finalize_gemma2_on(&tx, job, embedding, model, failure)
-            .await?;
+        let result = Self::finalize_gemma2_on(&tx, job, embedding, model, failure).await?;
         if result == CasResult::LeaseLost {
             tx.rollback().await?;
         } else {
@@ -1062,7 +1055,6 @@ impl TursoArchiveRepository {
     /// The same claim-generation/attempt/parent revision CAS, with the
     /// surrounding immediate transaction and commit owned by the caller.
     async fn finalize_gemma2_on(
-        &self,
         tx: &turso::transaction::Transaction<'_>,
         job: &EmbeddingJob,
         embedding: Option<String>,
@@ -1167,9 +1159,10 @@ impl TursoArchiveRepository {
     ) -> anyhow::Result<Vec<EmbeddingJob>> {
         let repo =
             Self::actual_v4_gemma_repository_on(&owner, personal, revision, tx, config).await?;
-        let (mut jobs, mut selected) = repo.claim_gemma2_matching_on(tx, 1, false).await?;
+        let (mut jobs, mut selected) =
+            Self::claim_gemma2_matching_on(repo.chat_id, tx, 1, false).await?;
         if selected == 0 {
-            (jobs, selected) = repo.claim_gemma2_matching_on(tx, 1, true).await?;
+            (jobs, selected) = Self::claim_gemma2_matching_on(repo.chat_id, tx, 1, true).await?;
         }
         ensure!(
             selected == 1 && jobs.len() == 1,
@@ -1209,9 +1202,7 @@ impl TursoArchiveRepository {
         if job.claim_generation <= 0 {
             return Ok(CasResult::LeaseLost);
         }
-        let result = repo
-            .finalize_gemma2_on(tx, job, Some(embedding), Some(model), None)
-            .await?;
+        let result = Self::finalize_gemma2_on(tx, job, Some(embedding), Some(model), None).await?;
         owner.require_worker_transition()?;
         Ok(result)
     }
@@ -1304,5 +1295,200 @@ mod native79_source_fixture {
             );
         }
         Ok(())
+    }
+}
+
+/// Ordinary document queue component, bound to an existing native database.
+/// Neither opens another file nor provides archive ingress or serving authority.
+#[allow(dead_code)]
+pub(crate) struct OrdinaryGemma2QueueData {
+    db: turso::Database,
+    instance: String,
+    chat: i64,
+    message_floor: i64,
+    generation_floor: i64,
+    registered: std::sync::atomic::AtomicBool,
+}
+
+#[allow(dead_code)]
+impl OrdinaryGemma2QueueData {
+    pub(crate) async fn bind(
+        db: turso::Database,
+        config: &Config,
+        message_floor: i64,
+        generation_floor: i64,
+    ) -> anyhow::Result<Self> {
+        let store = Self {
+            db,
+            instance: config.community.instance.id.clone(),
+            chat: config.discussion_chat_id,
+            message_floor,
+            generation_floor,
+            registered: false.into(),
+        };
+        store.require_config(config)?;
+        let mut conn = store.connect().await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .await?;
+        store.guard(&tx).await?;
+        tx.commit().await?;
+        Ok(store)
+    }
+    pub(crate) fn require_config(&self, config: &Config) -> anyhow::Result<()> {
+        ensure!(
+            !self.instance.is_empty()
+                && self.instance == config.community.instance.id
+                && self.chat == config.discussion_chat_id
+                && config.managed_chat_ids().eq(std::iter::once(self.chat))
+                && config.chat_allows(self.chat, |c| c.ingest)
+                && config.chat_retrieval_embeddings_enabled
+                && self.message_floor >= 0
+                && self.generation_floor >= 0,
+            "native document queue scope mismatch"
+        );
+        Ok(())
+    }
+    pub(crate) fn claim_registration(&self, config: &Config) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        self.require_config(config)?;
+        ensure!(
+            self.registered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            "native document worker already registered"
+        );
+        Ok(())
+    }
+    async fn connect(&self) -> anyhow::Result<Connection> {
+        let conn = self.db.connect()?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        enable_archive_fk(&conn).await?;
+        Ok(conn)
+    }
+    async fn guard(&self, conn: &Connection) -> anyhow::Result<()> {
+        use crate::db::turso_native::{require_native_definition, require_native_identity};
+        require_native_identity(
+            conn,
+            "telegram_messages",
+            NATIVE_MESSAGES_DDL,
+            self.message_floor,
+        )
+        .await?;
+        for (kind, name, ddl) in [
+            ("table", "telegram_user_profiles", NATIVE_USER_PROFILES_DDL),
+            (
+                "table",
+                "telegram_message_embeddings_gemma2",
+                derived::NATIVE_GEMMA2_V2_DDL,
+            ),
+            (
+                "table",
+                "telegram_gemma2_claim_clock",
+                derived::NATIVE_GEMMA2_CLOCK_DDL,
+            ),
+            (
+                "index",
+                "telegram_message_embeddings_gemma2_claim_idx",
+                "CREATE INDEX telegram_message_embeddings_gemma2_claim_idx ON telegram_message_embeddings_gemma2(next_attempt_at,created_at) WHERE status IN ('pending','retry_wait')",
+            ),
+        ] {
+            require_native_definition(conn, kind, name, ddl).await?;
+        }
+        let mut triggers=conn.query("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('telegram_user_profiles','telegram_message_embeddings_gemma2','telegram_gemma2_claim_clock') LIMIT 1",()).await?;
+        ensure!(
+            triggers.next().await?.is_none(),
+            "unexpected native document queue trigger"
+        );
+        drop(triggers);
+        let mut fk = conn
+            .query(
+                "PRAGMA foreign_key_check(telegram_message_embeddings_gemma2)",
+                (),
+            )
+            .await?;
+        ensure!(
+            fk.next().await?.is_none(),
+            "orphaned native document queue row"
+        );
+        drop(fk);
+        let mut clock=conn.query("SELECT singleton,generation,(SELECT COALESCE(MAX(claim_generation),0) FROM telegram_message_embeddings_gemma2) FROM telegram_gemma2_claim_clock",()).await?;
+        let row = clock
+            .next()
+            .await?
+            .context("missing native document claim clock")?;
+        let generation = row.get::<i64>(1)?;
+        ensure!(
+            row.get::<i64>(0)? == 1
+                && generation >= self.generation_floor
+                && generation >= row.get::<i64>(2)?
+                && clock.next().await?.is_none(),
+            "invalid native document claim clock"
+        );
+        Ok(())
+    }
+    pub(crate) async fn claim_gemma2_jobs(
+        &self,
+        batch: usize,
+    ) -> anyhow::Result<Vec<EmbeddingJob>> {
+        for expired in [false, true] {
+            let mut conn = self.connect().await?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            self.guard(&tx).await?;
+            let (jobs, _) =
+                TursoArchiveRepository::claim_gemma2_matching_on(self.chat, &tx, batch, expired)
+                    .await?;
+            tx.commit().await?;
+            if !jobs.is_empty() || expired {
+                return Ok(jobs);
+            }
+        }
+        Ok(Vec::new())
+    }
+    async fn finalize(
+        &self,
+        job: &EmbeddingJob,
+        embedding: Option<String>,
+        model: Option<&str>,
+        failure: Option<&str>,
+    ) -> anyhow::Result<CasResult> {
+        ensure!(
+            job.chat_id == self.chat,
+            "foreign native document queue job"
+        );
+        if job.claim_generation <= 0 {
+            return Ok(CasResult::LeaseLost);
+        }
+        let mut conn = self.connect().await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        self.guard(&tx).await?;
+        let result =
+            TursoArchiveRepository::finalize_gemma2_on(&tx, job, embedding, model, failure).await?;
+        if result == CasResult::LeaseLost {
+            tx.rollback().await?;
+        } else {
+            tx.commit().await?;
+        }
+        Ok(result)
+    }
+    pub(crate) async fn mark_gemma2_ready(
+        &self,
+        job: &EmbeddingJob,
+        values: &[f32],
+        model: &str,
+    ) -> anyhow::Result<CasResult> {
+        let embedding = pgvector_literal_for_dimensions(values, CHAT_EMBEDDING_DIMENSIONS)?;
+        self.finalize(job, Some(embedding), Some(model), None).await
+    }
+    pub(crate) async fn mark_gemma2_failed(
+        &self,
+        job: &EmbeddingJob,
+        error_kind: &str,
+    ) -> anyhow::Result<CasResult> {
+        self.finalize(job, None, None, Some(error_kind)).await
     }
 }

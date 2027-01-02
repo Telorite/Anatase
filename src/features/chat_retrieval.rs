@@ -584,6 +584,9 @@ enum EmbeddingStore<'a> {
     Postgres(&'a PgPool),
     #[cfg(feature = "turso-ops")]
     Native(&'a crate::db::telegram::TursoArchiveRepository),
+    #[cfg(feature = "turso-ops")]
+    #[allow(dead_code)]
+    NativeData(&'a crate::db::telegram::OrdinaryGemma2QueueData),
 }
 impl EmbeddingStore<'_> {
     async fn claim(self, batch: usize) -> anyhow::Result<Vec<EmbeddingJob>> {
@@ -591,6 +594,8 @@ impl EmbeddingStore<'_> {
             Self::Postgres(pool) => claim_embedding_jobs(pool, batch).await,
             #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.claim_gemma2_jobs(batch).await,
+            #[cfg(feature = "turso-ops")]
+            Self::NativeData(repo) => repo.claim_gemma2_jobs(batch).await,
         }
     }
     async fn ready(
@@ -603,6 +608,8 @@ impl EmbeddingStore<'_> {
             Self::Postgres(pool) => mark_embedding_ready(pool, job, embedding, model).await,
             #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.mark_gemma2_ready(job, embedding, model).await,
+            #[cfg(feature = "turso-ops")]
+            Self::NativeData(repo) => repo.mark_gemma2_ready(job, embedding, model).await,
         }
     }
     async fn failed(self, job: &EmbeddingJob, error_kind: &str) -> anyhow::Result<CasResult> {
@@ -610,6 +617,8 @@ impl EmbeddingStore<'_> {
             Self::Postgres(pool) => mark_embedding_failed(pool, job, error_kind).await,
             #[cfg(feature = "turso-ops")]
             Self::Native(repo) => repo.mark_gemma2_failed(job, error_kind).await,
+            #[cfg(feature = "turso-ops")]
+            Self::NativeData(repo) => repo.mark_gemma2_failed(job, error_kind).await,
         }
     }
 }
@@ -1049,6 +1058,40 @@ pub(crate) fn spawn_native_document_worker(
             process_embedding_batch(EmbeddingStore::Native(&repo), &config, Some(client)).await
         }
     });
+    Ok(())
+}
+
+/// Register the common document worker on a scoped native queue component.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)]
+pub(crate) fn spawn_native_document_data_worker(
+    supervisor: &mut WorkerSupervisor,
+    repo: std::sync::Arc<crate::db::telegram::OrdinaryGemma2QueueData>,
+    config: std::sync::Arc<Config>,
+) -> anyhow::Result<()> {
+    repo.require_config(&config)?;
+    anyhow::ensure!(
+        supervisor.registered_count(WorkerId::ChatRetrievalEmbedding) == 0,
+        "duplicate document worker registration"
+    );
+    let chat_id = config.discussion_chat_id;
+    let profile = std::sync::Arc::new(native_stage::NativeEmbeddingProfile::new_ordinary(
+        &config, chat_id,
+    )?);
+    repo.claim_registration(&config)?;
+    spawn_document_poll(
+        supervisor,
+        config.chat_retrieval_embedding_poll_sec,
+        move || {
+            let (repo, profile, config) = (repo.clone(), profile.clone(), config.clone());
+            async move {
+                repo.require_config(&config)?;
+                let client = profile.client(&config, chat_id)?;
+                process_embedding_batch(EmbeddingStore::NativeData(&repo), &config, Some(client))
+                    .await
+            }
+        },
+    );
     Ok(())
 }
 
