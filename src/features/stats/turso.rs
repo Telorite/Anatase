@@ -448,6 +448,7 @@ const RANK_GROUPED_SQL: &str = r#"
     "#;
 const RAW_DISPLAY_NAME_SQL: &str =
     "SELECT created_at,raw_json FROM telegram_messages WHERE chat_id=?1 AND user_id=?2";
+const RAW_DISPLAY_NAME_BATCH: usize = 256;
 #[cfg(all(test, feature = "search-turso"))]
 const FORCE_ACTOR_NAME_SQL: &str = "SELECT created_at,raw_json FROM telegram_messages INDEXED BY native_offline_stats_actor_created WHERE chat_id=?1 AND user_id=?2";
 
@@ -561,9 +562,7 @@ async fn ranked_message_users_raw(
     }
     // PG's raw fallback is all-time and same-chat even for window rankings.
     // Read it only for selected authors lacking a profile first name.
-    for row in &mut best {
-        fill_display_name(conn, scope_chat_id, row.user_id, &mut row.first_name).await?;
-    }
+    fill_rank_display_names(conn, scope_chat_id, &mut best).await?;
     Ok(best)
 }
 
@@ -705,9 +704,7 @@ async fn ranked_alltime_projection_rows(
     else {
         return Ok(None);
     };
-    for row in &mut rows {
-        fill_display_name(conn, scope, row.user_id, &mut row.first_name).await?;
-    }
+    fill_rank_display_names(conn, scope, &mut rows).await?;
     Ok(Some(rows))
 }
 async fn ranked_alltime_projection_unfilled(
@@ -1006,9 +1003,7 @@ async fn ranked_alltime_grouped(
     else {
         return Ok(None);
     };
-    for row in &mut rows {
-        fill_display_name(conn, chat, row.user_id, &mut row.first_name).await?;
-    }
+    fill_rank_display_names(conn, chat, &mut rows).await?;
     Ok(Some(rows))
 }
 async fn ranked_alltime_grouped_unfilled(
@@ -2028,6 +2023,65 @@ fn retain_top<T>(best: &mut Vec<T>, row: T, limit: usize, order: impl Fn(&T, &T)
         }
     }
 }
+fn needs_raw_display_name(first_name: &Option<String>) -> bool {
+    first_name
+        .as_deref()
+        .is_none_or(|v| v.is_empty() || v == "пользователь")
+}
+
+/// The selected IDs and exact chat are already established by the ranking.
+/// No extra rows or changed name/UTC/tie rules. The query need not sort the
+/// whole matching population: a separate RawNameFold tracks each actor.
+async fn fill_rank_display_names(
+    conn: &Connection,
+    chat: i64,
+    rows: &mut [TopMessage],
+) -> anyhow::Result<()> {
+    let mut positions = BTreeMap::<i64, Vec<usize>>::new();
+    for (index, row) in rows.iter().enumerate() {
+        if needs_raw_display_name(&row.first_name) {
+            positions.entry(row.user_id).or_default().push(index);
+        }
+    }
+    let ids: Vec<_> = positions.keys().copied().collect();
+    for chunk in ids.chunks(RAW_DISPLAY_NAME_BATCH) {
+        let values = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT user_id,created_at,raw_json FROM telegram_messages WHERE chat_id=? AND user_id IN ({values})"
+        );
+        let args = std::iter::once(chat)
+            .chain(chunk.iter().copied())
+            .collect::<Vec<_>>();
+        let mut folds: BTreeMap<_, _> = chunk
+            .iter()
+            .map(|&id| (id, RawNameFold::default()))
+            .collect();
+        let mut source = conn.query(&sql, turso::params_from_iter(args)).await?;
+        while let Some(row) = source.next().await? {
+            let id = row.get::<i64>(0)?;
+            folds
+                .get_mut(&id)
+                .context("unexpected actor in batched raw-name fallback")?
+                .push(&row, 1, 2)?;
+        }
+        drop(source);
+        for (id, fold) in folds {
+            let name = fold
+                .finish()?
+                .unwrap_or_else(|| "скрытый пользователь".into());
+            for &index in positions
+                .get(&id)
+                .context("missing batched actor positions")?
+            {
+                rows[index].first_name = Some(name.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn fill_display_name(
     conn: &Connection,
     chat: i64,
@@ -2043,10 +2097,7 @@ async fn fill_display_name_using(
     first_name: &mut Option<String>,
     sql: &str,
 ) -> anyhow::Result<()> {
-    if first_name
-        .as_deref()
-        .is_none_or(|v| v.is_empty() || v == "пользователь")
-    {
+    if needs_raw_display_name(first_name) {
         *first_name = Some(
             raw_display_name_using(conn, chat, user, sql)
                 .await?
@@ -2148,6 +2199,151 @@ mod tests {
         render_html, render_rich, repo, service::ranked_message_report, strings::StatsStrings,
         types::RankingLookback,
     };
+
+    fn missing_rank_row(user_id: i64, name: Option<&str>) -> TopMessage {
+        TopMessage {
+            user_id,
+            username: None,
+            first_name: name.map(str::to_owned),
+            last_name: None,
+            is_bot: false,
+            status: "unknown".into(),
+            is_admin: false,
+            is_present: false,
+            messages: 0,
+            replies: 0,
+            media: 0,
+            voices: 0,
+            links: 0,
+            reactions_received: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_rank_raw_name_batch_matches_scalar_oracle() -> anyhow::Result<()> {
+        let db = Builder::new_local(":memory:").build().await?;
+        let c = db.connect()?;
+        // No actor index: all names are checked against the former scalar query.
+        c.execute_batch(r#"
+            CREATE TABLE telegram_messages(chat_id INTEGER,message_id INTEGER,user_id INTEGER,created_at TEXT,raw_json TEXT,PRIMARY KEY(chat_id,message_id));
+            WITH RECURSIVE seq(i) AS (VALUES(1000) UNION ALL SELECT i+1 FROM seq WHERE i<1256)
+            INSERT INTO telegram_messages SELECT -42,i,i,'2026-01-01T00:00:00Z',json_object('from','Batch'||i) FROM seq;
+            INSERT INTO telegram_messages VALUES
+              (-42,20001,2001,'2026-01-01T05:00:00+05:00','{"from":"OffsetOldUtc"}'),
+              (-42,20002,2001,'2026-01-01T01:00:00+00:00','{"from":"OffsetLatest"}'),
+              (-42,20003,2001,'2026-01-01T04:30:00+05:00','{"from":"OffsetEarlier"}'),
+              (-43,20004,2001,'2026-01-02T00:00:00Z','{malformed-cross-chat'),
+              (-42,20005,2002,'2026-01-02T03:00:00+03:00','{"from":"Same"}'),
+              (-42,20006,2002,'2026-01-02T00:00:00Z','{"from":"Same"}'),
+              (-42,20007,2003,'2026-01-01T00:00:00Z','{"from":{"nested":1}}'),
+              (-42,20008,2003,'2026-01-02T00:00:00Z','{"from":"SafeLatest"}'),
+              (-42,20009,2004,'2026-01-01T00:00:00Z',NULL),
+              (-42,20010,2004,'2026-01-02T00:00:00Z','{}'),
+              (-42,20011,2004,'2026-01-03T00:00:00Z','{"from":null}'),
+              (-42,20012,2004,'2026-01-04T00:00:00Z','{"from":""}'),
+              (-42,20015,2006,'2026-01-09T00:00:00Z','{malformed-usable-profile'),
+              (-42,20016,2007,'2026-01-01T00:00:00Z','{"from":"SentinelFallback"}'),
+              (-42,20017,2008,'2026-01-01T00:00:00Z','{"from":{"first_name":"EmptyFallback"}}'),
+              (-42,20018,2999,'2026-01-10T00:00:00Z','{malformed-unselected'),
+              (-42,20019,3001,'2026-01-03T00:00:00Z','{"from":"TieA"}'),
+              (-42,20020,3001,'2026-01-03T02:00:00+02:00','{"from":"TieB"}'),
+              (-42,20021,3002,'2026-01-01T00:00:00Z','{not-json'),
+              (-42,20022,3003,'2026-01-01T00:00:00Z','{"from":"OldSafe"}'),
+              (-42,20023,3003,'2026-01-02T00:00:00Z','{"from":{"nested":1}}'),
+              (-42,20024,3004,'not-a-timestamp','{"from":"Named"}'),
+              (-42,20025,3005,'2026-01-01T00:00:00Z','{broken'),
+              (-42,20026,3005,'2026-01-02T00:00:00Z','{"from":"SafeLatest"}');
+        "#).await?;
+        let mut selected: Vec<_> = (1000..=1256)
+            .rev()
+            .map(|id| missing_rank_row(id, None))
+            .collect();
+        selected.extend([
+            missing_rank_row(2001, None),
+            missing_rank_row(2002, None),
+            missing_rank_row(2003, None),
+            missing_rank_row(2004, None),
+            missing_rank_row(2005, None),
+            missing_rank_row(2006, Some("ProfileName")),
+            missing_rank_row(2007, Some("пользователь")),
+            missing_rank_row(2008, Some("")),
+            missing_rank_row(2001, Some("ProfileOverride")),
+            missing_rank_row(2001, None),
+        ]);
+        let mut scalar = selected.clone();
+        for row in &mut scalar {
+            fill_display_name(&c, -42, row.user_id, &mut row.first_name).await?;
+        }
+        for limit in [0, 1, 255, 256, 257, selected.len()] {
+            let mut batched = selected[..limit].to_vec();
+            fill_rank_display_names(&c, -42, &mut batched).await?;
+            assert_eq!(batched, scalar[..limit], "limit={limit}");
+        }
+        let name = |id| {
+            scalar
+                .iter()
+                .find(|r| r.user_id == id)
+                .unwrap()
+                .first_name
+                .as_deref()
+        };
+        assert_eq!(name(2001), Some("OffsetLatest"));
+        assert_eq!(name(2002), Some("Same"));
+        assert_eq!(name(2003), Some("SafeLatest"));
+        assert_eq!(name(2004), Some("скрытый пользователь"));
+        assert_eq!(name(2005), Some("скрытый пользователь"));
+        assert_eq!(name(2006), Some("ProfileName"));
+        assert_eq!(name(2007), Some("SentinelFallback"));
+        assert_eq!(name(2008), Some("EmptyFallback"));
+        for id in 3001..=3005 {
+            assert!(raw_display_name(&c, -42, id).await.is_err());
+            let mut batch = vec![missing_rank_row(1000, None), missing_rank_row(id, None)];
+            assert!(
+                fill_rank_display_names(&c, -42, &mut batch).await.is_err(),
+                "actor {id}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "synthetic no-index benchmark; no speed assertion"]
+    async fn native_rank_raw_name_batch_benchmark_no_index() -> anyhow::Result<()> {
+        let db = Builder::new_local(":memory:").build().await?;
+        let c = db.connect()?;
+        c.execute_batch(r#"
+            CREATE TABLE telegram_messages(chat_id INTEGER,message_id INTEGER,user_id INTEGER,created_at TEXT,raw_json TEXT,PRIMARY KEY(chat_id,message_id));
+            WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<200000)
+            INSERT INTO telegram_messages SELECT -42,i,1+(i%512),'2026-01-01T00:00:00Z',json_object('from','Bench'||(1+(i%512))) FROM seq;
+        "#).await?;
+        let template: Vec<_> = (1..=20).map(|id| missing_rank_row(id, None)).collect();
+        // Alternate ordering across repetitions, so neither variant is always warm.
+        let mut timings = Vec::new();
+        for batch_first in [false, true, false] {
+            let mut scalar = template.clone();
+            let mut batch = template.clone();
+            let (mut reference, mut candidate) =
+                (std::time::Duration::ZERO, std::time::Duration::ZERO);
+            for batched in [batch_first, !batch_first] {
+                let start = std::time::Instant::now();
+                if batched {
+                    fill_rank_display_names(&c, -42, &mut batch).await?;
+                    candidate = start.elapsed();
+                } else {
+                    for row in &mut scalar {
+                        fill_display_name(&c, -42, row.user_id, &mut row.first_name).await?;
+                    }
+                    reference = start.elapsed();
+                }
+            }
+            assert_eq!(scalar, batch);
+            timings.push((reference, candidate));
+        }
+        eprintln!(
+            "rank raw-name synthetic archive rows=200000, K=20, same output, (scalar,batch)={timings:?}"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn native_topword_batched_metadata_matches_reference_and_validates_losers()
@@ -2601,7 +2797,7 @@ mod tests {
             INSERT INTO telegram_messages VALUES
             (-42,1,10,NULL,'2026-03-10T02:00:00Z',NULL,0,0,0,0,0,0,0,0,'{}',NULL,NULL),
             (-42,2,10,NULL,'2026-03-11T02:00:00Z',1,1,1,0,0,0,1,0,0,'{}','deleted','spam'),
-            (-42,3,20,NULL,'2026-03-10T02:00:00Z',NULL,0,0,0,0,0,0,0,0,'{"from":"Bob"}',NULL,NULL),
+            (-42,3,20,NULL,'2026-03-10T02:00:00Z',NULL,0,0,0,0,0,0,0,0,'{"from":"EarlierBob"}',NULL,NULL),
             (-42,4,20,NULL,'2026-03-10T03:00:00Z',3,0,0,1,0,0,0,0,0,'{"from":"Bob"}',NULL,NULL),
             (-42,5,30,NULL,'2026-03-10T03:00:00Z',NULL,0,0,0,0,0,0,0,0,'{}',NULL,NULL),
             (-42,6,40,-99,'2026-03-10T03:00:00Z',NULL,0,0,0,0,0,0,0,0,'{}',NULL,NULL),
@@ -2682,6 +2878,17 @@ mod tests {
             ),
             (2, 1, 1, 1, 1, 7)
         );
+        // The narrow period excludes Bob's latest raw name, but the
+        // existing contract resolves fallback names over the complete chat.
+        let narrow = ReportWindow::new(
+            timestamp("2026-03-10T02:00:00Z")?,
+            timestamp("2026-03-10T02:30:00Z")?,
+            0,
+        );
+        let windowed = ranked_message_users_current(&c, -42, 20, false, Some(narrow)).await?;
+        let bob = windowed.iter().find(|r| r.user_id == 20).unwrap();
+        assert_eq!(bob.messages, 1);
+        assert_eq!(bob.first_name.as_deref(), Some("Bob"));
         // Bad event additions are irrelevant to rank; malformed presentation
         // for an actor outside K is NOT irrelevant. Refresh count list still
         // works, since old refresh does not validate membership fields.
