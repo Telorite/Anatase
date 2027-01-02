@@ -319,6 +319,11 @@ impl WorkerSupervisor {
             && self.selected_abnormal_exits == 0
     }
     #[cfg(feature = "turso-ops")]
+    pub(crate) fn is_stopping(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    #[cfg(feature = "turso-ops")]
     pub(crate) fn registered_count(&self, id: WorkerId) -> usize {
         self.worker_ids
             .values()

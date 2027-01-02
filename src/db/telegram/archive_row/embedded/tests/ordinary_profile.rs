@@ -1320,6 +1320,118 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
             .unwrap();
     }
 
+    // Actual caller-owned ordinary group; no outside API calls and no
+    // changes to the archive, ingress or serving owner.
+    {
+        use crate::features::jobs::worker::WorkerSupervisor;
+        async fn wait_for_shutdown(mut stop: tokio::sync::watch::Receiver<bool>) {
+            if !*stop.borrow() {
+                let _ = stop.changed().await;
+            }
+        }
+        let floors = || NativeBackgroundFloors {
+            messages: 0,
+            profile_observations: 51,
+            gemma_generation: Some(40),
+            history_jobs: Some(0),
+            history_entries: Some(0),
+            voice: None,
+        };
+        let bot = || {
+            Bot::with_client(
+                "123456:fixture",
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(1))
+                    .build()
+                    .unwrap(),
+            )
+            .set_api_url("http://127.0.0.1:1/".parse().unwrap())
+        };
+        let health = Arc::new(crate::features::health::HealthRegistry::new());
+        let config = Arc::new(matrix_config.clone());
+        let mut supervisor = WorkerSupervisor::new();
+        supervisor.spawn(WorkerId::Unknown, wait_for_shutdown);
+        let first = PreparedNativeBackground::bind(matrix_db.clone(), config.clone(), floors())
+            .await
+            .unwrap()
+            .register_on(&mut supervisor, bot(), Duration::from_millis(10), &health)
+            .await
+            .unwrap();
+        for (id, count) in [
+            (WorkerId::Unknown, 1),
+            (WorkerId::PollInbox, 1),
+            (WorkerId::ProfileRefresh, 2),
+            (WorkerId::ProfileRefreshReconciler, 1),
+            (WorkerId::ChatRetrievalEmbedding, 1),
+            (WorkerId::PostHistory, 1),
+            (
+                WorkerId::AskMemoryExpiry,
+                usize::from(cfg!(feature = "ask")),
+            ),
+        ] {
+            assert_eq!(supervisor.registered_count(id), count, "{id:?}");
+        }
+        // Duplicate group refuses before adding a task and drains all siblings.
+        let result = PreparedNativeBackground::bind(matrix_db.clone(), config.clone(), floors())
+            .await
+            .unwrap()
+            .register_on(&mut supervisor, bot(), Duration::from_millis(10), &health)
+            .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("already registered")
+        );
+        assert_eq!(supervisor.registered_count(WorkerId::Unknown), 0);
+        assert_eq!(supervisor.registered_count(WorkerId::PollInbox), 0);
+        assert_eq!(supervisor.registered_count(WorkerId::ProfileRefresh), 0);
+        assert!(matches!(
+            first.profile_queue.try_enqueue(CHAT, USER),
+            crate::features::user_profiles::enrichment::ProfileRefreshEnqueueResult::Closed
+        ));
+        let result = PreparedNativeBackground::bind(matrix_db.clone(), config.clone(), floors())
+            .await
+            .unwrap()
+            .register_on(&mut supervisor, bot(), Duration::from_millis(10), &health)
+            .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("already stopping")
+        );
+        for conflict in [
+            WorkerId::PollInbox,
+            WorkerId::ProfileRefresh,
+            WorkerId::AskMemoryExpiry,
+        ] {
+            let mut supervisor = WorkerSupervisor::new();
+            supervisor.spawn(conflict, wait_for_shutdown);
+            let result =
+                PreparedNativeBackground::bind(matrix_db.clone(), config.clone(), floors())
+                    .await
+                    .unwrap()
+                    .register_on(&mut supervisor, bot(), Duration::from_millis(10), &health)
+                    .await;
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains(conflict.as_str())
+            );
+            assert_eq!(supervisor.registered_count(conflict), 0);
+            assert_eq!(
+                supervisor.registered_count(WorkerId::ProfileRefreshReconciler),
+                0
+            );
+        }
+    }
+
     #[cfg(feature = "moderation")]
     {
         use axum::{Json, Router, body::Bytes, routing::post};

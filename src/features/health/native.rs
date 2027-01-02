@@ -222,6 +222,41 @@ impl Drop for NativeRefresh {
     }
 }
 
+/// Read-only diagnostics retain the exact database/config and registry
+/// used for ordinary native startup. Clones share cooldown and collection.
+/// Neither construction nor a healthy sample confers serving permission.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub(crate) struct NativeHealthReader {
+    db: turso::Database,
+    config: Arc<Config>,
+    registry: Arc<HealthRegistry>,
+}
+
+#[allow(dead_code)]
+impl NativeHealthReader {
+    pub(crate) fn new(
+        db: turso::Database,
+        config: Arc<Config>,
+        registry: Arc<HealthRegistry>,
+    ) -> Self {
+        Self {
+            db,
+            config,
+            registry,
+        }
+    }
+    pub(crate) async fn refresh_once(&self) {
+        self.registry
+            .refresh_native_once(self.db.clone(), self.config.clone())
+            .await;
+    }
+    pub(crate) fn refresh(&self) {
+        self.registry
+            .refresh_native(self.db.clone(), self.config.clone());
+    }
+}
+
 impl HealthRegistry {
     /// Refresh the same operational checks as the PG collector, on the bound
     /// local native database. A healthy sample is not serving/owner readiness.

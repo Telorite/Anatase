@@ -19,7 +19,7 @@ use crate::{
     },
     features::{
         chat_retrieval::{native_stage::NativeEmbeddingProfile, spawn_native_document_data_worker},
-        health::HealthRegistry,
+        health::{HealthRegistry, NativeHealthReader},
         memory::service::{native_history::TursoHistoryRepository, spawn_native_history_worker},
         user_profiles::enrichment::{
             ProfileRefreshQueue, register_ordinary_native_profile_workers,
@@ -78,9 +78,23 @@ pub(crate) struct PreparedNativeBackground {
 pub(crate) struct StartedNativeBackground {
     pub(crate) workers: WorkerSupervisor,
     pub(crate) profile_queue: ProfileRefreshQueue,
+    pub(crate) health_reader: NativeHealthReader,
     /// Planned ordinary lanes not registered by this partial group.
     pub(crate) unbound_lanes: Vec<OrdinaryLane>,
     /// Same memory-only snapshot holder used by the registered refresher.
+    #[cfg(feature = "moderation")]
+    pub(crate) url_feed_snapshot: FeedHolder,
+    #[cfg(feature = "voice")]
+    pub(crate) voice_data: Option<Arc<TursoVoiceRepository>>,
+}
+
+/// The same ordinary group registered onto a supervisor supplied by its
+/// caller; no serving or archive authority is conveyed by this result.
+#[allow(dead_code)]
+pub(crate) struct RegisteredNativeBackground {
+    pub(crate) profile_queue: ProfileRefreshQueue,
+    pub(crate) health_reader: NativeHealthReader,
+    pub(crate) unbound_lanes: Vec<OrdinaryLane>,
     #[cfg(feature = "moderation")]
     pub(crate) url_feed_snapshot: FeedHolder,
     #[cfg(feature = "voice")]
@@ -212,15 +226,49 @@ impl PreparedNativeBackground {
         })
     }
 
-    /// Consume the prepared group, own its supervisor, and drain on any
-    /// registration failure. It cannot be used to duplicate a group.
+    /// Own a fresh supervisor, or use register_on for a larger application
+    /// composition. Both paths use the same registration implementation.
     pub(crate) async fn start(
         self,
         bot: Bot,
         recovery_period: Duration,
         health: &Arc<HealthRegistry>,
     ) -> anyhow::Result<StartedNativeBackground> {
-        self.start_inner(
+        let mut supervisor = WorkerSupervisor::new();
+        let registered = self
+            .register_on(&mut supervisor, bot, recovery_period, health)
+            .await?;
+        Ok(Self::into_started(supervisor, registered))
+    }
+
+    fn into_started(
+        supervisor: WorkerSupervisor,
+        group: RegisteredNativeBackground,
+    ) -> StartedNativeBackground {
+        StartedNativeBackground {
+            workers: supervisor,
+            profile_queue: group.profile_queue,
+            health_reader: group.health_reader,
+            unbound_lanes: group.unbound_lanes,
+            #[cfg(feature = "moderation")]
+            url_feed_snapshot: group.url_feed_snapshot,
+            #[cfg(feature = "voice")]
+            voice_data: group.voice_data,
+        }
+    }
+
+    /// All ordinary registrations share the enclosing supervisor. Any
+    /// failed phase drains it like PG startup; unrelated registrations
+    /// are preserved on success, never reclassified as native admission.
+    pub(crate) async fn register_on(
+        self,
+        supervisor: &mut WorkerSupervisor,
+        bot: Bot,
+        recovery_period: Duration,
+        health: &Arc<HealthRegistry>,
+    ) -> anyhow::Result<RegisteredNativeBackground> {
+        self.register_on_inner(
+            supervisor,
             bot,
             recovery_period,
             health,
@@ -242,19 +290,24 @@ impl PreparedNativeBackground {
         F: FnMut() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = anyhow::Result<FeedSnapshot>> + Send + 'static,
     {
-        self.start_inner(
-            bot,
-            recovery_period,
-            health,
-            move |supervisor, snapshot, config| {
-                url_feeds::spawn_worker_with_downloader(supervisor, snapshot, config, download)
-            },
-        )
-        .await
+        let mut supervisor = WorkerSupervisor::new();
+        let registered = self
+            .register_on_inner(
+                &mut supervisor,
+                bot,
+                recovery_period,
+                health,
+                move |supervisor, snapshot, config| {
+                    url_feeds::spawn_worker_with_downloader(supervisor, snapshot, config, download)
+                },
+            )
+            .await?;
+        Ok(Self::into_started(supervisor, registered))
     }
 
-    async fn start_inner(
+    async fn register_on_inner(
         self,
+        supervisor: &mut WorkerSupervisor,
         bot: Bot,
         recovery_period: Duration,
         health: &Arc<HealthRegistry>,
@@ -263,7 +316,39 @@ impl PreparedNativeBackground {
             FeedHolder,
             Arc<Config>,
         ),
-    ) -> anyhow::Result<StartedNativeBackground> {
+    ) -> anyhow::Result<RegisteredNativeBackground> {
+        let result = self
+            .register_group(
+                supervisor,
+                bot,
+                recovery_period,
+                health,
+                #[cfg(feature = "moderation")]
+                register_feed,
+            )
+            .await;
+        if result.is_err() {
+            supervisor.shutdown_and_drain().await;
+        }
+        result
+    }
+
+    async fn register_group(
+        self,
+        supervisor: &mut WorkerSupervisor,
+        bot: Bot,
+        recovery_period: Duration,
+        health: &Arc<HealthRegistry>,
+        #[cfg(feature = "moderation")] register_feed: impl FnOnce(
+            &mut WorkerSupervisor,
+            FeedHolder,
+            Arc<Config>,
+        ),
+    ) -> anyhow::Result<RegisteredNativeBackground> {
+        ensure!(
+            !supervisor.is_stopping(),
+            "native background supervisor already stopping"
+        );
         ensure!(
             !recovery_period.is_zero(),
             "invalid native background recovery period"
@@ -292,6 +377,34 @@ impl PreparedNativeBackground {
                 && history_count == usize::from(self.history.is_some()),
             "native background bound plan mismatch"
         );
+        // A disabled lane is still part of this group's census: do not
+        // accept a conflicting task with its ID merely because its count
+        // should be zero. Other IDs, e.g. health archive, are not owned here.
+        let expected_workers = [
+            #[cfg(feature = "moderation")]
+            (WorkerId::LinkedChatRefresh, linked_count),
+            (WorkerId::PollInbox, poll_count),
+            #[cfg(feature = "moderation")]
+            (WorkerId::UrlFeedRefresh, url_feed_count),
+            (
+                WorkerId::ProfileRefresh,
+                self.config.profile_refresh_concurrency,
+            ),
+            (WorkerId::ProfileRefreshReconciler, 1),
+            (WorkerId::ChatRetrievalEmbedding, document_count),
+            (WorkerId::PostHistory, history_count),
+            (
+                WorkerId::AskMemoryExpiry,
+                usize::from(cfg!(feature = "ask")),
+            ),
+        ];
+        for (id, _) in expected_workers {
+            ensure!(
+                supervisor.registered_count(id) == 0,
+                "native background worker {} already registered",
+                id.as_str()
+            );
+        }
         // This list covers only ordinary_worker_plan. Ingress and the health
         // archive are separate requirements; even an empty list is not GO.
         let unbound_lanes = plan
@@ -310,9 +423,8 @@ impl PreparedNativeBackground {
             .collect();
         // Collect the ordinary diagnostic snapshot on the same bound handle.
         // This is not an owner check and cannot confer serving admission.
-        health
-            .refresh_native_once(self.db, self.config.clone())
-            .await;
+        let health_reader = NativeHealthReader::new(self.db, self.config.clone(), health.clone());
+        health_reader.refresh_once().await;
         // As in the PG startup, refresh once before the delayed periodic
         // worker; failure is best-effort and does not change the scoped binding.
         #[cfg(feature = "moderation")]
@@ -325,88 +437,52 @@ impl PreparedNativeBackground {
                 "initial native linked-chat refresh failed; background worker will retry"
             );
         }
-        let mut supervisor = WorkerSupervisor::new();
-        let registered = (|| {
-            #[cfg(feature = "moderation")]
-            if let Some(repo) = self.linked_refresh {
-                spawn_selected_linked_chat_refresh_worker(
-                    &mut supervisor,
-                    bot.clone(),
-                    repo,
-                    (*self.config).clone(),
-                )?;
-            }
-            if poll_count == 1 {
-                self.polls.register(&mut supervisor, self.config.clone())?;
-            }
-            #[cfg(feature = "moderation")]
-            if url_feed_count == 1 {
-                register_feed(
-                    &mut supervisor,
-                    url_feed_snapshot.clone(),
-                    self.config.clone(),
-                );
-            }
-            let queue = register_ordinary_native_profile_workers(
-                &mut supervisor,
-                bot,
-                self.profile,
-                self.config.clone(),
-                recovery_period,
+        #[cfg(feature = "moderation")]
+        if let Some(repo) = self.linked_refresh {
+            spawn_selected_linked_chat_refresh_worker(
+                supervisor,
+                bot.clone(),
+                repo,
+                (*self.config).clone(),
             )?;
-            if let Some(document) = self.document {
-                spawn_native_document_data_worker(&mut supervisor, document, self.config.clone())?;
-            }
-            if let Some(history) = self.history {
-                spawn_native_history_worker(&mut supervisor, history, self.config.clone())?;
-            }
-            #[cfg(feature = "ask")]
-            spawn_native_memory_expiry_worker(&mut supervisor, self.expiry);
-            for (id, count) in [
-                (
-                    WorkerId::ProfileRefresh,
-                    self.config.profile_refresh_concurrency,
-                ),
-                (WorkerId::ProfileRefreshReconciler, 1),
-                (WorkerId::ChatRetrievalEmbedding, document_count),
-                (WorkerId::PostHistory, history_count),
-                (
-                    WorkerId::AskMemoryExpiry,
-                    usize::from(cfg!(feature = "ask")),
-                ),
-                (WorkerId::PollInbox, poll_count),
-            ] {
-                ensure!(
-                    supervisor.registered_count(id) == count,
-                    "incomplete native background worker group"
-                );
-            }
-            #[cfg(feature = "moderation")]
-            ensure!(
-                supervisor.registered_count(WorkerId::LinkedChatRefresh) == linked_count,
-                "incomplete native linked refresh registration"
-            );
-            #[cfg(feature = "moderation")]
-            ensure!(
-                supervisor.registered_count(WorkerId::UrlFeedRefresh) == url_feed_count,
-                "incomplete native URL feed registration"
-            );
-            Ok::<_, anyhow::Error>(queue)
-        })();
-        match registered {
-            Ok(queue) => Ok(StartedNativeBackground {
-                workers: supervisor,
-                profile_queue: queue,
-                unbound_lanes,
-                #[cfg(feature = "moderation")]
-                url_feed_snapshot,
-                #[cfg(feature = "voice")]
-                voice_data: self.voice,
-            }),
-            Err(err) => {
-                supervisor.shutdown_and_drain().await;
-                Err(err)
-            }
         }
+        if poll_count == 1 {
+            self.polls.register(supervisor, self.config.clone())?;
+        }
+        #[cfg(feature = "moderation")]
+        if url_feed_count == 1 {
+            register_feed(supervisor, url_feed_snapshot.clone(), self.config.clone());
+        }
+        let queue = register_ordinary_native_profile_workers(
+            supervisor,
+            bot,
+            self.profile,
+            self.config.clone(),
+            recovery_period,
+        )?;
+        if let Some(document) = self.document {
+            spawn_native_document_data_worker(supervisor, document, self.config.clone())?;
+        }
+        if let Some(history) = self.history {
+            spawn_native_history_worker(supervisor, history, self.config.clone())?;
+        }
+        #[cfg(feature = "ask")]
+        spawn_native_memory_expiry_worker(supervisor, self.expiry);
+        for (id, count) in expected_workers {
+            ensure!(
+                supervisor.registered_count(id) == count,
+                "incomplete native background worker group: {}",
+                id.as_str()
+            );
+        }
+        Ok(RegisteredNativeBackground {
+            profile_queue: queue,
+            health_reader,
+            unbound_lanes,
+            #[cfg(feature = "moderation")]
+            url_feed_snapshot,
+            #[cfg(feature = "voice")]
+            voice_data: self.voice,
+        })
     }
 }

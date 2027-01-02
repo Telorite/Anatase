@@ -19,6 +19,8 @@ use crate::{
 
 #[cfg(feature = "turso-ops")]
 mod native;
+#[cfg(feature = "turso-ops")]
+pub(crate) use native::NativeHealthReader;
 
 fn queue_summary(queues: Vec<JobQueueMetrics>) -> (HealthStatus, String) {
     let mut all = Vec::with_capacity(queues.len());

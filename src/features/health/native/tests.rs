@@ -299,3 +299,77 @@ fn dropping_native_refresh_reservation_finishes_busy_and_marks_cancelled() {
         );
     }
 }
+
+fn expire_refresh_cooldown(registry: &HealthRegistry) {
+    *registry
+        .last_refresh
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) =
+        Instant::now().checked_sub(Duration::from_secs(11));
+}
+
+#[tokio::test]
+async fn retained_native_health_reader_refreshes_same_database_and_respects_cooldown() {
+    let (_dir, db) = fixture().await;
+    let registry = Arc::new(HealthRegistry::new());
+    let reader = NativeHealthReader::new(db.clone(), config(), registry.clone());
+    db.connect()
+        .unwrap()
+        .execute_batch(&seed_sql(Utc::now()))
+        .await
+        .unwrap();
+    reader.refresh_once().await;
+    let first = registry.snapshot();
+    assert_expected(&first);
+    assert_eq!(first.checks["turso"].status, HealthStatus::Healthy);
+    assert!(!first.checks.contains_key("postgres"));
+    db.connect()
+        .unwrap()
+        .execute(
+            "DELETE FROM ask_runs WHERE chat_id=-1001 AND command_message_id=2",
+            (),
+        )
+        .await
+        .unwrap();
+    reader.clone().refresh();
+    let coalesced = registry.snapshot();
+    assert_eq!(coalesced.revision, first.revision);
+    assert_eq!(
+        coalesced.checks["ask"].detail,
+        "1h completed=1 failed=1 delivery_pending=1"
+    );
+    expire_refresh_cooldown(&registry);
+    reader.refresh();
+    let second = wait_refresh(&registry).await;
+    assert!(second.revision > first.revision);
+    assert_eq!(second.checks["ask"].status, HealthStatus::Healthy);
+    assert_eq!(
+        second.checks["ask"].detail,
+        "1h completed=1 failed=0 delivery_pending=1"
+    );
+    assert!(!second.checks.contains_key("postgres"));
+}
+
+#[tokio::test]
+async fn retained_native_health_reader_coalesces_busy_and_recovers_after_cancellation() {
+    let (_dir, db) = fixture().await;
+    let registry = Arc::new(HealthRegistry::new());
+    let reader = NativeHealthReader::new(db, config(), registry.clone());
+    let hold = NativeRefresh::reserve(&registry).unwrap();
+    let busy = registry.snapshot();
+    reader.clone().refresh_once().await;
+    assert_eq!(registry.snapshot().revision, busy.revision);
+    drop(hold);
+    let cancelled = registry.snapshot();
+    assert!(!cancelled.busy);
+    for &id in IDS {
+        assert_eq!(cancelled.checks[id].status, HealthStatus::Unavailable);
+    }
+    reader.refresh_once().await;
+    assert_eq!(registry.snapshot().revision, cancelled.revision);
+    expire_refresh_cooldown(&registry);
+    reader.refresh_once().await;
+    let recovered = registry.snapshot();
+    assert_eq!(recovered.checks["turso"].status, HealthStatus::Healthy);
+    assert!(!recovered.checks.contains_key("postgres"));
+}
