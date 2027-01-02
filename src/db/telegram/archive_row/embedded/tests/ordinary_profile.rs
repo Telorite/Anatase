@@ -842,3 +842,183 @@ async fn ordinary_native_profile_wire_actual_pg_differential() {
     );
     exercise_profile_wire(Some(&pool)).await;
 }
+
+/// Actual ordinary queue + recovery supervisor on one native database, not
+/// a selected AppState fixture or a pretend PG pool. All profile wire I/O is
+/// local and synthetic; this does not register bot ingress or a live owner.
+#[tokio::test]
+async fn ordinary_native_profile_worker_recovery_and_drain() {
+    use crate::{
+        db::telegram::profile_refresh_native::OrdinaryProfileWorkerStore,
+        features::{
+            jobs::worker::{WorkerId, WorkerSupervisor},
+            user_profiles::enrichment::register_ordinary_native_profile_workers,
+        },
+    };
+    use axum::{Json, Router, body::Bytes, http::Uri, routing::post};
+    use std::sync::{Arc, Mutex};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("ordinary-profile-worker.db");
+    prepare(&path).await;
+    let archive = TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+        .await
+        .unwrap();
+    let mut cfg = fixture_config();
+    cfg.new_user_audit_enabled = false;
+    cfg.avatar_embeddings_enabled = false;
+    cfg.community.moderation.decision.enabled = false;
+    cfg.profile_refresh_concurrency = 2;
+    cfg.community.chats.get_mut("main").unwrap().id = CHAT;
+    cfg.community.chats.get_mut("main").unwrap().ingest = true;
+    cfg.chat_registry = crate::community::ChatRegistry::new(&cfg.community).unwrap();
+    let mut raw = serde_json::to_value(fixture(1, None, Some("Synthetic worker profile"))).unwrap();
+    raw["from"]["id"] = json!(USER);
+    let message: Message = serde_json::from_value(raw).unwrap();
+    archive
+        .persist_incoming(&message, &cfg, None)
+        .await
+        .unwrap();
+    let conn = archive.connect().unwrap();
+    prepare_profile_tables(&conn).await;
+    // Keep an unrelated authored native table: this worker owns only the
+    // profile data, independent of the still-unqualified archive writer.
+    let extra = PROFILE_SCHEMA
+        .split(';')
+        .map(str::trim)
+        .find(|s| s.starts_with("CREATE TABLE moderation_text_observations ("))
+        .unwrap();
+    conn.execute(extra, ()).await.unwrap();
+    let db = archive.db.clone();
+    drop(archive);
+    let wrong =
+        OrdinaryProfileWorkerStore::bind(db.clone(), &cfg, CHAT, MSG_FLOOR, FLOOR + 1).await;
+    assert!(wrong.is_err());
+    let repo = Arc::new(
+        OrdinaryProfileWorkerStore::bind(db, &cfg, CHAT, MSG_FLOOR, FLOOR)
+            .await
+            .unwrap(),
+    );
+    let cfg = Arc::new(cfg);
+    let calls = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+    let handler = {
+        let calls = calls.clone();
+        move |uri: Uri, body: Bytes| {
+            let calls = calls.clone();
+            async move {
+                let method = uri.path().rsplit('/').next().unwrap().to_ascii_lowercase();
+                let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let who = payload[if method == "getchat" {
+                    "chat_id"
+                } else {
+                    "user_id"
+                }]
+                .as_i64()
+                .unwrap();
+                assert_eq!(who, USER);
+                calls.lock().unwrap().push((method.clone(), who));
+                let result = match method.as_str() {
+                    "getchat" => {
+                        json!({"id":USER,"type":"private","first_name":"Native worker","username":"fixture_worker",
+                      "max_reaction_count":0,"accepted_gift_types":{"unlimited_gifts":false,"limited_gifts":false,"unique_gifts":false,"premium_subscription":false}})
+                    }
+                    "getuserprofilephotos" => json!({"total_count":0,"photos":[]}),
+                    "getuserpersonalchatmessages" => json!([]),
+                    unexpected => panic!("unexpected fixture profile method {unexpected}"),
+                };
+                Json(json!({"ok":true,"result":result}))
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(post(handler)))
+            .await
+            .unwrap();
+    });
+    let bot = Bot::with_client(
+        "123456:fixture",
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap(),
+    )
+    .set_api_url(format!("http://{address}/").parse().unwrap());
+    let mut bad = (*cfg).clone();
+    bad.new_user_audit_enabled = true;
+    let mut rejected = WorkerSupervisor::new();
+    assert!(
+        register_ordinary_native_profile_workers(
+            &mut rejected,
+            bot.clone(),
+            repo.clone(),
+            Arc::new(bad),
+            std::time::Duration::from_millis(20)
+        )
+        .is_err()
+    );
+    assert_eq!(rejected.registered_count(WorkerId::ProfileRefresh), 0);
+    assert!(calls.lock().unwrap().is_empty());
+
+    let mut supervisor = WorkerSupervisor::new();
+    let queue = register_ordinary_native_profile_workers(
+        &mut supervisor,
+        bot.clone(),
+        repo.clone(),
+        cfg.clone(),
+        std::time::Duration::from_millis(20),
+    )
+    .unwrap();
+    assert_eq!(supervisor.registered_count(WorkerId::ProfileRefresh), 2);
+    assert_eq!(
+        supervisor.registered_count(WorkerId::ProfileRefreshReconciler),
+        1
+    );
+    // Duplicate registration on either the same store or the same supervisor
+    // cannot run another profile/retention loop.
+    let mut second = WorkerSupervisor::new();
+    assert!(
+        register_ordinary_native_profile_workers(
+            &mut second,
+            bot,
+            repo.clone(),
+            cfg.clone(),
+            std::time::Duration::from_millis(20)
+        )
+        .is_err()
+    );
+    // The persisted-author recovery alone discovers USER after startup. A
+    // foreign queue item is never sent over this scoped profile transport.
+    queue.try_enqueue(CHAT - 1, USER + 4);
+    tokio::time::timeout(std::time::Duration::from_secs(8),async {
+        loop {
+            let mut rows=conn.query("SELECT username, profile_refreshed_at IS NOT NULL FROM telegram_user_profiles WHERE telegram_user_id=?1",(USER,)).await.unwrap();
+            let row=rows.next().await.unwrap().unwrap();
+            if row.get::<String>(0).unwrap()=="fixture_worker" && row.get::<i64>(1).unwrap()==1 {break;}
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let mut actual = calls.lock().unwrap().clone();
+    actual.sort();
+    assert_eq!(
+        actual,
+        vec![
+            ("getchat".into(), USER),
+            ("getuserpersonalchatmessages".into(), USER),
+            ("getuserprofilephotos".into(), USER)
+        ]
+    );
+    supervisor.shutdown_and_drain().await;
+    assert_eq!(supervisor.registered_count(WorkerId::ProfileRefresh), 0);
+    assert_eq!(
+        supervisor.registered_count(WorkerId::ProfileRefreshReconciler),
+        0
+    );
+    assert_eq!(
+        queue.try_enqueue(CHAT, USER + 1),
+        crate::features::user_profiles::enrichment::ProfileRefreshEnqueueResult::Closed
+    );
+    server.abort();
+}

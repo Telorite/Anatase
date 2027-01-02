@@ -27,6 +27,8 @@ const TABLES: &[&str] = &[
     "telegram_messages",
 ];
 const OBSERVATIONS: &str = "telegram_profile_identity_observations";
+mod ordinary_worker;
+pub(crate) use ordinary_worker::OrdinaryProfileWorkerStore;
 
 /// Receipt provenance admitted only by the independent exact-copy fixture.
 /// This is intentionally not accepted by the V8 projection/owner.
@@ -404,10 +406,6 @@ pub(super) async fn begin_profile_on(
     }))
 }
 
-#[cfg(any(
-    all(test, feature = "search-turso"),
-    all(feature = "turso-origin-audit", unix)
-))]
 async fn recovery_page_on(
     tx: &Transaction<'_>,
     chat: i64,

@@ -175,6 +175,98 @@ pub fn spawn_profile_refresh_workers(
     })
 }
 
+/// Register the ordinary profile-only lane and its persisted-author recovery
+/// using the already bound Native79 database. This is the actual bounded
+/// worker loop, not a test-only API; the application must still supply a
+/// qualified owner and may not substitute this lane for an audit-enabled one.
+#[cfg(feature = "turso-ops")]
+#[allow(dead_code)]
+pub(crate) fn register_ordinary_native_profile_workers(
+    supervisor: &mut WorkerSupervisor,
+    bot: Bot,
+    repo: Arc<crate::db::telegram::profile_refresh_native::OrdinaryProfileWorkerStore>,
+    config: Arc<Config>,
+    recovery_period: std::time::Duration,
+) -> anyhow::Result<ProfileRefreshQueue> {
+    anyhow::ensure!(
+        !recovery_period.is_zero(),
+        "invalid native profile recovery period"
+    );
+    anyhow::ensure!(
+        supervisor.registered_count(WorkerId::ProfileRefresh) == 0
+            && supervisor.registered_count(WorkerId::ProfileRefreshReconciler) == 0,
+        "native profile worker already present in supervisor"
+    );
+    repo.claim_registration(&config)?;
+    let worker = repo.clone();
+    let worker_config = config.clone();
+    let concurrency = config.profile_refresh_concurrency;
+    let queue = spawn_profile_queue(supervisor, concurrency, move |job| {
+        let repo = worker.clone();
+        let config = worker_config.clone();
+        let bot = bot.clone();
+        async move {
+            if job.chat_id != repo.chat() {
+                return;
+            }
+            if refresh_ordinary_profile_details(
+                &*repo,
+                &bot,
+                &config,
+                job.user_id,
+                repo.observation_floor(),
+            )
+            .await
+            .is_err()
+            {
+                tracing::warn!(
+                    user_id = job.user_id,
+                    "ordinary native profile refresh unavailable"
+                );
+            }
+        }
+    });
+    let recovery_queue = queue.clone();
+    supervisor.spawn(
+        WorkerId::ProfileRefreshReconciler,
+        move |shutdown| async move {
+            let cursor = Arc::new(std::sync::atomic::AtomicI64::new(0));
+            crate::features::jobs::worker::run_interval_worker(
+                WorkerId::ProfileRefreshReconciler,
+                shutdown,
+                recovery_period,
+                true,
+                false,
+                move || {
+                    let queue = recovery_queue.clone();
+                    let repo = repo.clone();
+                    let config = config.clone();
+                    let cursor = cursor.clone();
+                    async move {
+                        let after = cursor.load(Ordering::Acquire);
+                        let result = async {
+                            let page = repo
+                                .recovery_page(&config, after, 64, chrono::Utc::now())
+                                .await?;
+                            enqueue_recovery_page(&queue, repo.chat(), after, 64, page)
+                        }
+                        .await;
+                        match result {
+                            Ok(report) => {
+                                cursor.store(report.next_after, Ordering::Release);
+                                None
+                            }
+                            Err(_) => Some("ordinary_native_profile_recovery_failed"),
+                        }
+                    }
+                },
+            )
+            .await;
+        },
+    );
+    Ok(queue)
+}
+
 /// Both native and PG queues share the exact bounded coalescing intake,
 /// worker registration, shutdown drain and mark-completed loop.
 fn spawn_profile_queue<F, Fut>(
@@ -239,10 +331,7 @@ pub(crate) fn require_selected_profile_queue(
 /// A private selected recovery page is an accelerator only; durable work is
 /// derived from the exact scoped archive/profile predicate, not moderation's
 /// audit intent table. No provider call in this phase.
-#[cfg(any(
-    all(test, feature = "turso-ops", feature = "search-turso"),
-    all(feature = "turso-origin-audit", unix)
-))]
+#[cfg(feature = "turso-ops")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SelectedProfileRecoveryPage {
     pub(crate) next_after: i64,
@@ -280,10 +369,7 @@ pub(crate) async fn recover_selected_profile_page(
 /// Shared original bounded persisted-author recovery queue logic. Every
 /// actual caller first owns its independently verified source page; the
 /// queue is an accelerator, not a second durable ledger or owner.
-#[cfg(any(
-    all(test, feature = "turso-ops", feature = "search-turso"),
-    all(feature = "turso-origin-audit", unix)
-))]
+#[cfg(feature = "turso-ops")]
 fn enqueue_recovery_page(
     queue: &ProfileRefreshQueue,
     chat: i64,
