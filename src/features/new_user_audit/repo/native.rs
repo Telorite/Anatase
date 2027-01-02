@@ -45,6 +45,25 @@ pub(crate) struct NativeAuditHistory {
     pub first_message_materialized: bool,
 }
 
+struct OwnedAuditBaseline {
+    generation: i64,
+    snapshot_hash: Option<String>,
+}
+pub(crate) struct NativeOrdinaryAuditPrior {
+    pub facts: crate::features::new_user_analysis::audit_preparation::AuditPriorFacts,
+    baseline: Option<OwnedAuditBaseline>,
+}
+impl NativeOrdinaryAuditPrior {
+    pub(crate) fn witness(&self) -> Option<enqueue::AuditBaselineWitness<'_>> {
+        self.baseline
+            .as_ref()
+            .map(|baseline| enqueue::AuditBaselineWitness {
+                generation: baseline.generation,
+                snapshot_hash: baseline.snapshot_hash.as_deref(),
+            })
+    }
+}
+
 // The application writes nullable strings for both fields. Refuse an
 // unexpected stored type rather than treating it as absent evidence.
 fn nullable_json_text(row: &turso::Row, kind: usize, value: usize) -> Result<Option<String>> {
@@ -204,16 +223,30 @@ impl NativeAuditQueue {
         user_id: i64,
         first_message_preview: Option<&str>,
     ) -> Result<NativeAuditHistory> {
-        ensure!(
-            self.chats.contains(&chat_id) && user_id > 0,
-            "native audit history scope mismatch"
-        );
         let mut conn = self.connect()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .await?;
-        self.require_layout(&tx).await?;
-        let mut rows = tx
+        let result = self
+            .history_on(&tx, chat_id, user_id, first_message_preview)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn history_on(
+        &self,
+        conn: &Connection,
+        chat_id: i64,
+        user_id: i64,
+        first_message_preview: Option<&str>,
+    ) -> Result<NativeAuditHistory> {
+        ensure!(
+            self.chats.contains(&chat_id) && user_id > 0,
+            "native audit history scope mismatch"
+        );
+        self.require_layout(conn).await?;
+        let mut rows = conn
             .query(
                 "SELECT id,updated_at,status,materialization_status,
                     json_type(input_json,'$.audit_trigger_fingerprint'),
@@ -266,8 +299,53 @@ impl NativeAuditQueue {
             }
         }
         drop(rows);
-        tx.commit().await?;
         Ok(result)
+    }
+
+    /// Prior planner facts and the existing baseline identity from the same
+    /// held ordinary write transaction. No moderation action is selected.
+    pub(crate) async fn ordinary_prior_on(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        chat: i64,
+        user: i64,
+        first_message_preview: Option<&str>,
+    ) -> Result<NativeOrdinaryAuditPrior> {
+        ensure!(
+            self.chats.contains(&chat) && user > 0,
+            "native audit prior scope mismatch"
+        );
+        self.require_baseline_layout(tx).await?;
+        let mut rows=tx.query("SELECT profile_photo_file_unique_id,unified_audit_generation,unified_audit_snapshot_hash FROM telegram_new_user_profile_audits WHERE chat_id=?1 AND telegram_user_id=?2",(chat,user)).await?;
+        let (previous_avatar_file_unique_id, baseline) = if let Some(row) = rows.next().await? {
+            let generation = row.get::<i64>(1)?;
+            ensure!(
+                generation >= 0 && rows.next().await?.is_none(),
+                "invalid native prior baseline"
+            );
+            (
+                row.get::<Option<String>>(0)?,
+                Some(OwnedAuditBaseline {
+                    generation,
+                    snapshot_hash: row.get::<Option<String>>(2)?,
+                }),
+            )
+        } else {
+            (None, None)
+        };
+        drop(rows);
+        let history = self
+            .history_on(tx, chat, user, first_message_preview)
+            .await?;
+        Ok(NativeOrdinaryAuditPrior {
+            facts: crate::features::new_user_analysis::audit_preparation::AuditPriorFacts {
+                previous_avatar_file_unique_id,
+                previous_trigger: history.previous_trigger,
+                previous_link_message_id: history.previous_link_message_id,
+                first_message_materialized: history.first_message_materialized,
+            },
+            baseline,
+        })
     }
 
     /// The two phases share the exact source ordering: generation first,

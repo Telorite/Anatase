@@ -3333,6 +3333,202 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
             .map(String::as_str),
         Some("last")
     );
+
+    // The complete ordinary data path uses source+prior from the held archive
+    // transaction; no supplied feature vector, hash, prior, or relationship
+    // data can replace them. Use a test-only risk profile to ensure all four
+    // ordinary rows exist and exercise rollback on the review floor.
+    use crate::features::new_user_analysis::{
+        ProfileAuditOutcome, materialize_profile_refresh_audit_observed,
+    };
+    cfg.community.moderation.risk_profile = "ordinary-fixture".into();
+    cfg.community.risk_profiles.insert(
+        "ordinary-fixture".into(),
+        crate::config_file::RiskProfile {
+            version: "fixture".into(),
+            old_user_message_threshold: 100,
+            review_threshold: 0,
+            telegram_id: None,
+            telegram_id_time: None,
+        },
+    );
+    // Finish the archive writer phase before installing the audit-storage
+    // schema. The original archive-writer refusal remains in force.
+    drop(repo);
+    let db = turso::Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    const AUDIT_SCHEMA: &str = include_str!(
+        "../../../../../../tools/turso-migration/real-schema/unified_ordered_rules_avatar_claim_v2_native.sql"
+    );
+    for table in [
+        "moderation_decision_jobs",
+        "new_user_audit_jobs",
+        "telegram_new_user_profile_audits",
+        "spam_review_requests",
+        "telegram_url_shadow_observations",
+        "telegram_linked_chat_cache",
+        "spam_label_events",
+    ] {
+        let prefix = format!("CREATE TABLE {table} (");
+        let ddl = AUDIT_SCHEMA
+            .split(';')
+            .map(str::trim)
+            .find(|s| s.starts_with(&prefix))
+            .unwrap();
+        conn.execute(ddl, ()).await.unwrap();
+    }
+    for index in [
+        "telegram_linked_chat_cache_fresh_idx",
+        "telegram_url_shadow_observations_recent_idx",
+    ] {
+        let prefix = format!("CREATE INDEX {index} ");
+        let ddl = AUDIT_SCHEMA
+            .split(';')
+            .map(str::trim)
+            .find(|s| s.starts_with(&prefix))
+            .unwrap();
+        conn.execute(ddl, ()).await.unwrap();
+    }
+    drop(conn);
+    drop(db);
+    let refused = TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        refused
+            .to_string()
+            .contains("unported derived projection tables")
+    );
+    let db = turso::Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let floors = audit_activity::OrdinaryAuditFloors {
+        message: MSG_FLOOR,
+        edits: EDIT_FLOOR,
+        jobs: 0,
+        reviews: 0,
+    };
+    let store =
+        audit_activity::OrdinaryProfileAuditStore::new(db.clone(), &cfg, CHAT, floors).unwrap();
+    let wrong_floor_store = audit_activity::OrdinaryProfileAuditStore::new(
+        db.clone(),
+        &cfg,
+        CHAT,
+        audit_activity::OrdinaryAuditFloors {
+            reviews: 999,
+            ..floors
+        },
+    )
+    .unwrap();
+    let count_rows = |_: ()| async {
+        let c = db.connect().unwrap();
+        let mut rows=c.query("SELECT (SELECT count(*) FROM telegram_new_user_profile_audits),(SELECT count(*) FROM new_user_audit_jobs),(SELECT count(*) FROM spam_review_requests),(SELECT count(*) FROM telegram_url_shadow_observations)",()).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        [
+            row.get::<i64>(0).unwrap(),
+            row.get::<i64>(1).unwrap(),
+            row.get::<i64>(2).unwrap(),
+            row.get::<i64>(3).unwrap(),
+        ]
+    };
+    assert!(
+        store
+            .materialize(&cfg, 999999, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(count_rows(()).await, [0, 0, 0, 0]);
+    assert!(
+        wrong_floor_store
+            .materialize_with_clock(&cfg, user, None, || now)
+            .await
+            .is_err()
+    );
+    assert_eq!(count_rows(()).await, [0, 0, 0, 0]);
+    for pass in 1..=2 {
+        let at = if let Some(pool) = pool {
+            let (outcome, at) =
+                materialize_profile_refresh_audit_observed(pool, &cfg, CHAT, user, None)
+                    .await
+                    .unwrap();
+            assert_eq!(outcome, ProfileAuditOutcome::Materialized);
+            at.unwrap()
+        } else {
+            now + chrono::Duration::seconds(pass)
+        };
+        let receipt = store
+            .materialize_with_clock(&cfg, user, None, || at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.generation, pass);
+        assert!(receipt.target_job_id.is_some());
+        // Compare actual persisted relational obligations, not a second call
+        // to the shared planner or a synthesized expected native receipt.
+        let c = db.connect().unwrap();
+        let mut baseline=c.query("SELECT unified_audit_generation,unified_audit_snapshot_hash,risk_score,risk_signal_breakdown,profile_photo_file_unique_id FROM telegram_new_user_profile_audits WHERE chat_id=?1 AND telegram_user_id=?2",(CHAT,user)).await.unwrap();
+        let b = baseline.next().await.unwrap().unwrap();
+        let mut job=c.query("SELECT id,snapshot_hash,input_json,audit_generation,status FROM new_user_audit_jobs WHERE id=?1",(receipt.target_job_id.unwrap(),)).await.unwrap();
+        let j = job.next().await.unwrap().unwrap();
+        let mut review=c.query("SELECT id,risk_score,risk_signals,notification_status FROM spam_review_requests WHERE chat_id=?1 AND telegram_user_id=?2",(CHAT,user)).await.unwrap();
+        let r = review.next().await.unwrap().unwrap();
+        let mut url=c.query("SELECT source_fingerprint,shadow_score,evidence FROM telegram_url_shadow_observations WHERE chat_id=?1 AND telegram_user_id=?2",(CHAT,user)).await.unwrap();
+        let u = url.next().await.unwrap().unwrap();
+        assert_eq!(b.get::<i64>(0).unwrap(), pass);
+        assert_eq!(j.get::<i64>(3).unwrap(), pass);
+        assert_eq!(b.get::<String>(1).unwrap(), j.get::<String>(1).unwrap());
+        assert_eq!(r.get::<i64>(1).unwrap(), b.get::<i64>(2).unwrap());
+        assert_eq!(
+            serde_json::from_str::<Json>(&r.get::<String>(2).unwrap()).unwrap(),
+            serde_json::from_str::<Json>(&b.get::<String>(3).unwrap()).unwrap()
+        );
+        if let Some(pool) = pool {
+            use sqlx::Row;
+            let pg=sqlx::query("SELECT unified_audit_generation,unified_audit_snapshot_hash,risk_score,risk_signal_breakdown,profile_photo_file_unique_id FROM telegram_new_user_profile_audits WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(user).fetch_one(pool).await.unwrap();
+            assert_eq!(b.get::<i64>(0).unwrap(), pg.get::<i64, _>(0));
+            assert_eq!(b.get::<String>(1).unwrap(), pg.get::<String, _>(1));
+            assert_eq!(b.get::<i64>(2).unwrap(), i64::from(pg.get::<i32, _>(2)));
+            assert_eq!(
+                serde_json::from_str::<Json>(&b.get::<String>(3).unwrap()).unwrap(),
+                pg.get::<Json, _>(3)
+            );
+            assert_eq!(
+                b.get::<Option<String>>(4).unwrap(),
+                pg.get::<Option<String>, _>(4)
+            );
+            let pg=sqlx::query("SELECT id,snapshot_hash,input_json,audit_generation,status FROM new_user_audit_jobs WHERE chat_id=$1 AND telegram_user_id=$2 AND audit_generation=$3").bind(CHAT).bind(user).bind(pass).fetch_one(pool).await.unwrap();
+            assert_eq!(j.get::<i64>(0).unwrap(), pg.get::<i64, _>(0));
+            assert_eq!(j.get::<String>(1).unwrap(), pg.get::<String, _>(1));
+            assert_eq!(
+                serde_json::from_str::<Json>(&j.get::<String>(2).unwrap()).unwrap(),
+                pg.get::<Json, _>(2)
+            );
+            assert_eq!(j.get::<i64>(3).unwrap(), pg.get::<i64, _>(3));
+            assert_eq!(j.get::<String>(4).unwrap(), pg.get::<String, _>(4));
+            let pg=sqlx::query("SELECT id,risk_score,risk_signals,notification_status FROM spam_review_requests WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(user).fetch_one(pool).await.unwrap();
+            assert_eq!(r.get::<i64>(0).unwrap(), pg.get::<i64, _>(0));
+            assert_eq!(r.get::<i64>(1).unwrap(), i64::from(pg.get::<i32, _>(1)));
+            assert_eq!(
+                serde_json::from_str::<Json>(&r.get::<String>(2).unwrap()).unwrap(),
+                pg.get::<Json, _>(2)
+            );
+            assert_eq!(r.get::<String>(3).unwrap(), pg.get::<String, _>(3));
+            let pg=sqlx::query("SELECT source_fingerprint,shadow_score,evidence FROM telegram_url_shadow_observations WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(user).fetch_one(pool).await.unwrap();
+            assert_eq!(u.get::<String>(0).unwrap(), pg.get::<String, _>(0));
+            assert_eq!(u.get::<i64>(1).unwrap(), i64::from(pg.get::<i16, _>(1)));
+            assert_eq!(
+                serde_json::from_str::<Json>(&u.get::<String>(2).unwrap()).unwrap(),
+                pg.get::<Json, _>(2)
+            );
+        }
+    }
+    assert_eq!(count_rows(()).await, [1, 1, 1, 1]);
 }
 
 #[cfg(feature = "moderation")]

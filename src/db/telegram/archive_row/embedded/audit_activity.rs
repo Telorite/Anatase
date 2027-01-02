@@ -55,13 +55,7 @@ pub(crate) struct OrdinaryAuditSource {
 }
 
 impl TursoArchiveRepository {
-    #[allow(dead_code)] // Ordinary worker composition is separate from this input.
-    pub(crate) async fn ordinary_audit_source(
-        &self,
-        config: &Config,
-        user: i64,
-        now: DateTime<Utc>,
-    ) -> anyhow::Result<Option<OrdinaryAuditSource>> {
+    fn require_ordinary_audit_scope(&self, config: &Config, user: i64) -> anyhow::Result<()> {
         ensure!(
             user > 0
                 && config.managed_chat_ids().eq(std::iter::once(self.chat_id))
@@ -77,38 +71,217 @@ impl TursoArchiveRepository {
             self.search_revision.is_none(),
             "selected archive requires its own audit source gate"
         );
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Ordinary typed storage; owner admission remains separate.
+    pub(crate) async fn ordinary_audit_source(
+        &self,
+        config: &Config,
+        user: i64,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<OrdinaryAuditSource>> {
+        self.require_ordinary_audit_scope(config, user)?;
         let _guard = self.gate.lock().await;
         let mut conn = self.connect()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .await?;
-        self.require_layout(&tx).await?;
-        self.require_archive_triggers(&tx).await?;
+        let result = self
+            .ordinary_audit_source_on(&tx, config, user, now)
+            .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn ordinary_audit_source_on(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        user: i64,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<OrdinaryAuditSource>> {
+        self.require_ordinary_audit_scope(config, user)?;
+        self.require_layout(conn).await?;
+        self.require_archive_triggers(conn).await?;
         ensure!(
-            crate::db::url_evidence::embedded::validate_optional(&tx).await?,
+            crate::db::url_evidence::embedded::validate_optional(conn).await?,
             "missing audit URL evidence layout"
         );
-        let Some(activity) = authored_activity_on(&tx, self.chat_id, user, now).await? else {
-            tx.commit().await?;
+        read_ordinary_audit_source_on(conn, config, self.chat_id, user, now).await
+    }
+}
+
+async fn read_ordinary_audit_source_on(
+    conn: &Connection,
+    config: &Config,
+    chat: i64,
+    user: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<OrdinaryAuditSource>> {
+    let Some(activity) = authored_activity_on(conn, chat, user, now).await? else {
+        return Ok(None);
+    };
+    require_profile_fact_tables(conn).await?;
+    let profile = profile_facts_on(conn, chat, user, &config.community.instance.id, now).await?;
+    let latest_link = derived_workers::latest_shadow_link_evidence(conn, chat, user, now).await?;
+    let latest_long = latest_long_evidence_on(conn, chat, user, now).await?;
+    Ok(Some(OrdinaryAuditSource {
+        chat_id: chat,
+        telegram_user_id: user,
+        snapshot_now: now,
+        instance_id: config.community.instance.id.clone(),
+        activity,
+        profile,
+        latest_link,
+        latest_long,
+    }))
+}
+
+/// Audit storage alone owns only the four audit data obligations. It reads
+/// an exact ordinary archive but is not an archive writer, cannot ingest
+/// updates, and must never be treated as an admitted runtime owner.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct OrdinaryAuditFloors {
+    pub message: i64,
+    pub edits: i64,
+    pub jobs: i64,
+    pub reviews: i64,
+}
+#[allow(dead_code)]
+pub(crate) struct OrdinaryProfileAuditStore {
+    db: turso::Database,
+    chat: i64,
+    instance: String,
+    floors: OrdinaryAuditFloors,
+}
+impl OrdinaryProfileAuditStore {
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        db: turso::Database,
+        config: &Config,
+        chat: i64,
+        floors: OrdinaryAuditFloors,
+    ) -> anyhow::Result<Self> {
+        let store = Self {
+            db,
+            chat,
+            instance: config.community.instance.id.clone(),
+            floors,
+        };
+        store.require_scope(config)?;
+        Ok(store)
+    }
+    fn require_scope(&self, config: &Config) -> anyhow::Result<()> {
+        ensure!(
+            self.instance == config.community.instance.id
+                && config.managed_chat_ids().eq(std::iter::once(self.chat))
+                && config.new_user_audit_enabled
+                && config.community.moderation.enabled
+                && config.chat_allows(self.chat, |c| c.ingest && c.moderation),
+            "ordinary audit storage scope mismatch"
+        );
+        Ok(())
+    }
+    /// Validate the read dependencies, not the independent archive writer
+    /// admission. Read access cannot be construed as permission to ingest
+    /// into a file containing other, still-unported derived projections.
+    async fn require_read_layout(&self, conn: &Connection) -> anyhow::Result<()> {
+        require_native(
+            conn,
+            "telegram_messages",
+            NATIVE_MESSAGES_DDL,
+            self.floors.message,
+        )
+        .await?;
+        require_native(
+            conn,
+            "telegram_message_edits",
+            NATIVE_EDITS_DDL,
+            self.floors.edits,
+        )
+        .await?;
+        identity::require_layout(conn).await?;
+        ensure!(
+            crate::db::url_evidence::embedded::validate_optional(conn).await?,
+            "missing ordinary audit URL evidence layout"
+        );
+        let mut triggers=conn.query("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('telegram_messages','telegram_message_edits','telegram_user_profiles','telegram_username_aliases','telegram_chat_users','telegram_profile_refresh_intents','telegram_profile_identity_observations','shared_spam_reputation','telegram_chat_member_events','telegram_chat_member_snapshots','telegram_message_url_evidence','telegram_message_url_evidence_runs','post_comment_jobs') LIMIT 1",()).await?;
+        ensure!(
+            triggers.next().await?.is_none(),
+            "unexpected ordinary audit source trigger"
+        );
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub(crate) async fn materialize(
+        &self,
+        config: &Config,
+        user: i64,
+        feed: Option<&crate::features::url_feeds::FeedSnapshot>,
+    ) -> anyhow::Result<
+        Option<crate::features::new_user_audit::repo::native::planned::PreparedJobReceipt>,
+    > {
+        self.materialize_with_clock(config, user, feed, Utc::now)
+            .await
+    }
+    pub(super) async fn materialize_with_clock(
+        &self,
+        config: &Config,
+        user: i64,
+        feed: Option<&crate::features::url_feeds::FeedSnapshot>,
+        clock: impl FnOnce() -> DateTime<Utc>,
+    ) -> anyhow::Result<
+        Option<crate::features::new_user_audit::repo::native::planned::PreparedJobReceipt>,
+    > {
+        use crate::features::new_user_analysis::bounded_audit_text;
+        use crate::features::new_user_audit::repo::native::{
+            NativeAuditQueue, review_sync::PreparedOrdinaryEffects,
+        };
+        self.require_scope(config)?;
+        ensure!(user > 0, "invalid ordinary audit subject");
+        let queue =
+            NativeAuditQueue::from_database(self.db.clone(), config, self.floors.jobs).await?;
+        let mut conn = self.db.connect()?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute("PRAGMA foreign_keys=ON", ()).await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let now = clock();
+        self.require_read_layout(&tx).await?;
+        let Some(source) = read_ordinary_audit_source_on(&tx, config, self.chat, user, now).await?
+        else {
+            tx.rollback().await?;
             return Ok(None);
         };
-        require_profile_fact_tables(&tx).await?;
-        let profile =
-            profile_facts_on(&tx, self.chat_id, user, &config.community.instance.id, now).await?;
-        let latest_link =
-            derived_workers::latest_shadow_link_evidence(&tx, self.chat_id, user, now).await?;
-        let latest_long = latest_long_evidence_on(&tx, self.chat_id, user, now).await?;
+        let full = source.into_full_snapshot();
+        let preview = bounded_audit_text(full.features.first_message_text.as_deref());
+        let prior = queue
+            .ordinary_prior_on(&tx, self.chat, user, preview.as_deref())
+            .await?;
+        let prepared = full.prepare_audit(config, &prior.facts)?;
+        let relationships = crate::features::url_relations::native_link_relationship_summary_on(
+            &tx, now, config, self.chat, user, feed,
+        )
+        .await?;
+        let at = crate::db::turso_time::canonical_pg_timestamp(now)?;
+        let receipt = queue
+            .persist_prepared_ordinary_audit_with_effects_on(
+                &tx,
+                PreparedOrdinaryEffects {
+                    prepared: &prepared,
+                    expected: prior.witness(),
+                    review_floor: self.floors.reviews,
+                    latest_link: full.latest_link.as_ref(),
+                    relationships: &relationships,
+                },
+                &at,
+            )
+            .await?;
         tx.commit().await?;
-        Ok(Some(OrdinaryAuditSource {
-            chat_id: self.chat_id,
-            telegram_user_id: user,
-            snapshot_now: now,
-            instance_id: config.community.instance.id.clone(),
-            activity,
-            profile,
-            latest_link,
-            latest_long,
-        }))
+        Ok(Some(receipt))
     }
 }
 

@@ -115,6 +115,26 @@ pub(crate) async fn materialize_profile_refresh_audit(
     telegram_user_id: i64,
     url_feed: Option<std::sync::Arc<crate::features::url_feeds::FeedSnapshot>>,
 ) -> anyhow::Result<ProfileAuditOutcome> {
+    materialize_profile_refresh_audit_observed(
+        pool,
+        runtime_config,
+        chat_id,
+        telegram_user_id,
+        url_feed,
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+/// Same live PostgreSQL materialization, returning the actual source clock
+/// for differential checks; no test-only alternate query or write path.
+pub(crate) async fn materialize_profile_refresh_audit_observed(
+    pool: &PgPool,
+    runtime_config: &Config,
+    chat_id: i64,
+    telegram_user_id: i64,
+    url_feed: Option<std::sync::Arc<crate::features::url_feeds::FeedSnapshot>>,
+) -> anyhow::Result<(ProfileAuditOutcome, Option<chrono::DateTime<chrono::Utc>>)> {
     with_url_shadow_advisory_lock(
         pool,
         &runtime_config.community.instance.id,
@@ -137,7 +157,7 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
     chat_id: i64,
     telegram_user_id: i64,
     url_feed: Option<std::sync::Arc<crate::features::url_feeds::FeedSnapshot>>,
-) -> anyhow::Result<ProfileAuditOutcome> {
+) -> anyhow::Result<(ProfileAuditOutcome, Option<chrono::DateTime<chrono::Utc>>)> {
     let Some(snapshot) = SnapshotLoader::load(
         pool,
         chat_id,
@@ -146,7 +166,7 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
     )
     .await?
     else {
-        return Ok(ProfileAuditOutcome::NoSnapshot);
+        return Ok((ProfileAuditOutcome::NoSnapshot, None));
     };
     let snapshot_now = snapshot.snapshot_now;
     let features = snapshot.features;
@@ -279,7 +299,7 @@ async fn enqueue_new_user_audit_for_profile_refresh_locked(
         audit_job_queued = run_audit_job && !preserved_in_flight,
         "unified new user audit baseline and job saved"
     );
-    Ok(ProfileAuditOutcome::Materialized)
+    Ok((ProfileAuditOutcome::Materialized, Some(snapshot_now)))
 }
 
 const UNIFIED_AUDIT_TEXT_LIMIT: usize = 280;
