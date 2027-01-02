@@ -1071,6 +1071,7 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
     cfg.chat_retrieval_embedding_url = "http://127.0.0.1:1".into();
     cfg.rag_enabled = true;
     cfg.rag_embedding_model = crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID.into();
+    cfg.community.moderation.enabled = false;
     let matrix_config = cfg.clone();
     let matrix_db = db.clone();
     let floors = || NativeBackgroundFloors {
@@ -1197,6 +1198,12 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
             .unbound_lanes
             .contains(&crate::app::worker_plan::OrdinaryLane::PollMaintenance)
     );
+    assert_eq!(
+        started
+            .workers
+            .registered_count(WorkerId::LinkedChatRefresh),
+        0
+    );
     let mut workers = started.workers;
     let queue = started.profile_queue;
     let snapshot = health.snapshot();
@@ -1300,5 +1307,120 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
         tokio::time::timeout(Duration::from_secs(2), workers.shutdown_and_drain())
             .await
             .unwrap();
+    }
+
+    #[cfg(feature = "moderation")]
+    {
+        use axum::{Json, Router, body::Bytes, routing::post};
+        use std::sync::Mutex;
+        const SOURCE: i64 = -10071001;
+        let mut config = matrix_config.clone();
+        config.community.first_comment.enabled = true;
+        config.community.first_comment.routes = vec![crate::config_file::FirstCommentRoute {
+            source_channel_id: SOURCE,
+            discussion_chat: "main".into(),
+            post_signature_marker: "fixture".into(),
+            post_signature_aliases: vec![],
+            blocked_post_terms: vec![],
+            invite_label: "fixture".into(),
+            invite_url_env: None,
+            prompt_profile: None,
+        }];
+        config.chat_registry = crate::community::ChatRegistry::new(&config.community).unwrap();
+        let floors = || NativeBackgroundFloors {
+            messages: 0,
+            profile_observations: 51,
+            gemma_generation: Some(40),
+            history_jobs: Some(0),
+            history_entries: Some(0),
+            voice: None,
+        };
+        conn.execute("INSERT INTO telegram_linked_chat_cache(source_channel_id,linked_chat_id,observed_at,checked_at) VALUES(?1,?2,'not-a-timestamp','not-a-timestamp')", (SOURCE, CHAT)).await.unwrap();
+        // Disabled never binds linked repository; corrupt timestamp would
+        // reject its exact constructor.
+        let disabled =
+            PreparedNativeBackground::bind(matrix_db.clone(), Arc::new(config.clone()), floors())
+                .await
+                .unwrap();
+        drop(disabled);
+        config.community.moderation.enabled = true;
+        assert!(
+            PreparedNativeBackground::bind(matrix_db.clone(), Arc::new(config.clone()), floors())
+                .await
+                .is_err()
+        );
+        conn.execute(
+            "DELETE FROM telegram_linked_chat_cache WHERE source_channel_id=?1",
+            (SOURCE,),
+        )
+        .await
+        .unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let requests = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(post(move |body: Bytes| {
+                let requests = requests.clone();
+                async move {
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let id = request["chat_id"].as_i64().unwrap();
+                    requests.lock().unwrap().push(id);
+                    let gifts = json!({"unlimited_gifts":false,"limited_gifts":false,"unique_gifts":false,"premium_subscription":false});
+                    let result = if id == SOURCE {
+                        json!({"id":SOURCE,"type":"channel","title":"Synthetic source","username":"fixture_source","linked_chat_id":CHAT,"max_reaction_count":0,"accepted_gift_types":gifts})
+                    } else {
+                        assert_eq!(id, CHAT);
+                        json!({"id":CHAT,"type":"supergroup","title":"Synthetic discussion","username":"fixture_discussion","max_reaction_count":0,"accepted_gift_types":gifts})
+                    };
+                    Json(json!({"ok":true,"result":result}))
+                }
+            }))).await.unwrap();
+        });
+        let bot = Bot::with_client(
+            "123456:fixture",
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+        )
+        .set_api_url(format!("http://{addr}/").parse().unwrap());
+        let enabled = PreparedNativeBackground::bind(matrix_db.clone(), Arc::new(config), floors())
+            .await
+            .unwrap();
+        let started = enabled
+            .start(
+                bot,
+                Duration::from_millis(10),
+                &Arc::new(crate::features::health::HealthRegistry::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            started
+                .workers
+                .registered_count(WorkerId::LinkedChatRefresh),
+            1
+        );
+        assert_eq!(*calls.lock().unwrap(), vec![SOURCE, CHAT]);
+        let mut rows = conn
+            .query(
+                "SELECT linked_chat_id FROM telegram_linked_chat_cache WHERE source_channel_id=?1",
+                (SOURCE,),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            CHAT
+        );
+        assert!(rows.next().await.unwrap().is_none());
+        drop(rows);
+        let mut workers = started.workers;
+        tokio::time::timeout(Duration::from_secs(2), workers.shutdown_and_drain())
+            .await
+            .unwrap();
+        server.abort();
     }
 }

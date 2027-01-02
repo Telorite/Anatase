@@ -196,6 +196,46 @@ impl NativeFixture {
         self.clock.fetch_add(seconds, Ordering::SeqCst);
     }
 }
+#[tokio::test]
+async fn voice_registration_rejects_unbound_storage_before_spawn() {
+    let _fixture_lock = FIXTURE_LOCK.lock().await;
+    let _key = FixtureKey::new();
+    let local = Local::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = NativeFixture::prepare(&dir.path().join("registration.db")).await;
+    let mut state = fixture.state(&local).await;
+    let mut workers = WorkerSupervisor::new();
+    assert!(
+        spawn_transcription_worker_with_execution(
+            &mut workers,
+            local.bot(),
+            state.clone(),
+            local.execution()
+        )
+        .is_err()
+    );
+    assert_eq!(workers.registered_count(WorkerId::VoiceTranscription), 0);
+    Arc::make_mut(&mut state.config).voice.enabled = false;
+    spawn_transcription_worker_with_execution(&mut workers, local.bot(), state, local.execution())
+        .unwrap();
+    assert_eq!(workers.registered_count(WorkerId::VoiceTranscription), 0);
+    let qualified = fixture.bound_state(&local).await;
+    spawn_transcription_worker_with_execution(
+        &mut workers,
+        local.bot(),
+        qualified,
+        local.execution(),
+    )
+    .unwrap();
+    assert_eq!(workers.registered_count(WorkerId::VoiceTranscription), 1);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        workers.shutdown_and_drain(),
+    )
+    .await
+    .unwrap();
+}
+
 async fn enqueue_native(
     state: &AppState,
     repo: &TursoVoiceRepository,
@@ -1792,6 +1832,10 @@ impl CursedVoiceFixture {
             self.local.bot(),
             state.clone(),
             self.local.execution(),
+        )?;
+        anyhow::ensure!(
+            supervisor.registered_count(WorkerId::VoiceTranscription) == 1,
+            "selected local voice worker was not registered exactly once"
         );
         Ok(())
     }

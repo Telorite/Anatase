@@ -498,7 +498,7 @@ async fn register_workers(
                     workers,
                     bot.clone(),
                     state.clone(),
-                )
+                )?
             }
         }
     }

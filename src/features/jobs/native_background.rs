@@ -25,6 +25,14 @@ use crate::{
         },
     },
 };
+#[cfg(feature = "moderation")]
+use crate::{
+    db::telegram::linked_refresh_native::LinkedRefreshRepository,
+    features::url_relations::{
+        configured_refresh_sources, refresh_native_configured,
+        spawn_selected_linked_chat_refresh_worker,
+    },
+};
 use anyhow::ensure;
 use std::{sync::Arc, time::Duration};
 use teloxide::Bot;
@@ -51,6 +59,8 @@ pub(crate) struct PreparedNativeBackground {
     history: Option<Arc<TursoHistoryRepository>>,
     expiry: Arc<NativeMemoryRetention>,
     polls: Arc<OrdinaryPollMaintenance>,
+    #[cfg(feature = "moderation")]
+    linked_refresh: Option<LinkedRefreshRepository>,
     #[cfg(feature = "voice")]
     voice: Option<Arc<TursoVoiceRepository>>,
 }
@@ -148,6 +158,18 @@ impl PreparedNativeBackground {
             Arc::new(NativeMemoryRetention::from_database(db.clone(), chrono::Utc::now).await?);
         let polls =
             Arc::new(OrdinaryPollMaintenance::bind(db.clone(), &config, floors.messages).await?);
+        #[cfg(feature = "moderation")]
+        let linked_refresh = if config.community.moderation.enabled {
+            Some(
+                LinkedRefreshRepository::from_database(
+                    db.clone(),
+                    configured_refresh_sources(&config),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             db,
             config,
@@ -156,6 +178,8 @@ impl PreparedNativeBackground {
             history,
             expiry,
             polls,
+            #[cfg(feature = "moderation")]
+            linked_refresh,
             #[cfg(feature = "voice")]
             voice,
         })
@@ -179,6 +203,13 @@ impl PreparedNativeBackground {
             self.config.community.spam_reputation.enabled,
         );
         let poll_count = usize::from(plan.contains(&OrdinaryLane::PollMaintenance));
+        #[cfg(feature = "moderation")]
+        let linked_count = usize::from(self.config.community.moderation.enabled);
+        #[cfg(feature = "moderation")]
+        ensure!(
+            linked_count == usize::from(self.linked_refresh.is_some()),
+            "native linked refresh bound plan mismatch"
+        );
         let document_count = usize::from(plan.contains(&OrdinaryLane::ChatRetrievalEmbedding));
         let history_count = usize::from(plan.contains(&OrdinaryLane::PostHistory));
         ensure!(
@@ -206,8 +237,29 @@ impl PreparedNativeBackground {
         health
             .refresh_native_once(self.db, self.config.clone())
             .await;
+        // As in the PG startup, refresh once before the delayed periodic
+        // worker; failure is best-effort and does not change the scoped binding.
+        #[cfg(feature = "moderation")]
+        if let Some(repo) = &self.linked_refresh
+            && refresh_native_configured(&bot, repo, chrono::Utc::now())
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                "initial native linked-chat refresh failed; background worker will retry"
+            );
+        }
         let mut supervisor = WorkerSupervisor::new();
         let registered = (|| {
+            #[cfg(feature = "moderation")]
+            if let Some(repo) = self.linked_refresh {
+                spawn_selected_linked_chat_refresh_worker(
+                    &mut supervisor,
+                    bot.clone(),
+                    repo,
+                    (*self.config).clone(),
+                )?;
+            }
             if poll_count == 1 {
                 self.polls.register(&mut supervisor, self.config.clone())?;
             }
@@ -241,6 +293,11 @@ impl PreparedNativeBackground {
                     "incomplete native background worker group"
                 );
             }
+            #[cfg(feature = "moderation")]
+            ensure!(
+                supervisor.registered_count(WorkerId::LinkedChatRefresh) == linked_count,
+                "incomplete native linked refresh registration"
+            );
             Ok::<_, anyhow::Error>(queue)
         })();
         match registered {

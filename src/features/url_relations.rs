@@ -82,7 +82,7 @@ const LINKED_CHAT_REFRESH_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60)
 
 /// Only configured source channel IDs and independently observed known bots
 /// enter this worker. No URL/username lookup or implicit DB fallback.
-fn configured_refresh_sources(config: &Config) -> BTreeSet<i64> {
+pub(crate) fn configured_refresh_sources(config: &Config) -> BTreeSet<i64> {
     config
         .community
         .first_comment
@@ -341,7 +341,7 @@ pub async fn refresh_configured_linked_chats(
     .await
 }
 
-#[cfg(all(test, feature = "turso-ops"))]
+#[cfg(all(feature = "turso-ops", any(test, feature = "moderation")))]
 pub(crate) async fn refresh_native_configured(
     bot: &Bot,
     repo: &crate::db::telegram::linked_refresh_native::LinkedRefreshRepository,

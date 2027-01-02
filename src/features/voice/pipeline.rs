@@ -1172,8 +1172,8 @@ pub fn spawn_transcription_worker(
     supervisor: &mut WorkerSupervisor,
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     state: AppState,
-) {
-    spawn_transcription_worker_with_execution(supervisor, bot, state, AsrExecution::Production);
+) -> anyhow::Result<()> {
+    spawn_transcription_worker_with_execution(supervisor, bot, state, AsrExecution::Production)
 }
 
 fn spawn_transcription_worker_with_execution(
@@ -1181,9 +1181,22 @@ fn spawn_transcription_worker_with_execution(
     bot: teloxide::adaptors::DefaultParseMode<Bot>,
     state: AppState,
     execution: AsrExecution,
-) {
+) -> anyhow::Result<()> {
     if !state.config.voice.enabled {
-        return;
+        return Ok(());
+    }
+    // Fail before registering a task against an incomplete selected backend.
+    // The existing per-poll path still repeats the same binding checks.
+    if state.archive_ingress.is_native() {
+        #[cfg(feature = "turso-ops")]
+        anyhow::ensure!(
+            state.staged_voice_repo()?.is_some(),
+            "native voice worker not bound"
+        );
+        #[cfg(not(feature = "turso-ops"))]
+        anyhow::bail!("native voice worker not bound");
+    } else {
+        state.require_postgres_pool()?;
     }
     supervisor.spawn(WorkerId::VoiceTranscription, move |shutdown| async move {
         run_poll_worker(
@@ -1200,6 +1213,7 @@ fn spawn_transcription_worker_with_execution(
         )
         .await;
     });
+    Ok(())
 }
 
 #[cfg(test)]
