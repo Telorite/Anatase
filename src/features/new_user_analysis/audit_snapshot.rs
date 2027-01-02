@@ -12,7 +12,6 @@ pub(super) fn profile_channel_stale(refreshed: Option<DateTime<Utc>>, now: DateT
 pub(super) struct LoadedAnalysisSnapshot {
     pub(super) features: NewUserFeatures,
     pub(super) membership_context: MembershipContext,
-    #[cfg(all(test, feature = "turso-ops"))]
     pub(super) snapshot_now: chrono::DateTime<chrono::Utc>,
 }
 
@@ -385,7 +384,6 @@ impl SnapshotLoader {
             Ok(LoadedAnalysisSnapshot {
                 features,
                 membership_context,
-                #[cfg(all(test, feature = "turso-ops"))]
                 snapshot_now: row.get("snapshot_now"),
             })
         })

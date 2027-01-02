@@ -46,6 +46,8 @@ async fn require_profile_fact_tables(conn: &Connection) -> anyhow::Result<()> {
 pub(crate) struct OrdinaryAuditSource {
     pub chat_id: i64,
     pub telegram_user_id: i64,
+    pub snapshot_now: DateTime<Utc>,
+    pub instance_id: String,
     pub activity: AuthoredAuditActivity,
     pub profile: AuditProfileFacts,
     pub latest_link: Option<(i32, Option<String>)>,
@@ -100,6 +102,8 @@ impl TursoArchiveRepository {
         Ok(Some(OrdinaryAuditSource {
             chat_id: self.chat_id,
             telegram_user_id: user,
+            snapshot_now: now,
+            instance_id: config.community.instance.id.clone(),
             activity,
             profile,
             latest_link,
@@ -112,6 +116,8 @@ impl TursoArchiveRepository {
 /// mutation. The IDs and evidence are retained from the scoped read itself.
 #[allow(dead_code)] // Not yet an admitted ordinary native audit worker.
 pub(crate) struct FullOrdinaryAuditSource {
+    pub snapshot_now: DateTime<Utc>,
+    pub instance_id: String,
     pub features: teloxide_antispam::signals::NewUserFeatures,
     pub membership_context: crate::db::membership::MembershipContext,
     pub latest_link: Option<(i32, Option<String>)>,
@@ -124,6 +130,8 @@ impl OrdinaryAuditSource {
         let a = self.activity;
         let p = self.profile;
         FullOrdinaryAuditSource {
+            snapshot_now: self.snapshot_now,
+            instance_id: self.instance_id,
             features: teloxide_antispam::signals::NewUserFeatures {
                 chat_id: self.chat_id,
                 telegram_user_id: self.telegram_user_id,
@@ -201,5 +209,38 @@ impl OrdinaryAuditSource {
             latest_link: self.latest_link,
             latest_long: self.latest_long,
         }
+    }
+}
+
+impl FullOrdinaryAuditSource {
+    /// Build a pure plan using real ordinary source facts and independently
+    /// loaded prior observations. This grants no permission to persist or
+    /// apply the plan, and is not a worker registration.
+    #[allow(dead_code)]
+    pub(crate) fn prepare_audit(
+        &self,
+        config: &Config,
+        prior: &crate::features::new_user_analysis::audit_preparation::AuditPriorFacts,
+    ) -> anyhow::Result<crate::features::new_user_analysis::audit_preparation::PreparedProfileAudit>
+    {
+        ensure!(
+            self.instance_id == config.community.instance.id
+                && config
+                    .managed_chat_ids()
+                    .eq(std::iter::once(self.features.chat_id))
+                && config.new_user_audit_enabled
+                && config.community.moderation.enabled
+                && config.chat_allows(self.features.chat_id, |c| c.ingest && c.moderation),
+            "ordinary audit preparation scope mismatch"
+        );
+        crate::features::new_user_analysis::audit_preparation::prepare_profile_audit(
+            &self.features,
+            self.membership_context,
+            config,
+            self.snapshot_now,
+            self.latest_link.as_ref(),
+            self.latest_long.as_ref(),
+            prior,
+        )
     }
 }

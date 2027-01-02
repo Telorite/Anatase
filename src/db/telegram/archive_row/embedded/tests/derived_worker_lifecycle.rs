@@ -3276,6 +3276,56 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
         );
     }
 
+    use crate::features::new_user_analysis::audit_preparation::{
+        AuditPriorFacts, pg_preparation_for_test,
+    };
+    let prior = AuditPriorFacts::default();
+    let planned = full.prepare_audit(&cfg, &prior).unwrap();
+    // Independently expected identity and evidence IDs, not copied from the
+    // planner's output. No provider, review, or delivery is involved.
+    assert_eq!(planned.input_json["subject"]["chat_id"], json!(CHAT));
+    assert_eq!(
+        planned.input_json["subject"]["telegram_user_id"],
+        json!(user)
+    );
+    assert_eq!(planned.input_json["latest_link_message_id"], json!(96));
+    assert_eq!(planned.input_json["latest_long_message_id"], json!(95));
+    assert_eq!(planned.snapshot_hash.len(), 64);
+    let same = AuditPriorFacts {
+        previous_avatar_file_unique_id: full.features.profile_photo_file_unique_id.clone(),
+        previous_trigger: planned.trigger_fingerprint.clone().map(|f| {
+            (
+                f,
+                crate::features::new_user_audit::repo::NewUserAuditStatus::Processing,
+                false,
+            )
+        }),
+        previous_link_message_id: full.latest_link.as_ref().map(|(id, _)| *id),
+        first_message_materialized: true,
+    };
+    assert!(!full.prepare_audit(&cfg, &same).unwrap().avatar_changed);
+    let mut wrong_cfg = cfg.clone();
+    wrong_cfg.community.instance.id.push_str("-other");
+    assert!(full.prepare_audit(&wrong_cfg, &prior).is_err());
+    if let Some(pool) = pool {
+        for prior in [&prior, &same] {
+            let (snapshot_now, pg) = pg_preparation_for_test(pool, CHAT, user, &cfg, prior)
+                .await
+                .unwrap()
+                .unwrap();
+            let native = repo
+                .ordinary_audit_source(&cfg, user, snapshot_now)
+                .await
+                .unwrap()
+                .unwrap()
+                .into_full_snapshot();
+            assert_eq!(
+                native.prepare_audit(&cfg, prior).unwrap().test_projection(),
+                pg
+            );
+        }
+    }
+
     assert_eq!(
         tied.activity
             .recent_message_texts
