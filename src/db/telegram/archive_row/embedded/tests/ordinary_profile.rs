@@ -1071,6 +1071,7 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
     cfg.rag_enabled = true;
     cfg.rag_embedding_model = crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID.into();
     cfg.community.moderation.enabled = false;
+    cfg.community.moderation.url_feed_enabled = false;
     let matrix_config = cfg.clone();
     let matrix_db = db.clone();
     let floors = || NativeBackgroundFloors {
@@ -1203,6 +1204,14 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
             .registered_count(WorkerId::LinkedChatRefresh),
         0
     );
+    #[cfg(feature = "moderation")]
+    {
+        assert_eq!(
+            started.workers.registered_count(WorkerId::UrlFeedRefresh),
+            0
+        );
+        assert!(started.url_feed_snapshot.read().await.is_none());
+    }
     let mut workers = started.workers;
     let queue = started.profile_queue;
     let snapshot = health.snapshot();
@@ -1388,14 +1397,44 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
                 .unwrap(),
         )
         .set_api_url(format!("http://{addr}/").parse().unwrap());
+        config.community.moderation.url_feed_enabled = true;
+        config.community.moderation.url_feed_refresh_seconds = 3600;
+        config.community.moderation.url_feed_max_age_seconds = 3600;
+        config.community.chats.get_mut("main").unwrap().moderation = true;
+        config.chat_registry = crate::community::ChatRegistry::new(&config.community).unwrap();
+        let mut bad = config.clone();
+        bad.community.moderation.url_feed_refresh_seconds = 0;
+        assert!(
+            PreparedNativeBackground::bind(matrix_db.clone(), Arc::new(bad), floors())
+                .await
+                .is_err()
+        );
         let enabled = PreparedNativeBackground::bind(matrix_db.clone(), Arc::new(config), floors())
             .await
             .unwrap();
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = fetches.clone();
         let started = enabled
-            .start(
+            .start_with_test_feed(
                 bot,
                 Duration::from_millis(10),
                 &Arc::new(crate::features::health::HealthRegistry::new()),
+                move || {
+                    use crate::features::url_feeds::{FeedSnapshot, MatchScope};
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::ready(
+                        FeedSnapshot::from_lines(
+                            "fixture",
+                            "MIT",
+                            "fixture-revision",
+                            100,
+                            3600,
+                            MatchScope::ExactUrl,
+                            "https://bad.example/path",
+                        )
+                        .map_err(anyhow::Error::msg),
+                    )
+                },
             )
             .await
             .unwrap();
@@ -1405,6 +1444,28 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
                 .registered_count(WorkerId::LinkedChatRefresh),
             1
         );
+        assert_eq!(
+            started.workers.registered_count(WorkerId::UrlFeedRefresh),
+            1
+        );
+        assert!(
+            !started
+                .unbound_lanes
+                .contains(&crate::app::worker_plan::OrdinaryLane::UrlFeed)
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(snapshot) = started.url_feed_snapshot.read().await.as_ref() {
+                    assert_eq!(snapshot.revision, "fixture-revision");
+                    assert!(snapshot.lookup("https://bad.example/path", 101).is_some());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(*calls.lock().unwrap(), vec![SOURCE, CHAT]);
         let mut rows = conn
             .query(

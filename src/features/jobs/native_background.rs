@@ -29,14 +29,19 @@ use crate::{
 #[cfg(feature = "moderation")]
 use crate::{
     db::telegram::linked_refresh_native::LinkedRefreshRepository,
-    features::url_relations::{
-        configured_refresh_sources, refresh_native_configured,
-        spawn_selected_linked_chat_refresh_worker,
+    features::{
+        url_feeds::{self, FeedSnapshot},
+        url_relations::{
+            configured_refresh_sources, refresh_native_configured,
+            spawn_selected_linked_chat_refresh_worker,
+        },
     },
 };
 use anyhow::ensure;
 use std::{sync::Arc, time::Duration};
 use teloxide::Bot;
+#[cfg(feature = "moderation")]
+type FeedHolder = Arc<tokio::sync::RwLock<Option<Arc<FeedSnapshot>>>>;
 
 #[allow(dead_code)]
 pub(crate) struct NativeBackgroundFloors {
@@ -75,6 +80,9 @@ pub(crate) struct StartedNativeBackground {
     pub(crate) profile_queue: ProfileRefreshQueue,
     /// Planned ordinary lanes not registered by this partial group.
     pub(crate) unbound_lanes: Vec<OrdinaryLane>,
+    /// Same memory-only snapshot holder used by the registered refresher.
+    #[cfg(feature = "moderation")]
+    pub(crate) url_feed_snapshot: FeedHolder,
     #[cfg(feature = "voice")]
     pub(crate) voice_data: Option<Arc<TursoVoiceRepository>>,
 }
@@ -87,6 +95,21 @@ impl PreparedNativeBackground {
         floors: NativeBackgroundFloors,
     ) -> anyhow::Result<Self> {
         let chat = config.discussion_chat_id;
+        if config.community.moderation.url_feed_enabled {
+            ensure!(
+                cfg!(feature = "moderation"),
+                "native URL feed feature not compiled"
+            );
+            ensure!(
+                config.community.moderation.enabled
+                    && config.chat_allows(chat, |c| c.ingest && c.moderation)
+                    && (3600..=86400)
+                        .contains(&config.community.moderation.url_feed_refresh_seconds)
+                    && (3600..=30 * 24 * 60 * 60)
+                        .contains(&config.community.moderation.url_feed_max_age_seconds),
+                "native URL feed configuration mismatch"
+            );
+        }
         let plan = ordinary_worker_plan(
             &config,
             #[cfg(feature = "spam-sync")]
@@ -197,6 +220,50 @@ impl PreparedNativeBackground {
         recovery_period: Duration,
         health: &Arc<HealthRegistry>,
     ) -> anyhow::Result<StartedNativeBackground> {
+        self.start_inner(
+            bot,
+            recovery_period,
+            health,
+            #[cfg(feature = "moderation")]
+            url_feeds::spawn_worker,
+        )
+        .await
+    }
+
+    #[cfg(all(test, feature = "moderation"))]
+    pub(crate) async fn start_with_test_feed<F, Fut>(
+        self,
+        bot: Bot,
+        recovery_period: Duration,
+        health: &Arc<HealthRegistry>,
+        download: F,
+    ) -> anyhow::Result<StartedNativeBackground>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<FeedSnapshot>> + Send + 'static,
+    {
+        self.start_inner(
+            bot,
+            recovery_period,
+            health,
+            move |supervisor, snapshot, config| {
+                url_feeds::spawn_worker_with_downloader(supervisor, snapshot, config, download)
+            },
+        )
+        .await
+    }
+
+    async fn start_inner(
+        self,
+        bot: Bot,
+        recovery_period: Duration,
+        health: &Arc<HealthRegistry>,
+        #[cfg(feature = "moderation")] register_feed: impl FnOnce(
+            &mut WorkerSupervisor,
+            FeedHolder,
+            Arc<Config>,
+        ),
+    ) -> anyhow::Result<StartedNativeBackground> {
         ensure!(
             !recovery_period.is_zero(),
             "invalid native background recovery period"
@@ -207,6 +274,10 @@ impl PreparedNativeBackground {
             self.config.community.spam_reputation.enabled,
         );
         let poll_count = usize::from(plan.contains(&OrdinaryLane::PollMaintenance));
+        #[cfg(feature = "moderation")]
+        let url_feed_count = usize::from(plan.contains(&OrdinaryLane::UrlFeed));
+        #[cfg(feature = "moderation")]
+        let url_feed_snapshot: FeedHolder = Arc::new(tokio::sync::RwLock::new(None));
         #[cfg(feature = "moderation")]
         let linked_count = usize::from(self.config.community.moderation.enabled);
         #[cfg(feature = "moderation")]
@@ -232,6 +303,8 @@ impl PreparedNativeBackground {
                 | OrdinaryLane::PostHistory => false,
                 #[cfg(feature = "ask")]
                 OrdinaryLane::AskMemoryExpiry => false,
+                #[cfg(feature = "moderation")]
+                OrdinaryLane::UrlFeed => false,
                 _ => true,
             })
             .collect();
@@ -265,6 +338,14 @@ impl PreparedNativeBackground {
             }
             if poll_count == 1 {
                 self.polls.register(&mut supervisor, self.config.clone())?;
+            }
+            #[cfg(feature = "moderation")]
+            if url_feed_count == 1 {
+                register_feed(
+                    &mut supervisor,
+                    url_feed_snapshot.clone(),
+                    self.config.clone(),
+                );
             }
             let queue = register_ordinary_native_profile_workers(
                 &mut supervisor,
@@ -305,6 +386,11 @@ impl PreparedNativeBackground {
                 supervisor.registered_count(WorkerId::LinkedChatRefresh) == linked_count,
                 "incomplete native linked refresh registration"
             );
+            #[cfg(feature = "moderation")]
+            ensure!(
+                supervisor.registered_count(WorkerId::UrlFeedRefresh) == url_feed_count,
+                "incomplete native URL feed registration"
+            );
             Ok::<_, anyhow::Error>(queue)
         })();
         match registered {
@@ -312,6 +398,8 @@ impl PreparedNativeBackground {
                 workers: supervisor,
                 profile_queue: queue,
                 unbound_lanes,
+                #[cfg(feature = "moderation")]
+                url_feed_snapshot,
                 #[cfg(feature = "voice")]
                 voice_data: self.voice,
             }),
