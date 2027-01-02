@@ -3720,10 +3720,25 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     }
     c.execute("CREATE SEQUENCE anatase_profile_observation_ids START WITH 503 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807",()).await.unwrap();
     cfg.profile_refresh_concurrency = 2;
+    cfg.avatar_embeddings_enabled = true;
+    let avatar_ddl = AUDIT_SCHEMA
+        .split(';')
+        .map(str::trim)
+        .find(|s| s.starts_with("CREATE TABLE spammer_avatar_embeddings ("))
+        .unwrap();
+    c.execute(avatar_ddl, ()).await.unwrap();
+    c.execute(
+        "UPDATE telegram_chat_users SET is_spammer=1 WHERE chat_id=?1 AND telegram_user_id=?2",
+        (CHAT, user),
+    )
+    .await
+    .unwrap();
+
     c.execute("UPDATE telegram_user_profiles SET profile_refreshed_at=NULL,personal_channel_refreshed_at=NULL,profile_refresh_error=NULL,profile_refresh_retry_at=NULL,profile_refresh_failure_count=0 WHERE telegram_user_id=?1",(user,)).await.unwrap();
     c.execute("UPDATE telegram_profile_refresh_intents SET revision=revision+1,attempts=0,next_attempt_at=?1,failed_at=NULL,last_error=NULL WHERE instance_id=?2 AND chat_id=?3 AND telegram_user_id=?4",
         (due.as_str(),instance,CHAT,user)).await.unwrap();
     if let Some(pool) = pool {
+        sqlx::query("UPDATE telegram_chat_users SET is_spammer=true WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(user).execute(pool).await.unwrap();
         sqlx::query("SELECT setval(pg_get_serial_sequence('telegram_profile_identity_observations','observation_id'),503,false)").execute(pool).await.unwrap();
         sqlx::query("UPDATE telegram_user_profiles SET profile_refreshed_at=NULL,personal_channel_refreshed_at=NULL,profile_refresh_error=NULL,profile_refresh_retry_at=NULL,profile_refresh_failure_count=0 WHERE telegram_user_id=$1").bind(user).execute(pool).await.unwrap();
     }
@@ -3751,7 +3766,9 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
                     "getchat" => {
                         json!({"id":user,"type":"private","first_name":"Native fixture","username":"native_fixture","active_usernames":["fixture_alias"],"max_reaction_count":0,"accepted_gift_types":{"unlimited_gifts":false,"limited_gifts":false,"unique_gifts":false,"premium_subscription":false}})
                     }
-                    "getuserprofilephotos" => json!({"total_count":0,"photos":[]}),
+                    "getuserprofilephotos" => {
+                        json!({"total_count":1,"photos":[[{"file_id":"fixture-new-photo","file_unique_id":"fixture-new-unique","width":40,"height":60}]]})
+                    }
                     "getuserpersonalchatmessages" => json!([]),
                     other => panic!("unexpected profile fixture method {other}"),
                 };
@@ -3782,6 +3799,7 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
             .unwrap(),
         (
             OrdinaryProfileFetchOutcome::Stored,
+            audit_activity::OrdinaryAvatarRefreshOutcome::Queued(1),
             Intent::Materialized {
                 user,
                 revision: rev + 3,
@@ -3797,7 +3815,11 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
             .refresh_profile_and_audit_data(&bot, &cfg, user, 503, None)
             .await
             .unwrap(),
-        (OrdinaryProfileFetchOutcome::NotDue, Intent::Idle)
+        (
+            OrdinaryProfileFetchOutcome::NotDue,
+            audit_activity::OrdinaryAvatarRefreshOutcome::NotRefreshed,
+            Intent::Idle
+        )
     );
     let mut actual = calls.lock().unwrap().clone();
     actual.sort();
@@ -3813,10 +3835,19 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
     let row = rows.next().await.unwrap().unwrap();
     assert_eq!(row.get::<String>(0).unwrap(), "native_fixture");
     assert_eq!(row.get::<String>(1).unwrap(), "Native fixture");
-    assert_eq!(row.get::<i64>(2).unwrap(), 0);
+    assert_eq!(row.get::<i64>(2).unwrap(), 1);
     assert!(parse_canonical_timestamp(&row.get::<String>(3).unwrap()).is_some());
     assert!(parse_canonical_timestamp(&row.get::<String>(4).unwrap()).is_some());
     drop(rows);
+    let mut avatar=c.query("SELECT avatar_file_unique_id,avatar_file_id FROM spammer_avatar_embeddings WHERE chat_id=?1 AND telegram_user_id=?2",(CHAT,user)).await.unwrap();
+    let row = avatar.next().await.unwrap().unwrap();
+    let avatar_pair = (row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap());
+    assert_eq!(
+        avatar_pair,
+        ("fixture-new-unique".into(), "fixture-new-photo".into())
+    );
+    assert!(avatar.next().await.unwrap().is_none());
+    drop(avatar);
     let mut rows=c.query("SELECT observation_id,username_normalized,display_name_normalized FROM telegram_profile_identity_observations WHERE telegram_user_id=?1 ORDER BY observation_id DESC LIMIT 1",(user,)).await.unwrap();
     let row = rows.next().await.unwrap().unwrap();
     assert_eq!(row.get::<i64>(0).unwrap(), 503);
@@ -3825,6 +3856,16 @@ async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
         crate::features::user_profiles::service::refresh_profile(&bot, pool, user)
             .await
             .unwrap();
+        assert_eq!(
+            crate::features::spammer_avatar_embeddings::enqueue_refreshed_spammer_avatars(
+                pool, true, user
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let pg_avatar:(String,String)=sqlx::query_as("SELECT avatar_file_unique_id,avatar_file_id FROM spammer_avatar_embeddings WHERE chat_id=$1 AND telegram_user_id=$2").bind(CHAT).bind(user).fetch_one(pool).await.unwrap();
+        assert_eq!(avatar_pair, pg_avatar);
         let pg:(i64,String,String)=sqlx::query_as("SELECT observation_id,username_normalized,display_name_normalized FROM telegram_profile_identity_observations WHERE telegram_user_id=$1 ORDER BY observation_id DESC LIMIT 1").bind(user).fetch_one(pool).await.unwrap();
         assert_eq!(
             (

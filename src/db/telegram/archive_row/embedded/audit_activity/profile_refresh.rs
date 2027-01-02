@@ -15,6 +15,15 @@ use crate::{
     },
 };
 
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum OrdinaryAvatarRefreshOutcome {
+    Disabled,
+    NotRefreshed,
+    Queued(u64),
+    Failed,
+}
+
 #[allow(dead_code)] // Ordinary data composition is tested; runtime registration remains separate.
 pub(crate) struct AuditProfileRefreshToken<'a> {
     store: &'a OrdinaryProfileAuditStore,
@@ -52,11 +61,32 @@ impl OrdinaryProfileAuditStore {
         user: i64,
         observation_floor: i64,
         feed: Option<&crate::features::url_feeds::FeedSnapshot>,
-    ) -> anyhow::Result<(OrdinaryProfileFetchOutcome, OrdinaryIntentOutcome)> {
+    ) -> anyhow::Result<(
+        OrdinaryProfileFetchOutcome,
+        OrdinaryAvatarRefreshOutcome,
+        OrdinaryIntentOutcome,
+    )> {
         let refreshed =
             refresh_ordinary_profile_details(self, bot, config, user, observation_floor).await?;
+        let avatar = if !config.avatar_embeddings_enabled {
+            OrdinaryAvatarRefreshOutcome::Disabled
+        } else if refreshed != OrdinaryProfileFetchOutcome::Stored {
+            OrdinaryAvatarRefreshOutcome::NotRefreshed
+        } else {
+            use crate::features::spammer_avatar_embeddings::native::NativeAvatarQueue;
+            let result = async {
+                let queue =
+                    NativeAvatarQueue::from_database(self.db.clone(), config, self.chat).await?;
+                queue.enqueue_refreshed(config, user).await
+            }
+            .await;
+            match result {
+                Ok(count) => OrdinaryAvatarRefreshOutcome::Queued(count),
+                Err(_) => OrdinaryAvatarRefreshOutcome::Failed,
+            }
+        };
         let audited = self.process_due_intent(config, Some(user), feed).await?;
-        Ok((refreshed, audited))
+        Ok((refreshed, avatar, audited))
     }
 }
 #[async_trait::async_trait]

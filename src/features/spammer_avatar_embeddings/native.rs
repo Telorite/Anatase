@@ -163,6 +163,46 @@ impl NativeAvatarQueue {
         Ok(count)
     }
 
+    /// Same refreshed-profile-only enqueue as PostgreSQL, restricted to
+    /// the configured native chat. No audit-photo fallback, label change,
+    /// provider request or activation. IMMEDIATE serializes label revocation.
+    pub(crate) async fn enqueue_refreshed(
+        &self,
+        config: &Config,
+        user: i64,
+    ) -> anyhow::Result<u64> {
+        if !config.avatar_embeddings_enabled {
+            return Ok(0);
+        }
+        self.require_config(config)?;
+        let mut conn = self.connect().await?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        let changed = self
+            .enqueue_refreshed_in_immediate(&tx, user, Utc::now())
+            .await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+    async fn enqueue_refreshed_in_immediate(
+        &self,
+        tx: &turso::transaction::Transaction<'_>,
+        user: i64,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<u64> {
+        Self::require_layout(tx).await?;
+        ensure!(user > 0, "invalid refreshed avatar subject");
+        let stamp = canonical_pg_timestamp(now)?;
+        let changed=tx.execute("INSERT INTO spammer_avatar_embeddings(chat_id,telegram_user_id,avatar_file_unique_id,avatar_file_id,next_attempt_at,confirmed_at,created_at,updated_at)
+            SELECT cu.chat_id,cu.telegram_user_id,coalesce(p.profile_photo_file_unique_id,p.profile_photo_file_id),p.profile_photo_file_id,?3,?3,?3,?3
+            FROM telegram_chat_users cu JOIN telegram_user_profiles p ON p.telegram_user_id=cu.telegram_user_id
+            WHERE cu.chat_id=?1 AND cu.telegram_user_id=?2 AND cu.is_spammer=1 AND p.profile_photo_file_id IS NOT NULL
+            ON CONFLICT(chat_id,telegram_user_id,avatar_file_unique_id) DO NOTHING",(self.chat,user,stamp.as_str())).await?;
+        ensure!(changed <= 1, "ambiguous scoped refreshed avatar");
+        Ok(changed)
+    }
+
     pub(super) async fn claim(&self) -> anyhow::Result<Option<AvatarEmbeddingJob>> {
         self.claim_at(Utc::now()).await
     }
@@ -1346,6 +1386,87 @@ mod tests {
             .unwrap();
         native_normal(&tx, &config, chat, user).await;
         tx.commit().await.unwrap();
+        assert_native_privacy(&conn, chat, user).await;
+
+        // The refreshed-only native lane has the same revocation
+        // serialization and never falls back to an old audit photo.
+        let user = 7423;
+        seed_native_privacy(&conn, chat, user).await;
+        let tx = first
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        native_normal(&tx, &config, chat, user).await;
+        native_expect_busy(&mut contender).await;
+        tx.commit().await.unwrap();
+        assert_eq!(repo.enqueue_refreshed(&config, user).await.unwrap(), 0);
+        assert_native_privacy(&conn, chat, user).await;
+        let user = 7424;
+        seed_native_privacy(&conn, chat, user).await;
+        let tx = first
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.enqueue_refreshed_in_immediate(&tx, user, Utc::now())
+                .await
+                .unwrap(),
+            1
+        );
+        native_expect_busy(&mut contender).await;
+        tx.commit().await.unwrap();
+        let tx = first
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        native_normal(&tx, &config, chat, user).await;
+        tx.commit().await.unwrap();
+        assert_native_privacy(&conn, chat, user).await;
+        // Exact fresh single-user PG counterpart; preserve unique-ID fallback
+        // and idempotence; clean up these synthetic rows before the existing
+        // historical backfill test.
+        let user = 7425;
+        seed_pg_privacy(&pool, chat, user).await;
+        seed_native_privacy(&conn, chat, user).await;
+        assert_eq!(
+            enqueue_refreshed_spammer_avatars(&pool, true, user)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(repo.enqueue_refreshed(&config, user).await.unwrap(), 1);
+        assert_eq!(
+            enqueue_refreshed_spammer_avatars(&pool, true, user)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(repo.enqueue_refreshed(&config, user).await.unwrap(), 0);
+        let pg:(String,String)=sqlx::query_as("SELECT avatar_file_unique_id,avatar_file_id FROM spammer_avatar_embeddings WHERE chat_id=$1 AND telegram_user_id=$2").bind(chat).bind(user).fetch_one(&pool).await.unwrap();
+        let mut rows=conn.query("SELECT avatar_file_unique_id,avatar_file_id FROM spammer_avatar_embeddings WHERE chat_id=?1 AND telegram_user_id=?2",(chat,user)).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(
+            (row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()),
+            pg
+        );
+        drop(rows);
+        record_not_spam(
+            &pool,
+            chat,
+            user,
+            "synthetic privacy race",
+            &serde_json::json!({"synthetic":true}),
+            Some(901),
+        )
+        .await
+        .unwrap();
+        let tx = first
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        native_normal(&tx, &config, chat, user).await;
+        tx.commit().await.unwrap();
+        assert_pg_privacy(&pool, chat, user).await;
         assert_native_privacy(&conn, chat, user).await;
 
         paired_historical_mixed_keys(&pool, &conn, &repo, chat).await;

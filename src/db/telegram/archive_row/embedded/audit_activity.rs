@@ -308,6 +308,8 @@ mod audit_intent;
 mod profile_refresh;
 #[cfg(test)]
 pub(super) use audit_intent::OrdinaryIntentOutcome;
+#[cfg(test)]
+pub(super) use profile_refresh::OrdinaryAvatarRefreshOutcome;
 
 /// The complete typed source projection, before planner selection or any
 /// mutation. The IDs and evidence are retained from the scoped read itself.
