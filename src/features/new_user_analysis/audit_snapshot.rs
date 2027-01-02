@@ -3,6 +3,8 @@ use super::*;
 pub(super) struct LoadedAnalysisSnapshot {
     pub(super) features: NewUserFeatures,
     pub(super) membership_context: MembershipContext,
+    #[cfg(all(test, feature = "turso-ops"))]
+    pub(super) snapshot_now: chrono::DateTime<chrono::Utc>,
 }
 
 pub(super) struct SnapshotLoader;
@@ -28,12 +30,12 @@ impl SnapshotLoader {
             select message_id, text, reply_to_message_id
             from user_messages
             where nullif(btrim(text), '') is not null
-            order by created_at asc
+            order by created_at asc, message_id asc
             limit 1
         ), last_msg as (
             select message_id, text
             from user_messages
-            order by created_at desc
+            order by created_at desc, message_id desc
             limit 1
         ), normalized_messages as (
             select
@@ -99,6 +101,7 @@ impl SnapshotLoader {
             limit 1
         )
         select
+            now() as snapshot_now,
             cu.chat_id,
             cu.telegram_user_id,
             cu.first_seen_at,
@@ -433,6 +436,8 @@ impl SnapshotLoader {
             LoadedAnalysisSnapshot {
                 features,
                 membership_context,
+                #[cfg(all(test, feature = "turso-ops"))]
+                snapshot_now: row.get("snapshot_now"),
             }
         }))
     }

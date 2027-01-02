@@ -31,6 +31,8 @@ use teloxide_antispam::signals::{
     personal_channel_has_external_link, personal_channel_has_invite_link,
     telegram_id_risk_coefficient, telegram_id_spam_probability, username_stats,
 };
+#[cfg(feature = "turso-ops")]
+pub(crate) mod audit_activity_native;
 mod audit_fingerprint;
 mod audit_materializer;
 mod audit_planner;

@@ -2719,3 +2719,214 @@ async fn native_qr_common_scan_and_media_freshness_actual_pg_differential() {
     assert!(repo.validate_qr_scan_profile(&cfg).await.is_err());
     assert_eq!(compare(&pool, &repo).await, (qr, ev, runs, shadow));
 }
+
+#[cfg(feature = "moderation")]
+async fn exercise_ordinary_audit_activity(pool: Option<&PgPool>) {
+    use crate::features::new_user_analysis::audit_activity_native::{
+        pg_authored_activity, pg_long_evidence,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ordinary-audit-activity.db");
+    prepare(&path).await;
+    {
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        for ddl in [NATIVE_URL_EVIDENCE_DDL, NATIVE_URL_EVIDENCE_RUNS_DDL] {
+            conn.execute(ddl, ()).await.unwrap();
+        }
+    }
+    let repo = TursoArchiveRepository::open(&path, CHAT, MSG_FLOOR, EDIT_FLOOR)
+        .await
+        .unwrap();
+    let mut cfg = fixture_config();
+    cfg.community.moderation.enabled = true;
+    cfg.community.chats.get_mut("main").unwrap().moderation = true;
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let user = 7002_i64;
+    assert!(
+        repo.ordinary_audit_source(&cfg, user, now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let short = "ё".repeat(219);
+    let long = "ё".repeat(220);
+    let longer = "🦀".repeat(220);
+    // Ingress creates real archive/identity facts; only historical arrival
+    // times and the independent synthetic comment-job facts are installed below.
+    for (id, age, body, parent, media, author) in [
+        (90, 100000, "parent", None, false, 7003),
+        (91, 99000, "first", Some(90), false, user),
+        (92, 3700, "https://example.org/a", Some(91), true, user),
+        (93, 3000, short.as_str(), Some(90), false, user),
+        (94, 2000, long.as_str(), None, false, user),
+        (95, 2000, longer.as_str(), None, false, user),
+        (96, 1000, "https://example.org/b", Some(92), false, user),
+        (97, 900, "last", None, true, user),
+    ] {
+        let mut wire = serde_json::to_value(photo(id, &format!("audit-{id}"), body, None)).unwrap();
+        wire["from"]["id"] = json!(author);
+        wire["date"] = json!(now.timestamp() - age);
+        if !media {
+            wire.as_object_mut().unwrap().remove("photo");
+            wire.as_object_mut().unwrap().remove("caption");
+            wire["text"] = json!(body);
+        }
+        if let Some(parent) = parent {
+            wire["reply_to_message"] = json!({"message_id":parent,"date":now.timestamp()-100000,
+                "chat":{"id":CHAT,"type":"supergroup"},"from":{"id":7003,"first_name":"parent","is_bot":false},"text":"parent"});
+        }
+        let msg: Message = serde_json::from_value(wire).unwrap();
+        let at = now - chrono::Duration::seconds(age);
+        if let Some(pool) = pool {
+            save_both(pool, &repo, &msg, &cfg).await;
+            fixture_created_at(pool, &repo, id, at).await;
+        } else {
+            repo.persist_incoming(&msg, &cfg, None).await.unwrap();
+            repo.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE telegram_messages SET created_at=?3 WHERE chat_id=?1 AND message_id=?2",
+                    (CHAT, i64::from(id), time_text(at)),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    for (source, discussion, comment) in [(1_i64, 90_i64, Some(91_i64)), (2, 89, None)] {
+        let at = time_text(now);
+        repo.connect().unwrap().execute("INSERT INTO post_comment_jobs (discussion_chat_id,discussion_message_id,source_channel_id,source_message_id,cleaned_post_text,status,bot_comment_message_id,created_at,updated_at,attempts,next_attempt_at,operator_retry_only,lease_reclaim_count) VALUES (?1,?2,-1008001,?3,'synthetic','pending',?4,?5,?5,0,?5,0,0)", params_from_iter([Value::Integer(CHAT),Value::Integer(discussion),Value::Integer(source),nullable_int(comment),text_value(&at)])).await.unwrap();
+        if let Some(pool) = pool {
+            sqlx::query("INSERT INTO post_comment_jobs (discussion_chat_id,discussion_message_id,source_channel_id,source_message_id,cleaned_post_text,status,bot_comment_message_id) VALUES ($1,$2,-1008001,$3,'synthetic','pending',$4)")
+                .bind(CHAT).bind(i32::try_from(discussion).unwrap()).bind(i32::try_from(source).unwrap()).bind(comment.map(|c|i32::try_from(c).unwrap())).execute(pool).await.unwrap();
+        }
+    }
+    let instance = cfg.community.instance.id.as_str();
+    let observed = if let Some(pool) = pool {
+        let (snapshot_now, pg) = pg_authored_activity(pool, CHAT, user, instance)
+            .await
+            .unwrap()
+            .unwrap();
+        let observed = repo
+            .ordinary_audit_source(&cfg, user, snapshot_now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.activity, pg);
+        assert_eq!(
+            observed.latest_long,
+            pg_long_evidence(pool, CHAT, user).await.unwrap()
+        );
+        assert_eq!(
+            observed.latest_link,
+            crate::features::new_user_analysis::load_latest_link_evidence(pool, CHAT, user)
+                .await
+                .unwrap()
+        );
+        observed
+    } else {
+        repo.ordinary_audit_source(&cfg, user, now)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let a = &observed.activity;
+    assert_eq!(a.message_count, 7);
+    assert_eq!(a.message_count_24h, 6);
+    assert_eq!(a.first_message_id, Some(91));
+    assert_eq!(a.first_message_text.as_deref(), Some("first"));
+    assert_eq!(a.first_message_reply_context.as_deref(), Some("parent"));
+    assert_eq!(a.last_message_id, Some(97));
+    assert_eq!(a.reply_to_channel_post_count, 2);
+    assert_eq!(a.reply_to_bot_count, 1);
+    // PostgreSQL NOT IN over a NULL bot-comment id yields UNKNOWN.
+    assert_eq!(a.reply_to_comment_count, 0);
+    assert_eq!(a.media_count, 2);
+    assert_eq!(a.top_level_message_count, 3);
+    assert_eq!(observed.latest_long, Some((95, Some(longer))));
+    assert_eq!(observed.latest_link.as_ref().map(|(id, _)| *id), Some(96));
+    let before = repo.ordinary_audit_source(&cfg, user, now).await.unwrap();
+    cfg.new_user_audit_enabled = false;
+    assert!(repo.ordinary_audit_source(&cfg, user, now).await.is_err());
+    cfg.new_user_audit_enabled = true;
+    assert_eq!(
+        repo.ordinary_audit_source(&cfg, user, now).await.unwrap(),
+        before
+    );
+    // Equal arrival timestamps used to have no stable tie-break in PG.
+    // Pin both ends on both backends using the archive key.
+    for (id, age) in [(92_i32, 99000), (96, 900)] {
+        let at = now - chrono::Duration::seconds(age);
+        if let Some(pool) = pool {
+            fixture_created_at(pool, &repo, id, at).await;
+        } else {
+            repo.connect()
+                .unwrap()
+                .execute(
+                    "UPDATE telegram_messages SET created_at=?1 WHERE chat_id=?2 AND message_id=?3",
+                    (time_text(at), CHAT, i64::from(id)),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let tied = if let Some(pool) = pool {
+        let (snapshot_now, pg) = pg_authored_activity(pool, CHAT, user, &cfg.community.instance.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let actual = repo
+            .ordinary_audit_source(&cfg, user, snapshot_now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.activity, pg);
+        actual
+    } else {
+        repo.ordinary_audit_source(&cfg, user, now)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(tied.activity.first_message_id, Some(91));
+    assert_eq!(tied.activity.last_message_id, Some(97));
+    assert_eq!(
+        tied.activity
+            .recent_message_texts
+            .first()
+            .map(String::as_str),
+        Some("last")
+    );
+}
+
+#[cfg(feature = "moderation")]
+#[tokio::test]
+async fn ordinary_audit_authored_activity_native() {
+    exercise_ordinary_audit_activity(None).await;
+}
+
+#[cfg(feature = "moderation")]
+#[tokio::test]
+#[ignore = "requires fresh dedicated local PG fixture"]
+async fn ordinary_audit_authored_activity_actual_pg_differential() {
+    let ds = std::env::var("TEST_DATABASE_URL").unwrap();
+    let url: url::Url = ds.parse().unwrap();
+    assert!(matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    ));
+    assert_eq!(url.path(), "/archive_mock_fixture");
+    let pool = PgPool::connect(&ds).await.unwrap();
+    crate::db::migrate(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM telegram_messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    exercise_ordinary_audit_activity(Some(&pool)).await;
+}

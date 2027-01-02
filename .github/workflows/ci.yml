@@ -686,6 +686,7 @@ jobs:
             derived_worker_lifecycle::native_qr_common_scan_and_media_freshness_actual_pg_differential \
             derived_worker_lifecycle::native_shadow_queue_actual_pg_failure_lifecycle_differential \
             derived_worker_lifecycle::staged_latest_shadow_link_source_pg_differential \
+            derived_worker_lifecycle::ordinary_audit_authored_activity_actual_pg_differential \
             derived_worker_lifecycle::staged_native_shadow_relationship_source_pg_differential \
             derived_worker_lifecycle::staged_native_shadow_promotional_source_pg_differential \
             derived_worker_lifecycle::staged_native_shadow_atomic_observation_owner_pg_differential \

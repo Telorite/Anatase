@@ -39,6 +39,8 @@ pub const NATIVE_EDITS_DDL: &str = "CREATE TABLE telegram_message_edits (
     new_raw_json TEXT NOT NULL, edited_at TEXT NOT NULL, observed_at TEXT NOT NULL
 )";
 
+#[cfg(feature = "moderation")]
+mod audit_activity;
 mod derived;
 #[cfg(all(test, feature = "auto-comment"))]
 pub(crate) const NATIVE_FIRST_COMMENT_DERIVED_FIXTURE_DDL: [&str; 2] =
