@@ -281,3 +281,21 @@ async fn native_runtime_health_actual_pg_differential() {
     let later = wait_refresh(&native).await;
     assert_eq!(later.revision, first.revision);
 }
+
+#[test]
+fn dropping_native_refresh_reservation_finishes_busy_and_marks_cancelled() {
+    let registry = Arc::new(HealthRegistry::new());
+    let refresh = NativeRefresh::reserve(&registry).unwrap();
+    assert!(registry.is_busy());
+    assert!(NativeRefresh::reserve(&registry).is_none());
+    drop(refresh);
+    let snapshot = registry.snapshot();
+    assert!(!snapshot.busy);
+    for &id in IDS {
+        assert_eq!(snapshot.checks[id].status, HealthStatus::Unavailable);
+        assert_eq!(
+            snapshot.checks[id].detail,
+            "native health refresh cancelled"
+        );
+    }
+}

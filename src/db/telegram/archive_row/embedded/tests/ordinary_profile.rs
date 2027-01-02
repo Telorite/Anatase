@@ -1094,7 +1094,21 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
             .unwrap(),
     )
     .set_api_url("http://127.0.0.1:1/".parse().unwrap());
-    let (mut workers, queue) = group.start(bot, Duration::from_millis(10)).await.unwrap();
+    let health = Arc::new(crate::features::health::HealthRegistry::new());
+    let (mut workers, queue) = group
+        .start(bot, Duration::from_millis(10), &health)
+        .await
+        .unwrap();
+    let snapshot = health.snapshot();
+    assert!(!snapshot.busy);
+    for id in ["turso", "queues", "ask", "voice", "moderation", "qr"] {
+        assert_eq!(
+            snapshot.checks[id].status,
+            crate::features::health::HealthStatus::Healthy,
+            "{id}"
+        );
+    }
+    assert!(!snapshot.checks.contains_key("postgres"));
     for (id, count) in [
         (WorkerId::ProfileRefresh, 2),
         (WorkerId::ProfileRefreshReconciler, 1),

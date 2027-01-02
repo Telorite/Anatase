@@ -155,50 +155,94 @@ async fn collect(db: &turso::Database, config: &Config, now: DateTime<Utc>) -> R
     Ok(samples)
 }
 
+/// A reserved refresh owns the busy flag even before its future is polled.
+/// Dropping an in-flight check cannot leave the registry stuck on Checking.
+struct NativeRefresh {
+    registry: Arc<HealthRegistry>,
+    complete: bool,
+}
+
+impl NativeRefresh {
+    fn reserve(registry: &Arc<HealthRegistry>) -> Option<Self> {
+        registry.begin_refresh(IDS).then(|| Self {
+            registry: Arc::clone(registry),
+            complete: false,
+        })
+    }
+
+    async fn run(mut self, db: turso::Database, config: Arc<Config>) {
+        let started = Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), collect(&db, &config, Utc::now())).await;
+        let ms = Some(milliseconds(started.elapsed()));
+        match result {
+            Ok(Ok(samples)) => {
+                for (id, status, detail) in samples {
+                    self.registry.set_check(id, status, detail, ms);
+                }
+            }
+            Ok(Err(_)) => {
+                for &id in IDS {
+                    self.registry.set_check(
+                        id,
+                        HealthStatus::Unavailable,
+                        "native health snapshot unavailable",
+                        ms,
+                    );
+                }
+            }
+            Err(_) => {
+                for &id in IDS {
+                    self.registry.set_check(
+                        id,
+                        HealthStatus::TimedOut,
+                        "native health deadline exceeded",
+                        ms,
+                    );
+                }
+            }
+        }
+        self.complete = true;
+    }
+}
+
+impl Drop for NativeRefresh {
+    fn drop(&mut self) {
+        if !self.complete {
+            for &id in IDS {
+                self.registry.set_check(
+                    id,
+                    HealthStatus::Unavailable,
+                    "native health refresh cancelled",
+                    None,
+                );
+            }
+        }
+        self.registry.finish_refresh();
+    }
+}
+
 impl HealthRegistry {
     /// Refresh the same operational checks as the PG collector, on the bound
     /// local native database. A healthy sample is not serving/owner readiness.
     /// No new connections to other databases and no provider probe.
     pub fn refresh_native(self: &Arc<Self>, db: turso::Database, config: Arc<Config>) {
-        if !self.begin_refresh(IDS) {
-            return;
+        if let Some(refresh) = NativeRefresh::reserve(self) {
+            tokio::spawn(refresh.run(db, config));
         }
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            let started = Instant::now();
-            let result =
-                tokio::time::timeout(Duration::from_secs(5), collect(&db, &config, Utc::now()))
-                    .await;
-            let ms = Some(milliseconds(started.elapsed()));
-            match result {
-                Ok(Ok(samples)) => {
-                    for (id, status, detail) in samples {
-                        this.set_check(id, status, detail, ms);
-                    }
-                }
-                Ok(Err(_)) => {
-                    for &id in IDS {
-                        this.set_check(
-                            id,
-                            HealthStatus::Unavailable,
-                            "native health snapshot unavailable",
-                            ms,
-                        );
-                    }
-                }
-                Err(_) => {
-                    for &id in IDS {
-                        this.set_check(
-                            id,
-                            HealthStatus::TimedOut,
-                            "native health deadline exceeded",
-                            ms,
-                        );
-                    }
-                }
-            }
-            this.finish_refresh();
-        });
+    }
+
+    /// Await the bounded read-only check as part of the composed background
+    /// startup, rather than leaving a detached probe outside its lifetime.
+    #[cfg(feature = "ask")]
+    pub(crate) async fn refresh_native_once(
+        self: &Arc<Self>,
+        db: turso::Database,
+        config: Arc<Config>,
+    ) {
+        if let Some(refresh) = NativeRefresh::reserve(self) {
+            refresh.run(db, config).await;
+        }
     }
 }
 

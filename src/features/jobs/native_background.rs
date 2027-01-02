@@ -10,6 +10,7 @@ use crate::{
             NativeMemoryRetention, spawn_native_memory_expiry_worker,
         },
         chat_retrieval::{native_stage::NativeEmbeddingProfile, spawn_native_document_data_worker},
+        health::HealthRegistry,
         memory::service::{native_history::TursoHistoryRepository, spawn_native_history_worker},
         user_profiles::enrichment::{
             ProfileRefreshQueue, register_ordinary_native_profile_workers,
@@ -29,11 +30,12 @@ pub(crate) struct NativeBackgroundFloors {
     pub(crate) history_entries: i64,
 }
 
-/// Only the four ordinary data components covered here. Other enabled
-/// lanes (voice, routing, public reads, health archive, etc.) remain the
+/// Only the four ordinary data components and read-only health probe covered
+/// here. Other enabled lanes (voice, routing, public reads, health archive) remain the
 /// responsibility of the qualified enclosing owner.
 #[allow(dead_code)]
 pub(crate) struct PreparedNativeBackground {
+    db: turso::Database,
     config: Arc<Config>,
     profile: Arc<OrdinaryProfileWorkerStore>,
     document: Arc<OrdinaryGemma2QueueData>,
@@ -81,8 +83,10 @@ impl PreparedNativeBackground {
             .await?,
         );
         history.require_worker_config(&config)?;
-        let expiry = Arc::new(NativeMemoryRetention::from_database(db, chrono::Utc::now).await?);
+        let expiry =
+            Arc::new(NativeMemoryRetention::from_database(db.clone(), chrono::Utc::now).await?);
         Ok(Self {
+            db,
             config,
             profile,
             document,
@@ -97,11 +101,17 @@ impl PreparedNativeBackground {
         self,
         bot: Bot,
         recovery_period: Duration,
+        health: &Arc<HealthRegistry>,
     ) -> anyhow::Result<(WorkerSupervisor, ProfileRefreshQueue)> {
         ensure!(
             !recovery_period.is_zero(),
             "invalid native background recovery period"
         );
+        // Collect the ordinary diagnostic snapshot on the same bound handle.
+        // This is not an owner check and cannot confer serving admission.
+        health
+            .refresh_native_once(self.db, self.config.clone())
+            .await;
         let mut supervisor = WorkerSupervisor::new();
         let registered = (|| {
             let queue = register_ordinary_native_profile_workers(
