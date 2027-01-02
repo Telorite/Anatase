@@ -1,8 +1,8 @@
 //! Native durable generation and replay storage for existing legacy audits.
 //! The caller supplies the selected instance's database, audited ID floor
-//! and managed-chat configuration. This adapter does not enqueue source
-//! observations, materialize scores/reviews, call providers or enforce actions.
-//! The runtime must qualify those services separately before scheduling.
+//! and managed-chat configuration. Already planned snapshot/job persistence
+//! is separate from planner admission, score/review materialization, provider
+//! calls and actions. Those services must qualify separately.
 use super::*;
 use crate::{
     config::Config,
@@ -15,6 +15,8 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use std::{collections::BTreeSet, sync::Arc};
 use turso::{Connection, transaction::TransactionBehavior};
+
+pub(crate) mod enqueue;
 
 const DDL: &str = include_str!("../../decision_audit/repo/embedded/audit_job_native.sql");
 const COLUMNS: &str = "id,chat_id,telegram_user_id,snapshot_hash,prompt_version,input_json,avatar_file_id,avatar_file_unique_id,assessment_json,review_threshold,attempts,status,materialization_status,materialization_attempts,generation_fence,materialization_fence,audit_generation";
