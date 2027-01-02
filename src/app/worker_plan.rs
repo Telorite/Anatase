@@ -4,6 +4,7 @@ use crate::config::Config;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OrdinaryLane {
+    PollMaintenance,
     #[cfg(feature = "moderation")]
     UrlFeed,
     #[cfg(feature = "ask")]
@@ -37,13 +38,14 @@ pub(crate) enum OrdinaryLane {
 
 /// The previously unconditional worker wrappers still defensively check
 /// their configuration. Only their actual enabled lanes are required here.
-/// Profile refresh is always included (its existing registry owns the count).
+/// Poll maintenance and profile refresh are always included (their existing
+/// registries own the counts).
 pub(crate) fn ordinary_worker_plan(
     config: &Config,
     #[cfg(feature = "spam-sync")] has_spam_reputation: bool,
 ) -> Vec<OrdinaryLane> {
     use OrdinaryLane::*;
-    let mut lanes = Vec::new();
+    let mut lanes = vec![PollMaintenance];
     #[cfg(feature = "moderation")]
     if config.community.moderation.url_feed_enabled {
         lanes.push(UrlFeed);
@@ -146,6 +148,14 @@ mod tests {
             #[cfg(feature = "spam-sync")]
             false,
         );
+        assert_eq!(lanes.first(), Some(&OrdinaryLane::PollMaintenance));
+        assert_eq!(
+            lanes
+                .iter()
+                .filter(|x| **x == OrdinaryLane::PollMaintenance)
+                .count(),
+            1
+        );
         assert!(!lanes.contains(&OrdinaryLane::AvatarEmbedding));
         assert!(!lanes.contains(&OrdinaryLane::StickerEmbedding));
         assert!(!lanes.contains(&OrdinaryLane::PostHistory));
@@ -189,6 +199,7 @@ mod tests {
             true,
         );
         let expected = vec![
+            PollMaintenance,
             #[cfg(feature = "moderation")]
             UrlFeed,
             #[cfg(feature = "ask")]

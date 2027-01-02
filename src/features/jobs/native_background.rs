@@ -178,6 +178,7 @@ impl PreparedNativeBackground {
             #[cfg(feature = "spam-sync")]
             self.config.community.spam_reputation.enabled,
         );
+        let poll_count = usize::from(plan.contains(&OrdinaryLane::PollMaintenance));
         let document_count = usize::from(plan.contains(&OrdinaryLane::ChatRetrievalEmbedding));
         let history_count = usize::from(plan.contains(&OrdinaryLane::PostHistory));
         ensure!(
@@ -192,7 +193,8 @@ impl PreparedNativeBackground {
             .filter(|lane| {
                 !matches!(
                     lane,
-                    OrdinaryLane::ProfileRefresh
+                    OrdinaryLane::PollMaintenance
+                        | OrdinaryLane::ProfileRefresh
                         | OrdinaryLane::AskMemoryExpiry
                         | OrdinaryLane::ChatRetrievalEmbedding
                         | OrdinaryLane::PostHistory
@@ -206,6 +208,9 @@ impl PreparedNativeBackground {
             .await;
         let mut supervisor = WorkerSupervisor::new();
         let registered = (|| {
+            if poll_count == 1 {
+                self.polls.register(&mut supervisor, self.config.clone())?;
+            }
             let queue = register_ordinary_native_profile_workers(
                 &mut supervisor,
                 bot,
@@ -220,7 +225,6 @@ impl PreparedNativeBackground {
                 spawn_native_history_worker(&mut supervisor, history, self.config.clone())?;
             }
             spawn_native_memory_expiry_worker(&mut supervisor, self.expiry);
-            self.polls.register(&mut supervisor, self.config.clone())?;
             for (id, count) in [
                 (
                     WorkerId::ProfileRefresh,
@@ -230,7 +234,7 @@ impl PreparedNativeBackground {
                 (WorkerId::ChatRetrievalEmbedding, document_count),
                 (WorkerId::PostHistory, history_count),
                 (WorkerId::AskMemoryExpiry, 1),
-                (WorkerId::PollInbox, 1),
+                (WorkerId::PollInbox, poll_count),
             ] {
                 ensure!(
                     supervisor.registered_count(id) == count,

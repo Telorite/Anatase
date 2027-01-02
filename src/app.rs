@@ -389,6 +389,9 @@ async fn register_workers(
     let mut profile_refresh_queue = None;
     for lane in plan {
         match lane {
+            OrdinaryLane::PollMaintenance => {
+                crate::db::polls::spawn(workers, pg_pool.clone(), state.config.clone())
+            }
             #[cfg(feature = "moderation")]
             OrdinaryLane::UrlFeed => features::url_feeds::spawn_worker(
                 workers,
@@ -1029,11 +1032,6 @@ async fn prepare_postgres_workers(
             None
         };
 
-        crate::db::polls::spawn(
-            workers,
-            state.require_postgres_pool()?.clone(),
-            state.config.clone(),
-        );
         let (mut state, profile_refresh_queue) = register_workers(
             workers,
             bot,

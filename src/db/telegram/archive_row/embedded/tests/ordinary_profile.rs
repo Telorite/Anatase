@@ -1192,6 +1192,11 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
                 .contains(&crate::app::worker_plan::OrdinaryLane::VoiceTranscription)
         );
     }
+    assert!(
+        !started
+            .unbound_lanes
+            .contains(&crate::app::worker_plan::OrdinaryLane::PollMaintenance)
+    );
     let mut workers = started.workers;
     let queue = started.profile_queue;
     let snapshot = health.snapshot();
