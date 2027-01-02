@@ -1071,16 +1071,18 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
     cfg.chat_retrieval_embedding_url = "http://127.0.0.1:1".into();
     cfg.rag_enabled = true;
     cfg.rag_embedding_model = crate::features::memory::embedding::EMBEDDINGGEMMA2_MODEL_ID.into();
+    let matrix_config = cfg.clone();
+    let matrix_db = db.clone();
     let floors = || NativeBackgroundFloors {
         messages: 0,
         profile_observations: 51,
-        gemma_generation: 40,
-        history_jobs: 0,
-        history_entries: 0,
+        gemma_generation: Some(40),
+        history_jobs: Some(0),
+        history_entries: Some(0),
         voice: None,
     };
     let mut invalid = floors();
-    invalid.gemma_generation = 41;
+    invalid.gemma_generation = Some(41);
     assert!(
         PreparedNativeBackground::bind(db.clone(), Arc::new(cfg.clone()), invalid)
             .await
@@ -1174,6 +1176,11 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
                 .registered_count(WorkerId::VoiceTranscription),
             0
         );
+        assert!(
+            started
+                .unbound_lanes
+                .contains(&crate::app::worker_plan::OrdinaryLane::VoiceTranscription)
+        );
     }
     let mut workers = started.workers;
     let queue = started.profile_queue;
@@ -1203,4 +1210,78 @@ async fn ordinary_native_background_workers_bind_current_schema_and_drain() {
         queue.try_enqueue(CHAT, USER),
         crate::features::user_profiles::enrichment::ProfileRefreshEnqueueResult::Closed
     ));
+
+    for (document, history) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut config = matrix_config.clone();
+        config.chat_retrieval_embeddings_enabled = document;
+        config.rag_enabled = history;
+        let config = Arc::new(config);
+        let make_floors = || NativeBackgroundFloors {
+            messages: 0,
+            profile_observations: 51,
+            gemma_generation: document.then_some(40),
+            history_jobs: history.then_some(0),
+            history_entries: history.then_some(0),
+            voice: None,
+        };
+        let mut bad = make_floors();
+        bad.gemma_generation = (!document).then_some(40);
+        assert!(
+            PreparedNativeBackground::bind(matrix_db.clone(), config.clone(), bad)
+                .await
+                .is_err()
+        );
+        let mut bad = make_floors();
+        bad.history_entries = (!history).then_some(0);
+        assert!(
+            PreparedNativeBackground::bind(matrix_db.clone(), config.clone(), bad)
+                .await
+                .is_err()
+        );
+        let group = PreparedNativeBackground::bind(matrix_db.clone(), config, make_floors())
+            .await
+            .unwrap();
+        let bot = Bot::with_client(
+            "123456:fixture",
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(1))
+                .build()
+                .unwrap(),
+        )
+        .set_api_url("http://127.0.0.1:1/".parse().unwrap());
+        let health = Arc::new(crate::features::health::HealthRegistry::new());
+        let started = group
+            .start(bot, Duration::from_millis(10), &health)
+            .await
+            .unwrap();
+        assert_eq!(
+            started
+                .workers
+                .registered_count(WorkerId::ChatRetrievalEmbedding),
+            usize::from(document)
+        );
+        assert_eq!(
+            started.workers.registered_count(WorkerId::PostHistory),
+            usize::from(history)
+        );
+        assert_eq!(
+            started.workers.registered_count(WorkerId::AskMemoryExpiry),
+            1
+        );
+        assert_eq!(
+            started.workers.registered_count(WorkerId::ProfileRefresh),
+            2
+        );
+        assert_eq!(
+            started
+                .workers
+                .registered_count(WorkerId::ProfileRefreshReconciler),
+            1
+        );
+        let mut workers = started.workers;
+        tokio::time::timeout(Duration::from_secs(2), workers.shutdown_and_drain())
+            .await
+            .unwrap();
+    }
 }

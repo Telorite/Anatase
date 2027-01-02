@@ -7,6 +7,7 @@ use crate::features::voice::{
     repo::embedded::TursoVoiceRepository, staging::prepare_voice_repository,
 };
 use crate::{
+    app::worker_plan::{OrdinaryLane, ordinary_worker_plan},
     config::Config,
     db::telegram::{OrdinaryGemma2QueueData, profile_refresh_native::OrdinaryProfileWorkerStore},
     features::{
@@ -29,9 +30,9 @@ use teloxide::Bot;
 pub(crate) struct NativeBackgroundFloors {
     pub(crate) messages: i64,
     pub(crate) profile_observations: i64,
-    pub(crate) gemma_generation: i64,
-    pub(crate) history_jobs: i64,
-    pub(crate) history_entries: i64,
+    pub(crate) gemma_generation: Option<i64>,
+    pub(crate) history_jobs: Option<i64>,
+    pub(crate) history_entries: Option<i64>,
     pub(crate) voice: Option<i64>,
 }
 
@@ -43,8 +44,8 @@ pub(crate) struct PreparedNativeBackground {
     db: turso::Database,
     config: Arc<Config>,
     profile: Arc<OrdinaryProfileWorkerStore>,
-    document: Arc<OrdinaryGemma2QueueData>,
-    history: Arc<TursoHistoryRepository>,
+    document: Option<Arc<OrdinaryGemma2QueueData>>,
+    history: Option<Arc<TursoHistoryRepository>>,
     expiry: Arc<NativeMemoryRetention>,
     #[cfg(feature = "voice")]
     voice: Option<Arc<TursoVoiceRepository>>,
@@ -56,6 +57,8 @@ pub(crate) struct PreparedNativeBackground {
 pub(crate) struct StartedNativeBackground {
     pub(crate) workers: WorkerSupervisor,
     pub(crate) profile_queue: ProfileRefreshQueue,
+    /// Planned ordinary lanes not registered by this partial group.
+    pub(crate) unbound_lanes: Vec<OrdinaryLane>,
     #[cfg(feature = "voice")]
     pub(crate) voice_data: Option<Arc<TursoVoiceRepository>>,
 }
@@ -68,6 +71,22 @@ impl PreparedNativeBackground {
         floors: NativeBackgroundFloors,
     ) -> anyhow::Result<Self> {
         let chat = config.discussion_chat_id;
+        let plan = ordinary_worker_plan(
+            &config,
+            #[cfg(feature = "spam-sync")]
+            config.community.spam_reputation.enabled,
+        );
+        let document_enabled = plan.contains(&OrdinaryLane::ChatRetrievalEmbedding);
+        let history_enabled = plan.contains(&OrdinaryLane::PostHistory);
+        ensure!(
+            document_enabled == floors.gemma_generation.is_some(),
+            "native background Gemma floor/config mismatch"
+        );
+        ensure!(
+            history_enabled == floors.history_jobs.is_some()
+                && history_enabled == floors.history_entries.is_some(),
+            "native background history floor/config mismatch"
+        );
         ensure!(
             config.voice.enabled == floors.voice.is_some(),
             "native background voice config/floor mismatch"
@@ -92,28 +111,35 @@ impl PreparedNativeBackground {
             )
             .await?,
         );
-        let document = Arc::new(
-            OrdinaryGemma2QueueData::bind(
-                db.clone(),
-                &config,
-                floors.messages,
-                floors.gemma_generation,
-            )
-            .await?,
-        );
-        // Validate the actual transport configuration before any task starts.
-        NativeEmbeddingProfile::new_ordinary(&config, chat)?;
-        let history = Arc::new(
-            TursoHistoryRepository::from_database_with_clock(
-                db.clone(),
-                chat,
-                floors.history_jobs,
-                floors.history_entries,
-                chrono::Utc::now,
-            )
-            .await?,
-        );
-        history.require_worker_config(&config)?;
+        let document = match floors.gemma_generation {
+            Some(generation) => {
+                // Validate transport before any task starts.
+                NativeEmbeddingProfile::new_ordinary(&config, chat)?;
+                Some(Arc::new(
+                    OrdinaryGemma2QueueData::bind(db.clone(), &config, floors.messages, generation)
+                        .await?,
+                ))
+            }
+            None => None,
+        };
+        let history = match (floors.history_jobs, floors.history_entries) {
+            (Some(jobs), Some(entries)) => {
+                let history = Arc::new(
+                    TursoHistoryRepository::from_database_with_clock(
+                        db.clone(),
+                        chat,
+                        jobs,
+                        entries,
+                        chrono::Utc::now,
+                    )
+                    .await?,
+                );
+                history.require_worker_config(&config)?;
+                Some(history)
+            }
+            (None, None) => None,
+            _ => anyhow::bail!("native background history floor/config mismatch"),
+        };
         let expiry =
             Arc::new(NativeMemoryRetention::from_database(db.clone(), chrono::Utc::now).await?);
         Ok(Self {
@@ -140,6 +166,32 @@ impl PreparedNativeBackground {
             !recovery_period.is_zero(),
             "invalid native background recovery period"
         );
+        let plan = ordinary_worker_plan(
+            &self.config,
+            #[cfg(feature = "spam-sync")]
+            self.config.community.spam_reputation.enabled,
+        );
+        let document_count = usize::from(plan.contains(&OrdinaryLane::ChatRetrievalEmbedding));
+        let history_count = usize::from(plan.contains(&OrdinaryLane::PostHistory));
+        ensure!(
+            document_count == usize::from(self.document.is_some())
+                && history_count == usize::from(self.history.is_some()),
+            "native background bound plan mismatch"
+        );
+        // This list covers only ordinary_worker_plan. Ingress and the health
+        // archive are separate requirements; even an empty list is not GO.
+        let unbound_lanes = plan
+            .into_iter()
+            .filter(|lane| {
+                !matches!(
+                    lane,
+                    OrdinaryLane::ProfileRefresh
+                        | OrdinaryLane::AskMemoryExpiry
+                        | OrdinaryLane::ChatRetrievalEmbedding
+                        | OrdinaryLane::PostHistory
+                )
+            })
+            .collect();
         // Collect the ordinary diagnostic snapshot on the same bound handle.
         // This is not an owner check and cannot confer serving admission.
         health
@@ -154,8 +206,12 @@ impl PreparedNativeBackground {
                 self.config.clone(),
                 recovery_period,
             )?;
-            spawn_native_document_data_worker(&mut supervisor, self.document, self.config.clone())?;
-            spawn_native_history_worker(&mut supervisor, self.history, self.config.clone())?;
+            if let Some(document) = self.document {
+                spawn_native_document_data_worker(&mut supervisor, document, self.config.clone())?;
+            }
+            if let Some(history) = self.history {
+                spawn_native_history_worker(&mut supervisor, history, self.config.clone())?;
+            }
             spawn_native_memory_expiry_worker(&mut supervisor, self.expiry);
             for (id, count) in [
                 (
@@ -163,8 +219,8 @@ impl PreparedNativeBackground {
                     self.config.profile_refresh_concurrency,
                 ),
                 (WorkerId::ProfileRefreshReconciler, 1),
-                (WorkerId::ChatRetrievalEmbedding, 1),
-                (WorkerId::PostHistory, 1),
+                (WorkerId::ChatRetrievalEmbedding, document_count),
+                (WorkerId::PostHistory, history_count),
                 (WorkerId::AskMemoryExpiry, 1),
             ] {
                 ensure!(
@@ -178,6 +234,7 @@ impl PreparedNativeBackground {
             Ok(queue) => Ok(StartedNativeBackground {
                 workers: supervisor,
                 profile_queue: queue,
+                unbound_lanes,
                 #[cfg(feature = "voice")]
                 voice_data: self.voice,
             }),

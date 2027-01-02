@@ -6,7 +6,7 @@
 //! cancelled before polling, while a running dispatcher drains normally.
 
 mod shutdown;
-mod worker_plan;
+pub(crate) mod worker_plan;
 
 use std::sync::Arc;
 

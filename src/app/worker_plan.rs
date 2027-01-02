@@ -3,7 +3,7 @@
 use crate::config::Config;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OrdinaryLane {
+pub(crate) enum OrdinaryLane {
     #[cfg(feature = "moderation")]
     UrlFeed,
     #[cfg(feature = "ask")]
@@ -38,7 +38,7 @@ pub(super) enum OrdinaryLane {
 /// The previously unconditional worker wrappers still defensively check
 /// their configuration. Only their actual enabled lanes are required here.
 /// Profile refresh is always included (its existing registry owns the count).
-pub(super) fn ordinary_worker_plan(
+pub(crate) fn ordinary_worker_plan(
     config: &Config,
     #[cfg(feature = "spam-sync")] has_spam_reputation: bool,
 ) -> Vec<OrdinaryLane> {
